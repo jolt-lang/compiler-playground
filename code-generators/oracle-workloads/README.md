@@ -209,5 +209,4 @@ Each generated project's README gives its standalone launch commands. Run
 determinism and checksum checks.
 
 The generator and oracle are adapted from
-[light-cljs](https://github.com/isaksky/light-cljs/tree/5ed076d3230ec89be432b5d4c9156f9ee34d298c/benchmarks/generated-project)
-under the MIT license. The [oracle source](oracle.clj) carries the upstream notice.
+[light-cljs](https://github.com/isaksky/light-cljs/tree/5ed076d3230ec89be432b5d4c9156f9ee34d298c/benchmarks/generated-project).

@@ -46,3 +46,7 @@ git subtree push --prefix=jolt jolt <branch-name>
 ```
 
 Because the mirrored `.gitmodules` lives at the repository root (outside `jolt/`), it is excluded from `git subtree split`/`push`, while `jolt/.gitmodules` and `jolt/vendor/*` gitlinks transfer cleanly.
+
+## License
+
+Licensed under the [Eclipse Public License 2.0](LICENSE). Third-party components under `jolt/` retain their respective licenses (see [jolt/NOTICE](jolt/NOTICE)).
