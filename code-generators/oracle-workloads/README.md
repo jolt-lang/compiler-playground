@@ -10,6 +10,14 @@ jolt "$kit/generate.clj" "$kit/out/mixed" --seed 42 --lines 5k
 jolt "$kit/run.clj" "$kit/out/mixed" 42 3
 ```
 
+To regenerate the checked-in workloads declared in [workloads.json](workloads.json):
+
+```sh
+jolt "$kit/sync.clj"            # regenerate all configured workloads
+jolt "$kit/sync.clj" clj200k    # regenerate one by name
+jolt "$kit/sync.clj" --list     # list configured workloads
+```
+
 ## Select a workload
 
 Use `--list-categories` to see every leaf. Both `--only` and `--exclude` accept
