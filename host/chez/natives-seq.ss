@@ -1,0 +1,646 @@
+;; seq-native shims — native seq fns the overlay assumes are clojure.core
+;; natives. Each is a pure fn over the existing seq layer (seq.ss) — collection
+;; arities only; the 1-arg transducer arities follow below. Loaded last (after
+;; converters.ss for jolt-compare and seq.ss for the reduced record).
+
+;; reduced / reduced? — the box itself is the jolt-reduced record from seq.ss
+;; (so the reduce machinery there can see it); these just expose the constructor
+;; and predicate. (deref a-reduced) is handled in atoms.ss.
+(define (jolt-reduced-new x) (make-jolt-reduced x))
+(define (jolt-reduced-pred x) (jolt-reduced? x))
+(define (ensure-reduced x) (if (jolt-reduced? x) x (make-jolt-reduced x)))
+
+;; ============================================================================
+;; transducers — the 1-arg arity of map/filter/take/... returns a
+;; transducer (fn [rf] rf') where rf' is a reducing fn with arities
+;; []=init, [acc]=complete, [acc x]=step. rf and the mapping/predicate fns are jolt values, so every
+;; call routes through jolt-invoke. A `reduced` step stops the fold — reduce-seq
+;; (seq.ss) already short-circuits on a jolt-reduced.
+;; ============================================================================
+;; Each stage rf is a case-lambda with the exact transducer arities — []=init,
+;; [acc]=complete, [acc x]=step — instead of a variadic (lambda a (case (length a)
+;; …)). The variadic form allocated a rest-list and walked (length a) on EVERY
+;; element, then forwarded through general jolt-invoke; case-lambda dispatches on
+;; arity with no rest-list, and the step calls the downstream rf via jolt-invoke2
+;; and the mapping/predicate fn via jolt-invoke1 (fixed-arity fast paths). A
+;; `reduced` step stops the fold — reduce-seq (seq.ss) short-circuits on it.
+;; The map transducer additionally supports multiple inputs ([result input &
+;; inputs]) — a multi-collection sequence/transduce, or medley's sequence-padded
+;; calling (f acc i1 i2 …) — via a trailing variadic clause, so the single-input
+;; hot path stays allocation-free while (rf result (apply f inputs)) still works.
+;; A transducer and the reducing fn it makes are the fns the reference's map,
+;; filter, ... return, so they carry those fns' JVM class names (Clojure 1.12.6's
+;; AOT-compiled clojure.core, where the numbers are fixed): Chez names a closure
+;; after the identifier it is bound to, and fn-form-registry.ss maps each name to
+;; itself as the class (class (map inc)) reports.
+(define-syntax jvm-class-named
+  (syntax-rules () ((_ name e) (let ((name e)) name))))
+(define (td-map f)
+  (jvm-class-named clojure.core$map$fn__5950
+    (lambda (rf)
+      (jvm-class-named clojure.core$map$fn__5950$fn__5951
+        (case-lambda
+          (() (jolt-invoke rf))
+          ((acc) (jolt-invoke1 rf acc))
+          ((acc x) (jolt-invoke2 rf acc (jolt-invoke1 f x)))
+          ((acc . xs) (jolt-invoke2 rf acc (apply jolt-invoke f xs))))))))
+(define (td-filter pred)
+  (jvm-class-named clojure.core$filter$fn__5977
+    (lambda (rf)
+      (jvm-class-named clojure.core$filter$fn__5977$fn__5978
+        (case-lambda
+          (() (jolt-invoke rf))
+          ((acc) (jolt-invoke1 rf acc))
+          ((acc x) (if (jolt-truthy? (jolt-invoke1 pred x))
+                       (jolt-invoke2 rf acc x)
+                       acc)))))))
+(define (td-remove pred) (td-filter (lambda (x) (jolt-not (jolt-invoke1 pred x)))))
+(define (td-take n)
+  (jvm-class-named clojure.core$take$fn__5993
+    (lambda (rf)
+      (let ((left n))
+        (jvm-class-named clojure.core$take$fn__5993$fn__5994
+          (case-lambda
+            (() (jolt-invoke rf))
+            ((acc) (jolt-invoke1 rf acc))
+            ((acc x) (if (<= left 0)
+                         (make-jolt-reduced acc)
+                         (let ((r (jolt-invoke2 rf acc x)))
+                           (set! left (- left 1))
+                           (if (<= left 0) (ensure-reduced r) r))))))))))
+(define (td-drop n)
+  (jvm-class-named clojure.core$drop$fn__6009
+    (lambda (rf)
+      (let ((left n))
+        (jvm-class-named clojure.core$drop$fn__6009$fn__6010
+          (case-lambda
+            (() (jolt-invoke rf))
+            ((acc) (jolt-invoke1 rf acc))
+            ((acc x) (if (> left 0) (begin (set! left (- left 1)) acc)
+                         (jolt-invoke2 rf acc x)))))))))
+(define (td-take-while pred)
+  (jvm-class-named clojure.core$take_while$fn__6001
+    (lambda (rf)
+      (jvm-class-named clojure.core$take_while$fn__6001$fn__6002
+        (case-lambda
+          (() (jolt-invoke rf))
+          ((acc) (jolt-invoke1 rf acc))
+          ((acc x) (if (jolt-truthy? (jolt-invoke1 pred x))
+                       (jolt-invoke2 rf acc x)
+                       (make-jolt-reduced acc))))))))
+(define (td-drop-while pred)
+  (jvm-class-named clojure.core$drop_while$fn__6024
+    (lambda (rf)
+      (let ((dropping #t))
+        (jvm-class-named clojure.core$drop_while$fn__6024$fn__6025
+          (case-lambda
+            (() (jolt-invoke rf))
+            ((acc) (jolt-invoke1 rf acc))
+            ((acc x) (begin
+                       (when (and dropping (not (jolt-truthy? (jolt-invoke1 pred x))))
+                         (set! dropping #f))
+                       (if dropping acc (jolt-invoke2 rf acc x))))))))))
+;; clojure.core's preserving-reduced: rf, but a Reduced it answers comes back
+;; wrapped once more. cat reduces each inner coll through it, so the inner reduce
+;; stops at the Reduced and answers it unwrapped once, which then ends the outer
+;; reduction. The inner coll is walked only that far, so an infinite one is fine.
+(define (td-preserving-reduced rf)
+  (lambda (acc x)
+    (let ((r (jolt-invoke2 rf acc x)))
+      (if (jolt-reduced? r) (make-jolt-reduced r) r))))
+;; (reduce rrf acc coll) for cat's inner coll. A vector, what a mapcat fn most
+;; often returns, goes straight to the vector fold: for a short one, reduce's
+;; host-collection hooks and seq cost more than the elements.
+(define (td-cat-reduce rrf acc coll)
+  (if (pvec? coll)
+      (let ((r (vec-reduce rrf acc coll 0)))
+        (if (jolt-reduced? r) (jolt-reduced-val r) r))
+      (jolt-reduce rrf acc coll)))
+;; (mapcat f) transducer: map f, then splice (cat) f's result into rf. The JVM's
+;; is (comp (map f) cat), so like map's its step takes several inputs:
+;; (sequence (mapcat list) [1 2] [3 4]) is (1 3 2 4) -- and its classes are
+;; comp's fn and map's reducing fn.
+(define (td-mapcat f)
+  (jvm-class-named clojure.core$comp$fn__5895
+    (lambda (rf)
+      (let ((rrf (td-preserving-reduced rf)))
+        (jvm-class-named clojure.core$map$fn__5950$fn__5951
+          (case-lambda
+            (() (jolt-invoke rf))
+            ((acc) (jolt-invoke1 rf acc))
+            ((acc x) (td-cat-reduce rrf acc (jolt-invoke1 f x)))
+            ((acc x . xs) (td-cat-reduce rrf acc (apply jolt-invoke f x xs)))))))))
+
+;; Canonical Clojure fnil with fixed arities matching JVM clojure.core/fnil:
+;; avoids rest-list / jolt-apply on 1..3 args and checks (procedure? f) once at
+;; creation. Its variadic arity is registered for jolt-apply (seq.ss
+;; jolt-register-variadic-code!) once per lambda, below, so making an fnil
+;; inside a loop takes no mutex.
+(define fnil-closure
+  (case-lambda
+    ((f x)
+     (if (procedure? f)
+         (jvm-class-named clojure.core$fnil$fn__5118
+           (case-lambda
+             ((a) (f (if (jolt-nil? a) x a)))
+             ((a b) (f (if (jolt-nil? a) x a) b))
+             ((a b c) (f (if (jolt-nil? a) x a) b c))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) b c (jolt-rest-seq ds)))))
+         (jvm-class-named clojure.core$fnil$fn__5118
+           (case-lambda
+             ((a) (jolt-invoke-t1 f (if (jolt-nil? a) x a)))
+             ((a b) (jolt-invoke-t2 f (if (jolt-nil? a) x a) b))
+             ((a b c) (jolt-invoke-t3 f (if (jolt-nil? a) x a) b c))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) b c (jolt-rest-seq ds)))))))
+    ((f x y)
+     (if (procedure? f)
+         (jvm-class-named clojure.core$fnil$fn__5122
+           (case-lambda
+             ((a b) (f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b)))
+             ((a b c) (f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) c))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) c (jolt-rest-seq ds)))))
+         (jvm-class-named clojure.core$fnil$fn__5122
+           (case-lambda
+             ((a b) (jolt-invoke-t2 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b)))
+             ((a b c) (jolt-invoke-t3 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) c))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) c (jolt-rest-seq ds)))))))
+    ((f x y z)
+     (if (procedure? f)
+         (jvm-class-named clojure.core$fnil$fn__5126
+           (case-lambda
+             ((a b) (f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b)))
+             ((a b c) (f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c)))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c) (jolt-rest-seq ds)))))
+         (jvm-class-named clojure.core$fnil$fn__5126
+           (case-lambda
+             ((a b) (jolt-invoke-t2 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b)))
+             ((a b c) (jolt-invoke-t3 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c)))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c) (jolt-rest-seq ds)))))))))
+
+;; One sample closure of each of fnil-closure's six lambdas registers that
+;; lambda. Where a fresh closure is not then found (Gambit names no inner
+;; lambda), every closure is registered as it is made, as an emitted variadic
+;; fn is.
+(define fnil-samples
+  (lambda () (list (fnil-closure values 0) (fnil-closure jolt-nil 0)
+                   (fnil-closure values 0 0) (fnil-closure jolt-nil 0 0)
+                   (fnil-closure values 0 0 0) (fnil-closure jolt-nil 0 0 0))))
+(for-each (lambda (p) (jolt-register-variadic-code! 3 p)) (fnil-samples))
+(define jolt-fnil
+  (let loop ((ps (fnil-samples)))
+    (cond ((null? ps) fnil-closure)
+          ((eqv? (variadic-fixed-arity-of (car ps)) 3) (loop (cdr ps)))
+          (else (case-lambda
+                  ((f x) (jolt-register-variadic! 3 (fnil-closure f x)))
+                  ((f x y) (jolt-register-variadic! 3 (fnil-closure f x y)))
+                  ((f x y z) (jolt-register-variadic! 3 (fnil-closure f x y z))))))))
+
+;; (into to xform from): transduce `from` through `xform` with conj as the rf.
+(define (into-xform to xform from)
+  (if (htable-sorted? to) (sorted-into to xform from) (into-xform-conj to xform from)))
+(define (into-xform-conj to xform from)
+  ;; conj onto a nil accumulator starts a list, as (conj nil x) does — into nil
+  ;; is (reduce conj nil from) on the JVM, and an empty source leaves nil.
+  (let* ((conj-rf (lambda a (if (fx=? (length a) 1) (car a)   ; completion = identity
+                               (jolt-conj1 (if (jolt-nil? (car a)) jolt-empty-list (car a)) (cadr a)))))
+         (xrf (jolt-invoke xform conj-rf))
+         ;; into-fold, not reduce-seq: an IReduce(Init) source drives its own
+         ;; reduce here too (seq.ss).
+         (res (jolt-invoke xrf (into-fold xrf to from))))
+    ;; jolt-conj1 carries no meta; the JVM's into keeps to's (with-meta on the
+    ;; transient path, conj's own carry otherwise), as jolt-into does
+    (if (jolt-nil? to) res (meta-carry-conj to res))))
+
+;; A native vector (including an RRB slice tagged as a SubVector) has its
+;; own logical count and leaves. Only the predicate and mapper call out.
+;; Either callback can capture a continuation, so the output so far must stay
+;; immutable: resuming one sees it as it was at capture time, even after
+;; completion. An immutable list gives that at one cons per kept element, where
+;; a persistent pvec-conj per element copied the 32-slot tail every time. The
+;; vector is built once, at the end, from the list.
+;; Mapper results, even Reduced values, are elements of the output.
+(define (vector-filter-map-finish to kept n)
+  (if (fxzero? n)
+      to
+      (let ((buf (make-vector n)))
+        (let fill ((k (fx- n 1)) (xs kept))
+          (if (pair? xs)
+              (begin (vector-set! buf k (car xs)) (fill (fx- k 1) (cdr xs)))))
+        (let ((built (make-pvec buf)))
+          (if (fxzero? (pvec-cnt to)) built (pvec-catvec to built))))))
+(define (jolt-vector-filter-map to pred mapper from)
+  (let ((end (pvec-cnt from)))
+    (let walk ((i 0) (kept '()) (n 0))
+      (if (fx=? i end)
+          (meta-carry-conj to (vector-filter-map-finish to kept n))
+          (let*-values (((leaf offset) (pv-leaf-for from i))
+                        ((stop) (fxmin (vector-length leaf) (fx+ offset (fx- end i)))))
+            (let step ((j offset) (kept kept) (n n))
+              (if (fx<? j stop)
+                  (let ((x (vector-ref leaf j)))
+                    (if (jolt-truthy? (jolt-invoke1 pred x))
+                        (step (fx+ j 1) (cons (jolt-invoke1 mapper x) kept) (fx+ n 1))
+                        (step (fx+ j 1) kept n)))
+                  (walk (fx+ i (fx- stop offset)) kept n))))))))
+
+;; mapcat: (mapcat f) -> transducer; (mapcat f coll & colls) -> map f across the
+;; colls (stops at shortest), then concat the results.
+(define (jolt-mapcat f . colls)
+  (if (null? colls)
+      (td-mapcat f)
+      ;; clojure.core/mapcat is (apply concat (apply map f colls)), and that apply
+      ;; realizes the mapped seq four elements in (a chunked source, its first
+      ;; chunk) before concat returns — so a bad f or a non-seqable coll throws at
+      ;; the call. The rest is concatenated lazily, so an infinite source stays
+      ;; lazy; each element's f result is computed once, in the mapped seq.
+      (let ((m (apply jolt-map f colls)))
+        (let loop ((s (jolt-seq m)) (i 1))
+          (when (and (not (jolt-nil? s)) (fx<? i 4))
+            (loop (jolt-next s) (fx+ i 1))))
+        (jolt-make-lazy-src lz-mapcat-seq m jolt-nil))))
+
+;; take-while / drop-while: 1-arg -> transducer; 2-arg -> a seq over the coll.
+(define lz-mapcat
+  (register-lazy-src! 'mapcat
+    (lambda (f colls) (jolt-seq (lazy-concat-seq (apply jolt-map f colls))))))
+;; the source jolt-mapcat builds now: the already-mapped seq. 'mapcat stays
+;; registered so an image dumped with one still restores.
+(define lz-mapcat-seq
+  (register-lazy-src! 'mapcat-seq
+    (lambda (m _) (jolt-seq (lazy-concat-seq m)))))
+(define lz-take-while-top
+  (register-lazy-src! 'take-while-top
+    (lambda (pred coll) (jolt-seq (take-while-seq pred (jolt-seq coll))))))
+(define lz-drop-while
+  (register-lazy-src! 'drop-while
+    (lambda (pred coll) (jolt-seq (drop-while-seq pred coll)))))
+(define lz-take-while
+  (register-lazy-src! 'take-while
+    (lambda (pred s) (take-while-seq pred (jolt-seq (seq-more s))))))
+(define (take-while-seq pred s)
+  (if (jolt-nil? s) jolt-empty-list
+      (let ((x (seq-first s)))
+        (if (jolt-truthy? (jolt-invoke1 pred x))
+            (cseq-lazy x (make-lazy-src lz-take-while pred s))
+            jolt-empty-list))))
+(define jolt-take-while
+  (case-lambda
+    ((pred) (td-take-while pred))
+    ((pred coll) (jolt-make-lazy-src lz-take-while-top pred coll))))
+(define (drop-while-seq pred coll)
+  (let loop ((s (jolt-seq coll)))
+    (if (and (not (jolt-nil? s)) (jolt-truthy? (jolt-invoke1 pred (seq-first s))))
+        (loop (jolt-seq (seq-more s)))
+        (if (jolt-nil? s) jolt-empty-list s))))
+(define jolt-drop-while
+  (case-lambda
+    ((pred) (td-drop-while pred))
+    ((pred coll) (jolt-make-lazy-src lz-drop-while pred coll))))
+
+;; partition: (partition n coll), (partition n step coll), or
+;; (partition n step pad coll). Only complete partitions of size n are kept;
+;; with pad, a short final partition is padded from pad (and may be < n if pad
+;; runs out). Each partition is a seq; the whole result is a lazy seq of seqs.
+(define lz-partition
+  (register-lazy-src! 'partition
+    (lambda (shape coll)
+      (jolt-seq (partition* (car shape) (cadr shape) (caddr shape) (cadddr shape) coll)))))
+(define lz-partition-more
+  (register-lazy-src! 'partition-more
+    (lambda (shape s)
+      (partition-walk (car shape) (cadr shape) (caddr shape) (cadddr shape)
+                      (jolt-seq (advance-by (cadr shape) s))))))
+(define jolt-partition
+  (case-lambda
+    ((n coll) (jolt-make-lazy-src lz-partition (list (->idx n) (->idx n) #f #f) coll))
+    ((n step coll) (jolt-make-lazy-src lz-partition (list (->idx n) (->idx step) #f #f) coll))
+    ((n step pad coll) (jolt-make-lazy-src lz-partition (list (->idx n) (->idx step) #t pad) coll))))
+(define (take-n n s)               ; -> (values list-of-first-n remaining-seq taken-count)
+  (let loop ((n n) (s s) (acc '()))
+    (if (or (fx<=? n 0) (jolt-nil? s))
+        (values (reverse acc) s (length acc))
+        (loop (fx- n 1) (jolt-seq (seq-more s)) (cons (seq-first s) acc)))))
+(define (partition* n step has-pad pad coll) (partition-walk n step has-pad pad (jolt-seq coll)))
+;; a top-level walk, not a named let, so a cell's tail can name it. The four
+;; shape values ride in one slot as a list -- lazy-src carries three.
+(define (partition-walk n step has-pad pad s0)
+  (let ((shape (list n step has-pad pad)))   ; once per walk, not once per cell
+   (let loop ((s s0))
+    (if (jolt-nil? s) jolt-empty-list
+        (let-values (((part rest taken) (take-n n s)))
+          (cond
+            ;; full partition: emit it, advance `step` from its START. A size of
+            ;; 0 makes every partition the empty (take 0 s), (), not nil.
+            ((fx=? taken n)
+             (cseq-lazy (if (null? part) jolt-empty-list (list->cseq part))
+                        (make-lazy-src lz-partition-more shape s)))
+            ;; short final partition with pad: top up to n from pad, then stop
+            ((and has-pad (fx>? taken 0))
+             (let ((padded (append part (take-list (- n taken) (jolt-seq pad)))))
+               (cseq-lazy (list->cseq padded) (make-lazy-src lz-empty #f #f))))
+            ;; short final partition, no pad: dropped (Clojure keeps only full ones)
+            (else jolt-empty-list)))))))
+(define (advance-by step s)        ; drop `step` elements from s (seq), returns a seq
+  (let loop ((step step) (s s))
+    (if (or (fx<=? step 0) (jolt-nil? s)) s
+        (loop (fx- step 1) (jolt-seq (seq-more s))))))
+(define (take-list n s)            ; up to n elements of seq s as a Scheme list
+  (let loop ((n n) (s s) (acc '()))
+    (if (or (fx<=? n 0) (jolt-nil? s)) (reverse acc)
+        (loop (fx- n 1) (jolt-seq (seq-more s)) (cons (seq-first s) acc)))))
+
+;; A comparator VALUE -> a 2-arg compare procedure. A fn (or any IFn: keyword,
+;; var, map) is invoked; a deftype/reify/record implementing java.util.Comparator
+;; is NOT IFn on the JVM, so its `compare` METHOD is called instead. The test is
+;; whether the value HAS that method — through the shared iface-method lookup,
+;; which covers deftype and reify alike — rather than how the value was built:
+;; keying on jreify? silently left every deftype Comparator throwing
+;; ClassCastException. THE seam for comparators, so sort / sort-by /
+;; sorted-map-by / sorted-set-by cannot drift apart on which values they accept.
+;; iface-method + record-method-dispatch live in records.ss (loaded later);
+;; resolved at call time.
+;; A host-shim Comparator object (String/CASE_INSENSITIVE_ORDER,
+;; Comparator/reverseOrder) keeps its `compare` in the jhost method table, not
+;; the deftype/reify one. The java layer (java/jutil-colls.ss, loaded later on
+;; both targets) set!s this to look there.
+(define jhost-compare-method? (lambda (x) #f))
+(define (jolt-comparator-fn cmp)
+  (cond
+    ((procedure? cmp) (lambda (a b) (jolt-site-kept (cmp a b))))
+    ((or (iface-method cmp "compare" #f) (jhost-compare-method? cmp))
+     (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))
+    (else (lambda (a b) (jolt-invoke2 cmp a b)))))
+(def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
+;; AFunction.compare's reading of an answer that is not a boolean: it casts it
+;; to Number, so nil is a NullPointerException and anything else a
+;; ClassCastException. A number orders by its sign; the JVM takes its intValue,
+;; which reads 2^32 and 0.5 as equal (a documented divergence, #2045).
+(define (cmp-number-order r)
+  (cond ((fixnum? r) r)
+        ((and (number? r) (real? r)) r)
+        ((jolt-nil? r)
+         (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
+                       "Cannot invoke \"java.lang.Number.intValue()\" because \"n\" is null")))
+        (else
+         (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
+                       (string-append "class " (guard (e (#t "?")) (jolt-class-name r))
+                                      " cannot be cast to class java.lang.Number"))))))
+;; A comparator as a 3-way procedure, with AFunction.compare's reading of its
+;; answer: a boolean is a less-than predicate (true is -1, else ask the other
+;; way round), anything else is cmp-number-order's. What sorted-map-by /
+;; sorted-set-by and a java.util.TreeMap hold as their tree's comparator.
+(define (jolt-comparator->cmp c)
+  (let ((f (jolt-comparator-fn c)))
+    (lambda (a b)
+      (let ((r (f a b)))
+        (cond ((fixnum? r) r)
+              ((eq? r #t) -1)
+              ((eq? r #f) (if (jolt-truthy? (f b a)) 1 0))
+              (else (cmp-number-order r)))))))
+(def-var! "jolt.host" "comparator->cmp" jolt-comparator->cmp)
+
+;; Default 3-way compare as a strict less-than predicate for vector-sort!.
+(define (jolt-compare-less? a b)
+  (let ((r (jolt-compare a b)))
+    (if (fixnum? r) (sa-ufx<? r 0) (< r 0))))
+
+;; A comparator's answer as less-than, read as jolt-comparator->cmp reads it.
+(define (cmp-result-less? r)
+  (cond ((fixnum? r) (sa-ufx<? r 0))
+        ((eq? r #f) #f)
+        ((eq? r #t) #t)
+        (else (< (cmp-number-order r) 0))))
+
+;; sort: (sort coll) uses compare; (sort cmp coll) uses cmp, whose result may be
+;; a 3-way number (<0 / 0 / >0) OR a boolean (a Clojure-style less-than pred).
+(define (cmp->less cmp)
+  (cond
+    ((eq? cmp jolt-compare) jolt-compare-less?)
+    ((procedure? cmp)
+     (lambda (a b) (cmp-result-less? (jolt-site-kept (cmp a b)))))
+    (else
+     (let ((f (jolt-comparator-fn cmp)))
+       (lambda (a b) (cmp-result-less? (f a b)))))))
+
+;; Materialize coll into a fresh mutable Scheme vector, or #f if empty.
+;; A pvec copies its trie leaves directly via pvec-v (no intermediate cseq/list).
+(define (coll->sort-vec coll)
+  (cond
+    ((jolt-nil? coll) #f)
+    ((pvec? coll)
+     (if (fx=? (pvec-cnt coll) 0) #f (pvec-v coll)))
+    (else
+     (let ((s (jolt-seq coll)))
+       (if (jolt-nil? s) #f (list->vector (seq->list s)))))))
+
+;; A reference array is sorted where it stands: RT.sort's to-array hands back
+;; an Object[] itself, so the JVM sorts the caller's array in place (a
+;; primitive array is copied there too, and is here). natives-array.ss (not on
+;; every host) sets this to answer such an array's backing vector, else #f.
+(define sort-array-backing (lambda (coll) #f))
+;; Sort COLL with ORDER!, which orders a fresh vector in place (and calls
+;; nothing for fewer than two elements), and answer the sorted seq. A
+;; reference array gets the order written back, from a copy, so a key fn or
+;; comparator that throws leaves the array's elements as they were.
+(define (jolt-sort-coll coll order!)
+  (let ((arr (sort-array-backing coll)))
+    (if arr
+        (let ((n (vector-length arr)))
+          (if (fx=? n 0)
+              jolt-empty-list
+              (let ((v (vector-copy arr)))
+                (order! v)
+                (let loop ((i 0))
+                  (when (fx<? i n)
+                    (vector-set! arr i (vector-ref v i))
+                    (loop (fx+ i 1))))
+                (sort-vec->result v coll))))
+        (let ((v (coll->sort-vec coll)))
+          (if (not v)
+              jolt-empty-list
+              (begin (order! v) (sort-vec->result v coll)))))))
+
+;; clojure.lang.ArraySeq: RT.sort copies into an Object[], sorts it in place and
+;; hands back that array's seq, so (class (sort …)) is an ArraySeq on the JVM.
+;; Backing it with a pvec-wrapped cseqv keeps O(1) count/first/last/drop and
+;; tight vec-reduce without allocating a linked cseq cell per element.
+;; The reference gives that seq the collection's metadata.
+(define (sort-vec->result v coll)
+  (let ((r (cseq-vec (vector-ref v 0) (make-pvec v #f) 0 sk-array-seq))
+        (m (jolt-meta coll)))
+    (if (jolt-nil? m) r (jolt-with-meta r m))))
+
+(define jolt-sort
+  (case-lambda
+    ((coll) (jolt-sort* jolt-compare-less? coll))
+    ((cmp coll) (jolt-sort* (cmp->less cmp) coll))))
+(define (jolt-sort* less? coll)
+  (jolt-sort-coll coll
+    (lambda (v) (when (fx>? (vector-length v) 1) (vector-sort! less? v)))))
+
+;; Specialize keyfn dispatch once per sort-by call rather than per element.
+(define (keyfn->proc keyfn)
+  (cond
+    ((procedure? keyfn)
+     (lambda (x) (jolt-site-kept (keyfn x))))
+    ((keyword-t? keyfn)
+     (lambda (x)
+       (if (pmap? x)
+           (pmap-fast-get x keyfn jolt-nil)
+           (jolt-site-kept (jolt-get x keyfn)))))
+    ((pmap? keyfn)
+     (lambda (x) (jolt-site-kept (pmap-fast-get keyfn x jolt-nil))))
+    ((pvec? keyfn)
+     (lambda (x) (pvec-ref-or keyfn x (jolt-site-kept (jolt-invoke1 keyfn x)))))
+    (else
+     (lambda (x) (jolt-site-kept (jolt-invoke1 keyfn x))))))
+
+;; Native sort-by: avoids wrapping keyfn+comparator through multiple Clojure/host
+;; closure layers, and precomputes keys once per element (Schwartzian decorate-
+;; sort-undecorate) so O(n log n) comparisons do not recompute keyfn (or
+;; re-allocate key vectors from juxt). For n <= 1, neither keyfn nor cmp is
+;; called (matching Clojure).
+(define jolt-sort-by
+  (case-lambda
+    ((keyfn coll) (jolt-sort-by keyfn jolt-compare coll))
+    ((keyfn cmp coll)
+     (jolt-sort-coll coll
+       (lambda (v)
+           (let ((n (vector-length v)))
+             (when (fx>? n 1)
+               (let ((less? (cmp->less cmp)))
+                 (if (eq? keyfn jolt-identity-fn)
+                     (vector-sort! less? v)
+                     (let ((kf (keyfn->proc keyfn)))
+                       (let loop ((i 0))
+                         (when (sa-ufx<? i n)
+                           (let ((x (sa-uvector-ref v i)))
+                             (sa-uvector-set! v i (cons (kf x) x)))
+                           (loop (sa-ufx+ i 1))))
+                       (if (eq? less? jolt-compare-less?)
+                           (vector-sort! (lambda (a b) (jolt-compare-less? (car a) (car b))) v)
+                           (vector-sort! (lambda (a b) (less? (car a) (car b))) v))
+                       (let loop ((i 0))
+                         (when (sa-ufx<? i n)
+                           (sa-uvector-set! v i (cdr (sa-uvector-ref v i)))
+                           (loop (sa-ufx+ i 1))))))))))))))
+(def-var! "jolt.host" "sort-by" jolt-sort-by)
+
+;; identical?: reference identity (Clojure ==). eq? gives pointer identity over
+;; the value model — interned keywords/fixnums/nil compare equal, distinct
+;; collections do not. Must NOT be value equality: a deftype whose .equals calls
+;; (identical? this o) to short-circuit (e.g. core.logic's Substitutions) would
+;; otherwise recur forever (identical? -> = -> equiv -> .equals -> identical?).
+;; Spliced, like the predicates in values.ss (see jolt-nil? there for why). The
+;; reference compiler inlines identical? too (:inline -> Util/identical), and a
+;; var call here already cost ~100ns per use in cell-less seed code.
+(define (jolt-identical?-fn a b) (eq? a b))
+(define-syntax jolt-identical?
+  (syntax-rules ()
+    ((_ a b) (eq? a b))
+    ((_ e ...) (jolt-identical?-fn e ...))))
+
+;; Give the seq.ss native procedures their transducer (1-arg) arity — the emitter
+;; lowers (map f)/(filter p)/(take n) at the wrong arity to the bare procedure
+;; (value-position path), so widening the procedures is what makes the 1-arg form
+;; work. Capture the originals (collection arities) first, then redefine.
+(define %prev-jolt-map jolt-map)
+(set! jolt-map (lambda (f . colls)
+                 (if (null? colls) (td-map f) (apply %prev-jolt-map f colls))))
+(define %prev-jolt-filter jolt-filter)
+(set! jolt-filter (case-lambda ((pred) (td-filter pred))
+                               ((pred coll) (%prev-jolt-filter pred coll))))
+(define %prev-jolt-remove jolt-remove)
+(set! jolt-remove (case-lambda ((pred) (td-remove pred))
+                               ((pred coll) (%prev-jolt-remove pred coll))))
+(define %prev-jolt-take jolt-take)
+(set! jolt-take (case-lambda ((n) (td-take n))
+                             ((n coll) (%prev-jolt-take n coll))))
+(define %prev-jolt-drop jolt-drop)
+(set! jolt-drop (case-lambda ((n) (td-drop n))
+                             ((n coll) (%prev-jolt-drop n coll))))
+;; into: add the 3-arg (into to xform from). The 2-arg stays the seq.ss fold.
+;; (into) is [] and (into to) is to, as on the JVM.
+(define %prev-jolt-into jolt-into)
+(set! jolt-into (case-lambda (() empty-pvec)
+                             ((to) to)
+                             ((to from) (%prev-jolt-into to from))
+                             ((to xform from) (into-xform to xform from))))
+
+(def-var! "clojure.core" "reduced" jolt-reduced-new)
+(def-var! "clojure.core" "reduced?" jolt-reduced-pred)
+(def-var! "clojure.core" "mapcat" jolt-mapcat)
+(def-var! "clojure.core" "zipmap" jolt-zipmap)
+(def-var! "clojure.core" "reduce-kv" jolt-reduce-kv)
+(def-var! "clojure.core" "take-while" jolt-take-while)
+(def-var! "clojure.core" "drop-while" jolt-drop-while)
+(def-var! "clojure.core" "nthrest" jolt-nthrest)
+(def-var! "clojure.core" "nthnext" jolt-nthnext)
+(def-var! "clojure.core" "partition" jolt-partition)
+(def-var! "clojure.core" "sort" jolt-sort)
+(def-var! "clojure.core" "identical?" jolt-identical?-fn)
+
+;; rseq: vectors + sorted colls only (Clojure), the reverse of the ascending seq.
+;; Clojure's contract is explicit that this is CONSTANT time ("Returns, in
+;; constant time, a seq of the items in rev ... in reverse order") — it hands back
+;; a reverse view, APersistentVector$RSeq. jolt materialized the whole collection
+;; into a list, reversed it and rebuilt a seq: O(n) time and O(n) garbage for an
+;; operation whose whole point is that it is free. Over 200k elements that was
+;; 19.8ms against 209ns.
+;;
+;; A vector walks its indices downward instead, one lazy cell at a time. NOTE the
+;; cell is a plain lazy cell and deliberately NOT a cvec-backed one: cvec/ci mean
+;; "vector-backed, ASCENDING from ci" and drive the O(1) count/drop and the
+;; vec-reduce fast paths, so a descending seq wearing those fields would make all
+;; three answer for the wrong direction.
+(define lz-vec-rseq
+  (register-lazy-src! 'vec-rseq (lambda (v i) (vec->rseq v (fx- i 1)))))
+(define (vec->rseq v i)
+  (if (fx<? i 0)
+      jolt-nil
+      ;; counted (cseqn): an RSeq's count() is i+1
+      (make-cseqn (pvec-nth-d v i jolt-nil) (make-lazy-src lz-vec-rseq v i) sk-rseq jolt-nil (fx+ i 1))))
+(define (jolt-rseq coll)
+  (cond
+    ((pvec? coll)
+     (let ((n (pvec-count coll)))
+       (if (fx=? n 0) jolt-nil (vec->rseq coll (fx- n 1)))))
+    ;; a sorted coll's descending seq is still a PersistentTreeMap$Seq on the JVM
+    ;; (the same class with ascending=false), not an RSeq — that one is the vector's.
+    ;; The :rseq op is the lazy walk run right to left (host-table.ss).
+    ((htable-sorted? coll) (sc-call coll kw-op-rseq))
+    ;; a deftype/record implementing clojure.lang.Reversible (rseq) — e.g.
+    ;; data.priority-map — drives rseq through its own method.
+    ((and (jrec? coll) (find-method-any-protocol (jrec-rtag coll) "rseq"))
+     => (lambda (f) (jolt-invoke1 f coll)))
+    (else (jolt-cast-throw coll "clojure.lang.Reversible"))))
+(def-var! "clojure.core" "rseq" jolt-rseq)
+
+;; clojure.core/unchecked-* — host-defined wrapping (Java long) arithmetic from
+;; seq.ss. def-var!'d here because def-var! isn't bound when seq.ss loads.
+;; The -int variants are INT-width: they wrap at 32 bits, not 64. Aliasing them to
+;; the long ops let a value climb past 2^31 and then blow up at the next (int x) —
+;; instaparse's hash mixing (unchecked-multiply-int in a loop) is exactly that
+;; shape. Each is a fixed-arity helper from seq.ss, which op_registry.clj lowers to.
+(let ((d! (lambda (n v) (def-var! "clojure.core" n v))))
+  (d! "unchecked-add" jolt-uncadd2)             (d! "unchecked-add-int" jolt-uncaddi2)
+  (d! "unchecked-subtract" jolt-uncsub2)        (d! "unchecked-subtract-int" jolt-uncsubi2)
+  (d! "unchecked-multiply" jolt-uncmul2)        (d! "unchecked-multiply-int" jolt-uncmuli2)
+  (d! "unchecked-negate" jolt-uncneg)            (d! "unchecked-negate-int" jolt-uncnegi)
+  (d! "unchecked-inc" jolt-uncinc)               (d! "unchecked-inc-int" jolt-uncinci)
+  (d! "unchecked-dec" jolt-uncdec)               (d! "unchecked-dec-int" jolt-uncdeci)
+  (d! "unchecked-divide-int" jolt-uncdivi2)
+  (d! "unchecked-remainder-int" jolt-uncremi2))
+;; The -int ops cast their operands with RT.intCast's range check, as the JVM
+;; compiler does by default. Under *unchecked-math* the analyzer rewrites a call
+;; to one of these twins instead, which wrap each operand (uncheckedIntCast).
+;; Private, like doseq's __chunk-* walk: the rewrite is their only caller.
+(let ((d! (lambda (n v) (def-var! "clojure.core" n v))))
+  (d! "__unchecked-add-int" jolt-uncaddi2w)       (d! "__unchecked-subtract-int" jolt-uncsubi2w)
+  (d! "__unchecked-multiply-int" jolt-uncmuli2w)  (d! "__unchecked-divide-int" jolt-uncdivi2w)
+  (d! "__unchecked-remainder-int" jolt-uncremi2w) (d! "__unchecked-inc-int" jolt-uncinciw)
+  (d! "__unchecked-dec-int" jolt-uncdeciw)        (d! "__unchecked-negate-int" jolt-uncnegiw))
+(for-each (lambda (n) (set-var-meta! "clojure.core" n (jolt-hash-map (keyword #f "private") #t)))
+  '("__unchecked-add-int" "__unchecked-subtract-int" "__unchecked-multiply-int"
+    "__unchecked-divide-int" "__unchecked-remainder-int"
+    "__unchecked-inc-int" "__unchecked-dec-int" "__unchecked-negate-int"))
