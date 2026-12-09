@@ -5,6 +5,7 @@ A playground for experimenting with the [Jolt](https://github.com/jolt-lang/jolt
 ## Repository layout
 
 - `jolt/` — Copy of [`jolt-lang/jolt`](https://github.com/jolt-lang/jolt) managed as a `git subtree`.
+- `code-generators/oracle-workloads/` — Seeded Clojure workload generator with independent reference oracles (runs on `jolt`).
 - `.gitmodules` — Root mirror of `jolt/.gitmodules` with `jolt/` path prefixes so `jolt/vendor/*` submodules initialize cleanly in this repository without modifying `jolt/.gitmodules`.
 
 ## Getting started
