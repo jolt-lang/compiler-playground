@@ -1,0 +1,2114 @@
+;; records-dispatch.ss — the .method interop dispatcher: record-method-dispatch
+;; with its priority arm registry, the base surface (deftype/record methods,
+;; MultiFn / Keyword / Symbol / Namespace / Var / Throwable / Character interop,
+;; the universal Object methods), jreify (reify/proxy instances) + the iterator
+;; seq arms, satisfies? / extenders, and the def-var! surface for the records
+;; subsystem.
+;;
+;; Loaded after protocols.ss, last of the four records files.
+
+;; dot-dispatch fallback used by emit for (.method record args): find the method
+;; in ANY protocol the record's type implements.
+;; java.util.Iterator over a jolt seqable: (.iterator coll) returns a jiterator
+;; holding a mutable cursor over (seq coll); (.hasNext it)/(.next it) walk it.
+;; hiccup/compiler's run! loop iterates collections this way.
+(define-record-type jiterator (fields (mutable cur)) (nongenerative jolt-iterator-v1))
+;; (seq an-iterator) / (iterator-seq it): a jiterator wraps the remaining seq in
+;; cur, so seq just yields it — clojure.test's (iterator-seq (.iterator coll)).
+(register-seq-arm! jiterator? jiterator-cur)
+
+;; iterator-seq is RT.chunkIteratorSeq: hasNext is asked when the seq is made,
+;; and each realization pulls up to 32 through next() — hasNext before the
+;; count, as the JDK loop reads them — then asks hasNext again for the rest. So
+;; a fail-fast iterator throws when the seq is walked after a change, not when
+;; it is made. A jhost iterator's two methods are looked up once per seq; any
+;; other goes through the dispatcher. A SeqIterator walks an immutable seq, so
+;; it hands that seq over as it stands: the same elements, no copy.
+;;
+;; A host iterator whose hasNext / next run no code of the caller's can fill a
+;; chunk in one step (register-iterator-seq-fill!): (fill it buf) does what up
+;; to 32 rounds of the loop would, answering the count, or #f when its state is
+;; one only the loop itself answers right (a change under it, a cursor past the
+;; end), and the loop runs instead. NEXT is the next method the fill stands for:
+;; a tag whose next is some other method by now (a subclass's) gets the loop.
+(define iterator-seq-fills '())
+(define (register-iterator-seq-fill! tags fill next)
+  (for-each (lambda (t) (set! iterator-seq-fills (cons (list t fill next) iterator-seq-fills))) tags))
+(define (iterator-seq-method it name)
+  (or (and (jhost? it) (host-method-ref (jhost-tag it) name))
+      (lambda (self) (record-method-dispatch self name (jolt-vector)))))
+;; A chunk's cells, each already linked to the next as list->cseq's are: the
+;; elements are in hand, so a walk has nothing to compute until the chunk ends,
+;; where the last cell's tail follows from its fields into MORE.
+(define (iterator-seq-chunk v more)
+  (let ((chunk (make-pvec v)))
+    (let loop ((i (fx- (vector-length v) 1)) (next #f))
+      (let ((c (make-cseqv (vector-ref v i) next sk-chunked-cons jolt-nil chunk i more)))
+        (if (fx=? i 0) c (loop (fx- i 1) c))))))
+(define (jolt-iterator-seq it)
+  (cond
+    ((jiterator? it) (jolt-seq (jiterator-cur it)))
+    ;; anything that cannot be an Iterator — a jolt collection, nil — seqs as
+    ;; itself: the documented superset (the JVM raises ClassCastException)
+    ((not (or (jhost? it) (jreify? it) (jrec? it))) (jolt-seq it))
+    (else
+      (let* ((has-next? (iterator-seq-method it "hasNext"))
+             (next (iterator-seq-method it "next"))
+            (fill (let ((e (and (jhost? it) (assoc (jhost-tag it) iterator-seq-fills))))
+                    (and e (eq? (caddr e) next) (cadr e)))))
+        (let chunks ()
+          (if (jolt-truthy? (has-next? it))
+              (jolt-make-lazy-seq
+                (lambda ()
+                  (let* ((buf (make-vector 32))
+                         (n (or (and fill (fill it buf))
+                                (let loop ((n 0))
+                                  (if (and (jolt-truthy? (has-next? it)) (fx<? n 32))
+                                      (begin (vector-set! buf n (next it)) (loop (fx+ n 1)))
+                                      n))))
+                         (more (chunks)))
+                    (if (fx=? n 0)
+                        more
+                        (iterator-seq-chunk (if (fx=? n 32) buf (sa-subvector buf 0 n)) more)))))
+              jolt-nil))))))
+(def-var! "clojure.core" "iterator-seq" jolt-iterator-seq)
+
+;; A Chez condition's message: "who: text", where text is the &message template
+;; with each ~s / ~a directive filled by the matching irritant printed as a jolt
+;; value — "string-append: nil is not a string", not "#[jolt-nil-v1] is not a
+;; string". This is Throwable .getMessage on a raw condition, jolt.host/
+;; condition-message, and the message of the throwable a fault becomes at the
+;; catch boundary (java/host-faults.ss). A template with any other directive
+;; (open-input-file's "failed for ~a: ~(~a~)") is left to Chez's format, its
+;; irritants appended when format rejects it; a message with no directive gets
+;; its irritants appended. A condition with no message at all renders through
+;; display-condition.
+(define (condition->message-string c)
+  (if (message-condition? c)
+      (let* ((m (condition-message c))
+             (irr (if (irritants-condition? c) (condition-irritants c) '()))
+             (irr (if (list? irr) irr '()))
+             (who (and (who-condition? c) (condition-who c)))
+             (text (if (string? m)
+                       (condition-template-fill m irr)
+                       (with-output-to-string (lambda () (display m))))))
+        (cond ((symbol? who) (string-append (symbol->string who) ": " text))
+              ((string? who) (string-append who ": " text))
+              (else text)))
+      (with-output-to-string (lambda () (display-condition c)))))
+;; The directive at position i of template m: (next-index . kind) — kind is
+;; #\s / #\a for a plain (or ~:s) print directive, #\~ for a literal tilde, #f
+;; for anything else. i indexes the ~ itself.
+(define (condition-directive m i)
+  (let* ((n (string-length m))
+         (j (if (and (fx<? (fx+ i 1) n) (char=? (string-ref m (fx+ i 1)) #\:)) (fx+ i 2) (fx+ i 1)))
+         (d (and (fx<? j n) (char-downcase (string-ref m j)))))
+    (cond ((memv d '(#\s #\a)) (cons (fx+ j 1) d))
+          ((eqv? d #\~) (cons (fx+ j 1) #\~))
+          (else (cons (fx+ j 1) #f)))))
+(define (condition-append-irritants s irr)
+  (let loop ((xs irr) (acc s))
+    (if (null? xs) acc
+        (loop (cdr xs) (string-append acc " " (condition-irritant-string (car xs) #t))))))
+(define (condition-template-fill m irr)
+  (let ((n (string-length m)))
+    (let scan ((i 0) (simple? #t))
+      (cond
+        ((fx>=? i n)
+         (if simple?
+             (condition-fill-simple m irr)
+             (guard (e (#t (condition-append-irritants m irr)))
+               (apply format m irr))))
+        ((char=? (string-ref m i) #\~)
+         (let ((d (condition-directive m i)))
+           (scan (car d) (and simple? (cdr d) #t))))
+        (else (scan (fx+ i 1) simple?))))))
+;; An irritant as text: ~s prints it readably (a string keeps its quotes), ~a
+;; displays it. A host value jolt's printer has no class for (a Chez flvector
+;; behind a ^doubles array) would print as #object[:object]; Chez's own writer
+;; names it instead.
+(define (condition-irritant-string x readable?)
+  (let ((s (if readable? (jolt-pr-readable x) (jolt-str-render-one x))))
+    (if (string=? s "#object[:object]")
+        (with-output-to-string (lambda () (write x)))
+        s)))
+;; Every directive is ~s / ~a: substitute in order and append any left over.
+(define (condition-fill-simple m irr)
+  (let ((n (string-length m)))
+    (let loop ((i 0) (start 0) (irr irr) (acc '()))
+      (cond
+        ((fx>=? i n)
+         (condition-append-irritants
+           (apply string-append (reverse (cons (substring m start n) acc)))
+           irr))
+        ((char=? (string-ref m i) #\~)
+         (let* ((d (condition-directive m i))
+                (next (car d)) (kind (cdr d))
+                (acc (cons (substring m start i) acc)))
+           (cond ((eqv? kind #\~) (loop next next irr (cons "~" acc)))
+                 ((null? irr) (loop next next irr acc))
+                 (else (loop next next (cdr irr)
+                             (cons (condition-irritant-string (car irr) (not (eqv? kind #\a)))
+                                   acc))))))
+        (else (loop (fx+ i 1) start irr acc))))))
+;; expose a Chez condition's message to Clojure (ex-message returns nil for raw
+;; host conditions): the nREPL eval handler surfaces it instead of an opaque
+;; "#<compound condition>".
+(def-var! "jolt.host" "condition-message"
+  (lambda (c) (if (condition? c) (condition->message-string c) jolt-nil)))
+;; Set by the java layer once java.lang.Class has a method table (this file loads
+;; first). Takes (tag method-name args) and returns a wrapped result, or #f when
+;; the table has no such method so the caller can fall through.
+(define rd-class-method-hook #f)
+(define (set-rd-class-method-hook! f) (set! rd-class-method-hook f))
+
+;; jolt's own immutable collections that are a java.util.List / Set on the JVM:
+;; the receivers of the SequencedCollection accessors and the mutator refusal in
+;; the base below. A map is not here — its `.name` reads stay the documented
+;; map-as-object superset — and neither is a deftype.
+;;
+;; List and Set are kept APART, because the two carry different methods and a
+;; single predicate for both answered List's on a set: (.getFirst #{1 2}) read 1
+;; and (.reversed #{1 2}) a reversed seq, where the JVM has neither — a
+;; PersistentHashSet is a java.util.Set, which is not a SequencedCollection, so
+;; both are "No matching method" there. A SORTED set is the same answer for a
+;; different reason: it is a PersistentTreeSet, which is not a SequencedSet
+;; either. It is an htable rather than a pset in jolt, which is why it needs
+;; naming here at all — without it every Collection mutator on a sorted set fell
+;; through to a miss instead of being refused.
+(define (rd-java-list? obj)
+  (or (pvec? obj) (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj)))
+(define (rd-java-set? obj)
+  (or (pset? obj) (htable-sorted-set? obj)))
+(define (rd-persistent-coll? obj)
+  (or (rd-java-list? obj) (rd-java-set? obj)))
+(define (rd-coll-last obj)
+  (if (pvec? obj)
+      (jolt-nth obj (fx- (jolt-count obj) 1))
+      (let loop ((s (jolt-seq obj)))
+        (let ((n (jolt-seq (seq-more s))))
+          (if (jolt-nil? n) (seq-first s) (loop n))))))
+;; The java.util mutators an immutable collection refuses, keyed by name AND
+;; ARITY — because a name on its own is not a method. java.util.List/set is
+;; set(int,E), so a one-argument (.set [1] 2) matches nothing on the JVM and is
+;; its IllegalArgumentException "No matching method set found taking 1 args".
+;; Refusing it with UnsupportedOperationException, as a bare list of names did,
+;; both named a method the class does not have and put the call out of reach of
+;; the (catch IllegalArgumentException …) a caller writes; a no-argument .add and
+;; a one-argument .clear were the same mistake (jolt-8oa).
+;;
+;; Two surfaces, because a set carries fewer of them. A vector / list / seq is a
+;; java.util.List AND, on JDK 21, a SequencedCollection: it has the positional
+;; overloads (add/2, addAll/2, set/2), the four ends (addFirst, addLast,
+;; removeFirst, removeLast) and List's bulk ops (replaceAll, sort). jolt's set is
+;; a plain java.util.Set — a SORTED set too, which is PersistentTreeSet and not a
+;; SequencedSet on the JVM, checked — so it has Collection's surface and nothing
+;; more, and every List-only name above is "No matching method" on one rather
+;; than a refusal.
+(define rd-collection-mutators
+  '(("add" 1) ("addAll" 1) ("clear" 0) ("remove" 1) ("removeAll" 1)
+    ("removeIf" 1) ("retainAll" 1)))
+(define rd-list-mutators
+  '(("add" 2) ("addAll" 2) ("set" 2) ("addFirst" 1) ("addLast" 1)
+    ("removeFirst" 0) ("removeLast" 0) ("replaceAll" 1) ("sort" 1)))
+(define (rd-mutator-in? table name argc)
+  (let loop ((t table))
+    (cond ((null? t) #f)
+          ((and (string=? (caar t) name) (fx=? (cadar t) argc)) #t)
+          (else (loop (cdr t))))))
+(define (rd-coll-mutator? obj name argc)
+  (or (and (rd-persistent-coll? obj) (rd-mutator-in? rd-collection-mutators name argc))
+      (and (rd-java-list? obj) (rd-mutator-in? rd-list-mutators name argc))))
+
+;; clojure.lang.Var meta reads for the instance arm below. A cell's meta is a
+;; pmap, or #f / nil before anything attached one (state-image rebuilds a cell with
+;; #f), so both empty shapes read as "no such key".
+(define (rd-var-meta obj)
+  (let ((m (var-cell-meta obj))) (and m (not (jolt-nil? m)) m)))
+(define (rd-var-meta-get obj key)
+  (let ((m (rd-var-meta obj))) (if m (jolt-get m (keyword #f key) jolt-nil) jolt-nil)))
+(define (rd-var-meta-flag? obj key) (jolt-truthy? (rd-var-meta-get obj key)))
+(define (rd-args->list x) (let ((s (jolt-seq x))) (if (jolt-nil? s) '() (seq->list s))))
+
+;; clojure.lang.ARef's watch and validator methods, for the base's reference arm
+;; below. Keyed by name AND arity so a wrong-arity call falls through to
+;; dispatch-miss and reports the JVM's "No matching method" instead of faulting
+;; inside the native on a short `rest`. Each body is the same procedure the
+;; clojure.core fn of that name is def-var!'d to (atoms.ss), so a watch
+;; registered through interop and one registered through add-watch are one list.
+(define (rd-iref-method name argc)
+  (cond ((string=? name "addWatch")      (and (fx=? argc 2) jolt-add-watch))
+        ((string=? name "removeWatch")   (and (fx=? argc 1) jolt-remove-watch))
+        ((string=? name "getWatches")    (and (fx=? argc 0) jolt-get-watches))
+        ((string=? name "notifyWatches") (and (fx=? argc 2) jolt-notify-watches))
+        ((string=? name "setValidator")  (and (fx=? argc 1) jolt-set-validator!))
+        ((string=? name "getValidator")  (and (fx=? argc 0) jolt-get-validator))
+        (else #f)))
+
+;; clojure.lang.IDeref, the root every reference shares. On the JVM it is one
+;; real method plus five DEFAULT ones: get() is deref(), and getAsBoolean /
+;; getAsInt / getAsLong / getAsDouble are the java.util.function bridges, each
+;; the matching RT cast of deref(). The casts here are the same natives
+;; clojure.core/boolean, int, long and double are bound to, so (.getAsInt (atom
+;; 3.9)) truncates to 3 exactly as (int 3.9) does.
+;;
+;; The two-argument deref is IBlockingDeref's (ms, timeout-val), and only a
+;; promise and a future declare it. That arity has to be screened HERE rather than
+;; left to jolt-deref, which refuses it with the ClassCastException @ raises: the
+;; JVM never gets that far, because there is no two-argument deref on a Delay to
+;; reflect onto in the first place, so (.deref (delay 1) 50 :to) is "No matching
+;; method deref found taking 2 args" there. Hence a KIND rather than a predicate.
+;;
+;; rd-deref-kind knows the deref-able types THIS file can see. future / promise /
+;; agent / delay live in java/concurrency.ss, which loads long after this file and
+;; is no part of the Gambit host at all, so it classifies its own four through the
+;; hook — the same shape as rd-class-method-hook above. A var is deliberately
+;; absent: the Var arm below answers deref/get off var-cell-deref, which hands
+;; back the Unbound object where jolt-deref would throw, and it keeps that.
+(define rd-extra-deref-hook #f)
+(define (set-rd-extra-deref-hook! f) (set! rd-extra-deref-hook f))
+(define (rd-deref-kind x)
+  (cond ((or (jolt-atom? x) (jolt-ref? x) (jvol? x) (jolt-reduced? x)) (quote ideref))
+        (rd-extra-deref-hook (rd-extra-deref-hook x))
+        (else #f)))
+(define (rd-derefable? x) (and (rd-deref-kind x) #t))
+(define (rd-blocking-derefable? x) (eq? (quote iblocking) (rd-deref-kind x)))
+(define (rd-ideref-method x name argc)
+  (cond ((string=? name "deref")
+         (and (or (fx=? argc 0)
+                  (and (fx=? argc 2) (rd-blocking-derefable? x)))
+              jolt-deref))
+        ((string=? name "get")          (and (fx=? argc 0) jolt-deref))
+        ((string=? name "getAsBoolean") (and (fx=? argc 0) rd-deref-as-boolean))
+        ((string=? name "getAsInt")     (and (fx=? argc 0) rd-deref-as-int))
+        ((string=? name "getAsLong")    (and (fx=? argc 0) rd-deref-as-long))
+        ((string=? name "getAsDouble")  (and (fx=? argc 0) rd-deref-as-double))
+        (else #f)))
+(define (rd-deref-as-boolean x) (jolt-boolean (jolt-deref x)))
+(define (rd-deref-as-int x) (jolt-int-cast (jolt-deref x)))
+(define (rd-deref-as-long x) (jolt-long-cast (jolt-deref x)))
+(define (rd-deref-as-double x) (jolt-double (jolt-deref x)))
+
+;; clojure.lang.IAtom / IAtom2 — the five mutators, each the native the
+;; clojure.core fn of the same meaning is bound to, so the CAS retry, the
+;; validator and the watch notification are the ones swap!/reset! already do.
+;;
+;; swap and swapVals have a fourth arity that is the JVM's (f, x, y, ISeq args)
+;; spread form — RT.listStar there, the trailing seq spliced onto the tail here.
+;; Every shorter arity is already flat, which is why the spread only fires at 4.
+(define (rd-atom-method name argc)
+  (cond ((string=? name "swap")          (and (memv argc (quote (1 2 3 4))) rd-atom-swap))
+        ((string=? name "swapVals")      (and (memv argc (quote (1 2 3 4))) rd-atom-swap-vals))
+        ((string=? name "reset")         (and (fx=? argc 1) jolt-reset!))
+        ((string=? name "resetVals")     (and (fx=? argc 1) jolt-reset-vals!))
+        ((string=? name "compareAndSet") (and (fx=? argc 2) jolt-compare-and-set!))
+        (else #f)))
+(define (rd-spread-tail args)
+  (if (fx=? (length args) 4)
+      (cons (car args) (cons (cadr args) (cons (caddr args) (rd-args->list (cadddr args)))))
+      args))
+(define (rd-atom-swap a . args) (apply jolt-swap! a (rd-spread-tail args)))
+(define (rd-atom-swap-vals a . args) (apply jolt-swap-vals! a (rd-spread-tail args)))
+
+;; clojure.lang.Ref. set / alter / commute are the transaction mutators, and the
+;; natives raise IllegalStateException off a transaction exactly as Ref does;
+;; alter and commute take the JVM's (fn, ISeq args) rather than a spread arglist.
+;; touch is what clojure.core/ensure calls and is VOID there, so the value ensure
+;; answers is dropped. jolt keeps no ref history — ref-history-count is 0 by
+;; construction — so getHistoryCount answers 0 and trimHistory is the no-op it
+;; already is, while the min/max knobs are the same side tables ref-min-history
+;; and ref-max-history read (each native is getter and setter by arity, and the
+;; setter answers the ref, as Ref.setMinHistory does). deref is not here: a ref
+;; is rd-derefable?, so the IDeref table above claims it.
+(define (rd-ref-method name argc)
+  (cond ((string=? name "set")             (and (fx=? argc 1) jolt-ref-set))
+        ((string=? name "alter")           (and (fx=? argc 2) rd-ref-alter))
+        ((string=? name "commute")         (and (fx=? argc 2) rd-ref-commute))
+        ((string=? name "touch")           (and (fx=? argc 0) rd-ref-touch))
+        ((string=? name "getMinHistory")   (and (fx=? argc 0) jolt-ref-min-history))
+        ((string=? name "setMinHistory")   (and (fx=? argc 1) jolt-ref-min-history))
+        ((string=? name "getMaxHistory")   (and (fx=? argc 0) jolt-ref-max-history))
+        ((string=? name "setMaxHistory")   (and (fx=? argc 1) jolt-ref-max-history))
+        ((string=? name "getHistoryCount") (and (fx=? argc 0) jolt-ref-history-count))
+        ((string=? name "trimHistory")     (and (fx=? argc 0) rd-ref-trim-history))
+        (else #f)))
+(define (rd-ref-alter r f args) (apply jolt-alter r f (rd-args->list args)))
+(define (rd-ref-commute r f args) (apply jolt-commute r f (rd-args->list args)))
+(define (rd-ref-touch r) (jolt-ensure r) jolt-nil)
+(define (rd-ref-trim-history r) jolt-nil)
+
+;; A deftype/defrecord type token answers the java.lang.Class methods for its tag.
+(define (rd-type-token-method obj tag method-name rest)
+  (let ((hit (and rd-class-method-hook (rd-class-method-hook tag method-name rest))))
+    (if (pair? hit)
+        (car hit)                       ; the hook wraps, so a nil/#f answer is still a hit
+        ;; presented in the JVM spelling of the tag (my_app.core.Foo for
+        ;; a type in my-app.core), as the class token's own methods are
+        (let ((jvm (jch-jvm-spelling tag)))
+          (cond ((or (string=? method-name "getName") (string=? method-name "getCanonicalName")
+                     (string=? method-name "getTypeName")) jvm)
+                ((string=? method-name "getSimpleName") (last-dot jvm))
+                ((string=? method-name "toString") (string-append "class " jvm))
+                (else (dispatch-miss obj method-name rest)))))))
+
+;; clojure.lang.MultiFn interop on a defmulti value.
+(define (rd-multifn-method obj method-name rest)
+  (cond
+    ;; these mutate the same table defmethod does, so they take the same
+    ;; mutex AND bump the same epoch. The bump was missing outright: a
+    ;; .addMethod left every multifn's dispatch cache stamped current, so a
+    ;; value already resolved through isa? kept its old method for good.
+    ((string=? method-name "addMethod")
+     (jolt-with-mutex mm-tbl-mu
+       (hashtable-set! (jolt-multifn-methods obj) (car rest) (cadr rest))
+       (mm-epoch-bump!))
+     obj)
+    ((string=? method-name "removeMethod")
+     (jolt-with-mutex mm-tbl-mu
+       (hashtable-delete! (jolt-multifn-methods obj) (car rest))
+       (mm-epoch-bump!))
+     obj)
+    ((string=? method-name "getMethod")
+     (or (hashtable-ref (jolt-multifn-methods obj) (car rest) #f) jolt-nil))
+    ;; keys AND values in one critical section, like jolt-methods-setup —
+    ;; snapshotting only the keys and reffing each one afterwards let a
+    ;; remove-method landing in between answer #f, and that raw Scheme false
+    ;; went into the returned map as the value for a dispatch value that no
+    ;; longer has a method.
+    ((string=? method-name "getMethodTable")
+     (let* ((tbl (jolt-multifn-methods obj))
+            (kv (jolt-with-mutex mm-tbl-mu
+                  (let-values (((ks vs) (hashtable-entries tbl))) (cons ks vs))))
+            (ks (car kv)) (vs (cdr kv)))
+       (let loop ((i 0) (m (jolt-hash-map)))
+         (if (fx>=? i (vector-length ks))
+             m
+             (loop (fx+ i 1) (jolt-assoc1 m (vector-ref ks i) (vector-ref vs i)))))))
+    ((string=? method-name "toString") (jolt-str-render-one obj))
+    (else (dispatch-miss obj method-name rest))))
+
+;; A defrecord's clojure.lang map-interface methods, through the map fns.
+(define (rd-record-map-method obj method-name rest)
+  (cond
+    ((string=? method-name "valAt")
+     (if (null? (cdr rest)) (jolt-get obj (car rest) jolt-nil) (jolt-get obj (car rest) (cadr rest))))
+    ((string=? method-name "assoc") (jolt-assoc1 obj (car rest) (cadr rest)))
+    ((string=? method-name "without") (jolt-dissoc obj (car rest)))
+    ((string=? method-name "containsKey") (if (jolt-truthy? (jolt-contains? obj (car rest))) #t #f))
+    ((string=? method-name "cons") (jolt-conj1 obj (car rest)))
+    ((string=? method-name "count") (jolt-count obj))
+    ((string=? method-name "seq") (jolt-seq obj))
+    ((string=? method-name "equiv") (if (jolt= obj (car rest)) #t #f))
+    ((string=? method-name "entryAt")
+     (if (jolt-truthy? (jolt-contains? obj (car rest)))
+         (make-map-entry (car rest) (jolt-get obj (car rest) jolt-nil)) jolt-nil))
+    ;; .empty of a record is nil on the JVM
+    (else jolt-nil)))
+
+;; A reify or proxy: its own method, then a proxy's delegate, then an abstract
+;; class's concrete method.
+(define (rd-reify-method obj method-name rest rest-args)
+  (let ((f (reify-method-ref obj method-name))
+        (d (jreify-delegate obj)))
+    (cond
+      (f (invoke-declared-method f obj method-name rest))
+      ;; toString the proxy does not override is the base's when the base has
+      ;; one of its own, and otherwise Object.toString of the PROXY: its class
+      ;; and hash, not the hidden base instance's ("java.lang.Object@…"). str
+      ;; answers the same (host-class.ss), as it must on the JVM.
+      ((and d (null? rest) (string=? method-name "toString"))
+       (let* ((s (record-method-dispatch d method-name rest-args))
+              (cn (jolt-class-name d))
+              ;; no class name (the Gambit host has none): forward as is
+              (generic (and (string? cn) (string-append cn "@"))))
+         (if (and generic (string? s)
+                  (>= (string-length s) (string-length generic))
+                  (string=? (substring s 0 (string-length generic)) generic))
+             (string-append (jolt-class-name obj) "@" (jolt-identity-hex obj))
+             s)))
+      ;; a proxy forwards what it does not override to the base
+      ;; instance, through the full dispatcher so the delegate gets
+      ;; whatever method resolution its own kind of value has.
+      ;; rest-args, not rest: the dispatcher takes a jolt seq
+      (d (record-method-dispatch d method-name rest-args))
+      ;; a concrete method of an abstract class the reify declares —
+      ;; (proxy [java.io.InputStream] …) inheriting readAllBytes — runs
+      ;; against the reify itself, so its calls back into the
+      ;; abstract method reach the override (the hook below).
+      ((and abstract-class-method-hook (abstract-class-method-hook obj method-name))
+       => (lambda (m) (apply m obj rest)))
+      (else (dispatch-miss obj method-name rest)))))
+
+;; java.util.Iterator over a jolt seq.
+(define (rd-iterator-method obj method-name rest)
+  (cond ((string=? method-name "hasNext") (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
+        ((string=? method-name "next")
+         (let ((s (jolt-seq (jiterator-cur obj))))
+           (if (jolt-nil? s) (throw-jvm (quote NoSuchElementException) "iterator exhausted")
+               (let ((v (jolt-first s))) (jiterator-cur-set! obj (jolt-rest s)) v))))
+        ;; Iterator.forEachRemaining(Consumer): drains what is left
+        ((and (string=? method-name "forEachRemaining") (pair? rest))
+         (let loop ()
+           (let ((s (jolt-seq (jiterator-cur obj))))
+             (if (jolt-nil? s)
+                 jolt-nil
+                 (begin (jiterator-cur-set! obj (jolt-rest s))
+                        (jolt-fi-call (car rest) "accept" (jolt-first s))
+                        (loop))))))
+        (else (dispatch-miss obj method-name rest))))
+
+;; clojure.lang.Keyword interop.
+(define (rd-keyword-method obj method-name rest)
+  (cond ((string=? method-name "sym")
+         (jolt-symbol (keyword-t-ns obj) (keyword-t-name obj)))
+        ((string=? method-name "getName") (keyword-t-name obj))
+        ((string=? method-name "getNamespace") (or (keyword-t-ns obj) jolt-nil))
+        ((string=? method-name "toString")
+         (string-append ":" (if (keyword-t-ns obj) (string-append (keyword-t-ns obj) "/") "")
+                        (keyword-t-name obj)))
+        ;; Keyword.hashCode() is sym.hashCode() + 0x9e3779b9 — the JAVA
+        ;; hash of the symbol, not its hasheq. keyword-t-khash is the hasheq
+        ;; (murmur-based), which .hashCode answered with, so a keyword's
+        ;; .hashCode disagreed with the JVM while a symbol's agreed.
+        ((string=? method-name "hashCode")
+         (jolt-s32 (+ (java-symbol-hash (keyword-t-name obj) (keyword-t-ns obj))
+                      #x9e3779b9)))
+        ((string=? method-name "equals") (and (pair? rest) (eq? obj (car rest))))
+        ;; Keyword.compareTo(Object) casts its argument to Keyword inside the
+        ;; method, so the refusal is the checkcast's however the call was made
+        ((and (string=? method-name "compareTo") (pair? rest) (null? (cdr rest)))
+         (rd-own-kind-compare obj (car rest) keyword-t? "clojure.lang.Keyword"))
+        ;; Keyword is an IFn: (.invoke :a m) is (:a m), as the dot-form arm
+        ;; answers it for fns and collections; applyTo likewise.
+        ((string=? method-name "invoke") (apply jolt-invoke obj rest))
+        ((and (string=? method-name "applyTo") (pair? rest) (null? (cdr rest)))
+         (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
+        (else (dispatch-miss obj method-name rest))))
+
+;; compareTo on a class whose method casts its Object argument to its own class
+;; (records-interop.ss jolt-checkcast-fail): nil passes the cast and is the
+;; method's NullPointerException; the order is compare's.
+(define (rd-own-kind-compare obj o own? cls)
+  (cond ((own? o) (jolt-compare obj o))
+        ((jolt-nil? o) (throw-jvm 'NullPointerException jolt-nil))
+        (else (jolt-checkcast-fail o cls))))
+
+;; clojure.lang.Symbol interop.
+(define (rd-symbol-method obj method-name rest)
+  (cond ((string=? method-name "getName") (symbol-t-name obj))
+        ((string=? method-name "getNamespace") (or (symbol-t-ns obj) jolt-nil))
+        ((string=? method-name "toString")
+         (string-append (if (symbol-t-ns obj) (string-append (symbol-t-ns obj) "/") "")
+                        (symbol-t-name obj)))
+        ((string=? method-name "equals") (and (pair? rest) (jolt=2 obj (car rest))))
+        ((string=? method-name "hashCode")
+         (java-symbol-hash (symbol-t-name obj) (symbol-t-ns obj)))
+        ;; Symbol.compareTo(Object): the same cast inside the method as Keyword's
+        ((and (string=? method-name "compareTo") (pair? rest) (null? (cdr rest)))
+         (rd-own-kind-compare obj (car rest) symbol-t? "clojure.lang.Symbol"))
+        ((string=? method-name "invoke") (apply jolt-invoke obj rest))
+        ((and (string=? method-name "applyTo") (pair? rest) (null? (cdr rest)))
+         (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
+        (else (dispatch-miss obj method-name rest))))
+
+;; clojure.lang.Namespace interop.
+(define (rd-namespace-method obj method-name rest)
+  (cond ((or (string=? method-name "name") (string=? method-name "getName"))
+         (jolt-symbol #f (jns-name obj)))
+        ((string=? method-name "toString") (jns-name obj))
+        (else (dispatch-miss obj method-name rest))))
+
+;; clojure.lang.Var interop.
+(define (rd-var-method obj method-name rest)
+  (cond ((or (string=? method-name "ns") (string=? method-name "-ns"))
+         (intern-ns! (var-cell-ns obj)))
+        ((or (string=? method-name "sym") (string=? method-name "-sym"))
+         (jolt-symbol #f (var-cell-name obj)))
+        ;; toSymbol is Var's own qualified name — Symbol.intern of ns.name
+        ;; and sym.name. SCI's IVar protocol names it, so an embedder
+        ;; extending IVar to clojure.lang.Var (the extension SCI expects a
+        ;; host to supply, on jolt exactly as on the JVM) can spell it the
+        ;; way it does there.
+        ((string=? method-name "toSymbol")
+         (jolt-symbol (var-cell-ns obj) (var-cell-name obj)))
+        ((string=? method-name "toString") (string-append "#'" (var-cell-ns obj) "/" (var-cell-name obj)))
+        ;; getRawRoot is the ROOT value, past any thread binding — how
+        ;; fully-satisfies' requiring-resolve reads the global
+        ;; clojure.core/*loaded-libs* rather than whatever a load has bound
+        ;; over it. deref would answer the binding.
+        ((string=? method-name "getRawRoot") (var-cell-root obj))
+        ;; Var is an IFn that calls its value.
+        ((string=? method-name "invoke") (apply jolt-invoke obj rest))
+        ((and (string=? method-name "applyTo") (pair? rest) (null? (cdr rest)))
+         (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
+        ;; The rest of Var's surface, each reading the state the clojure.core
+        ;; fn of the same meaning reads: isMacro the cell's macro flag (which
+        ;; alter-meta! keeps in step with meta :macro), isBound hasRoot OR a
+        ;; thread binding (bound?), hasRoot the root alone, isDynamic /
+        ;; isPublic / getTag the meta, deref / get the thread binding then
+        ;; the root — an unbound root answers its Unbound object rather than
+        ;; throwing, as Var.deref does. These used to fall to "No matching
+        ;; field", and typedclojure reads (.isMacro v) at every def it checks.
+        ((string=? method-name "isMacro") (var-cell-macro? obj))
+        ((string=? method-name "isBound") (jolt-var-bound-one? obj))
+        ((string=? method-name "hasRoot") (not (jolt-var-unbound? (var-cell-root obj))))
+        ((string=? method-name "isDynamic") (var-cell-dynamic? obj))
+        ((string=? method-name "isPublic") (not (rd-var-meta-flag? obj "private")))
+        ((string=? method-name "getTag") (rd-var-meta-get obj "tag"))
+        ((or (string=? method-name "deref") (string=? method-name "get")) (var-cell-deref obj))
+        ;; getThreadBinding is the box the innermost thread binding lives in,
+        ;; or nil with none in place — the read deref does before falling
+        ;; back to the root. The box is opaque on the JVM (Var$TBox's thread
+        ;; and val fields are package-private, so .val / .-val raise there
+        ;; too), which leaves nil-vs-not, its class, and the fact that two
+        ;; reads of ONE binding are identical?. vars.ss owns the type,
+        ;; dyn-binding.ss the interning that gives it that identity.
+        ((and (string=? method-name "getThreadBinding") (null? rest))
+         (jolt-var-thread-binding obj))
+        ;; setMacro sets the flag AND meta :macro, the pair alter-meta! keeps
+        ;; together. bindRoot / alterRoot go through alter-var-root so the
+        ;; validator and watches see the change; bindRoot also clears the
+        ;; macro flag, as Var.bindRoot does (a def over a macro un-macros it).
+        ;; setDynamic writes the FLAG and leaves the metadata alone, as the
+        ;; JVM does — the two are separate there, and (:dynamic (meta v))
+        ;; after a bare .setDynamic is nil on both now. It answers the var,
+        ;; and the boolean overload turns the flag off.
+        ((string=? method-name "setDynamic")
+         (var-cell-dynamic?-set! obj (if (pair? rest) (jolt-truthy? (car rest)) #t))
+         obj)
+        ((string=? method-name "setMacro")
+         (var-cell-macro?-set! obj #t)
+         (var-cell-meta-set! obj (jolt-assoc (or (rd-var-meta obj) (jolt-hash-map)) jolt-kw-var-macro #t))
+         jolt-nil)
+        ((string=? method-name "bindRoot")
+         (jolt-alter-var-root obj (lambda (_) (car rest)))
+         (var-cell-macro?-set! obj #f)
+         (let ((m (rd-var-meta obj)))
+           (when m (var-cell-meta-set! obj (jolt-dissoc2 m jolt-kw-var-macro))))
+         jolt-nil)
+        ((string=? method-name "alterRoot")
+         (apply jolt-alter-var-root obj (car rest) (rd-args->list (cadr rest))))
+        ;; unbindRoot puts the root back to the var's Unbound marker — the
+        ;; state a bare (def x) leaves. hasRoot goes false and the root reads
+        ;; back as clojure.lang.Var$Unbound, which is what ns-unmap already
+        ;; writes through the same pair of calls.
+        ((and (string=? method-name "unbindRoot") (null? rest))
+         (var-root-set! obj (make-jolt-var-unbound (var-cell-ns obj) (var-cell-name obj)))
+         jolt-nil)
+        ;; set is Var.set: the innermost THREAD binding and never the root.
+        ;; jolt-set-var! is the one write path already behind the set!
+        ;; special form and var-set — validator first, then the binding
+        ;; lookup — so with no binding in place this throws "Can't
+        ;; change/establish root binding of: x with set", as Var.set does.
+        ((and (string=? method-name "set") (pair? rest))
+         (jolt-set-var! obj (car rest)))
+        ;; fn is (IFn) deref(). IFn is what clojure.core/ifn? answers — a
+        ;; fn, a keyword, a symbol, a map, a set, a vector, a var, a
+        ;; callable host object, a deftype with invoke — so a var holding
+        ;; a keyword hands the keyword back, as on the JVM (fn? alone
+        ;; refused it). The cast is the observable half: anything else
+        ;; reports a ClassCastException naming the value's class rather
+        ;; than handing back a value the caller then fails to invoke.
+        ((and (string=? method-name "fn") (null? rest))
+         (let ((v (var-cell-deref obj)))
+           (if (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") v))
+               v
+               (jolt-throw
+                (jolt-host-throwable
+                 "java.lang.ClassCastException"
+                 (string-append "class " (guard (c (#t "?")) (jolt-class-name v))
+                                " cannot be cast to class clojure.lang.IFn"))))))
+        (else (dispatch-miss obj method-name rest))))
+
+;; java.lang.Character interop.
+(define (rd-char-method obj method-name rest)
+  (cond ((string=? method-name "toString") (string obj))
+        ((string=? method-name "charValue") obj)
+        ((string=? method-name "hashCode") (char->integer obj))
+        ((string=? method-name "equals") (and (pair? rest) (char? (car rest)) (char=? obj (car rest))))
+        ;; Character.compareTo(Character) is the difference of the two code
+        ;; units. A resolved call casts the argument first (records-interop.ss
+        ;; jolt-checkcast), so another class here is the reflector's cast.
+        ((and (string=? method-name "compareTo") (pair? rest) (null? (cdr rest)))
+         (let ((o (car rest)))
+           (cond ((or (char? o) (jsurr? o)) (- (char->integer obj) (char-or-unit->integer o)))
+                 (else (jolt-compare-to-fail o "java.lang.Character")))))
+        (else (dispatch-miss obj method-name rest))))
+
+;; A java.util collection mutator on an immutable collection (see the arm in
+;; record-method-dispatch-base).
+(define (rd-coll-mutator-call obj method-name rest)
+  (let ((empty? (jolt-nil? (jolt-seq obj))))
+    (cond
+      ((string=? method-name "removeIf")
+       (if (and (not empty?)
+                (let loop ((s (jolt-seq obj)))
+                  (and (not (jolt-nil? s))
+                       (or (jolt-truthy? (jolt-fi-call (car rest) "test" (seq-first s)))
+                           (loop (jolt-seq (seq-more s)))))))
+           (throw-jvm 'UnsupportedOperationException "")
+           #f))
+      ((not empty?) (throw-jvm 'UnsupportedOperationException ""))
+      ((or (string=? method-name "removeFirst") (string=? method-name "removeLast"))
+       (throw-jvm 'NoSuchElementException ""))
+      ((or (string=? method-name "replaceAll") (string=? method-name "sort")) jolt-nil)
+      (else (throw-jvm 'UnsupportedOperationException "")))))
+
+;; x.equals(o) for a value with no equals of its own: =, except that a
+;; defrecord's, or a map's against one, is APersistentMap.mapEquals, the entries
+;; alone. So a record equals any java.util.Map holding them, another record
+;; type's included, where = also compares the record's type.
+(define (jolt-dot-equals obj o)
+  (if (and (or (jrec-record? obj) (jrec-record? o)) (rd-java-map? obj) (rd-java-map? o))
+      (rd-map-equals? obj o)
+      (if (jolt= obj o) #t #f)))
+(define (rd-java-map? x)
+  (jolt-truthy? (instance-check (jolt-symbol #f "java.util.Map") x)))
+(define (rd-map-equals? m o)
+  (and (= (jolt-count m) (jolt-count o))
+       (let loop ((s (jolt-seq m)))
+         (or (jolt-nil? s)
+             (let* ((e (jolt-first s)) (k (jolt-nth e 0 jolt-nil)))
+               (and (jolt-truthy? (jolt-contains? o k))
+                    (jolt=2 (jolt-nth e 1 jolt-nil) (jolt-get o k jolt-nil))
+                    (loop (jolt-next s))))))))
+(define (record-method-dispatch-base obj method-name rest-args)
+  (let ((rest (method-rest-args->list rest-args)))
+    (cond
+      ;; a deftype/defrecord TYPE token (its make-deftype-ctor closure) answers the
+      ;; java.lang.Class reflection methods off the "ns.Name" tag it carries, so
+      ;; (.getName Bar)/(.getSimpleName Bar) work when the type is held by value —
+      ;; schema resolves class schemas by calling these on the record class.
+      ((and (procedure? obj) (deftype-ctor-tag obj))
+       => (lambda (tag)
+            ;; Delegate to the java.lang.Class method table for the tag rather
+            ;; than re-listing a subset here: the two spellings of "the class" —
+            ;; the type token and (class inst) — must answer the same questions,
+            ;; and a hand-kept list here silently answered fewer. Every Class
+            ;; method the table grows is reachable through the token from the
+            ;; moment it is added.
+            (rd-type-token-method obj tag method-name rest)))
+      ;; clojure.lang.MultiFn interop on a defmulti value: addMethod/removeMethod/
+      ;; getMethod/getMethodTable, the same table (defmethod) fills — schema's
+      ;; abstract-map registers dispatch methods by calling .addMethod directly.
+      ((jolt-multifn? obj)
+       (rd-multifn-method obj method-name rest))
+      ((and (jrec? obj) (jrec-method-arity obj method-name (+ 1 (length rest))))
+       => (lambda (f) (invoke-declared-method f obj method-name rest)))
+      ;; (.field inst): a deftype/record field read with no matching method.
+      ;; Clojure reads the field for (.q x) just like (.-q x); a declared method
+      ;; (above) wins, this is the field-accessor fallback. Declared slots only,
+      ;; under either spelling (jrec-member-field): a key assoc'd onto a record
+      ;; is in its extension map, not a field of its class.
+      ((and (jrec? obj) (null? rest) (jrec-member-field obj (keyword #f method-name)))
+       => (lambda (k) (jrec-lookup obj k jolt-nil)))
+      ;; a defrecord is Associative / ILookup / IPersistentMap / Seqable / Counted,
+      ;; so its clojure.lang interface methods delegate to the map fns when not
+      ;; overridden by a declared method — reitit's impl calls (.assoc match k v),
+      ;; (.valAt …), (.without …) directly. A bare deftype implements these via its
+      ;; own declared methods (handled above), so this is record-only.
+      ((and (jrec-record? obj)
+            (member method-name '("valAt" "assoc" "without" "containsKey" "cons"
+                                  "count" "seq" "equiv" "entryAt" "empty")))
+       (rd-record-map-method obj method-name rest))
+      ((jreify? obj)
+       => (lambda (_)
+            (rd-reify-method obj method-name rest rest-args)))
+      ;; java.lang.String interop: defined in natives-str.ss, loaded
+      ;; after this file (free reference, resolved at call time).
+      ((string? obj) (jolt-string-method method-name obj rest))
+      ((jiterator? obj)
+       (rd-iterator-method obj method-name rest))
+      ((string=? method-name "iterator") (make-jiterator (jolt-seq obj)))
+      ;; clojure.lang.Keyword interop: a Keyword carries an interned `sym` field
+      ;; (the symbol form, ns + name) plus the Named methods. honeysql/reitit read
+      ;; (.sym k) on their :clj branch to recover the symbol without the colon.
+      ((keyword-t? obj)
+       (rd-keyword-method obj method-name rest))
+      ;; clojure.lang.Symbol interop: the Named methods + getName/getNamespace.
+      ((symbol-t? obj)
+       (rd-symbol-method obj method-name rest))
+      ;; clojure.lang.Namespace: name/getName yield the ns name as a Symbol (JVM:
+      ;; Namespace.name is a Symbol). clojure.spec.alpha reads (.name *ns*).
+      ((jns? obj)
+       (rd-namespace-method obj method-name rest))
+      ;; clojure.lang.ARef's watch/validator surface, answered for all four
+      ;; watchable reference types at once — atom, var, ref, agent. Each already
+      ;; IS an IRef by class ((instance? clojure.lang.IRef a) is true and
+      ;; (supers clojure.lang.Atom) lists ARef), but the METHODS were missing, so
+      ;; a library reaching the seam through interop rather than
+      ;; clojure.core/add-watch got "No matching method addWatch found taking 2
+      ;; args for class clojure.lang.Atom".
+      ;;
+      ;; It sits above the Var arm because a Var answers these too, and the
+      ;; receiver guard runs FIRST: a deftype spelling a method the same way is
+      ;; not watchable, so it never gets here (its own methods answered in the
+      ;; dot-form arm anyway), and a plain value falls through to dispatch-miss.
+      ((and (jolt-iref-watchable? obj) (rd-iref-method method-name (length rest)))
+       => (lambda (f) (apply f obj rest)))
+      ;; ...and the interface each reference type declares BELOW ARef: IDeref for
+      ;; every one of them, IAtom/IAtom2 for an atom, Ref's transaction and
+      ;; history surface for a ref. Agent's own half is a registered arm in
+      ;; java/concurrency.ss, where its natives live. Same shape as the watch arm
+      ;; above — receiver first, then name and arity — so a wrong arity or a
+      ;; receiver of the wrong kind falls through to dispatch-miss and reports the
+      ;; JVM's "No matching method" rather than faulting inside a native.
+      ((and (jolt-atom? obj) (rd-atom-method method-name (length rest)))
+       => (lambda (f) (apply f obj rest)))
+      ((and (jolt-ref? obj) (rd-ref-method method-name (length rest)))
+       => (lambda (f) (apply f obj rest)))
+      ;; clojure.lang.Volatile declares reset beside deref, and answers the new
+      ;; value as vreset! does. yaml-parser's :clj macros write through it.
+      ((and (jvol? obj) (string=? method-name "reset") (fx=? (length rest) 1))
+       (jolt-vreset! obj (car rest)))
+      ((and (rd-derefable? obj) (rd-ideref-method obj method-name (length rest)))
+       => (lambda (f) (apply f obj rest)))
+      ;; clojure.lang.Var: ns -> its Namespace, sym -> the simple-name Symbol.
+      ;; clojure.spec.alpha's ->sym reads (.name (.ns v)) and (.sym v).
+      ((var-cell? obj)
+       ;; ns and sym are public final FIELDS of clojure.lang.Var, so the JVM reads
+       ;; each under BOTH spellings: (.ns v) through the Reflector's
+       ;; method-then-field fallback for a no-arg member, (.-ns v) as the field
+       ;; itself. Only these two take the dash — (.-getRawRoot v) is a field miss
+       ;; on the JVM, so every arm below stays bare-name only and a dashed
+       ;; spelling of one falls through to "No matching field found".
+       ;;
+       ;; `name` and `getName` are deliberately NOT here. They were jolt-only
+       ;; aliases for sym and toSymbol, and Clojure 1.12.5 answers neither —
+       ;; (.name v) and (.getName v) both raise "No matching field found", since
+       ;; Var is not Named and has no getName. Answering where the JVM refuses is
+       ;; the worse half of an interop gap: code written against jolt reads them
+       ;; and then breaks on the JVM, with nothing here to warn it. Both now fall
+       ;; through to dispatch-miss. Nothing reads them — each alias was made to
+       ;; log its receiver and every gate run over it, jolt and clojure.core and
+       ;; the corpus and the lib-conformance suites and the self-host, with no
+       ;; hit (jolt-ggd).
+       (rd-var-method obj method-name rest))
+      ;; java.lang.Throwable interop over a Chez condition. A jolt host error
+      ;; (`error`/`assertion-violationf`) raises a Chez condition; Clojure code
+      ;; that catches it as a Throwable reads (.getMessage e) / (.toString e).
+      ;; The surface itself is the ONE shared Throwable table (throwable-method,
+      ;; records-interop.ss), so a raw condition and an ex-info answer exactly the
+      ;; same set of methods — restating them here is what let the two drift.
+      ((condition? obj)
+       (cond ((throwable-method obj method-name rest) => car)
+             (else (dispatch-miss obj method-name rest))))
+      ;; java.lang.Character interop: (.toString \+) -> "+", etc.
+      ((char? obj)
+       (rd-char-method obj method-name rest))
+      ;; java.util.SequencedCollection (JDK 21) over jolt's own persistent
+      ;; collections — a vector / list / seq is a java.util.List, which is one.
+      ;; A SET is not, sorted or otherwise (see rd-java-list? above), so these
+      ;; three stay off it. getFirst / getLast raise NoSuchElementException on an
+      ;; empty one; reversed() is a reverse-order VIEW there, and for an
+      ;; immutable collection a copy is that view.
+      ((and (string=? method-name "getFirst") (rd-java-list? obj))
+       (let ((s (jolt-seq obj)))
+         (if (jolt-nil? s) (throw-jvm 'NoSuchElementException "") (seq-first s))))
+      ((and (string=? method-name "getLast") (rd-java-list? obj))
+       (if (jolt-nil? (jolt-seq obj)) (throw-jvm 'NoSuchElementException "") (rd-coll-last obj)))
+      ((and (string=? method-name "reversed") (rd-java-list? obj))
+       (let ((items (reverse (seq->list (jolt-seq obj)))))
+         (if (pvec? obj) (apply jolt-vector items) (list->cseq items))))
+      ;; The java.util.Collection / List / Set mutators: an immutable collection
+      ;; refuses every one it HAS with UnsupportedOperationException, as on the
+      ;; JVM — these used to fall to dispatch-miss, an IllegalArgumentException
+      ;; "no matching method" that a (catch UnsupportedOperationException …) does
+      ;; not see. Which ones it has is rd-coll-mutator? above; one it merely
+      ;; SPELLS goes back to being that miss. A deftype is not a persistent
+      ;; collection here: its own methods answered above, and an interface method
+      ;; it does not declare stays its own miss.
+      ;;
+      ;; On an EMPTY collection three of them never reach a mutation to refuse,
+      ;; because they are DEFAULT methods that walk the elements first and so the
+      ;; JVM has answered before it can throw: removeFirst / removeLast raise
+      ;; NoSuchElementException (the same empty check getFirst / getLast make
+      ;; above), removeIf answers false — it removed nothing — and replaceAll and
+      ;; sort are void and do nothing at all. removeIf's default walks the
+      ;; elements and calls remove() only for one the predicate MATCHES, so on a
+      ;; non-empty collection it is the predicate that decides: no match is
+      ;; false, a match is the refusal. (replaceAll and sort call set() for
+      ;; every element and refuse on any non-empty one.)
+      ((rd-coll-mutator? obj method-name (length rest))
+       (rd-coll-mutator-call obj method-name rest))
+      ;; universal Object methods on any remaining value (boolean, etc.).
+      ((string=? method-name "toString") (jolt-str-one obj))
+      ;; a seq or list is a java.util.List: List.hashCode (31*h + e.hashCode),
+      ;; which an infinite one refuses (CLJ-2839) — not its hasheq
+      ((string=? method-name "hashCode")
+       (if (or (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj))
+           (jolt-java-hashcode obj)
+           (jolt-hash obj)))
+      ((string=? method-name "equals") (and (pair? rest) (jolt-dot-equals obj (car rest))))
+      ;; __methodImplCache is the JVM's per-fn protocol-method cache. jolt does not
+      ;; cache protocol dispatch, so a read is nil (and the paired set! is a no-op):
+      ;; libraries that wrap protocol methods sync this cache (schema's fn
+      ;; instrumentation) and a consistent nil makes that a safe no-op.
+      ((string=? method-name "__methodImplCache") jolt-nil)
+      ;; Java interface default methods (isEmpty, size, contains, iterator, entrySet,
+      ;; seq, …) for a deftype that implements java.util.Map / java.util.Collection:
+      ;; dispatch through dot-coll-method, which delegates to the method-first
+      ;; jolt-empty?/jolt-count/jolt-seq — so the type answers from its OWN seq/count.
+      ;; A deftype that implements none of them still reaches the error below, via
+      ;; the throw those dispatchers raise. dot-coll-method BOXES its result (so a
+      ;; legitimate #f is distinguishable from "no such method"); unbox it, or every
+      ;; caller gets a one-element list instead of the value.
+      ((jrec? obj)
+       (let ((boxed (dot-coll-method obj method-name rest)))
+         (if boxed (car boxed) (dispatch-miss obj method-name rest))))
+      (else (dispatch-miss obj method-name rest)))))
+
+;; The end of the .method dispatch chain: the library extension tier, then the
+;; throw. EVERY "this receiver has no such method" path routes here — the
+;; per-type arms and the base's per-type conds each used to raise their own
+;; throw-jvm with their own wording, which split the error surface (a File said
+;; "No matching method for File: x" while a String said "No matching field
+;; found: x for class java.lang.String", and neither applied the nil -> NPE
+;; rule) and, more to the point, put those receivers out of reach of the
+;; extension tier below.
+;;
+;; class-extensions.ss sets the hook the first time a library registers a
+;; non-override extension; it is #f until then, so a process that never uses the
+;; seam pays nothing and misses throw exactly as before. The hook answers
+;; (obj method-name) -> proc | #f.
+(define class-ext-fallback-hook #f)
+(define (set-class-ext-fallback-hook! f) (set! class-ext-fallback-hook f))
+
+;; The concrete methods of an abstract host class, for a reify that declares the
+;; class and did not write the method: (obj method-name) -> proc | #f, the proc
+;; taking the reify as its first argument. host-static.ss installs it over its
+;; per-class tables (register-abstract-methods!); until then a reify's method
+;; miss is a miss, as it was.
+(define abstract-class-method-hook #f)
+(define (set-abstract-class-method-hook! f) (set! abstract-class-method-hook f))
+;; An interface's DEFAULT methods (Predicate.negate, Function.andThen, …) answer
+;; for any value that implements the interface and has no method of that name
+;; itself — a reify, a deftype, or a functional-interface value jolt built —
+;; as the JVM's interface dispatch does. java/fi-defaults.ss installs the lookup;
+;; it answers a procedure of (self arg ...) or #f.
+(define iface-default-hook #f)
+(define (set-iface-default-hook! f) (set! iface-default-hook f))
+;; java.lang.Enum's instance methods for an enum constant whose own dispatch has
+;; no such method (java/enums.ss installs it): (obj method-name argc) -> proc | #f.
+(define enum-method-hook #f)
+(define (set-enum-method-hook! f) (set! enum-method-hook f))
+(define (dispatch-miss obj method-name args)
+  (let ((d (or (and enum-method-hook (enum-method-hook obj method-name (length args)))
+               (and iface-default-hook (iface-default-hook obj method-name (length args))))))
+    (if d
+        (apply d obj args)
+        (let ((f (and class-ext-fallback-hook (class-ext-fallback-hook obj method-name))))
+          (cond
+            (f (apply jolt-invoke f obj args))
+            ;; a method a host shim that loads on first reference adds to a class
+            ;; already here (lazy-shims.ss): load it and dispatch again
+            ((lazy-shims-method! method-name)
+             (record-method-dispatch obj method-name (apply jolt-vector args)))
+            (else (no-method-throw method-name obj (length args))))))))
+
+;; The end of the dispatch chain. A method call on nil is the JVM's
+;; NullPointerException; anything else is its IllegalArgumentException ("No
+;; matching method"). Raising a raw host error here left the value classless, so
+;; a catch clause could not select it and (class e) read :object.
+;;
+;; Which of the two it is follows the JVM's reflector. A no-arg member read tries
+;; the method and then the FIELD, so (.-x obj) and a missed 0-arg (.x obj) both
+;; end as "No matching field found" — getting here with a dash and no arguments
+;; means no arm claimed it, since dot-forms.ss answers a field read only for a
+;; declared deftype/defrecord slot. A miss with arguments can only have been a
+;; method, dash or no dash: (.-name x arg) is a call of the member named "-name",
+;; and the dash is part of what the JVM looked for (it munges it to _name), so
+;; only the field wording reads it back off. It used to word every dashed miss as
+;; a field, arguments and all.
+;;
+;; Either wording names the member as the JVM's compiler munged it before the
+;; reflector looked — nope? is nope_QMARK_, what-now is what_now, -go is _go —
+;; which is the spelling a caller sees on the JVM and greps for. class-munge-name
+;; (java/host-class.ss) loads after this file, like jolt-class-name below; both
+;; are resolved at call time.
+(define (no-method-throw method-name obj . maybe-argc)
+  (let* ((argc (if (null? maybe-argc) 0 (car maybe-argc)))
+         (dashed? (and (> (string-length method-name) 1)
+                       (char=? (string-ref method-name 0) #\-)))
+         (bare (if dashed? (substring method-name 1 (string-length method-name)) method-name)))
+    (cond
+      ((jolt-nil? obj)
+       (throw-jvm (quote NullPointerException)
+                  (string-append "Cannot invoke \"" method-name "\" because the target is null")))
+      ((fx=? argc 0)
+       (throw-jvm (quote IllegalArgumentException)
+                  (string-append "No matching field found: " (class-munge-name bare) " for class "
+                                 (guard (e (#t "?")) (jolt-class-name obj)))))
+      (else
+       (throw-jvm (quote IllegalArgumentException)
+                  (string-append "No matching method " (class-munge-name method-name) " found taking "
+                                 (number->string argc) " args for class "
+                                 (guard (e (#t "?")) (jolt-class-name obj))))))))
+
+;; (jolt-fi-call f method arg ...) — call the java.util.function argument of a
+;; host method: a Clojure fn (or any invokable, a keyword or a map) is invoked,
+;; and a reify / deftype implementing the interface has its one method called by
+;; name. Clojure 1.12 coerces a fn to the interface at the call site, so both
+;; shapes reach a JVM method; jolt has no coercion, so a shim that only
+;; jolt-invokes its argument refused the reify with "cannot be cast to
+;; clojure.lang.IFn" — (.computeIfAbsent m k (reify Function (apply [_ k] …)))
+;; failed that way while the comment below said it worked.
+;; A functional-interface value jolt builds itself — what Predicate.negate or
+;; Function.andThen answers (java/fi-defaults.ss) — is a jhost tagged
+;; "fi-lambda:<interface>" whose state is #(proc): it is called through proc.
+;; The fixed arities keep a plain fn's call free of the rest list and apply.
+(define (fi-lambda? f)
+  (and (jhost? f)
+       (let ((t (jhost-tag f)))
+         (and (string? t) (fx>? (string-length t) 10)
+              (char=? (string-ref t 0) #\f) (char=? (string-ref t 2) #\-)
+              (char=? (string-ref t 9) #\:)
+              (string=? (substring t 0 10) "fi-lambda:")))))
+(define (fi-lambda-proc f) (vector-ref (jhost-state f) 0))
+(define jolt-fi-call
+  (case-lambda
+    ((f method)
+     (cond ((procedure? f) (jolt-invoke f))
+           ((iface-method f method 1) (record-method-dispatch f method jolt-nil))
+           ((fi-lambda? f) ((fi-lambda-proc f)))
+           (else (jolt-invoke f))))
+    ((f method a)
+     (cond ((procedure? f) (jolt-invoke1 f a))
+           ((iface-method f method 2) (record-method-dispatch f method (list->cseq (list a))))
+           ((fi-lambda? f) ((fi-lambda-proc f) a))
+           (else (jolt-invoke1 f a))))
+    ((f method a b)
+     (cond ((procedure? f) (jolt-invoke2 f a b))
+           ((iface-method f method 3) (record-method-dispatch f method (list->cseq (list a b))))
+           ((fi-lambda? f) ((fi-lambda-proc f) a b))
+           (else (jolt-invoke2 f a b))))
+    ((f method . args)
+     (cond ((procedure? f) (apply jolt-invoke f args))
+           ((iface-method f method (fx+ 1 (length args)))
+            (record-method-dispatch f method (if (null? args) jolt-nil (list->cseq args))))
+           ((fi-lambda? f) (apply (fi-lambda-proc f) args))
+           (else (apply jolt-invoke f args))))))
+;; Is x an instance of the named class (a reify or deftype declaring it)?
+(define (rd-instance-of? cname x)
+  (and (not (procedure? x)) (jolt-truthy? (instance-check cname x))))
+
+;; The two forEach walks, and whether F is what Iterable.forEach's Consumer
+;; parameter takes: a Consumer, or anything that is a clojure.lang.IFn, which
+;; Clojure 1.12 adapts to the interface.
+(define (rd-ifn? f)
+  (or (procedure? f) (keyword? f) (jolt-map? f) (jolt-set? f) (jolt-vector? f)
+      (and (not (jolt-nil? f)) (jch-isa? (jolt-cast-class-name f) "clojure.lang.IFn"))))
+(define (rd-consumer-arg? f)
+  (or (procedure? f) (rd-instance-of? "java.util.function.Consumer" f) (rd-ifn? f)))
+(define (rd-for-each-elements obj f)
+  (let loop ((s (jolt-seq obj)))
+    (if (jolt-nil? s)
+        (list jolt-nil)
+        (begin (jolt-fi-call f "accept" (seq-first s))
+               (loop (jolt-seq (seq-more s)))))))
+(define (rd-for-each-entries obj f)
+  (let loop ((s (jolt-seq obj)))
+    (if (jolt-nil? s)
+        (list jolt-nil)
+        (let ((e (seq-first s)))
+          (jolt-fi-call f "accept" (jolt-nth e 0) (jolt-nth e 1))
+          (loop (jolt-seq (seq-more s)))))))
+;; Map.forEach(BiConsumer), the overload a call whose receiver the compiler types
+;; a java.util.Map resolves to (records-interop.ss registers it as that
+;; signature's entry; the analyzer calls this). The argument is cast first, as
+;; the resolved call's checkcast does, adapting an IFn. A jolt map is also an
+;; Iterable and would take Iterable's overload by name, so it walks here; any
+;; other Map has the one forEach, which its own dispatch answers.
+(define (jolt-map-for-each m f)
+  (unless (or (jolt-nil? f) (rd-ifn? f) (rd-instance-of? "java.util.function.BiConsumer" f))
+    (jolt-checkcast-fail f "java.util.function.BiConsumer"))
+  (cond ((and (jolt-map? m) (not (jolt-nil? m)))
+         (when (jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
+         (car (rd-for-each-entries m f)))
+        (else (record-method-dispatch m "forEach" (list->cseq (list f))))))
+;; The java.util.Map mutators an immutable map refuses (APersistentMap), and the
+;; Map methods it inherits (the defaults, containsValue), which refuse only when
+;; they come to call one of them
+;; (coll-defaults.ss cd-map-defaults, over this map's get / containsKey / put /
+;; remove): (.putIfAbsent {:a 1} :a 2) answers 1, (.remove {:a 1} :b 1) false.
+(define rd-map-mutators '(("put" 2) ("putAll" 1) ("clear" 0) ("remove" 1)))
+(define rd-map-default-names
+  '(("getOrDefault" 2) ("containsValue" 1)
+    ("remove" 2) ("putIfAbsent" 2) ("replace" 2) ("replace" 3) ("replaceAll" 1)
+    ("compute" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("merge" 3)))
+;; Collection.toArray(T[]) and toArray(IntFunction), and the Map defaults an
+;; immutable map inherits, need the array and java.util shims, which only the
+;; Chez host loads (coll-defaults.ss sets both). Unset, toArray ignores its
+;; argument and a Map default falls through, as before.
+(define rd-to-array-into-hook #f)
+(define rd-map-default-hook #f)
+(define (set-rd-coll-hooks! to-array map-default)
+  (set! rd-to-array-into-hook to-array)
+  (set! rd-map-default-hook map-default))
+(def-var! "jolt.host" "map-for-each" jolt-map-for-each)
+
+;; --- the java.util collection surface of a jolt collection --------------------
+;; count/seq/nth/get/containsKey/contains/size/isEmpty/hashCode, the
+;; IPersistent* mutators, the java.util.Map views and .iterator/.reduce, as
+;; dot-forms.ss dispatches them for a (. coll member) on a vector/map/set. Here
+;; rather than in java/dot-forms.ss because record-method-dispatch below reaches
+;; it for a deftype built on the clojure.lang interfaces, and this file is
+;; shared with the Gambit boot while the java/ tree is not.
+;;
+;; Which JVM class a builtin collection is decides which of these methods it
+;; has at all: a seq is an ISeq and a java.util.List but not Associative, a set
+;; has no valAt, a map is no Collection. dot-coll-kind names the class family,
+;; and a method only some families have checks it (dot-coll-has!), raising the
+;; JVM's own "No matching method" for the rest -- where answering anyway was
+;; jolt saying yes to a call the JVM rejects. #f is a value whose methods are
+;; its own business (a deftype built on these interfaces), so nothing is gated.
+;; A host collection outside this file (the queue) registers its family.
+(define dot-coll-kind-arms '())
+(define (register-dot-coll-kind! pred kind)
+  (set! dot-coll-kind-arms (cons (cons pred kind) dot-coll-kind-arms)))
+(define (dot-coll-kind obj)
+  (cond ((jrec? obj) #f)
+        ((jolt-vector? obj) 'vec)
+        ((pmap? obj) 'map)
+        ((pset? obj) 'set)
+        ((empty-list-t? obj) 'empty-list)
+        ((cseq? obj) (if (cseq-list? obj) 'list 'seq))
+        ((jolt-lazyseq? obj) 'lazy)
+        ((htable-sorted-map? obj) 'smap)
+        ((htable-sorted-set? obj) 'sset)
+        (else (let loop ((as dot-coll-kind-arms))
+                (cond ((null? as) #f)
+                      (((caar as) obj) (cdar as))
+                      (else (loop (cdr as))))))))
+;; the families, by the interface that brings the methods
+(define dck-seq '(list empty-list seq lazy))                     ; ISeq
+(define dck-list '(vec list empty-list seq lazy))                ; java.util.List
+(define dck-stack '(vec list empty-list queue))                  ; IPersistentStack
+(define dck-assoc '(vec map smap))                               ; Associative
+(define dck-coll '(vec set sset list empty-list seq lazy queue)) ; java.util.Collection
+(define dck-all (cons* 'map 'smap dck-coll))
+;; Inline, with the three common records tested first: this runs on every gated
+;; interop call, and a call out to the full classifier was a measured 15-40 ns
+;; on (.peek v).
+(define-syntax dot-coll-kind-fast
+  (syntax-rules ()
+    ((_ obj) (cond ((pvec? obj) 'vec) ((pmap? obj) 'map) ((pset? obj) 'set) (else (dot-coll-kind obj))))))
+(define-syntax dot-coll-has!
+  (syntax-rules ()
+    ((_ obj name args kinds)
+     (let ((k (dot-coll-kind-fast obj)))
+       (when (and k (not (memq k kinds))) (no-method-throw name obj (length args)))))))
+;; the same check for a method only builtins answer here: #f for anything else (a
+;; deftype that doesn't declare it gets the dispatcher's own miss, as on the JVM)
+(define-syntax dot-coll-builtin!
+  (syntax-rules ()
+    ((_ obj name args kinds)
+     (let ((k (dot-coll-kind-fast obj)))
+       (cond ((not k) #f)
+             ((memq k kinds) #t)
+             (else (no-method-throw name obj (length args))))))))
+(define (dot-coll-core name . args) (apply jolt-invoke (var-deref "clojure.core" name) args))
+
+;; Mirror coll-interop: return a one-element list boxing the result (so a jolt-nil
+;; result is still distinguishable from "not a collection method"), or #f.
+(define (dot-coll-method obj name args)
+  (cond
+    ((string=? name "count") (list (jolt-count obj)))
+    ;; Seqable.seq takes no argument; (.seq sorted ascending?) is clojure.lang.Sorted's,
+    ;; answered past this table (dot-forms.ss sorted-iface-dispatch)
+    ((and (string=? name "seq") (null? args)) (list (jolt-seq obj)))
+    ((string=? name "nth")   (dot-coll-has! obj name args '(vec)) (list (apply jolt-nth obj args)))
+    ;; List.get(int) indexes — a vector's too (APersistentVector.get is nth: an
+    ;; index past the end throws, a double index is cast); a set's or map's get
+    ;; looks up
+    ((string=? name "get")
+     (let ((k (dot-coll-kind-fast obj)))
+       (cond ((eq? k 'queue) (no-method-throw name obj (length args)))
+             ((memq k dck-list) (list (jolt-nth obj (car args))))
+             (else (list (apply jolt-get obj args))))))
+    ((string=? name "valAt") (dot-coll-has! obj name args dck-assoc) (list (apply jolt-get obj args)))
+    ((string=? name "containsKey") (dot-coll-has! obj name args dck-assoc) (list (jolt-contains? obj (car args))))
+    ;; java.util.Collection.contains(o): VALUE membership (a set is O(1) via
+    ;; contains?; a list/vector/seq is a linear scan — contains? on a vector tests
+    ;; an index, so it is wrong here).
+    ;; A deftype answers it here only when it is a java.util.Collection (a record
+    ;; is a Map, so it gets the miss, as on the JVM).
+    ((and (string=? name "contains")
+          (or (dot-coll-kind-fast obj) (rd-instance-of? "java.util.Collection" obj)))
+     (dot-coll-has! obj name args dck-coll)
+     (list (if (or (pset? obj) (htable-sorted-set? obj))
+               (jolt-contains? obj (car args))
+               (if (dot-coll-index-of obj (car args) #f) #t #f))))
+    ((string=? name "size")    (list (jolt-count obj)))
+    ((string=? name "isEmpty") (list (jolt-empty? obj)))
+    ;; Iterable.forEach(Consumer): every element in seq order. A map is both an
+    ;; Iterable and a java.util.Map, so it has a second one-argument forEach,
+    ;; Map.forEach(BiConsumer). Which one a call reaches is the JVM compiler's
+    ;; choice by the receiver's static class: a map literal fits both and is a
+    ;; compile error, a ^java.util.Map receiver resolves to Map.forEach (the
+    ;; analyzer sends it to jolt-map-for-each below). An untyped call, the one
+    ;; that arrives here, is the Reflector's: it takes the first overload the
+    ;; argument fits, Iterable's, for a fn as for a Consumer, and Map's only for
+    ;; something that is a BiConsumer and nothing else.
+    ((string=? name "forEach")
+     (let ((f (car args)))
+       (cond
+         ((jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
+         ((rd-consumer-arg? f) (rd-for-each-elements obj f))
+         ((and (jolt-map? obj) (rd-instance-of? "java.util.function.BiConsumer" f))
+          (rd-for-each-entries obj f))
+         ;; a map has two overloads and this fits neither; anything else has
+         ;; one, which the Reflector casts to
+         ((jolt-map? obj) (no-method-throw name obj 1))
+         (else (jolt-reflect-cast-fail f "java.util.function.Consumer")))))
+
+    ;; java.util.{Map,Set,List}.hashCode — the Java collection hashCode, so a
+    ;; jolt builtin matches a library's own type computing the same (flatland).
+    ((string=? name "hashCode") (list (jolt-java-hashcode obj)))
+    ;; IPersistentCollection / Associative / IPersistentVector / IPersistentMap /
+    ;; IPersistentSet mutators — a deftype built on the clojure.lang interfaces
+    ;; (e.g. flatland.ordered) calls these directly on its native backing
+    ;; map/vector/set. Each maps to the persistent op of the same meaning.
+    ((string=? name "cons")    (list (jolt-conj obj (car args))))
+    ((or (string=? name "assoc") (string=? name "assocN"))
+     (dot-coll-has! obj name args (if (string=? name "assoc") dck-assoc '(vec)))
+     (list (jolt-assoc obj (car args) (cadr args))))
+    ((string=? name "without") (dot-coll-has! obj name args '(map smap)) (list (jolt-dissoc obj (car args))))
+    ((string=? name "disjoin") (dot-coll-has! obj name args '(set sset)) (list (jolt-disj obj (car args))))
+    ((string=? name "pop")     (dot-coll-has! obj name args dck-stack) (list (jolt-pop obj)))
+    ((string=? name "peek")    (dot-coll-has! obj name args dck-stack) (list (jolt-peek obj)))
+    ((string=? name "equiv")   (list (if (jolt= obj (car args)) #t #f)))
+    ;; IEditableCollection.asTransient — hand back a transient over this coll.
+    ((string=? name "asTransient") (list (jolt-transient-new obj)))
+    ;; IObj — meta / withMeta thread metadata through the backing coll.
+    ((string=? name "meta")    (list (jolt-meta obj)))
+    ((string=? name "withMeta") (list (jolt-with-meta obj (car args))))
+    ;; MapEntry.key/val/getKey/getValue on a 2-elem entry (a flagged pvec).
+    ((and (jolt-map-entry? obj) (or (string=? name "key") (string=? name "getKey")))
+     (list (jolt-nth obj 0)))
+    ((and (jolt-map-entry? obj) (or (string=? name "val") (string=? name "getValue")))
+     (list (jolt-nth obj 1)))
+    ;; java.util.Map views: keySet (a Set), values (a Collection), entrySet.
+    ((and (jolt-map? obj) (string=? name "keySet"))
+     (list (apply jolt-hash-set (seq->list (jolt-keys obj)))))
+    ((and (jolt-map? obj) (string=? name "values"))
+     (list (apply jolt-vector (seq->list (jolt-vals obj)))))
+    ;; A defrecord's entrySet is (set this) on the JVM, a PersistentHashSet in
+    ;; hash order; any other map's iterates in the map's own order. Jackson walks
+    ;; a record through it, so jsonista writes record fields in this order.
+    ((and (jolt-map? obj) (string=? name "entrySet") (jrec-record? obj))
+     (list (apply jolt-hash-set (seq->list (jolt-seq obj)))))
+    ((and (jolt-map? obj) (string=? name "entrySet")) (list (jolt-seq obj)))
+    ;; (.iterator coll): a java.util.Iterator over the seq — for a map this is the
+    ;; entry iterator. Without this a map's .iterator falls into the map-as-object
+    ;; branch and is mis-read as a missing :iterator key (nil). Some libraries
+    ;; (e.g. malli's -vmap) iterate a map this way.
+    ((string=? name "iterator") (list (make-jiterator (jolt-seq obj))))
+    ;; (.spliterator coll): the host builds it (jutil-coll-views.ss on Chez)
+    ((and (string=? name "spliterator") persistent-spliterator-hook) (list (persistent-spliterator-hook obj)))
+    ;; (.reduce coll f) is clojure.lang.IReduce's, (.reduce coll f init)
+    ;; IReduceInit's, and which builtins have them is their class's answer
+    ;; (class-hierarchy.ss): a PersistentVector and its ChunkedSeq, a list, an
+    ;; array's or an array map's seq, the ranges, iterate, cycle and repeat. A
+    ;; StringSeq has only the init arity; a set, a map, a sorted coll's seq, a
+    ;; map's keys or vals, a ChunkedCons, a subvec or () has neither.
+    ((string=? name "reduce")
+     (when (and (dot-coll-kind-fast obj)
+                (not (rd-instance-of? (if (pair? (cdr args)) "clojure.lang.IReduceInit" "clojure.lang.IReduce")
+                                      obj)))
+       (no-method-throw name obj (length args)))
+     (list (if (pair? (cdr args))
+               (jolt-reduce (car args) (cadr args) obj)
+               (jolt-reduce (car args) obj))))
+    ;; methods jolt had no interop for, after every older clause so this
+    ;; string=? chain costs the earlier methods what it always did
+    ((string=? name "entryAt") (dot-coll-has! obj name args dck-assoc) (list (dot-coll-core "find" obj (car args))))
+    ((or (string=? name "indexOf") (string=? name "lastIndexOf"))
+     (and (dot-coll-builtin! obj name args dck-list)
+          (list (or (dot-coll-index-of obj (car args) (string=? name "lastIndexOf")) -1))))
+    ((string=? name "toArray")
+     (and (dot-coll-builtin! obj name args dck-coll)
+          (list (if (or (null? args) (not rd-to-array-into-hook))
+                    (dot-coll-core "to-array" obj)
+                    (rd-to-array-into-hook obj (car args))))))
+    ;; an immutable map refuses the Map mutators, and its Map defaults refuse when
+    ;; they would mutate
+    ((and (jolt-map? obj) (rd-mutator-in? rd-map-mutators name (length args)))
+     (throw-jvm 'UnsupportedOperationException jolt-nil))
+    ((and rd-map-default-hook (jolt-map? obj) (rd-mutator-in? rd-map-default-names name (length args)))
+     (list (apply (rd-map-default-hook name (length args)) obj args)))
+    ((string=? name "empty")   (and (dot-coll-builtin! obj name args dck-all) (list (dot-coll-core "empty" obj))))
+    ((string=? name "hasheq")  (list (jolt-hasheq obj)))
+    ;; IKVReduce: maps and vectors, (.kvreduce coll f init)
+    ((string=? name "kvreduce")
+     (and (dot-coll-builtin! obj name args dck-assoc) (list (jolt-reduce-kv (car args) (cadr args) obj))))
+    ((string=? name "first")   (and (dot-coll-builtin! obj name args dck-seq) (list (jolt-first obj))))
+    ((string=? name "next")    (and (dot-coll-builtin! obj name args dck-seq) (list (jolt-next obj))))
+    ((string=? name "more")    (and (dot-coll-builtin! obj name args dck-seq) (list (jolt-rest obj))))
+    ((string=? name "rseq")    (and (dot-coll-builtin! obj name args '(vec sset smap)) (list (jolt-rseq obj))))
+    (else #f)))
+;; index of the first (or, last?, the last) element = x in coll's seq order, or #f
+(define (dot-coll-index-of coll x last?)
+  (let loop ((s (jolt-seq coll)) (i 0) (found #f))
+    (cond ((jolt-nil? s) found)
+          ((jolt=2 (seq-first s) x)
+           (if last? (loop (jolt-seq (seq-more s)) (fx+ i 1) i) i))
+          (else (loop (jolt-seq (seq-more s)) (fx+ i 1) found)))))
+
+;; ---- method-dispatch arm registry ------------------------------------------
+;; A .method call (record-method-dispatch) is resolved by an ordered list of arms
+;; (ascending priority), each (obj method-name rest-args) -> result | 'pass.
+;; This replaces a stack of (set! record-method-dispatch ...) rebindings across
+;; six files whose precedence was implicit in load order — priority is now
+;; explicit data. record-method-dispatch-base is the final fallback (the
+;; string/keyword/symbol/Object-method surface). A host shim / library registers
+;; an arm with register-method-arm! instead of set!-wrapping the dispatcher.
+(define method-dispatch-arms '())   ; list of (priority . arm), ascending priority
+(define (register-method-arm! priority arm)
+  (set! method-dispatch-arms
+    (let ins ((as method-dispatch-arms))
+      (cond ((null? as) (list (cons priority arm)))
+            ((< priority (caar as)) (cons (cons priority arm) as))
+            (else (cons (car as) (ins (cdr as))))))))
+;; Named priorities for register-method-arm!, in ascending dispatch order
+;; (lowest is tried first — see record-method-dispatch). Each name mirrors its
+;; arm's role; two disjoint-type arms may share a tier (nio-path sits just
+;; above jfile at 42).
+;; Library overrides sit above every built-in arm: the whole point of the tier is
+;; that jolt's own method for the class does not get a say. Registered lazily by
+;; java/class-extensions.ss, so a process that never calls jolt.host/extend-class!
+;; has no such arm in the chain at all.
+(define arm-priority-user-override 1)
+(define arm-priority-getclass 5)      ; .getClass — universal Object method, first
+;; .wait / .notify / .notifyAll — final methods on java.lang.Object, so no type may
+;; define one and no type arm may shadow one. Same universal tier as .getClass, and
+;; registered by java/concurrency.ss, which owns the object monitors and loads long
+;; after this file (the Gambit host has no monitors and no such arm).
+(define arm-priority-monitor 5)       ; Object.wait/.notify/.notifyAll — universal too
+(define arm-priority-string 6)       ; string receivers — the base's string? case hoisted
+;; Pattern and Matcher, hoisted the way strings were: a tokenizer calls
+;; .region/.lookingAt/.group per token, and at 42 each call first walked the
+;; stream, dotform, date and file arms, every one of which passes on a regex-t or
+;; matcher-t (the dotform arm's field read too: it answers only records and maps,
+;; so a dashed name on a Matcher reached the regex arm either way). ~220 ns of
+;; dispatch per Matcher call, against ~9 for a StringBuilder method.
+(define arm-priority-regex 7)        ; regex-t (Pattern) / matcher-t (Matcher) surface
+(define arm-priority-dotform 30)      ; -field accessor + dot-form method dispatch
+(define arm-priority-date 40)         ; java.util.Date (jinst) method surface
+(define arm-priority-file 41)         ; java.io.File (jfile) methods
+(define arm-priority-htable 43)       ; tagged htable method registry
+(define arm-priority-host-type 44)    ; jhost/number/string per-type dispatch
+;; java/concurrency.ss registers clojure.lang.Agent's own methods here rather
+;; than in the base above: the agent natives are in that file, it loads long
+;; after this one, and the Gambit host does not include it at all. Nothing else
+;; claims those names, so the tier is only about where the code can live.
+(define arm-priority-agent 45)      ; clojure.lang.Agent's own method surface
+;; java/bigdec.ss registers java.math.BigDecimal's instance members here. A
+;; jbigdec is a record of its own, not a jhost, so the host-type tier above does
+;; not see it and the members need a tier; the file that owns the value model
+;; owns them, and it loads long after this one.
+(define arm-priority-bigdec 46)     ; java.math.BigDecimal's instance members
+;; float.ss registers java.lang.Float's instance members here, for the same
+;; reason: a jfloat is a record of its own, not a number the host-type tier sees.
+(define arm-priority-float 47)      ; java.lang.Float's instance members
+;; A nil receiver is a NullPointerException before any arm looks: the JVM
+;; cannot invoke anything on null. (.toString nil) used to answer "" and
+;; (.equals nil 1) false through the universal Object arm.
+;;
+;; A (.-name x) read of a declared deftype/defrecord slot answers before the walk,
+;; from the type's per-name cache (records-coll.ss jrec-dash-field-index): the
+;; walk reached the dot-form arm third, and a deftype equals reading the other
+;; instance's field paid it per compare. Only the ahead-of-it arms matter, and
+;; getClass / wait / notify / a string receiver never name a dashed field of a
+;; jrec — the one arm that could, a library's override (jolt.host/
+;; extend-class!), turns the shortcut off by existing at the head of the list.
+(define (record-method-dispatch obj method-name rest-args)
+  (when (jolt-nil? obj)
+    (no-method-throw method-name obj (if (jolt-nil? rest-args) 0 (jolt-count rest-args))))
+  (cond
+    ((and (jrec? obj)
+          (not (fx=? (caar method-dispatch-arms) arm-priority-user-override))
+          (method-rest-args-empty? rest-args)
+          (jrec-dash-field-index obj method-name))
+     => (lambda (slot) (jrec-field-ref obj slot)))
+    (else
+     (let loop ((as method-dispatch-arms))
+       (if (null? as)
+           (record-method-dispatch-base obj method-name rest-args)
+           (let ((r ((cdar as) obj method-name rest-args)))
+             (if (eq? r 'pass) (loop (cdr as)) r)))))))
+
+;; A (.-name x) call site with no arguments keeps a per-site cache of the last
+;; record type it read and that type's slot for NAME: the box holds one
+;; immutable (desc . slot) pair, replaced whole so a racing reader never sees a
+;; desc paired with another type's slot. A hit is a type test, an eq? and the
+;; slot read; record-method-dispatch's shortcut paid a weak-table lookup per
+;; read (~39 ns), and a deftype equals reading the other instance's field paid
+;; it per key a map probe compared. Anything else — not a record, a name that
+;; is not a declared field, an extend-class! override at the head of the arms —
+;; takes record-method-dispatch exactly as the site did before.
+(define (jrec-field-site-make) (box #f))
+;; (__deftype-field this :f) with a per-site cache: the slot jrec-field found,
+;; keyed on the descriptor. A descriptor's field keys never change, so the slot
+;; holds while the receiver has that descriptor. Any other receiver takes
+;; jrec-field, which also answers :jolt/deftype and extension-map keys.
+(define (jrec-own-field site obj k)
+  (let ((c (unbox site)))
+    (if (and c (jrec? obj) (eq? (jrec-desc obj) (car c)))
+        (jrec-field-ref obj (cdr c))
+        (let ((slot (and (jrec? obj) (not (eq? k jolt-deftype-kw)) (jrec-field-index obj k))))
+          (if slot
+              (begin (set-box! site (cons (jrec-desc obj) slot))
+                     (jrec-field-ref obj slot))
+              (jrec-field obj k))))))
+;; A deftype method's field read and write, with the field's place in the type
+;; known: the deftype macro writes (__deftype-slot this :f I N) (or
+;; __deftype-mutable-slot, for a mutable field) and (__deftype-slot-set! this :f
+;; I N v), I the field's index and N the type's
+;; field count, so the back end can open-code the read as the per-arity slot
+;; accessor (jrecN-fI) -- the getfield the reference compiles a field reference
+;; to -- behind one test: that the receiver's descriptor is the one the site
+;; cached. These are the misses. A site caches a descriptor only after checking
+;; that its layout really is (I, N): the receiver of a method is the method's own
+;; type except across a redefinition, where an instance of the older type can
+;; reach the newer type's methods by tag, and its field K may sit elsewhere. Any
+;; such receiver reads and writes by name, exactly as before.
+(define (jrec-own-slot-layout? obj k i n)
+  (and (jrec? obj)
+       (not (eq? k jolt-deftype-kw))
+       (fx=? (jrdesc-nfields (jrec-desc obj)) n)
+       (eqv? (jrec-field-index obj k) i)))
+;; A deftype method's one receiver test (lambda.clj self-receiver, #1713): OBJ
+;; is a record whose layout puts each field the method reads -- LAYOUT is
+;; #(k i n ...) -- where the method reads it. A descriptor that passes is kept in
+;; SITE, so the next call's test is one eq?. #f sends every read to jrec-field.
+(define (jrec-self-site-fill! site obj layout)
+  (let ((len (vector-length layout)))
+    (let loop ((j 0))
+      (cond
+        ((fx=? j len) (set-box! site (jrec-desc obj)) #t)
+        ((jrec-own-slot-layout? obj (vector-ref layout j) (vector-ref layout (fx+ j 1))
+                                (vector-ref layout (fx+ j 2)))
+         (loop (fx+ j 3)))
+        (else #f)))))
+(define (jrec-own-slot-miss site obj k i n)
+  (if (jrec-own-slot-layout? obj k i n)
+      (begin (set-box! site (jrec-desc obj)) (jrec-field-ref obj i))
+      (jrec-field obj k)))
+;; The write's site holds the bare descriptor only for a field that is not
+;; ^double. A ^double field stays a flonum across set! (jolt-set-field!'s
+;; coercion), which the open-coded store does not do, so its site holds
+;; (desc . #t) instead -- never eq? to a descriptor -- and every write lands here
+;; and is coerced and stored by slot.
+(define (jrec-own-slot-set-miss! site obj k i n v)
+  (let ((c (unbox site)))
+    (cond
+      ((and (pair? c) (jrec? obj) (eq? (jrec-desc obj) (car c)))
+       (jrec-own-slot-store! obj i #t v))
+      ((jrec-own-slot-layout? obj k i n)
+       (let* ((flags (vector-ref (jrdesc-ifc-of obj) 15))
+              (dbl? (and flags (fx< i (vector-length flags)) (vector-ref flags i) #t)))
+         (set-box! site (if dbl? (cons (jrec-desc obj) #t) (jrec-desc obj)))
+         (jrec-own-slot-store! obj i dbl? v)))
+      (else (jolt-set-field! obj k v)))))
+(define (jrec-own-slot-store! obj i dbl? v)
+  (let ((v2 (if (and dbl? (number? v) (not (flonum? v))) (exact->inexact v) v)))
+    (jrec-field-set! obj i v2)
+    v2))
+;; What clojure.core/__deftype-slot, __deftype-mutable-slot and
+;; __deftype-slot-set! are as values, and
+;; what a call that is not open-coded runs (the seed mint; a back end with no
+;; site caches). The place is only a hint there: the field is found by name.
+(define (jrec-slot-read obj k i n) (jrec-field obj k))
+(define (jrec-slot-write! obj k i n v) (jolt-set-field! obj k v))
+(def-var! "clojure.core" "__deftype-slot" jrec-slot-read)
+(def-var! "clojure.core" "__deftype-mutable-slot" jrec-slot-read)
+(def-var! "clojure.core" "__deftype-slot-set!" jrec-slot-write!)
+;; The box holds (desc . place): the receiver's descriptor and where the field
+;; sits in a record of it -- the record slot (4 + I, after the base's desc ext
+;; hasheq meta) for a type of up to eight fields, or -1 - I into jrec*'s value
+;; vector. A descriptor fixes its type's field count, so the place holds while
+;; the receiver has that descriptor. Chez's emitted code reads the hit itself,
+;; as an unchecked load (rt.ss jrec-field-site-ref/i); this file is shared with
+;; the Gambit runtime, so the read here goes through the field's index.
+(define (jrec-field-place obj i)
+  (if (fx<=? (jrdesc-nfields (jrec-desc obj)) 8) (fx+ 4 i) (fx- -1 i)))
+(define (jrec-place-ref o p)
+  (jrec-field-ref o (if (fx<? p 0) (fx- -1 p) (fx- p 4))))
+(define (jrec-field-site-ref site obj method-name)
+  (let ((c (unbox site)))
+    (if (and c (jrec? obj) (eq? (jrec-desc obj) (car c))
+             (not (fx=? (caar method-dispatch-arms) arm-priority-user-override)))
+        (jrec-place-ref obj (cdr c))
+        (let ((slot (and (jrec? obj)
+                         (not (fx=? (caar method-dispatch-arms) arm-priority-user-override))
+                         (jrec-dash-field-index obj method-name))))
+          (if slot
+              (begin (set-box! site (cons (jrec-desc obj) (jrec-field-place obj slot)))
+                     (jrec-field-ref obj slot))
+              (record-method-dispatch obj method-name (jolt-vector)))))))
+
+;; Strings are the most common interop receiver in library code (honeysql's
+;; format path alone is .charAt/.length/.indexOf/.toString per entity), and the
+;; base's string? case sat BELOW every arm — each call walked getclass, dotform
+;; (whose let* seq->list-converts the rest args even to pass), date/file/regex/
+;; nio/htable/host-type before reaching it. Claim string receivers right after
+;; getClass so they pay one type test instead. Same handler as the base case —
+;; jolt-string-method — so an unknown method throws the identical error, and a
+;; non-string still 'passes on unchanged.
+;; The rest args arrive as a jolt-vector the call site built, never wider than
+;; a method's arity, so it is all tail: read the tail vector straight into a
+;; list instead of seq->list, which allocated a seq cell per argument plus the
+;; vec->seq dispatch (about half of a 116 ns unhinted .charAt).
+(define (method-rest-args->list rest-args)
+  (cond ((jolt-nil? rest-args) '())
+        ((and (pvec? rest-args)
+              (fx=? (pvec-cnt rest-args) (vector-length (pvec-tail rest-args))))
+         (vector->list (pvec-tail rest-args)))
+        (else (seq->list rest-args))))
+;; Were there no rest args at all? Answered off the vector's count, so an arm
+;; that only needs to know whether a call carried arguments (a field read takes
+;; none) can ask before it pays for the list.
+(define (method-rest-args-empty? rest-args)
+  (cond ((jolt-nil? rest-args) #t)
+        ((pvec? rest-args) (fx=? 0 (pvec-cnt rest-args)))
+        (else (jolt-nil? (jolt-seq rest-args)))))
+(register-method-arm! arm-priority-string
+  (lambda (obj method-name rest-args)
+    (if (string? obj)
+        (jolt-string-method method-name obj (method-rest-args->list rest-args))
+        'pass)))
+
+
+;; (.getClass x): a universal Object method reached by EVERY value before any
+;; per-type arm — the class token for the value (jolt has no Class objects; the
+;; token is the canonical name string, on which .getName/.getSimpleName work).
+;; One arm, so a type arm that only whitelists its own methods can't steal it.
+(register-method-arm! arm-priority-getclass
+  (lambda (obj method-name rest-args)
+    (if (string=? method-name "getClass") (jolt-class obj) 'pass)))
+
+;; A deftype's or reify's own method, called with self. hashCode / hasheq go
+;; through call-declared-hash (hasheq.ss): the JVM narrows their result to int.
+(define (invoke-declared-method f obj name rest)
+  (if (and (null? rest) (or (string=? name "hashCode") (string=? name "hasheq")))
+      (call-declared-hash f obj)
+      (apply jolt-invoke f obj rest)))
+
+;; reify: instance-local method table. obj is a jreify carrying a method ht +
+;; the protocol short-names it implements (for satisfies?/instance?).
+;; A reify may carry a DELEGATE: an object that answers any method the reify's own
+;; table does not. clojure.core/proxy over a concrete class builds one that way —
+;; see java/proxy.ss. A plain reify has no delegate and a method miss still throws.
+;; cname: the generated class's name (a reify form's), a #(ns) a proxy's is
+;; worked out from on first ask (java/proxy.ss), or #f. A reify is a code value,
+;; refused by images, so this layout is not image surface.
+(define-record-type jreify (fields methods protos delegate (mutable cname)) (nongenerative chez-jreify-v3))
+;; likewise a reify: (def r (reify ...)) is code the restoring build already has.
+(register-code-value! jreify?)
+;; A reify's methods are a LAYOUT and a vector of fns: (slots . fns), where SLOTS
+;; maps a method name to its index in FNS. The layout is the reify SITE's — every
+;; instance of (reify P (m [_] …) Q (n [_] …)) names the same methods — so one
+;; table is shared by all of them and only the closures are per instance. Building
+;; a string-keyed hashtable per instance, from a {kw fn} map built per instance,
+;; made (reify …) ~310 ns against the JVM's ~25; core.logic builds one per
+;; constraint per propagation step. reify-method-ref is the one way in.
+(define (reify-method-ref obj name)
+  (and (jreify? obj)
+       (let* ((m (jreify-methods obj))
+              (i (hashtable-ref (car m) name #f)))
+         (and i (vector-ref (cdr m) i)))))
+(define (reify-delegate obj) (and (jreify? obj) (jreify-delegate obj)))
+;; A reify's declared hasheq / hashCode is its hash, as a deftype's is, ahead of
+;; the identity hash the hasheq fallback gives a record. Registered here, where
+;; jreify? is defined: hasheq.ss loads first and may not name a record op.
+(define (reify-declared-hash x)
+  (or (reify-method-ref x "hasheq") (reify-method-ref x "hashCode")))
+(register-hash-arm! (lambda (x) (and (jreify? x) (reify-declared-hash x) #t))
+                    (lambda (x) (call-declared-hash (reify-declared-hash x) x)))
+;; = on a reify or proxy follows Util.equiv(Object, Object): nil on the left is
+;; = only to nil; then if EITHER operand is an IPersistentCollection, pcequiv
+;; asks the left one's equiv when it is one, else the right one's; only when
+;; neither is does the LEFT operand's equals decide, else identity. So
+;; (= r [1]) is the vector's answer, false, whatever r's equals says, while
+;; (= r (java.util.ArrayList.)) is r's equals. A jolt collection compares false
+;; against a reify; a record or deftype answers through its own arm's rules
+;; (records-coll.ss jrec-equiv=?). (= 1 r) is Long.equals, false.
+(define (eq-ipc? x)
+  (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "coll?") x)))
+(define (reify-equiv=? a b)
+  (cond ((eq? a b) #t)
+        ((jolt-nil? a) #f)
+        ((reify-method-ref a "equiv") => (lambda (ea) (jolt-truthy? (jolt-invoke ea a b))))
+        ((and (not (jreify? a)) (eq-ipc? a)) (and (jrec? a) (jrec-equiv=? a b)))
+        ((reify-method-ref b "equiv") => (lambda (eb) (jolt-truthy? (jolt-invoke eb b a))))
+        ((and (not (jreify? b)) (eq-ipc? b)) (and (jrec? b) (jrec-equiv=? b a)))
+        ((reify-method-ref a "equals") => (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
+        ((jrec? a) (jrec-equiv=? a b))
+        (else #f)))
+;; Claimed only when a side declares something that can answer: a reify that
+;; overrides neither is = only to itself, and leaving it unclaimed keeps it on
+;; the identity hash (jolt-identity-hashed?) instead of the record catch-all.
+(define (reify-declares-eq? x)
+  (and (jreify? x) (or (reify-method-ref x "equals") (reify-method-ref x "equiv")) #t))
+(register-eq-arm! (lambda (a b) (or (reify-declares-eq? a) (reify-declares-eq? b))) reify-equiv=?)
+;; (get reify k) / (:k reify) routes to a reify's ILookup valAt — clojure.spec.alpha
+;; reifies fspec/regex specs as clojure.lang.ILookup and reads (:args spec) off them.
+(register-get-arm! jreify?
+  (lambda (coll k d)
+    (let ((m (reify-method-ref coll "valAt")))
+      (cond ;; RT.get calls valAt(k) for (get x k): a nil default takes the
+            ;; 2-arity when there is one (records.ss jrec-call-valat, same rule)
+            (m (if (and (jolt-nil? d) (proc-accepts? m 2)) (jolt-invoke m coll k) (jolt-invoke m coll k d)))
+            ;; a reify of java.util.Map: RT.get reads it through its get, the
+            ;; default when containsKey says the key is absent
+            ((and (reify-method-ref coll "get") (reify-declares-class? (jreify-protos coll) "java.util.Map"))
+             (let ((g (reify-method-ref coll "get"))
+                   (ck (or (reify-method-ref coll "containsKey")
+                           (and abstract-class-method-hook (abstract-class-method-hook coll "containsKey")))))
+               (if ck
+                   (if (jolt-truthy? (jolt-invoke ck coll k)) (jolt-invoke g coll k) d)
+                   (let ((v (jolt-invoke g coll k))) (if (jolt-nil? v) d v)))))
+            ;; a java.util.Map by an abstract class it declares (a proxy over
+            ;; AbstractMap): RT.get reads it through Map.get
+            ((and abstract-class-method-hook (abstract-class-method-hook coll "containsKey"))
+             => (lambda (ck) (if (jolt-truthy? (ck coll k))
+                                 (record-method-dispatch coll "get" (list->cseq (list k)))
+                                 d)))
+            (else d)))))
+(define (reify-proto-names proto-names)
+  (intern-reify-protos
+   (map (lambda (p) (if (symbol-t? p) (symbol-t-name p) p))
+        (if (and (pair? proto-names) (null? (cdr proto-names)) (jolt-coll-pred? (car proto-names)))
+            (seq->list (car proto-names))
+            proto-names))))
+;; The general entry (proxy, and any caller holding a {name fn} map): the layout
+;; is built for this call.
+(define (make-reified-delegating methods-map delegate proto-names)
+  (make-reified-delegating/protos methods-map delegate (reify-proto-names proto-names)))
+;; …with PROTOS already interned (a proxy site interns its supers once)
+(define (make-reified-delegating/protos methods-map delegate protos)
+  (let* ((ks (seq->list (jolt-keys methods-map)))
+         (slots (make-hashtable string-hash string=?))
+         (fns (make-vector (length ks))))
+    (let loop ((ks ks) (i 0))
+      (unless (null? ks)
+        (let ((p (car ks)))
+          (hashtable-set! slots (if (keyword? p) (keyword-t-name p) p) i)
+          (vector-set! fns i (jolt-get methods-map p jolt-nil))
+          (loop (cdr ks) (fx+ i 1)))))
+    (make-jreify (cons slots fns) protos delegate #f)))
+;; The reify macro's entry: SHAPE is the site's literal [[method-name …]
+;; [protocol …]], a constant the site's pool binds once, so it is the same object
+;; for every instance the site builds and its layout is computed once, keyed eq?
+;; on it. FNS follow in the order the names list them.
+(define reify-shape-memo (make-weak-eq-hashtable))
+(define reify-shape-mu (make-mutex))
+(define (reify-shape-layout shape)
+  (or (hashtable-ref reify-shape-memo shape #f)
+      (let* ((names (seq->list (jolt-nth shape 0)))
+             (slots (make-hashtable string-hash string=?))
+             (protos (reify-proto-names (seq->list (jolt-nth shape 1))))
+             ;; #(slots protos class-name impls-noted? method-names)
+             (layout (vector slots protos (and (fx>? (jolt-count shape) 2) (jolt-nth shape 2)) #f names)))
+        (let loop ((ns names) (i 0))
+          (unless (null? ns)
+            (hashtable-set! slots (car ns) i)
+            (loop (cdr ns) (fx+ i 1))))
+        ;; a site compiled with its class name (the macro's third element) hands
+        ;; it to every instance; code compiled before that reports the shared
+        ;; placeholder
+        (when (vector-ref layout 2) (reify-class-graph-hook (vector-ref layout 2) protos))
+        (jolt-with-mutex reify-shape-mu
+          (hashtable-set! reify-shape-memo shape layout)
+          (hashtable-set! reify-site-protos slots protos))
+        layout)))
+;; A reify site's shape, laid out as the code holding the site LOADS (the reify
+;; macro wraps it in load-time-value): that is when the JVM compiles the reify's
+;; class against the protocol interfaces of the moment, so a protocol redefined
+;; after it is one the site does not implement, whenever its first instance is
+;; built (forget-reify-protocol! finds the layout).
+;; It answers the LAYOUT, which the site then hands make-reified-at in place of
+;; the shape, so building an instance skips the shape memo's lookup.
+(def-var! "jolt.host" "reify-site-shape" (lambda (shape) (reify-shape-layout shape)))
+;; Every reify site's slot table -> its protocols, held as long as an instance
+;; the site built is (each holds the table), whether or not the site's shape
+;; literal still is: what a protocol redefinition walks
+;; (forget-reify-protocol!).
+(define reify-site-protos (make-weak-eq-hashtable))
+;; A protocol REDEFINED after a reify site was laid out: the site's class was
+;; compiled against the old protocol interface, so its instances -- those built
+;; before and those it builds after -- no longer implement the protocol
+;; (protocols.ss forget-protocol-declarations!). Recorded per site, by the
+;; site's slot table, which every instance it builds shares (the car of its
+;; methods); a reify form evaluated again is a new site and implements the new
+;; protocol. Copy-on-write like the retired descriptors (records.ss): written
+;; only by a redefinition, #f until the first.
+(define reify-retired-box (box #f))
+;; Entries are (proto . gen): the generation the site implemented.
+(define (reify-retired-entries obj)
+  (let ((t (unbox reify-retired-box)))
+    (if (and t (jreify? obj)) (hashtable-ref t (car (jreify-methods obj)) '()) '())))
+(define (reify-retired-protos obj) (map car (reify-retired-entries obj)))
+(define (reify-proto-retired-at? obj proto gen)
+  (and (member (cons proto gen) (reify-retired-entries obj)) #t))
+(define (reify-proto-retired? obj proto)
+  (and (unbox reify-retired-box) (member proto (reify-retired-protos obj)) #t))
+(define (forget-reify-protocol! proto gen)
+  (jolt-with-mutex reify-shape-mu
+    (let-values (((sites protos) (hashtable-entries reify-site-protos)))
+      (let ((t #f))
+        (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length sites)))
+          (let ((slots (vector-ref sites i)) (ps (vector-ref protos i)))
+            (when (member proto ps)
+              (unless t
+                (set! t (if (unbox reify-retired-box)
+                            (hashtable-copy (unbox reify-retired-box) #t)
+                            (make-weak-eq-hashtable))))
+              (let ((cur (hashtable-ref t slots '())))
+                (unless (assoc proto cur) (hashtable-set! t slots (cons (cons proto gen) cur)))))))
+        (when t (set-box! reify-retired-box t))))))
+
+;; A reify form's or a proxy's generated class name, or #f. A proxy's is worked
+;; out on first ask by the host (proxy-class-name-hook, java/proxy.ss on Chez).
+(define proxy-class-name-hook (lambda (x) #f))
+(define (reify-class-name x)
+  (and (jreify? x)
+       (let ((c (jreify-cname x)))
+         (cond ((string? c) c) ((vector? c) (proxy-class-name-hook x)) (else #f)))))
+;; A persistent collection's java.util.Spliterator, or #f on a host that models none.
+(define persistent-spliterator-hook #f)
+;; Placing a reify form's class in the class graph is the host's (the Chez half
+;; installs it with the graph, proxy.ss); a host without one keeps just the name.
+(define reify-class-graph-hook (lambda (name ifaces) #f))
+;; SHAPE is the site's layout itself when the site laid it out as it loaded
+;; (reify-site-shape), else the shape literal of code compiled before that.
+(define (make-reified-at shape . fns)
+  (let ((layout (if (vector? shape) shape (reify-shape-layout shape))))
+    ;; every instance from a site runs the same method code, so the first one
+    ;; tells protocol-impl-hook (protocols.ss) and the rest pay one slot read.
+    ;; Unlocked: two threads racing here tell it the same names twice.
+    (unless (vector-ref layout 3)
+      (vector-set! layout 3 #t)
+      (for-each (lambda (m fn)
+                  (for-each (lambda (p) (protocol-impl-hook p m fn)) (vector-ref layout 1)))
+                (vector-ref layout 4) fns))
+    (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2))))
+;; Every reify from one site declares the same protocols, but the names arrive
+;; as rest args, so each instance got its own fresh list. The questions asked of
+;; that list — its dispatch tags (jreify-host-tags), instance? against a class
+;; name (reify-declares-class?) — are pure functions of it, and answering them
+;; from scratch munged every protocol name per call: (instance? P r) on a reify
+;; of seven protocols was ~3.5 us against the JVM's ~14 ns, and core.logic asks
+;; it of every constraint on every propagation step (protocols/id). Interning
+;; gives equal lists one identity, so those answers are memoized by eq on the
+;; list. The table is strong: it holds one list per distinct protocol set, which
+;; the reify sites in the program bound. Read unlocked, written under
+;; jch-cache-mutex (the jch-tags pattern).
+(define reify-protos-table (make-hashtable equal-hash equal?))
+(define (intern-reify-protos ps)
+  (or (hashtable-ref reify-protos-table ps #f)
+      (jolt-with-mutex jch-cache-mutex
+        (or (hashtable-ref reify-protos-table ps #f)
+            (begin (hashtable-set! reify-protos-table ps ps) ps)))))
+(define (make-reified methods-map . proto-names)
+  (make-reified-delegating methods-map #f proto-names))
+;; A deftype or reify that DECLARES java.lang.Iterable or java.util.Iterator is
+;; seqable, as on the JVM: seq of an Iterable walks its iterator, and seq of an
+;; Iterator walks what it has left. ring's multipart middleware hands its item
+;; iterator to `sequence` wrapped in (reify Iterable (iterator [_] ...)), which
+;; used to fail "Don't know how to create ISeq from: ...$reify__0".
+;;
+;; The walk is LAZY, one element per forced cell: an iterator is a cursor over
+;; something being produced, and realizing it eagerly would both change when the
+;; producer runs and defeat any caller that stops early.
+;; Seqable wins over Iterable, as in RT.seqFrom: a type declaring both is seqed
+;; through its own seq method, not its iterator. Arms are consulted newest-first
+;; and these are registered last, so without the check they would shadow the
+;; coll-interface arm above for every deftype that declares both.
+(define (iface-prefers-seq? v)
+  (or (jrec-declares-coll-iface? v) (and (iface-method v "seq" #f) #t)))
+(define (iface-iterator-obj v)
+  (and (or (jrec? v) (jreify? v)) (not (iface-prefers-seq? v)) (iface-method v "iterator" #f)))
+(define (iface-iterator-cursor v)
+  (and (or (jrec? v) (jreify? v)) (not (iface-prefers-seq? v)) (iface-method v "hasNext" #f)))
+(define (iterator-cursor->seq it)
+  (jolt-make-lazy-seq
+   (lambda ()
+     (if (jolt-truthy? (record-method-dispatch it "hasNext" jolt-nil))
+         (let ((v (record-method-dispatch it "next" jolt-nil)))
+           (jolt-cons v (iterator-cursor->seq it)))
+         jolt-nil))))
+;; RT.seqFrom asks a Seqable for its seq whatever made it, a reify included
+;; (records-coll.ss self-seq-arm walks one that answers itself, an ISeq)
+(register-seq-arm! (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t)) self-seq-arm)
+;; RT.count asks a Counted for its count, and a reify or proxy that declares
+;; count (Counted, IPersistentCollection, APersistentMap) answers for itself, as
+;; a deftype does through jolt-count-base. post-prelude.ss's last arm covers one
+;; that declares no count and is counted by walking its seq.
+(register-count-arm! (lambda (x) (and (jreify? x) (reify-method-ref x "count") #t))
+                     (lambda (x) (jnum->exact (jolt-invoke (reify-method-ref x "count") x))))
+(register-seq-arm! iface-iterator-cursor
+                   (lambda (x) (jolt-seq (iterator-cursor->seq x))))
+(register-seq-arm! (lambda (x) (and (iface-iterator-obj x) (not (iface-iterator-cursor x))))
+                   (lambda (x) (jolt-seq (record-method-dispatch x "iterator" jolt-nil))))
+
+;; ...and the PREDICATE half of the same question, which has to answer for
+;; exactly the values the arms above accept. seqable? on the JVM is an instance?
+;; test over Seqable / ISeq / Iterable (plus arrays, CharSequence and Map, which
+;; jhost-seqable-shim? covers), so a bare deftype or reify declaring one is
+;; seqable even though it is not coll?. jolt's seqable? is built out of coll?,
+;; so it said false for every such value while `seq` worked on it — including
+;; clojure.core.Eduction, the one in core: malli's :every schema tests
+;; seqability before it walks, so (m/validate [:every :int] (eduction …)) was
+;; false. Reading the same iface-method probes the arms read is what keeps the
+;; two answers from drifting apart again.
+;; The probe is per METHOD, not jrec-declares-coll-iface?: that name list is the
+;; collection-behaviour set (ILookup, Counted, Associative are in it) and none of
+;; those is Seqable on the JVM — an ILookup-only deftype is not seqable there.
+;; A type declaring Seqable or ISeq has a `seq` method by construction, and a
+;; type that is coll? here is already seqable through the predicate this wraps.
+;; A bare Iterator (hasNext/next, no iterator method) is NOT in the JVM's set --
+;; RT.canSeq names Iterable, never Iterator -- so it stays out here too, even
+;; though the cursor arm above lets `seq` walk one; that arm is a jolt superset,
+;; and the predicate answers the JVM's question.
+(define (iface-seqable? v)
+  (and (or (jrec? v) (jreify? v))
+       (or (and (iface-method v "seq" #f) #t)
+           (and (iface-method v "iterator" #f) #t))))
+
+
+;; satisfies?: does obj's type implement the protocol? proto is a defprotocol
+;; value (a map with a :name). A host Class or interface answers instance?:
+;; ported code asks (satisfies? clojure.lang.IObj x) where the shape it means is
+;; instance? — the JVM raises on the class form, so jolt answers the question the
+;; code means rather than the error. Any other non-protocol throws, with a
+;; message naming what was passed.
+(define (jolt-satisfies? proto obj)
+  (if (and (jrec? obj) (pmap? proto))
+      ;; a record against a protocol value (#1713): the type's satisfies? table
+      ;; (slot 10, jrec-satisfies? below) also keeps the answer under the
+      ;; protocol MAP itself, eq?, so a repeat skips reading :name out of it.
+      ;; A protocol map is immutable, so its name and the answer stay the ones
+      ;; the name key holds, and the table retires with the rest of the vector.
+      (let* ((t (vector-ref (jrdesc-ifc-of obj) 10))
+             (hit (hashtable-ref t proto 'none)))
+        (if (eq? hit 'none)
+            (let ((ans (jolt-satisfies-protocol? proto obj)))
+              (jolt-with-mutex jrdesc-ifc-mutex (hashtable-set! t proto ans))
+              ans)
+            hit))
+      (if (jclass? proto)
+          (if (instance-check proto obj) #t #f)
+          (jolt-satisfies-protocol? proto obj))))
+(define kw-proto-name (keyword #f "name"))
+(define (jolt-satisfies-protocol? proto obj)
+  (let* ((pn (jolt-get proto kw-proto-name jolt-nil))
+         (pn-str (if (symbol-t? pn) (symbol-t-name pn) pn)))
+    (unless (string? pn-str)
+      (throw-jvm (quote IllegalArgumentException)
+        (string-append "satisfies? expects a protocol, got: "
+          (cond ((jclass? proto) (jclass-name proto))
+                ((jolt-nil? proto) "nil")
+                (else (jolt-final-str proto))))))
+    (cond ((and (jreify? obj) (not (jreify-delegate obj))) (reify-satisfies? obj pn-str))
+          ((jrec? obj) (jrec-satisfies? obj pn-str))
+          (else (jolt-satisfies-walk obj pn-str)))))
+;; ...and a record's, per type, in its descriptor cache (slot 10), which retires
+;; with the registry and graph epochs. The walk re-hashed the tag and the name for
+;; the direct answer and, on a miss, consed the record's tag list afresh and walked
+;; it through the registry (~320 ns, three times what the reify hit costs).
+(define (jrec-satisfies? obj pn-str)
+  (let* ((t (vector-ref (jrdesc-ifc-of obj) 10))
+         (hit (hashtable-ref t pn-str 'none)))
+    (if (eq? hit 'none)
+        (let ((ans (and (jolt-satisfies-walk obj pn-str) #t)))
+          (jolt-with-mutex jrdesc-ifc-mutex (hashtable-set! t pn-str ans))
+          ans)
+        hit)))
+;; A plain reify's answer is a function of its interned protocol list, the
+;; protocol, the registry and the class graph — memoized on exactly those, eq? on
+;; the list and on the name (the protocol value's interned name string). Without
+;; it a hit re-munged every declared name ahead of the match (~0.9 us for the
+;; sixth of six, against the JVM's ~45 ns) and a miss walked the reify's tags
+;; through the registry. A proxy consults its delegate, so it walks.
+(define reify-satisfies-memo (make-weak-eq-hashtable))
+(define reify-satisfies-mu (make-mutex))
+(define (reify-satisfies? obj pn-str)
+  (let* ((protos (jreify-protos obj))
+         (epoch (fx+ jolt-proto-epoch jch-graph-epoch))
+         (inner (hashtable-ref reify-satisfies-memo protos #f))
+         (e (and inner (hashtable-ref inner pn-str #f))))
+    (cond
+      ;; a site whose protocol was redefined answers apart from the sites that
+      ;; share its protocol list, which is what the memo is keyed by. The box is
+      ;; #f until a protocol is first redefined, so a hit pays one unbox for
+      ;; this and no call (fastpathratio satisfies-reify).
+      ((and (unbox reify-retired-box) (pair? (reify-retired-entries obj)))
+       (and (jolt-satisfies-walk obj pn-str) #t))
+      ((and e (fx= (car e) epoch))
+        (cdr e))
+      (else
+        (let ((ans (and (jolt-satisfies-walk obj pn-str) #t)))
+          (jolt-with-mutex reify-satisfies-mu
+            (let ((t (or (hashtable-ref reify-satisfies-memo protos #f)
+                         (let ((t (make-weak-eq-hashtable)))
+                           (hashtable-set! reify-satisfies-memo protos t)
+                           t))))
+              (hashtable-set! t pn-str (cons epoch ans))))
+          ans)))))
+(define (jolt-satisfies-walk obj pn-str)
+    (or
+      ;; direct: a record type's own registry, a reify's declared list.
+      (cond
+        ((jrec? obj) (and (type-satisfies? (jrec-rtag obj) pn-str) #t))
+        ((jreify? obj)
+         (and (memp (lambda (p) (or (string=? p pn-str) (proto-class-match? p pn-str)))
+                    (jreify-protos obj))
+              (not (reify-proto-retired? obj pn-str))
+              #t))
+        (else #f))
+      ;; extended: the protocol may be extended to an interface or class the
+      ;; value reports — value-host-tags includes a deftype/reify's declared
+      ;; interfaces — the same walk dispatch takes. On the JVM one instanceof
+      ;; answers both the direct and the extended case. The walk's answer is a
+      ;; function of the tag LIST, memoized below by the list object itself.
+      (let* ((tags (value-host-tags obj))
+             (memo (satisfies-memo-ref pn-str tags)))
+        (if memo
+            (vector-ref memo 2)
+            (let* ((pe jolt-proto-epoch)
+                   (ge jch-graph-epoch)
+                   (ans (let loop ((tags tags))
+                          (cond ((null? tags) #f)
+                                ((type-satisfies? (car tags) pn-str) #t)
+                                (else (loop (cdr tags)))))))
+              (satisfies-memo-set! pn-str tags pe ge ans)
+              ans)))))
+;; satisfies?'s memo: the extended walk's answer per (protocol, tag list),
+;; stamped with the two epochs it depends on — the protocol registry's
+;; (jolt-proto-epoch, bumped by every registration, prune and inline marker) and
+;; the class graph's (jch-graph-epoch, which changes what a tag list holds).
+;; Keyed by the tag list OBJECT (eq?): the lists the class graph hands out are
+;; its cached ones, one per class, so a value of a class seen before finds its
+;; answer without hashing a string. Only such a list is ever STORED — a list
+;; built per call (a number's through jch-tags-plus, a record's or deftype's
+;; cons onto its ancestry, a reify's, a __register-class! type's — whose tags
+;; come from a user fn in set order, so the FIRST tag is no identity) could
+;; never hit again and never answer for another value, and storing one per call
+;; was worse than the walk it saved: an entry the collector scans and a table
+;; that grows between collections (a record miss went 1921 ns with those
+;; entries against 1716 ns without them, a Long miss 763 against 584 —
+;; main's walk is 1777 / 570). graph-owned-tags? (protocols.ss) is the test,
+;; and jch-tags-plus caching its splice is what makes a number's list owned,
+;; so a Long or Double miss is a memo hit too. Read unlocked, written under
+;; jch-cache-mutex with both epochs re-checked: the jch-tags pattern
+;; (class-hierarchy.ss). Without the memo every satisfies? walked every tag of
+;; the value's class through the registry, twenty string lookups for a map:
+;; 1243 ns on a map, 368 with the memo (a string 382 -> 332, a record whose
+;; type inlines the protocol 299 -> 281). inst? is one such walk now that Inst
+;; is a protocol.
+(define satisfies-memo (make-hashtable string-hash string=?))
+(define (satisfies-memo-ref pn tags)
+  (let ((inner (hashtable-ref satisfies-memo pn #f)))
+    (and inner
+         (let ((e (hashtable-ref inner tags #f)))
+           (and e
+                (fx= (vector-ref e 0) jolt-proto-epoch)
+                (fx= (vector-ref e 1) jch-graph-epoch)
+                e)))))
+(define (satisfies-memo-set! pn tags pe ge ans)
+  (when (graph-owned-tags? tags)
+    (jolt-with-mutex jch-cache-mutex
+      (when (and (fx= pe jolt-proto-epoch) (fx= ge jch-graph-epoch))
+        (let ((inner (or (hashtable-ref satisfies-memo pn #f)
+                         (let ((t (make-weak-eq-hashtable)))
+                           (hashtable-set! satisfies-memo pn t)
+                           t))))
+          (hashtable-set! inner tags (vector pe ge ans)))))))
+(define (last-dot s)
+  (let loop ((i (- (string-length s) 1)))
+    (cond ((< i 0) s) ((char=? (string-ref s i) #\.) (substring s (+ i 1) (string-length s))) (else (loop (- i 1))))))
+(define (memp pred lst) (cond ((null? lst) #f) ((pred (car lst)) lst) (else (memp pred (cdr lst)))))
+
+;; extenders: type-tags that extend a protocol via extend/extend-type/extend-
+;; protocol, as symbols (extends? reads this). Inline deftype/defrecord impls are
+;; excluded — only tags carrying the extend mark count, matching the JVM.
+;; A redefined type's OLD class that was extended answers as that class (its
+;; retired class token, class-model.ss), named as the JVM names it; extends?
+;; compares it by identity.
+(define (extenders proto)
+  (let* ((pn (jolt-get proto kw-proto-name jolt-nil))
+         (pn-str (if (symbol-t? pn) (symbol-t-name pn) pn))
+         (retired (retired-descs))
+         (out '()))
+    (vector-for-each
+      (lambda (tag)
+        (let ((ti (hashtable-ref type-registry tag #f)))
+          (when ti (let ((pi (hashtable-ref ti pn-str #f)))
+                     (when (and pi (hashtable-ref pi extend-mark #f))
+                       (let ((r (let loop ((rs retired))
+                                  (cond ((null? rs) #f)
+                                        ((string=? (cdar rs) tag) (caar rs))
+                                        (else (loop (cdr rs)))))))
+                         (set! out (cons (if r (jolt-retired-class-token r) (jolt-symbol jolt-nil tag))
+                                         out))))))))
+      (jolt-with-mutex rec-tbl-mu (hashtable-keys type-registry)))
+    (if (null? out) jolt-nil (list->cseq out))))
+
+;; jolt exception values (ex-info + host-constructed throwables) are ex-info-shaped
+;; maps tagged :jolt/type :jolt/ex-info; (class …)/instance? read the JVM class off
+;; the optional :jolt/class key, defaulting to clojure.lang.ExceptionInfo.
+;; str of a jrec with no toString of its own is Object.toString, as on the JVM:
+;; the class name, @, and the hex of its hashCode — a record's is its map hash,
+;; a deftype's its declared hashCode or else its identity hash (jolt-jon4). It
+;; used to be the record's print form with the # dropped.
+(register-str-render! jrec?
+  (lambda (v)
+    (let ((f (find-method-any-protocol (jrec-rtag v) "toString")))
+      (if f
+          (jolt-invoke f v)
+          (string-append (jolt-class-name v) "@" (jolt-hex32 (jolt-java-hashcode v)))))))
+
+;; a reify with a toString method renders through it, like the JVM.
+(register-str-render! (lambda (v) (and (reify-method-ref v "toString") #t))
+  (lambda (v) (jolt-invoke (reify-method-ref v "toString") v)))
+
+;; `type` lives in natives-meta.ss: it needs jolt-meta for the :type
+;; override and a total value->taxonomy mapping, so it sits with meta — a record
+;; yields (jolt-symbol #f (jrec-tag x)), the ns.Name class-name symbol.
+
+(def-var! "clojure.core" "make-deftype-ctor" make-deftype-ctor)
+
+;; defrecord marks its type a record (deftype does not), keyed by the same
+;; "ns.Name" tag make-deftype-ctor bakes — so jrec-record? distinguishes the two.
+;; The tag-keyed half, which an image restore also calls for a record type whose
+;; defrecord never ran in this process (state-image.ss image-register-types!).
+(define (register-record-tag! tag)
+  (jolt-with-mutex rec-tbl-mu
+    (hashtable-set! chez-record-type-tbl tag #t)
+    (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
+      (when fks (chez-record-field-kws-add! fks))))
+  (chez-infer-registry-bump!)
+  (let ((protos (filter (lambda (s) (not (string=? s "clojure.lang.IType")))
+                        (jch-direct-supers tag))))
+    (jch-set-supers! tag (append protos
+                                 '("clojure.lang.IRecord" "clojure.lang.IObj"
+                                   "clojure.lang.IPersistentMap" "java.util.Map"
+                                   "clojure.lang.IHashEq" "java.io.Serializable")))))
+(define (register-record-type! name-sym)
+  (let ((tag (string-append (chez-current-ns) "." (symbol-t-name name-sym))))
+    (jolt-with-mutex rec-tbl-mu
+      (hashtable-set! chez-record-type-tbl tag #t)
+      (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
+        (when fks (chez-record-field-kws-add! fks))))
+    ;; chez-type-owns-lookup? reads this table while the shapes map is built, so
+    ;; the inference-registry cache has to rebuild after it changes.
+    (chez-infer-registry-bump!)
+    ;; a defrecord's class ancestry: replace the deftype IType row with the
+    ;; record interfaces (their closure supplies Associative/Seqable/ILookup/…),
+    ;; keeping any protocol interfaces already grafted by the inline
+    ;; registrations that ran between the deftype ctor and this call.
+    (let ((protos (filter (lambda (s) (not (string=? s "clojure.lang.IType")))
+                          (jch-direct-supers tag))))
+      (jch-set-supers! tag (append protos
+                                   '("clojure.lang.IRecord" "clojure.lang.IObj"
+                                     "clojure.lang.IPersistentMap" "java.util.Map"
+                                     "clojure.lang.IHashEq" "java.io.Serializable"))))
+    ;; every defrecord gets a static create(map) on the JVM — it is what the
+    ;; #ns.Rec{…} literal is read through, positionally or by key.
+    ;;
+    ;; user-type-statics-merge! and not register-class-statics!: this runs when
+    ;; USER code defines a record, not at boot, and register-class-statics! also
+    ;; records the class in host-class-statics-tbl — "the runtime provides this
+    ;; class", the table runtime-provides-class? answers from. A record's tag is
+    ;; not the runtime's: register-class-provider! runs at deps time, before any
+    ;; defrecord exists, so it would happily accept a :jolt/provides claim on
+    ;; that name, and the predicate has to agree. Both spellings would be marked
+    ;; too, so a bare `Widget` record shadowed every com.acme.Widget.
+    (let ((ctor (hashtable-ref class-ctors-tbl tag #f))
+          (shape (hashtable-ref chez-record-shapes-tbl
+                                (string-append (chez-current-ns) "/->" (symbol-t-name name-sym)) #f)))
+      (when (and ctor shape)
+        (user-type-statics-merge! tag
+          (list (cons "create"
+                      (lambda (m)
+                        ;; declared fields positionally, anything else assoc'd on —
+                        ;; a record keeps unknown keys in its extension map.
+                        (let ((kws (vector-ref shape 0)))
+                          (let loop ((rec (apply ctor (map (lambda (k) (jolt-get m k)) kws)))
+                                     (ks (seq->list (jolt-seq (jolt-keys m)))))
+                            (cond ((null? ks) rec)
+                                  ((member (car ks) kws) (loop rec (cdr ks)))
+                                  (else (loop (jolt-assoc rec (car ks) (jolt-get m (car ks)))
+                                              (cdr ks)))))))))))))
+  jolt-nil)
+(def-var! "clojure.core" "register-record-type!" register-record-type!)
+(def-var! "clojure.core" "make-protocol" make-protocol)
+(def-var! "clojure.core" "register-protocol-methods!" register-protocol-methods!)
+(def-var! "clojure.core" "protocol-fresh-def!" protocol-fresh-def!)
+(def-var! "clojure.core" "register-protocol-fn!" register-protocol-fn!)
+(def-var! "clojure.core" "register-method" register-method)
+(def-var! "clojure.core" "register-inline-method" register-inline-method)
+(def-var! "clojure.core" "register-inline-protocol!" register-inline-protocol!)
+(def-var! "jolt.host" "set-field!" jolt-set-field!)
+(def-var! "clojure.core" "protocol-dispatch" (lambda (pn mn obj rest) (protocol-dispatch pn mn obj rest)))
+(def-var! "clojure.core" "protocol-dispatch1" (lambda (pn mn obj) (protocol-dispatch1 pn mn obj)))
+(def-var! "clojure.core" "protocol-dispatch2" (lambda (pn mn obj a) (protocol-dispatch2 pn mn obj a)))
+(def-var! "clojure.core" "protocol-dispatch3" (lambda (pn mn obj a b) (protocol-dispatch3 pn mn obj a b)))
+(def-var! "clojure.core" "protocol-resolve-meta" (lambda (pn mn msym obj) (protocol-resolve-meta pn mn msym obj)))
+(def-var! "clojure.core" "satisfies?" jolt-satisfies?)
+(def-var! "clojure.core" "extenders" extenders)
+;; extends? asks with the name a class token PRESENTS (.getName: the JVM spelling,
+;; my_app.core.Foo), and the registry is keyed by the tag (my-app.core.Foo). Map
+;; it back here, at the jolt-visible entry only — the Scheme callers above hand
+;; over tags already, and this keeps the satisfies? path at its measured cost.
+(def-var! "jolt.host" "type-satisfies?"
+  (lambda (type-tag proto)
+    (type-satisfies? (or (deftype-tag-for-jvm-name type-tag) type-tag) proto)))
+;; The test the optimizing passes put around a body whose param carries a
+;; ^Record hint the program wrote (jolt.passes.types guard-declared-records):
+;; args are value/record-tag pairs, true when every value is a record of that
+;; type. The Chez back end open-codes it as a cached descriptor eq?; this is the
+;; same answer by tag for anything that calls it as a function.
+(def-var! "jolt.host" "rec-type?"
+  (lambda args
+    (let loop ((as args))
+      (or (null? as)
+          (let ((d (jrec-pic-desc (car as))))
+            (and d (string=? (jrdesc-rtag d) (cadr as)) (loop (cddr as))))))))
+;; The dispatch key for the protocol SYM names — resolved the way any other
+;; reference resolves, through :refer and :as — or nil when the symbol names no
+;; protocol (a host class or interface, which keeps its bare name). deftype /
+;; defrecord / reify / extend-type call this at macroexpansion so an impl is
+;; filed under the protocol's own identity rather than the name it was spelled
+;; with at the use site.
+(def-var! "jolt.host" "protocol-key-of"
+  (lambda (sym)
+    (or (and (symbol-t? sym)
+             (let ((v (jolt-resolve sym)))
+               (and (var-cell? v) (protocol-value-key (var-cell-root v)))))
+        ;; the dotted CLASS spelling of a protocol: a deftype/reify may name it
+        ;; by its class — mulog's ConsolePublisher implements
+        ;; com.brunobonacci.mulog.publisher.PPublisher — where the last segment
+        ;; is the protocol name and the demunged prefix its namespace. Without
+        ;; this the methods filed as interface methods and protocol dispatch
+        ;; answered "No method ...".
+        (and (symbol-t? sym) (not (symbol-t-ns sym))
+             (let* ((nm (symbol-t-name sym))
+                    (n (string-length nm))
+                    (i (let loop ((k (- n 1)))
+                         (cond ((< k 1) #f)
+                               ((char=? (string-ref nm k) #\.) k)
+                               (else (loop (- k 1)))))))
+               (and i (< (+ i 1) n)
+                    (let* ((ns-part (list->string
+                                     (map (lambda (c) (if (char=? c #\_) #\- c))
+                                          (string->list (substring nm 0 i)))))
+                           (name-part (substring nm (+ i 1) n))
+                           (cell (var-cell-lookup ns-part name-part)))
+                      (and cell (protocol-value-key (var-cell-root cell)))))))
+        jolt-nil)))
+(def-var! "clojure.core" "make-reified" (lambda (mm . rest) (apply make-reified mm rest)))
+(def-var! "clojure.core" "make-reified-at" make-reified-at)
+(def-var! "clojure.core" "record-method-dispatch" (lambda (obj m rest) (record-method-dispatch obj m rest)))
