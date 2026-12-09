@@ -6,6 +6,7 @@ A playground for experimenting with the [Jolt](https://github.com/jolt-lang/jolt
 
 - `jolt/` — Copy of [`jolt-lang/jolt`](https://github.com/jolt-lang/jolt) managed as a `git subtree`.
 - `code-generators/oracle-workloads/` — Seeded Clojure workload generator with independent reference oracles (runs on `jolt`).
+- `experiments/core-match/` — `core.match` & sentinel-throw correctness/adversarial tests and cross-runtime benchmark harness (with optional Chez `call/1cc` `core.match-jolt` comparison).
 - `.gitmodules` — Root mirror of `jolt/.gitmodules` with `jolt/` path prefixes so `jolt/vendor/*` submodules initialize cleanly in this repository without modifying `jolt/.gitmodules`.
 
 ## Getting started
