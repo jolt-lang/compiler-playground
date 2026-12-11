@@ -15,18 +15,21 @@
 
 ;; --- the analyze ctx --------------------------------------------------------
 ;; ctx is opaque to the analyzer (only ever threaded to these contract fns); we
-;; make it a box carrying the compile namespace. The var/ns registry it consults
-;; is the global var-table (rt.ss).
+;; make it a record carrying the compile namespace. The var/ns registry it
+;; consults is the global var-table (rt.ss).
 ;;
-;; It also keeps, for the top-level form being analyzed, what each name
-;; resolved to (rtab, see hc-resolve-cell) and which of the form's collections
-;; the reader-shape walk found unchanged (clean, see hc-walk-form): a macro's
-;; expansion hands its arguments on, so a defn's body is otherwise walked and
-;; its names resolved again at every level.
+;; It also keeps, for the top-level form being analyzed, which of the form's
+;; collections the reader-shape walk found unchanged (clean, see hc-walk-form /
+;; hc-macro-arg/ctx; #f lazily allocates an eq-hashtable, 'skip disables it): a
+;; macro's expansion hands its arguments on, so a defn's body is otherwise
+;; walked again at every level. Symbol resolution is cached separately in the
+;; per-thread resolve cache (hc-resolve-cache-param / hc-resolve-cell), which
+;; persists across forms in the same namespace and invalidates on epoch/bucket
+;; changes rather than per ctx.
 (define-record-type chez-actx
-  (fields (mutable cns) (mutable rtab) (mutable clean))
-  (nongenerative chez-actx-v3))
-(define (make-analyze-ctx ns) (make-chez-actx ns #f #f))
+  (fields (mutable cns) (mutable clean))
+  (nongenerative chez-actx-v4))
+(define (make-analyze-ctx ns) (make-chez-actx ns #f))
 
 ;; Interned keywords reused for form tags + resolve-global's result map.
 (define hc-kw-jolt-type (keyword "jolt" "type"))

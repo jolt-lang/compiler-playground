@@ -1285,8 +1285,10 @@
                 ((ce-special-head? hname) '())
                 (else
                  ;; Check whether the head is a macro before allocating a name
-                 ;; frame, hashing the form, or populating rtab/clean tables.
-                 (let ((ctx (make-chez-actx ns 'skip 'skip)))
+                 ;; frame, hashing the form, or allocating a per-form clean
+                 ;; walk table (symbol resolution uses the per-thread resolve
+                 ;; cache in host-contract.ss, not ctx).
+                 (let ((ctx (make-chez-actx ns 'skip)))
                    (if (not (macro-var? (hc-resolve-cell* ctx h)))
                        '()
                        (let ((occ (jolt-form-occurrences)))
@@ -1312,9 +1314,10 @@
                         (cons 'do f))
                        ((ce-special-head? hname) chain)
                        ((hc-macro? ctx h)
-                        ;; Enable rtab/clean caching if a macro chain goes past 2 steps.
+                        ;; Enable per-form clean-walk caching if a macro chain
+                        ;; goes past 2 steps (resolve caching is always
+                        ;; per-thread in host-contract.ss).
                         (when (fx=? n 2)
-                          (chez-actx-rtab-set! ctx #f)
                           (chez-actx-clean-set! ctx #f))
                         (let ((x (ce-expand-1-top ctx f)))
                           (if (eq? x ce-expand-failed)
