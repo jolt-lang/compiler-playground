@@ -2548,7 +2548,103 @@
             (lambda (nm) (and (string? nm) (string-contains? nm "jfn$user/")))
             (lambda ()
               (ev "(fn [^double x] (+ x 2.5))"))
-            1.5 4.0 10.0 12.5 4.5 7.0)))))
+            1.5 4.0 10.0 12.5 4.5 7.0))
+
+        ;; 8. Lazy callsite scan of a deferred defn containing a nested defmacro
+        ;;    with fn literals: flushing before first call must neither bump
+        ;;    t0-fnsrc-ns-counters nor misname the macro's or outer fn's callsites.
+        (let ((set-tf! (var-deref "jolt.backend-scheme" "set-trace-frames!")))
+          (define (norm-entries ns-name entries)
+            (let ((nlen (string-length ns-name)))
+              (define (sub-ns s)
+                (let ((slen (string-length s)))
+                  (let lp ((i 0))
+                    (cond
+                      ((> (+ i nlen) slen) s)
+                      ((string=? (substring s i (+ i nlen)) ns-name)
+                       (string-append (substring s 0 i) "<NS>"
+                                      (sub-ns (substring s (+ i nlen) slen))))
+                      (else (lp (+ i 1)))))))
+              (list-sort (lambda (a b) (string<? (car a) (car b)))
+                         (map (lambda (p) (cons (sub-ns (car p)) (cdr p))) entries))))
+          (define (run-dm-case ns-name call-first? body-src)
+            (ev (string-append "(do (ns " ns-name ")\n" body-src "\n(in-ns 'user))"))
+            (let* ((f (var-deref ns-name "outer"))
+                   (deferred-before?
+                     (and (wrapper-procedure? f)
+                          (t0-fn-data? (wrapper-procedure-data f))
+                          (not (t0-fn-spec-single-arity
+                                 (t0-fn-data-spec (wrapper-procedure-data f))))))
+                   (cnt0 (hashtable-ref t0-fnsrc-ns-counters ns-name #f)))
+              (when call-first? (jolt-invoke f))
+              (t0-flush-callsites!)
+              (let* ((cnt1 (hashtable-ref t0-fnsrc-ns-counters ns-name #f))
+                     (e-leaf1 (norm-entries ns-name
+                                (jolt-callsite-tail-entries
+                                  (string-append ns-name "/leaf1"))))
+                     (e-leaf2 (norm-entries ns-name
+                                (jolt-callsite-tail-entries
+                                  (string-append ns-name "/leaf2"))))
+                     (e-meta  (norm-entries ns-name
+                                (jolt-callsite-tail-entries
+                                  (string-append ns-name "/leafm")))))
+                (unless call-first?
+                  (jolt-invoke f)
+                  (t0-flush-callsites!))
+                (let ((cnt2 (hashtable-ref t0-fnsrc-ns-counters ns-name #f)))
+                  (ev (string-append "(remove-ns '" ns-name ")"))
+                  (vector deferred-before? cnt0 cnt1 cnt2 e-leaf1 e-leaf2 e-meta)))))
+          (dynamic-wind
+            (lambda () (set-tf! #t))
+            (lambda ()
+              ;; Case A: fnsrc-base is #f (no outer nested fn outside defmacro).
+              (let* ((src-a
+                      "(defn leaf1 [x] (inc x))
+                       (defn leaf2 [x] (dec x))
+                       (defn leafm [x] (inc x))
+                       (defn outer []
+                         (defmacro ^{:k (fn mmeta [z] (leafm z))} m [x]
+                           (let [h (fn helper [y] (leaf1 y))]
+                             (h x))))")
+                     (r-scan (run-dm-case "t0lazydmscan1" #f src-a))
+                     (r-call (run-dm-case "t0lazydmcall1" #t src-a)))
+                (ok "lazy-t0: callsite scan under nested defmacro (fnsrc-base #f) leaves ns counter unchanged and matches call-first"
+                    (and (vector-ref r-scan 0)
+                         (vector-ref r-call 0)
+                         (equal? (vector-ref r-scan 1) (vector-ref r-scan 2))
+                         (equal? (vector-ref r-scan 1) (vector-ref r-scan 3))
+                         (equal? (vector-ref r-call 1) (vector-ref r-call 2))
+                         (pair? (vector-ref r-scan 4))
+                         (pair? (vector-ref r-scan 6))
+                         (equal? (vector-ref r-scan 4) (vector-ref r-call 4))
+                         (equal? (vector-ref r-scan 6) (vector-ref r-call 6))
+                         (equal? (caar (vector-ref r-scan 4)) "jfn$<NS>/m$1/helper")
+                         (equal? (caar (vector-ref r-scan 6)) "jfn$<NS>/m$2/mmeta"))))
+              ;; Case B: fnsrc-base is 0 (outer nested fn after defmacro).
+              (let* ((src-b
+                      "(defn leaf1 [x] (inc x))
+                       (defn leaf2 [x] (dec x))
+                       (defn leafm [x] (inc x))
+                       (defn outer []
+                         (defmacro m2 [x]
+                           (let [h (fn mhelper [y] (leaf1 y))]
+                             (h x)))
+                         (fn afterm [z] (leaf2 z)))")
+                     (r-scan (run-dm-case "t0lazydmscan2" #f src-b))
+                     (r-call (run-dm-case "t0lazydmcall2" #t src-b)))
+                (ok "lazy-t0: callsite scan under nested defmacro (fnsrc-base 0) isolates macro counter from outer fn"
+                    (and (vector-ref r-scan 0)
+                         (vector-ref r-call 0)
+                         (equal? (vector-ref r-scan 1) (vector-ref r-scan 2))
+                         (equal? (vector-ref r-scan 1) (vector-ref r-scan 3))
+                         (equal? (vector-ref r-call 1) (vector-ref r-call 2))
+                         (pair? (vector-ref r-scan 4))
+                         (pair? (vector-ref r-scan 5))
+                         (equal? (vector-ref r-scan 4) (vector-ref r-call 4))
+                         (equal? (vector-ref r-scan 5) (vector-ref r-call 5))
+                         (equal? (caar (vector-ref r-scan 4)) "jfn$<NS>/m2$1/mhelper")
+                         (equal? (caar (vector-ref r-scan 5)) "jfn$<NS>/outer$0/afterm")))))
+            (lambda () (set-tf! #f)))))))
 
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))

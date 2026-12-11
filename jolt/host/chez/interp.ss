@@ -833,24 +833,25 @@
 ;; Extract raw callsite entries from an unpacked deferred :fn IR node without
 ;; compiling its body (only runs when t0-flush-callsites! is actually triggered
 ;; on an exception, stack trace, or direct jolt-callsite-* query).
-(define (t0-scan-callsites-ir! fn-node fn-site fn-self source-reg? fnsrc-ns fnsrc-def fnsrc-base)
+(define (t0-scan-callsites-ir! fn-node fn-site fn-self source-reg? init-fnsrc-ns init-fnsrc-def fnsrc-base)
   (let ((acc '())
+        (fnsrc-ns init-fnsrc-ns)
+        (fnsrc-def init-fnsrc-def)
         (cnt (and fnsrc-base (box fnsrc-base))))
     (define (next-fnsrc inner-fn-name)
-      (let* ((idx (if cnt
-                      (let ((n (unbox cnt)))
-                        (set-box! cnt (fx+ n 1))
-                        n)
-                      (jolt-with-mutex t0-fnsrc-ns-mu
-                        (let ((n (hashtable-ref t0-fnsrc-ns-counters fnsrc-ns 0)))
-                          (hashtable-set! t0-fnsrc-ns-counters fnsrc-ns (fx+ n 1))
-                          n))))
-             (base (string-append "jfn$" (t0-munge-chars fnsrc-ns) "/"
-                                  (if fnsrc-def (t0-munge-chars fnsrc-def) "")
-                                  "$" (number->string idx))))
-        (if (string? inner-fn-name)
-            (string-append base "/" (t0-munge-chars inner-fn-name))
-            base)))
+      ;; Never touch global t0-fnsrc-ns-counters from the deferred scan: outer
+      ;; nested fns have reserved slots in `cnt`, and `:defmacro` binds its own
+      ;; fresh `(box 0)` counter matching `t0-compile-defmacro`.
+      (and cnt
+           (let* ((idx (let ((n (unbox cnt)))
+                         (set-box! cnt (fx+ n 1))
+                         n))
+                  (base (string-append "jfn$" (t0-munge-chars fnsrc-ns) "/"
+                                       (if fnsrc-def (t0-munge-chars fnsrc-def) "")
+                                       "$" (number->string idx))))
+             (if (string? inner-fn-name)
+                 (string-append base "/" (t0-munge-chars inner-fn-name))
+                 base))))
     (define (record! fs self kp line fnode fop tail?)
       (when (and fs line)
         (let ((lt (fx+ (fx* line 2) (if tail? 1 0))))
@@ -967,9 +968,22 @@
              (walk (t0-ir-get nd t0-kw-the-var) fs self kp #f)
              (walk (t0-ir-get nd t0-kw-val) fs self kp #f))
             ((eq? op t0-kw-defmacro)
-             (walk (t0-ir-get nd t0-kw-fn) fs self kp #f)
-             (let ((me (t0-ir-get nd t0-kw-meta-expr)))
-               (unless (jolt-nil? me) (walk me fs self kp #f))))
+             ;; Match t0-compile-defmacro: give the macro's fn and meta-expr
+             ;; their own fnsrc ns/def and fresh (box 0) counter.
+             (let ((ns (t0-ir-get nd t0-kw-ns))
+                   (nm (t0-ir-get nd t0-kw-name))
+                   (prev-ns fnsrc-ns)
+                   (prev-def fnsrc-def)
+                   (prev-cnt cnt))
+               (when (string? ns) (set! fnsrc-ns ns))
+               (set! fnsrc-def (and (string? nm) nm))
+               (set! cnt (and (string? nm) (box 0)))
+               (walk (t0-ir-get nd t0-kw-fn) fs self kp #f)
+               (let ((me (t0-ir-get nd t0-kw-meta-expr)))
+                 (unless (jolt-nil? me) (walk me fs self kp #f)))
+               (set! fnsrc-ns prev-ns)
+               (set! fnsrc-def prev-def)
+               (set! cnt prev-cnt)))
             ;; Nested :def isolates its own callsites list (t0-compile-def).
             (else #f)))))
     (let ((kp (if (and fn-self fn-site) (list (cons fn-self fn-site)) '())))
