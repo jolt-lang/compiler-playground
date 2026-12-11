@@ -2465,7 +2465,90 @@
                       (and (> (stat-ref (jolt-tier0-stats) 'tiered-up) t0)
                            (eqv? (pvec-nth-d r1 0 jolt-nil) 42)
                            (eq? (pvec-nth-d r1 1 jolt-nil) lit0))))))
-            (lambda () (set! t0-tierup-threshold prev-th)))))))
+            (lambda () (set! t0-tierup-threshold prev-th))))
+
+        ;; 7. Force-time punt fallback to native IR compile (t0-compile-fn-ir),
+        ;;    covering both def-init (ce-def-init-emit) and non-def fn literal paths,
+        ;;    tier release, and second-instance creation via t0-instantiate-lazy.
+        (let ((check-fallback
+                (lambda (label def-init? check-code-name make-fn arg1 exp1 arg2 exp2 arg3 exp3)
+                  (let* ((captured '())
+                         (orig-inst t0-instantiate-lazy)
+                         (f (dynamic-wind
+                              (lambda ()
+                                (set! t0-instantiate-lazy
+                                  (lambda (lazy stub)
+                                    (set! captured (cons (cons lazy stub) captured))
+                                    (orig-inst lazy stub))))
+                              make-fn
+                              (lambda () (set! t0-instantiate-lazy orig-inst))))
+                         (ok-cap? (= (length captured) 1))
+                         (lazy (and ok-cap? (caar captured)))
+                         (stub (and ok-cap? (cdar captured)))
+                         (p0 (and (wrapper-procedure? f) (wrapper-procedure-procedure f)))
+                         (pending-before?
+                           (and lazy
+                                (eq? (t0-lazy-state lazy) 'pending)
+                                (not (t0-lazy-fallback-proc lazy))
+                                (not (t0-lazy-compiled-spec lazy))
+                                (t0-packed-ir? (t0-lazy-packed lazy))))
+                         (tier (and lazy (t0-lazy-tier lazy)))
+                         (tier-cold-before?
+                           (or (not t0-tierup-threshold)
+                               (and tier
+                                    (eq? (t0-tier-state tier) 'cold)
+                                    (t0-packed-ir? (t0-tier-packed tier))
+                                    (> (t0-tier-size tier) 0))))
+                         (ir0 t0-ir-tierup-count)
+                         (prev-na t0-numeric-annotate-fn)
+                         (r1 (dynamic-wind
+                               (lambda () (set! t0-numeric-annotate-fn #f))
+                               (lambda () (jolt-invoke f arg1))
+                               (lambda () (set! t0-numeric-annotate-fn prev-na))))
+                         (fb (and lazy (t0-lazy-fallback-proc lazy)))
+                         (p1 (and (wrapper-procedure? f) (wrapper-procedure-procedure f)))
+                         (code-name (and (procedure? fb)
+                                         (((inspect/object (if (wrapper-procedure? fb)
+                                                               (wrapper-procedure-procedure fb)
+                                                               fb))
+                                           'code) 'name)))
+                         (r2 (jolt-invoke f arg2))
+                         (f2 (and lazy stub (t0-instantiate-lazy lazy stub)))
+                         (r3 (and f2 (jolt-invoke f2 arg3))))
+                    (ok (string-append "lazy-t0: force-time punt fallback (" label ")")
+                        (and ok-cap?
+                             (t0-lazy? lazy)
+                             (eq? (and (t0-lazy-def-init? lazy) #t) def-init?)
+                             pending-before?
+                             tier-cold-before?
+                             (= t0-ir-tierup-count (+ ir0 1))
+                             (not (eq? p1 p0))
+                             (procedure? fb)
+                             (eq? p1 fb)
+                             (check-code-name code-name)
+                             (eq? (t0-lazy-state lazy) 'ready)
+                             (not (t0-lazy-compiled-spec lazy))
+                             (not (t0-lazy-packed lazy))
+                             (or (not tier)
+                                 (and (eq? (t0-tier-state tier) 'done)
+                                      (not (t0-tier-packed tier))
+                                      (= (t0-tier-size tier) 0)))
+                             (wrapper-procedure? f2)
+                             (eq? (wrapper-procedure-procedure f2) fb)
+                             (eqv? r1 exp1)
+                             (eqv? r2 exp2)
+                             (eqv? r3 exp3)))))))
+          (check-fallback "def-init" #t
+            (lambda (nm) (equal? nm "user/t0-lazy-fb"))
+            (lambda ()
+              (ev "(defn t0-lazy-fb [^double x] (+ x 1.5))")
+              (var-deref "user" "t0-lazy-fb"))
+            2.5 4.0 10.0 11.5 3.5 5.0)
+          (check-fallback "fn-literal" #f
+            (lambda (nm) (and (string? nm) (string-contains? nm "jfn$user/")))
+            (lambda ()
+              (ev "(fn [^double x] (+ x 2.5))"))
+            1.5 4.0 10.0 12.5 4.5 7.0)))))
 
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))
