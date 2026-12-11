@@ -12,6 +12,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-10 | `com-e9680260-8` Optimize Chez reader (`reader.ss`) | `d98dc6b05` | 7.17 *(med. of 3)* | 8.31 *(511 `.jirc`)* | 8.31 / 8.31 *(Run 1, 0 workers)* | 2.38 *(Run 2, med. of 3)* | 648 / 643 *(574 warm)* | 512 / 37 MB | `jolt-read-stable` 369.7 → 195.2 ms (-47.2% head-to-head; -53.3% vs 418 ms baseline); reader alloc 251.4 → 86.3 MB (-66%); oracle `965603` exact match |
 | 2026-12-10 | `com-e9680260-7` Optimize success-type check (`types*.clj`) | `a949e3163` | 6.87 *(med. of 3)* | 8.26 *(511 `.jirc`)* | 8.26 / 8.26 *(Run 1, 0 workers)* | 2.64 *(Run 2, med. of 3)* | 593 / 600 *(575 warm)* | 512 / 37 MB | `jolt-check-node!` 865.1 → 165.3 ms (-80.9% head-to-head; -81.2% vs 881 ms baseline); checker alloc 712.8 → 36.4 MB (-94.9%); 0 A/B diffs across 34,928 forms; oracle `965603` exact match |
 | 2026-12-10 | `com-e9680260-4` Defer Tier-0 fn body packing (`interp.ss`) | `7ba0bc7b8` | 6.33 *(med. of 3)* | 7.42 *(511 `.jirc`)* | 7.42 / 7.42 *(Run 1, 0 workers)* | 1.63 *(Run 2, med. of 3)* | 534 / 534 *(519 warm)* | 512 / 37 MB | `ce-tier0-try-eval` 1,629 → 626.9 ms (-1.00 s, -61.5%; 16,346 deferred / 0 eager); `tier-retained` 32.6 MB; Run 2 warm hit -1.01 s; oracle `965603` exact match |
+| 2026-12-10 | `com-e9680260-6` Optimize macro probe & lazy form hashing (`compile-eval.ss`) | `fa0142a13` | 6.01 *(med. of 3)* | 7.05 *(511 `.jirc`)* | 7.05 / 7.05 *(Run 1, 0 workers)* | 1.56 *(Run 2, med. of 3)* | 443 / 522 *(516 warm)* | 512 / 37 MB | `ce-expand-to-top-do` 648.4 → 318.8 ms head-to-head (-50.8%; 316.1 ms post-rebase, -60.3% vs 797 ms baseline); total alloc 3.83 GB (-350 MB head-to-head), GC 0.68 s; oracle `965603` exact match |
 
 ## Summary Log — `portable200k` Head-to-Head vs `light-cljs` (`.cljc`, 199,135 lines, 562 namespaces)
 
@@ -24,6 +25,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-10 | Jolt `com-e9680260-8` (`reader.ss`) | `d98dc6b05` | 8.04 *(med. of 3)* | 9.27 / 9.27 *(Run 1)* | 2.63 *(Run 2, med. of 3)* | 640 / 608 *(584 warm)* | 563 / 40 MB | `jolt-read-stable` 444.2 → 214.6 ms (-51.7% head-to-head; -58.0% vs 511 ms baseline); reader alloc 274.4 → 94.2 MB (-66%); oracle `172778` exact match |
 | 2026-12-10 | Jolt `com-e9680260-7` (`types*.clj`) | `a949e3163` | 7.99 *(med. of 3)* | 9.69 / 9.69 *(Run 1)* | 3.04 *(Run 2, med. of 3)* | 606 / 610 *(585 warm)* | 563 / 40 MB | `jolt-check-node!` 1,041.2 → 176.4 ms (-83.1% head-to-head; -80.5% vs 906 ms baseline); checker alloc 783.9 → 39.7 MB (-94.9%); 0 A/B diffs across 38,176 forms; oracle `172778` exact match |
 | 2026-12-10 | Jolt `com-e9680260-4` (`interp.ss`) | `7ba0bc7b8` | 6.91 *(med. of 3)* | 8.52 / 8.52 *(Run 1)* | 1.77 *(Run 2, med. of 3)* | 547 / 549 *(535 warm)* | 563 / 40 MB | `ce-tier0-try-eval` 1,820 → 711.7 ms (-1.11 s, -60.9%; 17,871 deferred / 0 eager); `tier-retained` 52.2 → 36.6 MB; Run 2 warm hit -1.27 s; oracle `172778` exact match |
+| 2026-12-10 | Jolt `com-e9680260-6` (`compile-eval.ss` / macro probe) | `fa0142a13` | 6.35 *(med. of 3)* | 8.00 / 8.00 *(Run 1)* | 1.79 *(Run 2, med. of 3)* | 540 / 542 *(545 warm)* | 563 / 40 MB | `ce-expand-to-top-do` 713.3 → 354.6 ms head-to-head (-50.3%; 358.4 ms post-rebase, -52.0% vs 747 ms baseline); total alloc 4.18 GB (-380 MB head-to-head), GC 0.79 s; oracle `172778` exact match |
 
 ## Exclusive Phase Breakdown (`clj200k`)
 
@@ -34,6 +36,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | `com-e9680260-8` (`d98dc6b05`) | `CACHE=0` (read phase) | 195 *(215 `portable200k`)* | — | — | — | — | — | — | — | — | *(reader -66% alloc)* |
 | `com-e9680260-7` (`a949e3163`) | `CACHE=0` (type-check phase) | — | — | — | 165 *(176 `portable200k`)* | — | — | — | — | — | *(checker -94.9% alloc: 713 → 36 MB)* |
 | `com-e9680260-4` (`7ba0bc7b8`) | `CACHE=0` (Tier-0 pack phase) | — | — | — | — | 627 *(712 `portable200k`)* | — | — | — | — | *(`tier-retained` 32.6 / 36.6 MB)* |
+| `com-e9680260-6` (`fa0142a13`) | `CACHE=0` (macro-probe phase) | — | 316 *(358 `portable200k`)* | — | — | — | — | — | — | — | 3.83 / 0.68 *(4.18 / 0.79 `portable200k`)* |
 
 ## Detailed Per-Pellet Entries
 
@@ -120,4 +123,25 @@ Every pellet appends one summary row per table (and a short dated note below wit
   - Run 2 (warm `.jirc`, median of 3): **1.77 s** (`1787.3 / 1772.2 / 1744.3 ms`, RSS **535 MB**; down from 3.04 s / 585 MB after `-7`, **-1.27 s / -41.8%**).
   - Oracle check `(workload.main/run 1 1)`: `172778` exact match (cold == warm).
 - Verified with `make -C jolt -j1 tier0 tier0seam tier0census deferredfn fnform threadsafety unit corpus smoke tier0parity attributioncheck`.
+
+### `com-e9680260-6`: Optimize top-level macro probe (`ce-expand-to-top-do`) and eliminate redundant form hashing (2026-12-10, commit `fa0142a13`)
+- Optimized top-level macro probing, name-frame initialization, form hashing, and unchanged-form macro-arg walks across `jolt/host/chez/compile-eval.ss`, `jolt/host/chez/converters.ss`, `jolt/host/chez/hasheq.ss`, and `jolt/host/chez/host-contract.ss`:
+  - **Lazy `jolt-name-frame`** (`converters.ss` `make-lazy-jolt-name-frame` / `jolt-name-frame-force!`, slot 9): defers form hashing and `jolt-form-occurrences` lookup until first use of slots 0..5 (lexical slots 6..7 stay unforced), capturing `jolt-form-occurrences` at frame creation time, preserving Tier-0 slot-5 reset (`saved5`) and `.jirc` `name-base` capture. Cuts name-base computations by 74% (73,554 → 19,153 calls on `clj200k`, including 93.8% of macro-probe calls).
+  - **Fast top-level macro probe & single-pass `do` unrolling** (`compile-eval.ss` lines 1099–1520): short-circuits non-`cseq`, non-symbol, `do`, O(1) `ce-special-head?`, and non-macro heads (via `hc-resolve-cell*` without allocating throwaway `rtab`/`clean` `eq-hashtable`s until macro chain depth >= 2) before creating any frame or `parameterize`; unrolls top-level `(do ...)` children directly (`ce-eval-top-do-children`) with `hc-form-position` hoisted once per `do` and direct realized `cseq` traversal (eliminating double-walk + `apply jolt-list` rebuild).
+  - **Lock-free structural form hash & 64-bit fixnum `ce-form-name-base`** (`compile-eval.ss` `ce-form-hash` / `ce-form-name-base`, `hasheq.ss` `hash-ordered-elem` / `hash-ordered` / `pvec-hasheq-cached`): computes bit-for-bit identical Murmur3 hashes (`0/2,000` diffs on `clj200k` and `0/317` diffs on boundary checks) without acquiring `seq-hasheq-mu` or populating the global weak `seq-hasheq-tbl` for interior AST sublists (`seq-hasheq-cached` calls cut 135,009 → 22,793, -83%), and avoids bignum allocations in `ce-form-name-base`.
+  - **Zero-allocation unchanged-form walk** (`host-contract.ss` `hc-walk-form` / `hc-walk-cseq` / `hc-walk-pvec` / `hc-walk-map` / `hc-deep-meta?` / `hc-macro-visit`): scans lists, vectors, array-maps, and metadata in place while elements are `eq?` unchanged (cutting `hc-macro-arg/ctx` by -26%).
+  - Added 10 regression checks in `jolt/test/chez/tier0-seam-test.ss` covering lazy frame forcing semantics, `ce-form-hash` / `ce-form-name-base` bit-for-bit parity, and zero-hash macro probing on non-macros and non-gensym macros.
+- **`clj200k`** (Chez 10.4.1 release binary, median of 3):
+  - Exclusive `ce-expand-to-top-do` (40,726 calls): head-to-head vs `aaeff557f` **648.4 → 318.8 ms** (-50.8%); post-rebase on `3f1cd71af`: **316.1 ms** (`322.6 / 303.0 / 316.1 ms`, **-60.3%** vs 797 ms baseline). Total allocated: **3.83 GB** (head-to-head vs `aaeff557f`: **4.82 → 4.47 GB**, **-350 MB**), GC **0.68 s**.
+  - Uncached (`JOLT_AOT_CACHE=0`, median of 3): **6.01 s** (`6013.4 / 6092.8 / 5828.5 ms`, real `6.13 s`, RSS **443 MB**; head-to-head vs `aaeff557f`: `7.64 → 6.56 s`, down from `6.33 s` / `534 MB` after `-4`).
+  - Run 1 (cold `.jirc`): **7.05 s** (`7049.0 ms`, real `7.17 s`, RSS **522 MB**), **512 files / 37 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **1.56 s** (`1558.9 / 1542.4 / 1621.3 ms`, RSS **516 MB**).
+  - Oracle check `(workload.main/run 1 1)`: `965603` exact match (cold == warm).
+- **`portable200k`** (Chez 10.4.1 release binary, median of 3):
+  - Exclusive `ce-expand-to-top-do` (44,726 calls): head-to-head vs `aaeff557f` **713.3 → 354.6 ms** (-50.3%); post-rebase on `3f1cd71af`: **358.4 ms** (`358.4 / 391.2 / 337.7 ms`, **-52.0%** vs 747 ms baseline). Total allocated: **4.18 GB** (head-to-head vs `aaeff557f`: **5.27 → 4.89 GB**, **-380 MB**), GC **0.79 s**.
+  - Uncached (`JOLT_AOT_CACHE=0`, median of 3): **6.35 s** (`6320.8 / 6359.9 / 6347.9 ms`, real `6.46 s`, RSS **540 MB**; head-to-head vs `aaeff557f`: `8.44 → 7.80 s`, down from `6.91 s` after `-4`, **-560 ms**).
+  - Run 1 (cold `.jirc`): **8.00 s** (`8002.5 ms`, real `8.12 s`, RSS **542 MB**), **563 files / 40 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **1.79 s** (`1858.4 / 1778.3 / 1787.2 ms`, RSS **545 MB**).
+  - Oracle check `(workload.main/run 1 1)`: `172778` exact match (cold == warm).
+- Verified with `make -C jolt -j1 unit corpus smoke tier0 tier0seam tier0parity fnform reprobuildsmoke aotfingerprint iridentity gambitcheck attributioncheck`, `host/chez/run-emit-stable.ss` (94/94), `test/chez/aot-ir-cache-smoke.sh` (10/10), and `test/chez/aot-two-stage-smoke.sh` (5/5). Note: `portcheck` reported only pre-existing `host/chez/interp.ss:$primitive` from `7ba0bc7b8` (0 findings in touched files).
 
