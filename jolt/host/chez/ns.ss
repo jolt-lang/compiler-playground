@@ -213,7 +213,7 @@
           (let ((cur (hashtable-ref ns-refer-all-table cns '())))
             (and (member target cur)
                  (begin
-                   (hashtable-set! ns-refer-all-table cns (remove target cur))
+                   (hashtable-set! ns-refer-all-table cns (filter (lambda (x) (not (equal? x target))) cur))
                    (hashtable-delete! ns-refer-all-exclude-table (cons cns target))
                    #t))))
     (jolt-ns-resolve-bump! cns)))

@@ -1112,6 +1112,22 @@
     (string-append "(do (jolt.host/image-restore-world! \"" world-tmp "\")"
                    " (let [m imgtest.sorted/sm] (vector (keys m) (sorted? m))))")
     "[(:a :b) true]")
+;; restore-world! transitioning an already-interned undefined cell to defined? #t
+;; must bump the ns resolve epoch so the per-thread resolve cache drops stale hits
+(jolt-load-string "(ns imgtest.rcsrc) (def rc-v :referred) (ns imgtest.rc) (def rc-v :restored)")
+(ev (string-append "(jolt.host/image-dump-world! \"" world-tmp "\" [\"imgtest.rc\"])"))
+(let ((got (jolt-final-str
+             (jolt-load-string
+               (string-append
+                 "(ns imgtest.rc) "
+                 "(ns-unmap 'imgtest.rc 'rc-v) "
+                 "(refer 'imgtest.rcsrc :only '[rc-v]) "
+                 "(def r1 rc-v) "
+                 "(jolt.host/image-restore-world! \"" world-tmp "\") "
+                 "(def r2 rc-v) "
+                 "[r1 r2]")))))
+  (ok (string-append "restore-world! invalidates per-thread resolve cache (got " got ")")
+      (string=? got "[:referred :restored]")))
 
 (when (file-exists? world-tmp) (delete-file world-tmp))
 
