@@ -599,11 +599,13 @@
 ;; exactly as Chez does — the shared ns.ss reads it, so without it every
 ;; namespace looked empty here.
 (define ns-cells-index (make-hashtable string-hash string=?))
+(define core-cells-bucket #f)
 (define (ns-cells-add! c)                ; caller holds var-table-mu
   (let* ((ns (var-cell-ns c))
          (b (or (hashtable-ref ns-cells-index ns #f)
                 (let ((b (make-hashtable string-hash string=?)))
                   (hashtable-set! ns-cells-index ns b)
+                  (when (string=? ns "clojure.core") (set! core-cells-bucket b))
                   b))))
     (hashtable-set! b (var-cell-name c) c)))
 (define (ns-cells-list ns)
@@ -615,7 +617,9 @@
 (define (rebuild-ns-cells-index!)
   (jolt-with-mutex var-table-mu
     (hashtable-clear! ns-cells-index)
-    (vector-for-each ns-cells-add! (hashtable-values var-table))))
+    (set! core-cells-bucket #f)
+    (vector-for-each ns-cells-add! (hashtable-values var-table)))
+  (jolt-resolve-epoch-bump!))
 (define (var-table-cells) (jolt-with-mutex var-table-mu (hashtable-values var-table)))
 (define (var-table-entries)
   (jolt-with-mutex var-table-mu
@@ -630,8 +634,14 @@
                 (ns-cells-add! c)
                 c))))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
-;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+;; probe never interns an empty cell. Reads the per-ns bucket (ns-cells-index)
+;; directly to avoid allocating (string-append ns "/" name) on every lookup.
+(define (var-cell-lookup ns name)
+  (let ((b (if (and core-cells-bucket
+                    (or (eq? ns "clojure.core") (string=? ns "clojure.core")))
+               core-cells-bucket
+               (hashtable-ref ns-cells-index ns #f))))
+    (and b (hashtable-ref b name #f))))
 (define (var-deref ns name) (var-cell-root (jolt-var ns name)))
 ;; def-var! / declare-var! return the VAR CELL, not the value — Clojure's `def`
 ;; evaluates to #'ns/name (a first-class var), so (var? (def x 1)) is true and
@@ -674,7 +684,11 @@
     ;; so a forward declaration is not a redefinition.
     (when (not (jolt-var-unbound? (var-cell-root c)))
       (hashtable-set! var-redefined-set (string-append ns "/" name) #t))
-    (var-root-set! c v) (var-cell-defined?-set! c #t) c))
+    (let ((was-def? (var-cell-defined? c)))
+      (var-root-set! c v)
+      (var-cell-defined?-set! c #t)
+      (unless was-def? (jolt-ns-resolve-bump! ns)))
+    c))
 ;; Linked vars — see host/chez/rt.ss var-root-set!. The Gambit seed is minted
 ;; var-routed (gen-seed.ss sets no mint flags), so nothing links here yet; the
 ;; funnel is mirrored so a def-var-linked! form loads if one ever arrives.
@@ -839,23 +853,31 @@
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber
 ;; a prior binding (do (def x 7) (def x) x) => 7. Returns the cell either way.
 (define (declare-var! ns name)
-  (let* ((k (string-append ns "/" name))
-         (c (hashtable-ref var-table k #f)))
+  (let ((c (var-cell-lookup ns name)))
     (if c
         ;; a declare marks an ALREADY-interned cell resolvable — set-var-meta!
         ;; (jolt-var) may have interned it undefined? first (the no-init def with
         ;; metadata emits set-var-meta! then declare-var!), so without this a
         ;; declaration-only var stays defined?=#f and resolve/find-var/ns-interns
         ;; miss it in an AOT build. The existing root is left intact.
-        (begin (var-cell-defined?-set! c #t) c)
-        (jolt-with-mutex var-table-mu
-          (let ((c (hashtable-ref var-table k #f)))
-            (if c
-                (begin (var-cell-defined?-set! c #t) c)
-                (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #t #f #f #f #f)))  ; declared => interned/resolvable
-                  (hashtable-set! var-table k c)
-                  (ns-cells-add! c)
-                  c)))))))
+        (begin
+          (unless (var-cell-defined? c)
+            (var-cell-defined?-set! c #t)
+            (jolt-ns-resolve-bump! ns))
+          c)
+        (let ((k (string-append ns "/" name)))
+          (jolt-with-mutex var-table-mu
+            (let ((c (hashtable-ref var-table k #f)))
+              (if c
+                  (begin
+                    (unless (var-cell-defined? c)
+                      (var-cell-defined?-set! c #t)
+                      (jolt-ns-resolve-bump! ns))
+                    c)
+                  (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #t #f #f #f #f)))  ; declared => interned/resolvable
+                    (hashtable-set! var-table k c)
+                    (ns-cells-add! c)
+                    c))))))))
 
 ;; regex: defines regex-t + the re-* fns (def-var!'d into
 ;; clojure.core), so it loads after def-var! and before the printer below (which
