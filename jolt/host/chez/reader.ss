@@ -61,12 +61,12 @@
   (let ((bv (make-bytevector 128 0)))
     (define (mark! c bit)
       (let ((k (char->integer c)))
-        (bytevector-u8-set! bv k (fxlogior (bytevector-u8-ref bv k) bit))))
+        (bytevector-u8-set! bv k (fxior (bytevector-u8-ref bv k) bit))))
     (let loop ((k 0))
       (when (fx<? k 128)
         (let ((c (integer->char k)))
           (when (or (char-whitespace? c) (fx=? k 44))
-            (bytevector-u8-set! bv k (fxlogior (bytevector-u8-ref bv k) 131)))) ; 1|2|128
+            (bytevector-u8-set! bv k (fxior (bytevector-u8-ref bv k) 131)))) ; 1|2|128
         (loop (fx+ k 1))))
     (for-each (lambda (c) (mark! c 130)) ; 2|128
               '(#\( #\) #\[ #\] #\{ #\} #\" #\; #\@ #\^ #\` #\~ #\\))
@@ -77,10 +77,10 @@
     (mark! #\: 128)
     (let loop ((k 48))
       (when (fx<=? k 57)
-        (bytevector-u8-set! bv k (fxlogior (bytevector-u8-ref bv k) (if (fx<=? k 55) 112 80)))
+        (bytevector-u8-set! bv k (fxior (bytevector-u8-ref bv k) (if (fx<=? k 55) 112 80)))
         (loop (fx+ k 1))))
-    (let loop ((k 65)) (when (fx<=? k 90) (bytevector-u8-set! bv k (fxlogior (bytevector-u8-ref bv k) 64)) (loop (fx+ k 1))))
-    (let loop ((k 97)) (when (fx<=? k 122) (bytevector-u8-set! bv k (fxlogior (bytevector-u8-ref bv k) 64)) (loop (fx+ k 1))))
+    (let loop ((k 65)) (when (fx<=? k 90) (bytevector-u8-set! bv k (fxior (bytevector-u8-ref bv k) 64)) (loop (fx+ k 1))))
+    (let loop ((k 97)) (when (fx<=? k 122) (bytevector-u8-set! bv k (fxior (bytevector-u8-ref bv k) 64)) (loop (fx+ k 1))))
     bv))
 
 ;; 128-byte ASCII hex digit value table (255 = not a hex digit).
@@ -113,8 +113,8 @@
 
 ;; Max decimal digits guaranteed to fit in a signed fixnum on this host.
 (define rdr-max-fx-digits
-  (let loop ((n 0) (v (fxdiv (most-positive-fixnum) 10)))
-    (if (fx<? v 10) n (loop (fx+ n 1) (fxdiv v 10)))))
+  (let loop ((n 0) (v (fxquotient (most-positive-fixnum) 10)))
+    (if (fx<? v 10) n (loop (fx+ n 1) (fxquotient v 10)))))
 
 ;; Inline predicates so hot loops pay zero call overhead at optimize-level 2.
 (define-syntax %rdr-ws?
@@ -122,7 +122,7 @@
     ((_ c)
      (let* ((ch c) (code (char->integer ch)))
        (if (fx<? code 128)
-           (fxlogtest (bytevector-u8-ref rdr-char-flags code) 1)
+           (not (fxzero? (fxand (bytevector-u8-ref rdr-char-flags code) 1)))
            (char-whitespace? ch))))))
 
 (define-syntax %rdr-terminator?
@@ -130,20 +130,20 @@
     ((_ c)
      (let* ((ch c) (code (char->integer ch)))
        (if (fx<? code 128)
-           (fxlogtest (bytevector-u8-ref rdr-char-flags code) 2)
+           (not (fxzero? (fxand (bytevector-u8-ref rdr-char-flags code) 2)))
            (char-whitespace? ch))))))
 
 (define-syntax %rdr-macro-char?
   (syntax-rules ()
     ((_ c)
      (let ((code (char->integer c)))
-       (and (fx<? code 128) (fxlogtest (bytevector-u8-ref rdr-char-flags code) 4))))))
+       (and (fx<? code 128) (not (fxzero? (fxand (bytevector-u8-ref rdr-char-flags code) 4))))))))
 
 (define-syntax %rdr-nonconstituent?
   (syntax-rules ()
     ((_ c)
      (let ((code (char->integer c)))
-       (and (fx<? code 128) (fxlogtest (bytevector-u8-ref rdr-char-flags code) 8))))))
+       (and (fx<? code 128) (not (fxzero? (fxand (bytevector-u8-ref rdr-char-flags code) 8))))))))
 
 (define-syntax %rdr-digit?
   (syntax-rules ()
@@ -194,7 +194,7 @@
                   (let ((code (char->integer c)))
                     (if (fx<? code 128)
                         (cond
-                          ((fxlogtest (bytevector-u8-ref rdr-char-flags code) 1)
+                          ((not (fxzero? (fxand (bytevector-u8-ref rdr-char-flags code) 1)))
                            (loop (fx+ i 1)))
                           ((fx=? code 59) ; #\;
                            (let eol ((j (fx+ i 1)))
@@ -2210,7 +2210,7 @@
                      (let ((code (char->integer c)))
                        (if (fx<? code 128)
                            (cond
-                             ((fxlogtest (bytevector-u8-ref rdr-char-flags code) 1)
+                             ((not (fxzero? (fxand (bytevector-u8-ref rdr-char-flags code) 1)))
                               (loop (fx+ p 1) line ls))
                              ((fx=? code 59) ; #\;
                               (let eol ((j (fx+ p 1)))
@@ -2307,7 +2307,7 @@
               (if (fx<? code 128)
                   (let ((fl (bytevector-u8-ref rdr-char-flags code)))
                     (cond
-                      ((not (fxlogtest fl 128))
+                      ((fxzero? (fxand fl 128))
                        (loop (fx+ j 1) slash h-ns (fxlogand (fx+ (fxsll h 5) h code) #x7FFFFF) colon?))
                       ((fx=? code 47) ; #\/
                        (if (fx<? slash 0)
@@ -2316,7 +2316,7 @@
                       ((fx=? code 58) ; #\:
                        (loop (fx+ j 1) slash h-ns (fxlogand (fx+ (fxsll h 5) h 58) #x7FFFFF) #t))
                       (else
-                       (if (and edn? (fxlogtest fl 8))
+                       (if (and edn? (not (fxzero? (fxand fl 8))))
                            (let-values (((tok k) (rdr-token-nonconstituent s i j end #t)))
                              (values (rdr-token->value tok s i) k))
                            (rdr-finish-token-in i j slash h-ns h colon?)))))
@@ -2333,7 +2333,7 @@
                 (if (fx<? code 128)
                     (let ((fl (bytevector-u8-ref rdr-char-flags code)))
                       (cond
-                        ((not (fxlogtest fl 128))
+                        ((fxzero? (fxand fl 128))
                          (loop (fx+ j 1) slash (fxlogand (fx+ (fxsll h 5) h code) #x7FFFFF) colon?))
                         ((fx=? code 47)
                          (if (fx<? slash 0)
@@ -2342,7 +2342,7 @@
                         ((fx=? code 58)
                          (loop (fx+ j 1) slash (fxlogand (fx+ (fxsll h 5) h 58) #x7FFFFF) #t))
                         (else
-                         (when (and edn? (fxlogtest fl 8))
+                         (when (and edn? (not (fxzero? (fxand fl 8))))
                            (rdr-token-nonconstituent s tstart j end #f))
                          (when (and stamps-pos? (fx=? ck start)) (set! ck j))
                          (if (and (not auto?) (fx<? slash 0) (not colon?) (fx>? j tstart))
