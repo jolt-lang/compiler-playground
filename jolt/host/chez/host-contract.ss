@@ -174,10 +174,38 @@
 (define (hc-coll-meta x) (jolt-meta x))
 
 ;; list items -> jolt vector (pvec); the analyzer mapv's over the result.
+;; Fast path for eager cseqn/cseq chains builds the backing vector directly
+;; without an intermediate seq->list + reverse + list->vector round-trip.
 (define (hc-elements x)
-  (cond ((empty-list-t? x) empty-pvec)
-        ((or (cseq? x) (jolt-lazyseq? x)) (make-pvec (list->vector (seq->list x))))
-        (else empty-pvec)))
+  (cond
+    ((empty-list-t? x) empty-pvec)
+    ((and (cseqn? x) (eq? (cseq-kind x) sk-list))
+     (let* ((n (cseqn-cnt x))
+            (v (make-vector n)))
+       (let loop ((s x) (i 0))
+         (if (fx<? i n)
+             (if (cseq? s)
+                 (begin
+                   (vector-set! v i (cseq-head s))
+                   (loop (cseq-tail s) (fx+ i 1)))
+                 (make-pvec (list->vector (seq->list x))))
+             (make-pvec v)))))
+    ((cseq? x)
+     (if (cseqv? x)
+         (make-pvec (list->vector (seq->list x)))
+         (let loop ((s x) (acc '()) (n 0))
+           (cond
+             ((or (jolt-nil? s) (empty-list-t? s))
+              (let ((v (make-vector n)))
+                (let fill ((xs acc) (i (fx- n 1)))
+                  (if (fx<? i 0) (make-pvec v)
+                      (begin (vector-set! v i (car xs)) (fill (cdr xs) (fx- i 1)))))))
+             ((and (cseq? s) (not (cseqv? s))
+                   (let ((t (cseq-tail s))) (or (cseq? t) (jolt-nil? t) (empty-list-t? t))))
+              (loop (cseq-tail s) (cons (cseq-head s) acc) (fx+ n 1)))
+             (else (make-pvec (list->vector (seq->list x))))))))
+    ((jolt-lazyseq? x) (make-pvec (list->vector (seq->list x))))
+    (else empty-pvec)))
 (define (hc-vec-items x) x)                 ; already a pvec
 (define (hc-set-items x)
   (if (pset? x)
@@ -275,12 +303,33 @@
     "." "gen-class" "monitor-enter" "monitor-exit" "letfn"))
 (define (hc-interop-head? name)
   (let ((n (string-length name)))
-    (and (> n 1)
-         (not (string=? name ".."))   ; the .. threading macro, not an interop form
-         (or (char=? (string-ref name 0) #\.)
-             (char=? (string-ref name (- n 1)) #\.)))))
+    (and (fx>? n 1)
+         (or (and (char=? (string-ref name 0) #\.)
+                  (not (and (fx=? n 2) (char=? (string-ref name 1) #\.))))
+             (and (char=? (string-ref name (fx- n 1)) #\.)
+                  (not (and (fx=? n 2) (char=? (string-ref name 0) #\.))))))))
 (define (hc-special? name)
-  (if (or (member name hc-special-names) (hc-interop-head? name)) #t #f))
+  (let ((n (string-length name)))
+    (and (fx>? n 0)
+         (let ((c0 (string-ref name 0)))
+           (or (case c0
+                 ((#\.) (if (fx=? n 1) #t (not (and (fx=? n 2) (char=? (string-ref name 1) #\.)))))
+                 ((#\d) (or (string=? name "do") (string=? name "def") (string=? name "defmacro")))
+                 ((#\f) (string=? name "fn*"))
+                 ((#\g) (string=? name "gen-class"))
+                 ((#\i) (string=? name "if"))
+                 ((#\l) (or (string=? name "let*") (string=? name "loop*") (string=? name "letfn")))
+                 ((#\m) (or (string=? name "monitor-enter") (string=? name "monitor-exit")))
+                 ((#\n) (string=? name "new"))
+                 ((#\q) (string=? name "quote"))
+                 ((#\r) (string=? name "recur"))
+                 ((#\s) (string=? name "set!"))
+                 ((#\t) (or (string=? name "try") (string=? name "throw")))
+                 ((#\u) (or (string=? name "unquote") (string=? name "unquote-splicing")))
+                 (else #f))
+               (and (fx>? n 1)
+                    (char=? (string-ref name (fx- n 1)) #\.)
+                    (not (and (fx=? n 2) (char=? c0 #\.)))))))))
 
 ;; --- compile-time environment -----------------------------------------------
 (define (hc-current-ns ctx) (chez-actx-cns ctx))
@@ -323,53 +372,125 @@
              (not (hashtable-contains? t (string-append (var-cell-ns c) "/" (var-cell-name c)))))
          c)))
 
+;; Per-thread resolve cache across forms in the same namespace, validated by
+;; (get-thread-id) so forked threads never share mutable hashtables:
+;;   #(tid cns epoch-box res-epoch cns-bucket cns-bsize core-bsize unq-tab qual-tab gcache refer-all?
+;;     ref-tab excl-entry alias-tab)
+;; Invalidates automatically on namespace switch, global/ns resolve epoch change
+;; (alias/refer/unmap/unalias/refer-clojure/remove-ns/defmacro/prune), any new
+;; var added to cns or clojure.core (bucket size change), or live refer-all.
+;; hc-intern! evicts only the newly interned symbol and advances cns-bsize so
+;; consecutive defs in one file keep all core/refer/prior-def hits hot.
+(define hc-resolve-cache-param (make-thread-parameter #f))
+(define (hc-get-resolve-cache)
+  (let ((st (hc-resolve-cache-param))
+        (tid (get-thread-id)))
+    (if (and st (eqv? (vector-ref st 0) tid))
+        st
+        (let ((nst (vector tid #f #f -1 #f 0 0
+                           (make-eq-hashtable 256)
+                           (make-eq-hashtable 128)
+                           (make-eq-hashtable 1024)
+                           #f #f #f #f)))
+          (hc-resolve-cache-param nst)
+          nst))))
+(define (hc-resolve-cache-sync! st cns)
+  (let ((b (vector-ref st 4))
+        (cb core-cells-bucket))
+    (if (and (eq? (vector-ref st 1) cns)
+             (not (vector-ref st 10))
+             (fx=? (fx+ jolt-resolve-epoch (unbox (vector-ref st 2))) (vector-ref st 3))
+             (if b
+                 (fx=? (hashtable-size b) (vector-ref st 5))
+                 (not (hashtable-ref ns-cells-index cns #f)))
+             (fx=? (if cb (hashtable-size cb) 0) (vector-ref st 6)))
+        #t
+        (let* ((ebox (jolt-ns-epoch-box cns))
+               (ep (fx+ jolt-resolve-epoch (unbox ebox)))
+               (nb (hashtable-ref ns-cells-index cns #f))
+               (ra? (pair? (hashtable-ref ns-refer-all-table cns '()))))
+          (hashtable-clear! (vector-ref st 7))
+          (hashtable-clear! (vector-ref st 8))
+          (vector-set! st 1 cns)
+          (vector-set! st 2 ebox)
+          (vector-set! st 3 ep)
+          (vector-set! st 4 nb)
+          (vector-set! st 5 (if nb (hashtable-size nb) 0))
+          (vector-set! st 6 (if cb (hashtable-size cb) 0))
+          (vector-set! st 10 ra?)
+          (vector-set! st 11 (hashtable-ref ns-refer-table cns #f))
+          (vector-set! st 12 (hashtable-ref ns-core-exclude-table cns #f))
+          (vector-set! st 13 (hashtable-ref ns-alias-table cns #f))
+          (not ra?)))))
+
+;; Fast miss-path resolver using the per-ns buckets already cached on st
+;; (no string-hash(cns) per miss; called only when hc-mint-unwalked,
+;; jolt-form-ordinal, and live refer-all are all off).
+(define (hc-resolve-cell*/st st nm sns)
+  (if (string? sns)
+      (let* ((at (vector-ref st 13))
+             (target (or (and at (hashtable-ref at sns #f)) sns)))
+        (var-cell-lookup target nm))
+      (or (and (or (string=? nm "ns") (string=? nm "in-ns"))
+               (let ((cb core-cells-bucket)) (and cb (hashtable-ref cb nm #f))))
+          (let ((b (vector-ref st 4)))
+            (and b (let ((c (hashtable-ref b nm #f)))
+                     (and c (var-cell-defined? c) c))))
+          (let* ((rt (vector-ref st 11))
+                 (raw (and rt (hashtable-ref rt nm #f))))
+            (and (not (eq? raw 'unmapped))
+                 (or (and raw (var-cell-lookup (car raw) (cdr raw)))
+                     (let ((excl (vector-ref st 12)))
+                       (and (not (and excl
+                                      (let ((s (cdr excl)))
+                                        (if (eq? (car excl) 'excl)
+                                            (and (fx>? (hashtable-size s) 0) (hashtable-ref s nm #f))
+                                            (not (hashtable-ref s nm #f))))))
+                            (let ((cb core-cells-bucket))
+                              (and cb (let ((c (hashtable-ref cb nm #f)))
+                                        (and c (not (var-private? c)) c))))))))))))
+
 ;; Resolve a global symbol to its var cell against the compile ns then clojure.core
 ;; (a qualified ns wins). Shared by resolve-global / form-macro? / form-expand-1.
 ;; Normalizes the reader's unqualified-ns sentinel (#f / '() / jolt-nil) like
 ;; hc-sym-ns, so an unqualified symbol never looks up a bogus "#f" namespace.
 (define (hc-resolve-cell ctx sym)
-  ;; Every name a top-level form's analysis resolves is kept on its ctx: one
-  ;; form asks about the same few (its macro heads, +, let*) many times, each
-  ;; a walk of the namespace, refer and clojure.core tables by string. An entry
-  ;; is keyed by the symbol's pooled name cell and its ns, and holds while the
-  ;; compile ns is the one it was resolved in and neither the global nor that
-  ;; ns's resolve epoch has moved (rt.ss jolt-resolve-epoch-in) -- the same
-  ;; test Tier-0 uses to trust what it compiled. Not during a mint's unwalked
-  ;; pass or a build's ordinal walk, which answer per position in the file.
   (let ((nc (symbol-t-ncell sym))
-        (cns (chez-actx-cns ctx))
-        (rtab (chez-actx-rtab ctx)))
-    (if (or (eq? rtab 'skip) (not nc) (not (string? cns)) hc-mint-unwalked (jolt-form-ordinal))
+        (cns (chez-actx-cns ctx)))
+    (if (or (not nc) (not (string? cns)) hc-mint-unwalked (jolt-form-ordinal))
         (hc-resolve-cell* ctx sym)
-        (let* ((tab (or rtab
-                        (let ((h (make-eq-hashtable))) (chez-actx-rtab-set! ctx h) h)))
-               (sns (symbol-t-ns sym))
-               (sns (and (string? sns) sns))
-               (es (hashtable-ref tab nc '()))
-               (e (let find ((es es))
-                    (cond ((null? es) #f)
-                          ((let ((k (vector-ref (car es) 0)))
-                             (or (eq? k sns) (and k sns (string=? k sns))))
-                           (car es))
-                          (else (find (cdr es)))))))
-          (if (and e
-                   (eq? cns (vector-ref e 1))
-                   (fx= (fx+ jolt-resolve-epoch (unbox (vector-ref e 3))) (vector-ref e 2)))
-              (vector-ref e 4)
-              (let ((c (hc-resolve-cell* ctx sym)))
-                (when c
-                  (let ((b (jolt-ns-epoch-box cns)))
-                    (hashtable-set! tab nc
-                      (cons (vector sns cns (fx+ jolt-resolve-epoch (unbox b)) b c)
-                            (if e (remq e es) es)))))
-                c))))))
+        (let ((st (hc-get-resolve-cache)))
+          (if (hc-resolve-cache-sync! st cns)
+              (let ((sns (symbol-t-ns sym)))
+                (if (not (string? sns))
+                    ;; unqualified hot path: single eq-hashtable lookup on pooled name cell
+                    (let ((unq (vector-ref st 7)))
+                      (or (hashtable-ref unq nc #f)
+                          (let ((c (hc-resolve-cell*/st st (symbol-t-name sym) #f)))
+                            (when c (hashtable-set! unq nc c))
+                            c)))
+                    ;; qualified path: eq-hashtable by nc -> (sns . cell) alist
+                    (let* ((qual (vector-ref st 8))
+                           (es (hashtable-ref qual nc '()))
+                           (hit (let find ((es es))
+                                  (cond ((null? es) #f)
+                                        ((let ((k (caar es))) (or (eq? k sns) (string=? k sns)))
+                                         (cdar es))
+                                        (else (find (cdr es)))))))
+                      (or hit
+                          (let ((c (hc-resolve-cell*/st st (symbol-t-name sym) sns)))
+                            (when c (hashtable-set! qual nc (cons (cons sns c) es)))
+                            c)))))
+              ;; live refer-all active in cns: fall back to direct lookup
+              (hc-resolve-cell* ctx sym))))))
 (define (hc-resolve-cell* ctx sym)
   (let* ((nm (symbol-t-name sym))
          (sns (symbol-t-ns sym))
-         (qualified (and sns (not (jolt-nil? sns)) (not (null? sns)) sns)))
+         (qualified (and (string? sns) sns))
+         (cns (chez-actx-cns ctx)))
     (if qualified
         ;; a qualified ns may be a require :as alias (s/split -> clojure.string/split)
-        (let* ((target (or (chez-resolve-alias (chez-actx-cns ctx) qualified) qualified))
+        (let* ((target (or (chez-resolve-alias cns qualified) qualified))
                (c (var-cell-lookup target nm)))
           ;; a qualified miss is not an error -- the analyzer takes it for a
           ;; late-bound host static -- so one the gate hides would compile to a
@@ -386,7 +507,7 @@
             ;; (ns ...) as a call to sci.core/ns.
             (and (or (string=? nm "ns") (string=? nm "in-ns"))
                  (var-cell-lookup "clojure.core" nm))
-            (let ((c (hc-mint-visible (var-cell-lookup (chez-actx-cns ctx) nm))))
+            (let ((c (hc-mint-visible (var-cell-lookup cns nm))))
               ;; an undefined forward-intern must not shadow a real referred
               ;; or clojure.core var — e.g. the compiler ns referencing `set`,
               ;; which late-binds (interns `jolt.backend-scheme/set` undefined)
@@ -403,19 +524,29 @@
                    ;; (off) outside the build's walks.
                    (let ((cur (jolt-form-ordinal)))
                      (or (not cur)
-                         (and (fx<=? (var-def-ordinal (chez-actx-cns ctx) nm) cur)
-                              (var-def-visible-in-outer-frames? (chez-actx-cns ctx) nm))))
+                         (and (fx<=? (var-def-ordinal cns nm) cur)
+                              (var-def-visible-in-outer-frames? cns nm))))
                    c))
-            ;; a :refer'd name resolves to its source ns
-            (let ((ref (chez-resolve-refer (chez-actx-cns ctx) nm)))
-              (and ref (hc-mint-visible (var-cell-lookup (car ref) (cdr ref)))))
-            ;; clojure.core last — unless (:refer-clojure :exclude [nm]) or
-            ;; ns-unmap took the name out of this ns. The JVM has no core
-            ;; mapping to fall back on then, so a use ABOVE the ns's own
-            ;; (defn nm …) is "Unable to resolve symbol", not clojure.core/nm
-            ;; (jolt#1095). The same guard jsq-resolve-symbol applies.
-            ;; Public vars only, as the JVM's refer maps them.
-            (hc-mint-visible (chez-core-refer-cell (chez-actx-cns ctx) nm))))))
+            ;; Check refer table ONCE (avoids hashing cns+nm a second time in
+            ;; chez-core-refer-cell -> chez-refer-unmapped?). Fall through to
+            ;; clojure.core if a refer's target ns was removed.
+            (let ((raw (chez-refer-raw cns nm)))
+              (and (not (eq? raw 'unmapped))
+                   (or (and raw (hc-mint-visible (var-cell-lookup (car raw) (cdr raw))))
+                       (and (not raw)
+                            (let ((ts (hashtable-ref ns-refer-all-table cns '())))
+                              (and (pair? ts)
+                                   (let loop ((ts ts))
+                                     (cond ((null? ts) #f)
+                                           ((and (not (chez-refer-all-excluded? cns (car ts) nm))
+                                                 (let ((c (var-cell-lookup (car ts) nm)))
+                                                   (and c (var-cell-defined? c) (hc-mint-visible c)))))
+                                           (else (loop (cdr ts))))))))
+                       ;; clojure.core last — unless (:refer-clojure :exclude [nm]).
+                       ;; Public vars only, as the JVM's refer maps them.
+                       (and (not (chez-core-excluded? cns nm))
+                            (let ((c (var-cell-lookup "clojure.core" nm)))
+                              (and c (not (var-private? c)) (hc-mint-visible c)))))))))))
 
 ;; Runtime macros: a defmacro is emitted into the prelude as a
 ;; def-var! of its cross-compiled expander fn plus (mark-macro! ns name), so the
@@ -486,16 +617,16 @@
                       (rest (cdr rs) (cons (hc-walk-form visit clean (car rs)) acc))))))))))
 
 (define (hc-walk-map visit clean form)
-  (let ((ty (jolt-get form hc-kw-jolt-type)))
+  (let ((ty (pmap-fast-get form hc-kw-jolt-type jolt-nil)))
     (cond
       ;; the reader's set FORM: {:jolt/type :jolt/set :value <pvec>}
       ((eq? ty hc-kw-jolt-set)
-       (let* ((v (jolt-get form hc-kw-value))
+       (let* ((v (pmap-fast-get form hc-kw-value jolt-nil))
               (nv (hc-walk-form visit clean v)))
          (if (eq? nv v) form (hc-keep-identity form (jolt-assoc form hc-kw-value nv)))))
       ;; a tagged literal: {:jolt/type :jolt/tagged :tag t :form f}
       ((eq? ty hc-kw-jolt-tagged)
-       (let* ((f (jolt-get form hc-kw-form))
+       (let* ((f (pmap-fast-get form hc-kw-form jolt-nil))
               (nf (hc-walk-form visit clean f)))
          (if (eq? nf f) form (hc-keep-identity form (jolt-assoc form hc-kw-form nf)))))
       ((jolt-nil? ty)
@@ -506,23 +637,24 @@
                (if changed (hc-keep-identity form (rdr-make-map kvs)) form))
              (let ((r (pmap-root form)))
                (if (not (hnode? r))
+                   ;; Array-mode pmap: scan slots in-place with zero allocation unless changed.
                    (let ((len (vector-length r)))
                      (let loop ((i 0))
                        (if (fx>=? i len)
                            form
-                           (let* ((e (vector-ref r i))
+                           (let* ((e (sa-uvector-ref r i))
                                   (y (hc-walk-form visit clean e)))
                              (if (eq? y e)
                                  (loop (fx+ i 1))
                                  (let ((out (make-vector len)))
                                    (let copy ((k 0))
                                      (when (fx<? k i)
-                                       (vector-set! out k (vector-ref r k))
+                                       (vector-set! out k (sa-uvector-ref r k))
                                        (copy (fx+ k 1))))
                                    (vector-set! out i y)
                                    (let rest ((k (fx+ i 1)))
                                      (when (fx<? k len)
-                                       (vector-set! out k (hc-walk-form visit clean (vector-ref r k)))
+                                       (vector-set! out k (hc-walk-form visit clean (sa-uvector-ref r k)))
                                        (rest (fx+ k 1))))
                                    (hc-keep-identity form (apply jolt-hash-map (vector->list out)))))))))
                    (let-values (((kvs changed)
@@ -543,7 +675,7 @@
 
 ;; Metadata worth walking holds a collection or a reader form somewhere. A list's
 ;; position map (:line/:column/:file) and a ^:flag never do, so the common case
-;; scans the flat array-map slots with zero allocation.
+;; scans the flat array-map slots directly with zero allocation.
 (define (hc-form-shape? x) (or (pmap? x) (pvec? x) (pset? x) (cseq? x)))
 (define (hc-deep-meta? m)
   (and (pmap? m)
@@ -552,8 +684,8 @@
              (let ((len (vector-length r)))
                (let loop ((i 0))
                  (and (fx<? i len)
-                      (or (hc-form-shape? (vector-ref r i))
-                          (hc-form-shape? (vector-ref r (fx+ i 1)))
+                      (or (hc-form-shape? (sa-uvector-ref r i))
+                          (hc-form-shape? (sa-uvector-ref r (fx+ i 1)))
                           (loop (fx+ i 2))))))
              (pmap-fold m (lambda (k v acc) (or acc (hc-form-shape? k) (hc-form-shape? v))) #f)))))
 ;; res is form or its rebuild (which already carries form's metadata as read).
@@ -573,13 +705,15 @@
 (define (hc-walk-cseq visit clean form)
   (let loop ((s form) (idx 0))
     (cond
-      ((or (jolt-nil? s) (null? s)) form)
+      ((or (jolt-nil? s) (empty-list-t? s) (null? s)) form)
       (else
        (let* ((e (if (cseq? s) (cseq-first s) (seq-first s)))
               (y (hc-walk-form visit clean e))
               (next (if (cseq? s)
                         (let ((t (cseq-tail s)))
-                          (if (or (cseq? t) (jolt-nil? t) (null? t)) t (jolt-seq (seq-more s))))
+                          (if (or (cseq? t) (jolt-nil? t) (empty-list-t? t) (null? t))
+                              t
+                              (jolt-seq (seq-more s))))
                         (jolt-seq (seq-more s)))))
          (if (eq? y e)
              (loop next (fx+ idx 1))
@@ -589,20 +723,20 @@
                                   (let ((pe (if (cseq? p) (cseq-first p) (seq-first p)))
                                         (pn (if (cseq? p)
                                                 (let ((pt (cseq-tail p)))
-                                                  (if (or (cseq? pt) (jolt-nil? pt) (null? pt))
+                                                  (if (or (cseq? pt) (jolt-nil? pt) (empty-list-t? pt) (null? pt))
                                                       pt
                                                       (jolt-seq (seq-more p))))
                                                 (jolt-seq (seq-more p)))))
                                     (take pn (fx- k 1) (cons pe acc)))))))
                (let rest ((rs next) (acc (cons y rev-pre)))
-                 (if (or (jolt-nil? rs) (null? rs))
+                 (if (or (jolt-nil? rs) (empty-list-t? rs) (null? rs))
                      (let ((new (hc-keep-identity form (apply jolt-list (reverse acc)))))
                        (when (rdr-ctor-call? form) (rdr-mark-ctor-form new))
                        new)
                      (let ((re (if (cseq? rs) (cseq-first rs) (seq-first rs)))
                            (rn (if (cseq? rs)
                                    (let ((rt (cseq-tail rs)))
-                                     (if (or (cseq? rt) (jolt-nil? rt) (null? rt))
+                                     (if (or (cseq? rt) (jolt-nil? rt) (empty-list-t? rt) (null? rt))
                                          rt
                                          (jolt-seq (seq-more rs))))
                                    (jolt-seq (seq-more rs)))))
@@ -618,7 +752,7 @@
               (let cloop ((j 0))
                 (if (fx>=? j run)
                     (loop (fx+ i run))
-                    (let* ((e (vector-ref leaf (fx+ off j)))
+                    (let* ((e (sa-uvector-ref leaf (fx+ off j)))
                            (y (hc-walk-form visit clean e)))
                       (if (eq? y e)
                           (cloop (fx+ j 1))
@@ -626,14 +760,14 @@
                                 (out (make-vector n)))
                             (let copy ((k 0))
                               (when (fx<? k idx)
-                                (vector-set! out k (pvec-nth-d form k jolt-nil))
+                                (vector-set! out k (pvec-nth-in-range form k))
                                 (copy (fx+ k 1))))
                             (vector-set! out idx y)
                             (let rest ((k (fx+ idx 1)))
                               (when (fx<? k n)
-                                (vector-set! out k (hc-walk-form visit clean (pvec-nth-d form k jolt-nil)))
+                                (vector-set! out k (hc-walk-form visit clean (pvec-nth-in-range form k)))
                                 (rest (fx+ k 1))))
-                            (hc-keep-identity form (apply jolt-vector (vector->list out))))))))))))))
+                            (hc-keep-identity form (make-pvec out)))))))))))))
 
 (define (hc-walk-form visit clean form)
   (cond
@@ -969,56 +1103,79 @@
        (let ((c (if (hashtable-ref chez-deftype-tag-set nm #f) nm (jch-registered-name nm))))
          (and c (hashtable-ref chez-deftype-tag-set c #f) c))))
 
+(define (hc-resolve-global-var-entry cell)
+  (let* ((m (var-cell-meta cell))
+         (vns (var-cell-ns cell))
+         (vnm (var-cell-name cell))
+         (base (make-pmap (vector hc-kw-kind hc-kw-var hc-kw-ns vns hc-kw-name vnm) 3))
+         (has-const-meta? (and (pmap? m) (jolt-truthy? (pmap-fast-get m hc-kw-const #f))))
+         (root (if has-const-meta? (var-cell-root cell) #f))
+         (nr (hc-cell-num-ret cell))
+         (base (if nr (pmap-assoc base hc-kw-num-ret nr) base))
+         (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
+                   (pmap-assoc base hc-kw-jvm-long-ret #t)
+                   base))
+         (base (if (and has-const-meta?
+                        (or (fixnum? root) (flonum? root) (char? root) (string? root)
+                            (keyword? root) (boolean? root) (jolt-nil? root)))
+                   (pmap-assoc base hc-kw-const-val root)
+                   base))
+         (priv-other? (and (pmap? m)
+                           (jolt-truthy? (pmap-fast-get m kw-private #f))
+                           (not (and (string=? vns "clojure.core")
+                                     (hashtable-ref hc-native-op-name-table vnm #f)))))
+         (other (if priv-other? (pmap-assoc base hc-kw-private #t) base)))
+    (vector m root base other priv-other? has-const-meta?)))
+
 (define (hc-resolve-global ctx sym)
-  (let* ((nm (symbol-t-name sym))
-         (cell (hc-resolve-cell ctx sym)))
+  (let ((cell (hc-resolve-cell ctx sym)))
     (if (and cell (var-cell-defined? cell))
-        (let* ((base (jolt-hash-map hc-kw-kind hc-kw-var
-                                    hc-kw-ns (var-cell-ns cell)
-                                    hc-kw-name (var-cell-name cell)))
-               (nr (hc-cell-num-ret cell))
-               (base (if nr (jolt-assoc base hc-kw-num-ret nr) base))
-               (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
-                         (jolt-assoc base hc-kw-jvm-long-ret #t)
-                         base))
-               (base (if (hc-cell-inline-const? cell)
-                         (jolt-assoc base hc-kw-const-val (var-cell-root cell))
-                         base)))
-          ;; :private — a ^:private var of ANOTHER namespace, which the analyzer
-          ;; refuses to reference ("var: a/hidden is not public"), as the JVM's
-          ;; Compiler.resolveIn / isMacro do. (var a/hidden) still takes it.
-          (if (and (not (string=? (var-cell-ns cell) (chez-actx-cns ctx)))
-                   (var-private? cell)
-                   (not (and (string=? (var-cell-ns cell) "clojure.core")
-                             (hashtable-ref hc-native-op-name-table (var-cell-name cell) #f))))
-              (jolt-assoc base hc-kw-private #t)
-              base))
-        (cond
-          ;; java.util.Map / clojure.lang.Named — a dotted class name.
-          ((hc-fq-class-name? nm) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm))
-          ;; a dotted name that names a deftype/defrecord whatever its case: a
-          ;; lowercase type name has no Capitalized last segment to go by, and
-          ;; `exception-record in a macro is clj_commons.slingshot_test.exception-record
-          ((hc-deftype-dotted-tag nm)
-           => (lambda (dtag) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name dtag)))
-          ;; a bare Capitalized name that names a registered host class — an
-          ;; imported short name (`(:import [java.time ZonedDateTime])` then
-          ;; `(. ZonedDateTime parse s)`). Only when otherwise unresolved, so a
-          ;; same-named var still wins.
-          ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
-                (host-class-has-statics? nm))
-           (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm))
-          ;; a bare Capitalized name that names a deftype/defrecord defined in this
-          ;; session resolves to its "ns.Name" class-name STRING (jolt models a class
-          ;; as its name), matching (type inst)/(class inst) — so (= SomeType
-          ;; (type inst)) holds and (instance? SomeType x) works whether the type was
-          ;; :import-ed or referenced locally. As with host classes, only fires when
-          ;; otherwise unresolved (a same-named var wins). chez-deftype-simple->tag
-          ;; is a forward ref to records.ss (bound by analyze time).
-          ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
-                (chez-deftype-simple->tag nm))
-           => (lambda (dtag) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name dtag)))
-          (else (jolt-hash-map hc-kw-kind hc-kw-unresolved hc-kw-name nm))))))
+        (let* ((gcache (vector-ref (hc-get-resolve-cache) 9))
+               (e (hashtable-ref gcache cell #f))
+               (e (if (and e
+                           (eq? (var-cell-meta cell) (vector-ref e 0))
+                           (or (not (vector-ref e 5))
+                               (eq? (var-cell-root cell) (vector-ref e 1))))
+                      e
+                      (let ((ne (hc-resolve-global-var-entry cell)))
+                        (when (fx>=? (hashtable-size gcache) 4096)
+                          (hashtable-clear! gcache))
+                        (hashtable-set! gcache cell ne)
+                        ne))))
+          (if (not (vector-ref e 4))
+              (vector-ref e 2)
+              (let ((cns (chez-actx-cns ctx))
+                    (vns (var-cell-ns cell)))
+                (if (or (eq? vns cns) (string=? vns cns))
+                    (vector-ref e 2)
+                    (vector-ref e 3)))))
+        (let ((nm (symbol-t-name sym)))
+          (cond
+            ;; java.util.Map / clojure.lang.Named — a dotted class name.
+            ((hc-fq-class-name? nm) (make-pmap (vector hc-kw-kind hc-kw-class hc-kw-name nm) 2))
+            ;; a dotted name that names a deftype/defrecord whatever its case: a
+            ;; lowercase type name has no Capitalized last segment to go by, and
+            ;; `exception-record in a macro is clj_commons.slingshot_test.exception-record
+            ((hc-deftype-dotted-tag nm)
+             => (lambda (dtag) (make-pmap (vector hc-kw-kind hc-kw-class hc-kw-name dtag) 2)))
+            ;; a bare Capitalized name that names a registered host class — an
+            ;; imported short name (`(:import [java.time ZonedDateTime])` then
+            ;; `(. ZonedDateTime parse s)`). Only when otherwise unresolved, so a
+            ;; same-named var still wins.
+            ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
+                  (host-class-has-statics? nm))
+             (make-pmap (vector hc-kw-kind hc-kw-class hc-kw-name nm) 2))
+            ;; a bare Capitalized name that names a deftype/defrecord defined in this
+            ;; session resolves to its "ns.Name" class-name STRING (jolt models a class
+            ;; as its name), matching (type inst)/(class inst) — so (= SomeType
+            ;; (type inst)) holds and (instance? SomeType x) works whether the type was
+            ;; :import-ed or referenced locally. As with host classes, only fires when
+            ;; otherwise unresolved (a same-named var wins). chez-deftype-simple->tag
+            ;; is a forward ref to records.ss (bound by analyze time).
+            ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
+                  (chez-deftype-simple->tag nm))
+             => (lambda (dtag) (make-pmap (vector hc-kw-kind hc-kw-class hc-kw-name dtag) 2)))
+            (else (make-pmap (vector hc-kw-kind hc-kw-unresolved hc-kw-name nm) 2)))))))
 
 ;; Every unqualified var name resolvable from the compile ns — the current ns's
 ;; own interns plus clojure.core's publics (referred into every namespace). The
@@ -1052,6 +1209,19 @@
     (when (and msg hc-replacement-recorder) (hc-replacement-recorder msg)))
   (hc-mint-walked! ns-name nm)
   (declare-var! ns-name nm)
+  ;; Keep the per-thread resolve cache warm across consecutive defs in one ns:
+  ;; evict only the newly interned name and advance cns-bsize if it grew by 1.
+  (let ((st (hc-resolve-cache-param)))
+    (when (and st (eqv? (vector-ref st 0) (get-thread-id))
+               (let ((cns (vector-ref st 1)))
+                 (and (string? cns) (or (eq? cns ns-name) (string=? cns ns-name)))))
+      (let ((b (or (vector-ref st 4) (hashtable-ref ns-cells-index ns-name #f))))
+        (when (and b (fx=? (hashtable-size b) (fx+ (vector-ref st 5) 1)))
+          (hashtable-delete! (vector-ref st 7) (intern-symbol-cell nm))
+          (vector-set! st 4 b)
+          (vector-set! st 5 (hashtable-size b))
+          (when (and core-cells-bucket (string=? ns-name "clojure.core"))
+            (vector-set! st 6 (hashtable-size core-cells-bucket)))))))
   jolt-nil)
 
 ;; --- syntax-quote lowering ---------------------------------------------------

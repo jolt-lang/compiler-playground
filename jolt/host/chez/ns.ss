@@ -123,7 +123,8 @@
 (define ns-alias-table (make-hashtable string-hash string=?))
 (define (chez-register-alias! cns alias target)
   (jolt-with-mutex ns-map-mu
-    (hashtable-set! (ns-sub-table/locked ns-alias-table cns) alias target)))
+    (hashtable-set! (ns-sub-table/locked ns-alias-table cns) alias target))
+  (jolt-ns-resolve-bump! cns))
 (define (chez-resolve-alias cns alias)
   (ns-sub-ref ns-alias-table cns alias))
 ;; :refer brings an UNQUALIFIED name into cns.  The table value records both
@@ -181,7 +182,7 @@
     (when (refer-replacement-ok? cns name (refer-prior-cell cns name ns-core-mapped-cell) new-cell quiet?)
       (jolt-with-mutex ns-map-mu
         (hashtable-set! (ns-sub-table/locked ns-refer-table cns) name (cons target src)))
-      (when (and prior (not (eq? prior new-cell))) (jolt-ns-resolve-bump! cns)))))
+      (jolt-ns-resolve-bump! cns))))
 ;; refer-all (a bare `use`): cns -> list of fully-referred target ns names. A name
 ;; not found per-name resolves to the first refer-all target that defines it.
 (define ns-refer-all-table (make-hashtable string-hash string=?))
@@ -231,7 +232,7 @@
               taken)
     (chez-register-refer-all! cns target)
     (chez-register-refer-all-excludes! cns target excl)
-    (unless (null? taken) (jolt-ns-resolve-bump! cns))))
+    (jolt-ns-resolve-bump! cns)))
 (define (chez-register-refer-all! cns target)
   ;; read-modify-write of a list, so it is one step: two threads `use`-ing
   ;; different namespaces into one cns would otherwise each cons onto the value
@@ -617,7 +618,7 @@
 (define kw-private (keyword #f "private"))
 (define (var-private? c)
   (let ((m (var-cell-meta c)))
-    (and m (jolt-truthy? (jolt-get m kw-private)))))
+    (and (pmap? m) (jolt-truthy? (pmap-fast-get m kw-private #f)))))
 ;; A namespace maps class names as well as vars, and the JVM keeps the two apart:
 ;; a class mapping is an IMPORT, never an intern, so ns-interns / ns-publics /
 ;; ns-map's intern layer must skip it. jolt holds a class mapping as a cell —
@@ -916,6 +917,7 @@
       (hashtable-delete! ns-has-vars-set nm)  ; keep the O(1) index honest, else a
                                               ; later require of nm would no-op
       (hashtable-delete! ns-cells-index nm)   ; and the ns->cells bucket with it
+      (when (string=? nm "clojure.core") (set! core-cells-bucket #f))
       (vector-for-each
         (lambda (k) (let ((c (hashtable-ref var-table k #f)))
                       (when (and c (string=? (var-cell-ns c) nm))
@@ -1166,7 +1168,8 @@
   (let ((cns (ns-desig->name ns-desig)))
     (jolt-with-mutex ns-map-mu
       (let ((t (hashtable-ref ns-alias-table cns #f)))
-        (when t (hashtable-delete! t (symbol-t-name alias-sym))))))
+        (when t (hashtable-delete! t (symbol-t-name alias-sym)))))
+    (jolt-ns-resolve-bump! cns))
   jolt-nil)
 
 ;; refer: bring the public vars of `ns-sym` into the current ns as unqualified
@@ -1264,13 +1267,15 @@
     (jolt-with-mutex ns-map-mu
       (let ((cur (hashtable-ref ns-core-exclude-table cns #f)))
         (hashtable-set! ns-core-exclude-table cns
-          (if cur (core-withheld-meet cur clause) clause))))))
+          (if cur (core-withheld-meet cur clause) clause))))
+    (jolt-ns-resolve-bump! cns)))
 (define (chez-core-excluded? cns name)
   (let ((cur (hashtable-ref ns-core-exclude-table cns #f)))
     (and cur
-         (if (eq? (car cur) 'excl)
-             (and (hashtable-ref (cdr cur) name #f) #t)
-             (not (hashtable-ref (cdr cur) name #f))))))
+         (let ((s (cdr cur)))
+           (if (eq? (car cur) 'excl)
+               (and (fx>? (hashtable-size s) 0) (hashtable-ref s name #f) #t)
+               (not (hashtable-ref s name #f)))))))
 ;; The implicit clojure.core refer of `name` in `cns`: blocked by a
 ;; :refer-clojure exclusion or an ns-unmap tombstone. The one test the compiler
 ;; (host-contract.ss hc-resolve-cell), resolve, ns-resolve and ns-refers share.
@@ -1431,6 +1436,7 @@
             (new (apply jolt-invoke f cur args)))
        (var-cell-meta-set! ref new)
        (var-meta-sync-macro! ref new)
+       (when (string=? (var-cell-ns ref) "clojure.core") (jolt-resolve-epoch-bump!))
        new))
     ((jolt-builtin-ireference? ref)
      (let* ((cur (let ((m (jolt-meta ref))) (if (jolt-nil? m) (jolt-hash-map) m)))
@@ -1445,6 +1451,7 @@
     ((var-cell? ref)
      (var-cell-meta-set! ref m)
      (var-meta-sync-macro! ref m)
+     (when (string=? (var-cell-ns ref) "clojure.core") (jolt-resolve-epoch-bump!))
      m)
     ((jolt-builtin-ireference? ref) (meta-table-set! ref m) m)
     (else

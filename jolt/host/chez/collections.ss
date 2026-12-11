@@ -1538,10 +1538,15 @@
              ((let ((x (sa-uvector-ref arr i))) (and (fixnum? x) (sa-ufx=? x k))) i)
              (else (lp (sa-ufx+ i 2))))))
     ((string? k)
-     (let lp ((i 0))
-       (cond ((sa-ufx>=? i n) -1)
-             ((let ((x (sa-uvector-ref arr i))) (and (string? x) (string=? x k))) i)
-             (else (lp (sa-ufx+ i 2))))))
+     (let ((kl (string-length k)))
+       (let lp ((i 0))
+         (cond ((sa-ufx>=? i n) -1)
+               ((let ((x (sa-uvector-ref arr i)))
+                  (and (string? x)
+                       (or (eq? x k)
+                           (and (sa-ufx=? (string-length x) kl) (string=? x k)))))
+                i)
+               (else (lp (sa-ufx+ i 2)))))))
     ;; A char key fell to the generic jolt=2 arm, which is what a SCANNER keyed on
     ;; a set of characters does per input position — #{\space \tab \newline} and
     ;; friends are how Clojure spells a character class. A char is an immediate, so
@@ -1621,7 +1626,7 @@
      (let ((ck ck0) (k k0))
        (cond ((keyword-t? ck) (and (keyword-t? k) (eq? ck k)))
              ((fixnum? ck) (and (fixnum? k) (fx=? ck k)))
-             ((string? ck) (and (string? k) (string=? ck k)))
+             ((string? ck) (and (string? k) (or (eq? ck k) (string=? ck k))))
              ((char? ck) (eq? ck k))
              (else (jolt=2 ck k)))))))
 
@@ -1779,7 +1784,7 @@
                               (ck (vector-ref arr i)))
                          (if (cond ((keyword-t? ck) (and (keyword-t? k) (eq? ck k)))
                                    ((fixnum? ck) (and (fixnum? k) (fx=? ck k)))
-                                   ((string? ck) (and (string? k) (string=? ck k)))
+                                   ((string? ck) (and (string? k) (or (eq? ck k) (string=? ck k))))
                                    ;; chars are immediates: equal is eq?
                                    ((char? ck) (eq? ck k))
                                    (else (jolt=2 ck k)))
@@ -1850,14 +1855,35 @@
     (if (null? kvs) m (loop (pmap-put-hash m (car kvs) (cadr kvs)) (cddr kvs)))))
 (define (odd-kvs-error who)
   (throw-jvm (quote IllegalArgumentException) (string-append "odd number of " who)))
-;; The one- and two-entry shapes are fixed arities so a dynamic literal of that
-;; size ({:a x :b y}, the commonest) builds without a rest list.
+;; The one- through five-entry shapes are fixed arities so dynamic literals of
+;; those sizes (IR nodes, pos maps, env maps) build without a rest list, length
+;; scan, or amap-from-kvs when keys are distinct interned keywords.
 (define jolt-hash-map
   (case-lambda
     (() empty-pmap)
     ((k v) (make-pmap (vector k v) 1))
     ((k1 v1 k2 v2)
-     (if (jolt=2 k1 k2) (make-pmap (vector k1 v2) 1) (make-pmap (vector k1 v1 k2 v2) 2)))
+     (if (and (keyword-t? k1) (keyword-t? k2))
+         (if (eq? k1 k2) (make-pmap (vector k1 v2) 1) (make-pmap (vector k1 v1 k2 v2) 2))
+         (if (jolt=2 k1 k2) (make-pmap (vector k1 v2) 1) (make-pmap (vector k1 v1 k2 v2) 2))))
+    ((k1 v1 k2 v2 k3 v3)
+     (if (and (keyword-t? k1) (keyword-t? k2) (keyword-t? k3)
+              (not (eq? k1 k2)) (not (eq? k1 k3)) (not (eq? k2 k3)))
+         (make-pmap (vector k1 v1 k2 v2 k3 v3) 3)
+         (amap-slots->pmap (amap-from-kvs (list k1 v1 k2 v2 k3 v3) 3))))
+    ((k1 v1 k2 v2 k3 v3 k4 v4)
+     (if (and (keyword-t? k1) (keyword-t? k2) (keyword-t? k3) (keyword-t? k4)
+              (not (eq? k1 k2)) (not (eq? k1 k3)) (not (eq? k1 k4))
+              (not (eq? k2 k3)) (not (eq? k2 k4)) (not (eq? k3 k4)))
+         (make-pmap (vector k1 v1 k2 v2 k3 v3 k4 v4) 4)
+         (amap-slots->pmap (amap-from-kvs (list k1 v1 k2 v2 k3 v3 k4 v4) 4))))
+    ((k1 v1 k2 v2 k3 v3 k4 v4 k5 v5)
+     (if (and (keyword-t? k1) (keyword-t? k2) (keyword-t? k3) (keyword-t? k4) (keyword-t? k5)
+              (not (eq? k1 k2)) (not (eq? k1 k3)) (not (eq? k1 k4)) (not (eq? k1 k5))
+              (not (eq? k2 k3)) (not (eq? k2 k4)) (not (eq? k2 k5))
+              (not (eq? k3 k4)) (not (eq? k3 k5)) (not (eq? k4 k5)))
+         (make-pmap (vector k1 v1 k2 v2 k3 v3 k4 v4 k5 v5) 5)
+         (amap-slots->pmap (amap-from-kvs (list k1 v1 k2 v2 k3 v3 k4 v4 k5 v5) 5))))
     (kvs
      (let ((n2 (length kvs)))
        (when (fxodd? n2) (odd-kvs-error "map literal entries"))
