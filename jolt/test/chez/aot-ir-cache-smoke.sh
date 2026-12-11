@@ -246,5 +246,68 @@ else
   bad "(l) u1='$u1' u2='$u2' u2_hit=$u2_hit u2_rec=$u2_rec u3='$u3' u3_hit=$u3_hit"
 fi
 
+# (m) .jirc fallback promotion: Tier-0-punted and unserializable-IR namespaces
+# write .t0 on Run 1, promote to .so on Run 2, and hit .so on Run 3 (0 miss-ir)
+# while normal .jirc deps and consumers hit .jirc across Runs 2 and 3.
+mkdir -p "$tmp/p6/src/fb"
+cat > "$tmp/p6/src/fb/dep.clj" <<'EOF'
+(ns fb.dep)
+(def k :a)
+EOF
+cat > "$tmp/p6/src/fb/unser.clj" <<'EOF'
+(ns fb.unser (:require [fb.dep :as d]))
+(defmacro emit-sm [] (list 'quote (sorted-map :a 1)))
+(def sm (emit-sm))
+(defn get-a [] (get sm d/k))
+EOF
+cat > "$tmp/p6/src/fb/rec.clj" <<'EOF'
+(ns fb.rec (:require [fb.dep :as d]))
+(defrecord Box [v])
+(defmacro emit-box [] (list 'quote (->Box 42)))
+(def b (emit-box))
+(defn get-v [] (:v b))
+EOF
+cat > "$tmp/p6/src/fb/main.clj" <<'EOF'
+(ns fb.main (:require [fb.unser :as u] [fb.rec :as r]))
+(defn run [] [(u/get-a) (r/get-v)])
+EOF
+echo '{:paths ["src"]}' > "$tmp/p6/deps.edn"
+c6="$(mktemp -d)"
+run_fb() {
+  (cd "$tmp/p6" && JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$c6" \
+     JOLT_DEBUG=1 JOLT_QUIET=1 "$jolt" \
+     -e '(require (quote fb.main)) (println (fb.main/run))' 2>"$tmp/log") || true
+}
+fb1="$(run_fb)"
+fb1_mir="$(grep -c '\[jolt.aot\] miss-ir fb\.' "$tmp/log" || true)"
+fb1_cir="$(grep -c '\[jolt.aot\] cached-ir fb\.' "$tmp/log" || true)"
+fb1_irf="$(grep -c '\[jolt.aot\] ir-fallback fb\.rec' "$tmp/log" || true)"
+fb1_irfu="$(grep -c '\[jolt.aot\] ir-fallback fb\.unser' "$tmp/log" || true)"
+fb1_t0="$(find "$c6" -name '*.t0' | wc -l | tr -d ' ')"
+fb1_so="$(find "$c6" -name '*.so' | wc -l | tr -d ' ')"
+fb1_jirc="$(find "$c6" -name '*.jirc' | wc -l | tr -d ' ')"
+fb2="$(run_fb)"
+fb2_hir="$(grep -c '\[jolt.aot\] hit-ir fb\.' "$tmp/log" || true)"
+fb2_m="$(grep -c '\[jolt.aot\] miss fb\.' "$tmp/log" || true)"
+fb2_mir="$(grep -c '\[jolt.aot\] miss-ir fb\.' "$tmp/log" || true)"
+fb2_so="$(find "$c6" -name '*.so' | wc -l | tr -d ' ')"
+fb3="$(run_fb)"
+fb3_hir="$(grep -c '\[jolt.aot\] hit-ir fb\.' "$tmp/log" || true)"
+fb3_hit="$(grep -c '\[jolt.aot\] hit fb\.' "$tmp/log" || true)"
+fb3_mir="$(grep -c '\[jolt.aot\] miss-ir fb\.' "$tmp/log" || true)"
+fb3_m="$(grep -c '\[jolt.aot\] miss fb\.' "$tmp/log" || true)"
+rm -rf "$c6"
+if [ "$fb1" = "[1 42]" ] && [ "$fb1_mir" = 4 ] && [ "$fb1_cir" = 2 ] \
+   && [ "$fb1_irf" = 1 ] && [ "$fb1_irfu" = 0 ] \
+   && [ "$fb1_t0" = 2 ] && [ "$fb1_so" = 0 ] && [ "$fb1_jirc" = 2 ] \
+   && [ "$fb2" = "[1 42]" ] && [ "$fb2_hir" = 2 ] && [ "$fb2_m" = 2 ] \
+   && [ "$fb2_mir" = 0 ] && [ "$fb2_so" = 2 ] \
+   && [ "$fb3" = "[1 42]" ] && [ "$fb3_hir" = 2 ] && [ "$fb3_hit" = 2 ] \
+   && [ "$fb3_mir" = 0 ] && [ "$fb3_m" = 0 ]; then
+  ok "(m) .jirc fallback promotes punted and unserializable namespaces to .so"
+else
+  bad "(m) fb1='$fb1'(mir=$fb1_mir cir=$fb1_cir irf=$fb1_irf irfu=$fb1_irfu t0=$fb1_t0 so=$fb1_so jirc=$fb1_jirc) fb2='$fb2'(hir=$fb2_hir m=$fb2_m mir=$fb2_mir so=$fb2_so) fb3='$fb3'(hir=$fb3_hir hit=$fb3_hit mir=$fb3_mir m=$fb3_m)"
+fi
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]

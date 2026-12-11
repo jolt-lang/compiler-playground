@@ -2912,9 +2912,13 @@
                            (jolt-ir-capture #f))
               (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))
          ((aot-ir-cache-enabled?)
-          (aot-info (string-append "miss-ir " name))
-          (let ((ks (force source)))
-            (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) 'ir)))))
+          ;; A prior .jirc attempt for this exact key that punted Tier-0 or
+          ;; bailed on an unserializable literal wrote sidecars + <base>.t0.
+          ;; Route to the .scm -> .so publish path instead of repeating miss-ir.
+          (let ((mode (if (file-exists? (aot-first-miss-marker base)) #f 'ir)))
+            (aot-info (string-append (if mode "miss-ir " "miss ") name))
+            (let ((ks (force source)))
+              (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) mode))))))
          (else
           (let ((first? (and (aot-two-stage?)
                              (not (file-exists? (aot-first-miss-marker base))))))
