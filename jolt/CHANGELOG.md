@@ -7,7 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
+  (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
+  when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
+  whose `startInstant`, `command`, `arguments`, `commandLine`, `user` and
+  `totalCpuDuration` are each an `Optional`, empty when the OS won't say. The
+  start instant has the JVM's millisecond resolution, where `ps` gives whole
+  seconds. Read from libproc and `sysctl` on macOS, from `/proc` on Linux,
+  and on Windows from a Toolhelp snapshot, `GetProcessTimes`,
+  `QueryFullProcessImageNameW` and the process token, where `user` is
+  `DOMAIN\name` and, as on the JVM, `arguments` and `commandLine` are empty.
+  Handles from `Process.toHandle` get the same methods.
+
+- **`java.util.HexFormat`.** `of`, `ofDelimiter`, the `with*` builders and
+  their accessors, `formatHex` (whole array, a range, or into an Appendable),
+  `parseHex` (from a CharSequence, a range or a char array), `toHexDigits`,
+  `fromHexDigits`, `fromHexDigitsToLong`, `isHexDigit` and `fromHexDigit`, with
+  the JDK's exceptions and messages. jolt integers carry no byte, short or int
+  width, so `toHexDigits` of any number takes the long overload and gives 16
+  digits; `(.toHexDigits f x 2)` asks for fewer. The shim loads on first use.
+
+- **`java.util.concurrent.ThreadLocalRandom`.** `current` answers one shared
+  instance whose draws come from the calling thread's own SplitMix64 state.
+  It has `nextInt`, `nextLong` and `nextDouble` with no bound, a bound, or an
+  origin and bound, plus `nextFloat`, `nextGaussian`, `nextBoolean`,
+  `nextBytes` and the `ints`, `longs` and `doubles` streams. Bounded longs are
+  drawn in exact integers, so a range past 2^53 is exact. Bad bounds throw the
+  JDK's IllegalArgumentException, and `setSeed` is
+  UnsupportedOperationException.
+
 ### Changed
+
+- **Direct TZif zoneinfo parsing for timezone offsets and abbreviations.**
+  `jolt.host/tz-offset-seconds` and timezone abbreviation lookups now parse
+  standard IANA TZif binary files (v1–v4, honoring `TZDIR` and rejecting path
+  traversal) directly in Chez Scheme once per zone, caching transition tables
+  and trailing POSIX TZ rules (for post-2038 dates) in a lock-free immutable
+  snapshot. Sequential uncached lookups no longer acquire `tzp-mutex` or
+  mutate `TZ`/`tzset()`, cutting 1,000 distinct `America/New_York` offset
+  lookups from ~215 ms to ~0.10 ms (>2,000× faster) while falling back to the
+  existing libc probe when no tzfile is available. On Android, where bionic
+  keeps every zone in one bundled `tzdata` file rather than a file per zone,
+  zones are read out of that bundle (the tzdata module's copy, then the system
+  image's). A zone is read once per process, so a tzdata update installed
+  while it runs is seen after a restart, as libc does with `TZ` unchanged.
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the
@@ -24,6 +69,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Hash values are unchanged.
 
 ### Performance
+
+- **Source loads read the compiler's dynamic vars through their cells.**
+  `*unchecked-math*`, `*allow-unresolved-vars*`, `*compiler-options*`,
+  `*assert*`, `*ns*` and `jolt.host/*invoke-rewrite*` were looked up by name
+  for every node the analyzer and Tier-0 handled. Loading 2000 small `defn`s
+  is about 4% faster, cache-off library loads 2-3%.
+- **The analyzer resolves a call's head once.** It asked about the same
+  symbol up to five times in a row, each a walk of the namespace, refer and
+  clojure.core tables by `"ns/name"` string, and `var-private?` interned
+  `:private` on every call. With the change above, source loads are 7-9%
+  faster than 0.8.34.
+- **A refer or a `remove-ns` no longer stops other namespaces' functions from
+  tiering up.** What a name means is tracked per namespace, so changing it in
+  one namespace leaves every other namespace's Tier-0 code eligible to compile.
+- **Loading checks and packs each form for less.** The success-type check no
+  longer builds an `"ns/name"` key per call node for tables a load leaves
+  empty, `get` on a keyword or a number answers nil without walking the
+  registered lookup arms, Tier-0 takes its packing locks once per form instead
+  of per node, and whether an `eval` compiles in place is worked out only
+  when a form has one.
+- **The analyzer does less per form.** A macro's arguments are walked for
+  reader shapes and their names resolved once per top-level form instead of
+  at every expansion level; a top-level fn skips the free-local walk; a new
+  local rebuilds only the env tables that knew its name; and a fn body with
+  no `recur` skips the tail-position check. Source loads are 15-19% faster
+  than 0.8.34 in all.
+- **Records and types with more than 8 fields keep their fields inline.** A
+  `defrecord` or `deftype` wider than 8 fields used to spill its fields into a
+  separate vector, so construction cost two allocations and a rest-list and
+  `assoc` copied twice. Every width is now one record, like a JVM class:
+  constructing a 24-field record drops from about 130 ns to 20 ns, and `assoc`
+  on it from about 120 ns to 65 ns. Record `assoc` also skips the generic
+  dispatch wrappers, about 25% faster at any width. Images go to format 19;
+  older images with wide records still restore. Gambit keeps the spill layout.
+
+- **Record `=` and `hash`, map and set `hash`, and `apply` are faster.** `=` on
+  two records reads their fields straight from the record slots: 176 ns to 56
+  at 8 fields and 510 ns to 95 at 24. Hashing a record takes its key hashes
+  from the type and mixes in 32-bit arithmetic without per-step sign fixes,
+  and map and set hashing no longer allocate per entry: hashing a fresh
+  24-field record drops from 1.2 us to 0.52, a fresh 8-entry map from 395 ns
+  to 250. `apply` reads a vector of arguments by index and calls a fn
+  directly, and a variadic core fn such as `+` folds a vector rest a chunk at
+  a time: `(apply ->R8 v)` drops from 168 ns to 83 and `(apply + v)` from 330
+  ns to 123.
+
+- **Faster `random-uuid` and 128-bit `java.util.UUID` representation.** `juuid`
+  now stores its 128 bits directly as two signed 64-bit integers (`msb`, `lsb`)
+  with a lazily formatted and cached canonical string, eliminating hex
+  re-parsing in `getMostSignificantBits`, `getLeastSignificantBits`, `compare`,
+  `hash`, `version`, and `variant` and eager string formatting in `(UUID. msb
+  lsb)` and `(random-uuid)`. The Chez host CSPRNG (`jolt-random-bytes` and
+  `random-uuid`) now refills a per-carrier 4 KiB buffer via `arc4random_buf` on
+  POSIX hosts that provide it (falling back to mutex-guarded `/dev/urandom` on
+  other POSIX hosts and `BCryptGenRandom` on Windows), keying the buffer by
+  thread and process id, guarding fast-path slices against fiber preemption,
+  and zeroing consumed slices. Micro-benchmarks (500k ops, median of 5):
+  `(random-uuid)` 1941.2 → 42.7 ns/op (~45x), `(UUID. m l)` + `getMost`/`getLeast`
+  round-trip 1224.0 → 252.3 ns/op (~4.9x), `(compare u1 u2)` 897.0 → 55.7 ns/op
+  (~16x), `(hash u)` 487.0 → 122.9 ns/op (~4.0x). State-image format 18 reads
+  legacy `chez-juuid-v1` records from format 2–17 images transparently.
+
+- **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
+  only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
+  `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in
+  its own body to a direct jump to the handler, skipping the backtrace capture
+  and catch dispatch of a full throw. Throws from called functions, lazy seqs
+  and closures still go through the ordinary catch.
 
 - **An `instance?` miss stays cheap once a library registers an instance
   check.** Loading `jolt.socket`, `jolt.time` or core.async registers a library
@@ -57,6 +170,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(aget a i)` on a byte or long array at an in-range index is read in
   `nth`'s array arm instead of through three more calls; a 115-byte scan
   without a `^bytes` hint went from ~2.1x the hinted scan to ~1.25x (#2177).
+
+- **A first run loads as fast as one with the cache off.** On an AOT cache
+  miss, emitting each form's Scheme for the cache took longer than analysing
+  and running it, and that Scheme only serves later runs. A namespace's first
+  miss under a key now writes only the small sidecar files its key needs, and
+  its second miss emits and publishes the artifact, as every miss did before.
+  On a generated 5,216-line project the first run loads in 3.8 s (3.8 s with
+  the cache off, 10.6 s before); the second still takes 10.6 s, and the third
+  is a hit. This covers a fresh checkout, a CI job and every consumer of an
+  edited macro namespace. `JOLT_AOT_TWO_STAGE=0` publishes on the first miss
+  (#2167).
 
 - **Hot code loaded from source runs compiled.** A namespace the AOT cache
   misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
@@ -120,6 +244,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measures these shapes.
 
 ### Fixed
+
+- **A refer that takes a name over warns, and code compiled before it keeps
+  the old var.** `(refer 'clojure.string :only '[replace])`, a `use`, or an
+  `ns` that `:refer`s a clojure.core name now prints the JVM's `WARNING: …
+  already refers to` (and `REJECTED: …` for a name the namespace interned),
+  and a function compiled against `clojure.core/replace` no longer switches to
+  the new var when Tier-0 recompiles it hot. The same holds across `remove-ns`.
+  A `refer-clojure` that runs after a `:require` maps clojure.core's names
+  back over the referred ones, as on the JVM.
+- **`:refer :all` and `use` copy the target's public vars when they run.**
+  A var the target namespace defines afterwards is no longer referred, as on
+  the JVM.
+- **`apply` hands a variadic fn the argument seq itself as its rest.** As
+  `RestFn.applyTo` does on the JVM, `(apply (fn [& r] r) s)` answers `s`, and
+  `(apply f [1 2 3])` gives `f` the vector's `ChunkedSeq`, which is `counted?`.
+  The rest used to be rebuilt as a `Cons` cell in front of the remainder.
+
+- **Two fibers reading one socket could hang at EOF.** With the persistent
+  edge-triggered poller, a fiber whose read answered EAGAIN just before the
+  last edge arrived could park after that edge had already woken the other
+  reader, and nothing would wake it again. The poller now counts each fd's
+  edges and remembers the count each fiber last saw, so a wait that missed an
+  edge retries instead of parking.
+- **`ProcessHandle.descendants` lists processes on Windows.** It answered
+  none there. It now reads parents from a Toolhelp snapshot and, as the JVM
+  does, skips a process that started before its listed parent, whose pid was
+  reused.
+
+- **A `defn` calls itself through its var, as on the JVM.** `defn` named its
+  fn so a self-call went straight to the local, past the var: `with-redefs`
+  of a recursive fn, `(alter-var-root #'fib memoize)` and a re-def never
+  reached the recursion, and memoized recursion stayed exponential. The
+  reference's `defn` leaves the fn unnamed. The name now only labels the
+  class and trace frames; a self-call reads the var's root and, while it still
+  holds this fn, calls it directly, so recursion costs about 10% (fib 30:
+  6.8 ms before, 7.7 ms now). A `^:dynamic` defn's self-call reads the var
+  as any call does, so it sees a `binding`. Direct-linked builds are
+  unchanged.
+
+- **`SQLException` chains.** `setNextException` appends at the end of the
+  chain and `getNextException` reads it back, as on the JDK. `getNextException`
+  always answered nil and `setNextException` was missing, so code that walks a
+  driver error's chain (a lost connection with the lock error behind it) saw
+  only the first link. An argument that is not a `SQLException` is refused
+  with the JVM's `ClassCastException`.
+
+- **A checkcast message names the class's real JDK module.** Every `java.*`
+  class was said to be in `java.base`; `java.sql.SQLException` is in module
+  `java.sql` of loader `'platform'`, `java.util.logging` classes in
+  `java.logging`, and so on.
+
+- **Constructor and instance-method arguments evaluate left to right in
+  compiled code.** `(UUID. (.getLong in) (.getLong in))`, `(Rec. a b)` and
+  `(.put m (f) (g))` ran their arguments right to left once compiled (Chez's
+  operand order at optimize-level 3), so the two reads above swapped halves.
+  Tier-0 already had the JVM's order. A hinted argument is still cast right
+  after it is evaluated.
+
+- **Threads draw their own `rand` streams.** A thread started after its parent
+  had called `rand`, `rand-int` or `Math/random` inherited the parent's
+  generator state and never reseeded, so every such thread drew the same
+  values. Each thread now seeds on its first draw.
+
+- **`java.util.Random` has `nextGaussian` and `setSeed`.** Both threw "No
+  matching method". `nextGaussian` is the JDK's polar method, caching the
+  second value of each pair, so a seeded Random consumes the same draws as on
+  the JVM; its last digit follows the platform's `log`. `setSeed` reseeds and
+  drops the cached gaussian.
+
+- **`(.findInternedVar ns sym)` answers.** It threw "No matching method".
+  It now returns the var the namespace interns under the symbol, a declared
+  one included, and nil for a referred var, a class or a qualified symbol, as
+  on the JVM.
+
+- **`(String. int[] offset count)` builds a string from code points.** It
+  rendered the array as `"[I@…"`. It now takes the code points in the range,
+  throws IllegalArgumentException naming an element outside 0..0x10FFFF and
+  StringIndexOutOfBoundsException for a bad range, as the JDK does. A
+  surrogate pair in the array joins into its code point and a lone surrogate
+  is U+FFFD, as in the other string joiners. An int array with no range is no
+  constructor match, since the JDK has no such overload.
+
+- **core.async has upstream's `Channel` protocol.**
+  `clojure.core.async.impl.protocols` now defines `Channel` (`close!`,
+  `closed?`), `Buffer`, `UnblockingBuffer` and `add!`, and every channel
+  (timeout and promise channels included) satisfies `Channel`, so
+  `(impl/closed? ch)` works without reaching into the runtime. `closed?` is a
+  field read and stays true while a closed channel still holds buffered
+  values. `async/close!` on anything that is not a native channel goes through
+  `impl/close!`, as on the JVM, so a `Channel` of your own closes the same
+  way. `clojure.core.async.impl.channels` loads and carries `chan`. A protocol
+  call on a channel (`closed?`, `take!`, `put!`) now finds the channel's
+  class tags first instead of at the end of the host-type chain, about 50 ns
+  a call down from about 270 ns.
+
+- **`Math/log1p` gives the JVM's bits on every platform.** It went through the
+  host's `log`, which on Android (bionic) is an ulp from glibc's and macOS's,
+  so `(Math/log1p 0.64)` came out one ulp off there. It is now fdlibm's
+  `log1p`, the code `StrictMath` runs, and matches it on 50k random inputs.
+
+- **Dependency downloads find Git for Windows' OpenSSL 4.** Git for Windows
+  2.56.1(2) ships `libcrypto-4-x64.dll` and `libssl-4-x64.dll`, and jolt only
+  looked for OpenSSL 3 and 1.1 names, so its HTTPS transport skipped Git's
+  directory and loaded whatever OpenSSL was first on `PATH`, if any. OpenSSL
+  4's names are now tried on every platform (`.so.4` on Linux, `.4.dylib` and
+  Homebrew's `openssl@4` on macOS).
 
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).

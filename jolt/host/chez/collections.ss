@@ -2279,7 +2279,7 @@
   (probe-if-available (lambda () (jolt-transient-new empty-pmap))))
 
 (define (get-fast-probes)
-  (append (list (probe-pmap) (probe-pvec) (probe-pset) "s" jolt-nil)
+  (append (list (probe-pmap) (probe-pvec) (probe-pset) "s" jolt-nil (keyword #f "k") 1 1.5)
           (probe-jrecs)
           (probe-transients)))
 (define (get-arm-reject-fast-type! who pred)
@@ -2412,6 +2412,11 @@
         ;; transients (t-get in transients.ss, loaded later): answered here
         ;; instead of walking every registered arm (no arm may claim one).
         ((jolt-transient? coll) (t-get coll k d))
+        ;; a keyword or a number is not a lookup on either host (RT.getFrom
+        ;; answers null), and a type checker asks one for a field it lacks on
+        ;; every node ((get :long :vec), types/lattice.clj): answered here, not
+        ;; after every arm's predicate. No arm may claim one (get-fast-probes).
+        ((or (keyword? coll) (fixnum? coll) (flonum? coll)) d)
         (else (let loop ((as jolt-get-arms))
                 (cond ((null? as) (jolt-get-base coll k d))
                       (((caar as) coll) ((cdar as) coll k d))
@@ -2690,12 +2695,17 @@
                ((null? (cdr kvs)) (throw-jvm (quote IllegalArgumentException) "assoc expects an even number of key/vals"))
                (else (loop (jolt-assoc1 coll (car kvs) (cadr kvs)) (cddr kvs)))))))))
 (define (jolt-assoc3 coll k v)
-  (if (pmap? coll)
-      (let ((r (pmap-assoc coll k v)) (mt (pmap-meta coll)))
-        (if (or (eq? mt jolt-nil) (eq? r coll))
-            r
-            (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt)))
-      (meta-carry coll (jolt-assoc1 coll k v))))
+  (cond
+    ((pmap? coll)
+     (let ((r (pmap-assoc coll k v)) (mt (pmap-meta coll)))
+       (if (or (eq? mt jolt-nil) (eq? r coll))
+           r
+           (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt))))
+    ;; a record's assoc keeps its meta in the copy, and a deftype's own assoc
+    ;; answers what it answers, as RT.assoc does on the JVM: no meta-carry, and
+    ;; none of the wrappers ahead of the record arm (records-coll.ss jrec-assoc1)
+    ((jrec? coll) (jrec-assoc1 coll k v))
+    (else (meta-carry coll (jolt-assoc1 coll k v)))))
 
 ;; The edits of a fused cond-> chain (jolt.passes.edit-chains), each behind
 ;; its clause's test: (jolt-assoc-when m t1 k1 v1 ...) and (jolt-dissoc-when
@@ -3177,21 +3187,17 @@
     ;; (APersistentMap.mapHasheq = Murmur3.hashUnordered, MapEntry.hasheq = ordered [k v])
     ((pmap? x)
      (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
-         (let* ((result (pmap-fold x
-                        (lambda (k v acc)
-                          (cons (add32 (car acc) (entry-hasheq k v))
-                                (fx+ (cdr acc) 1)))
-                        (cons 0 0)))
-                (h (mix-coll-hash (car result) (cdr result))))
+         (let ((h (mix-coll-hash
+                   (pmap-fold x (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
+                   (pmap-cnt x))))
            (pmap-hasheq-set! x h)
            h)))
     ;; sets hash as hashUnordered of elements
     ((pset? x)
      (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
-         (let* ((result (pset-fold x
-                        (lambda (e acc) (cons (+ (car acc) (jolt-hasheq e)) (fx+ (cdr acc) 1)))
-                        (cons 0 0)))
-                (h (mix-coll-hash (car result) (cdr result))))
+         (let ((h (mix-coll-hash
+                   (pset-fold x (lambda (e acc) (add32 acc (jolt-hasheq e))) 0)
+                   (pset-count x))))
            (pset-hasheq-set! x h)
            h)))
     (else (equal-hash x))))
