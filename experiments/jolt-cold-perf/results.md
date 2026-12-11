@@ -11,6 +11,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-10 | `com-e9680260-10` Single-file binary IR cache (`.jirc`) | `79cdd7541` | 7.84 | 9.55 *(511 `.jirc`)* | 9.55 / 9.55 *(Run 1, 0 workers)* | 2.65 *(Run 2, med. of 3)* | 659 / 766 *(583 warm)* | 512 / 37 MB | 511/511 `hit-ir`, 0 corrupt, 0 fallback; `(workload.main/run 1 1)` = `965603` exact match |
 | 2026-12-10 | `com-e9680260-8` Optimize Chez reader (`reader.ss`) | `d98dc6b05` | 7.17 *(med. of 3)* | 8.31 *(511 `.jirc`)* | 8.31 / 8.31 *(Run 1, 0 workers)* | 2.38 *(Run 2, med. of 3)* | 648 / 643 *(574 warm)* | 512 / 37 MB | `jolt-read-stable` 369.7 → 195.2 ms (-47.2% head-to-head; -53.3% vs 418 ms baseline); reader alloc 251.4 → 86.3 MB (-66%); oracle `965603` exact match |
 | 2026-12-10 | `com-e9680260-7` Optimize success-type check (`types*.clj`) | `a949e3163` | 6.87 *(med. of 3)* | 8.26 *(511 `.jirc`)* | 8.26 / 8.26 *(Run 1, 0 workers)* | 2.64 *(Run 2, med. of 3)* | 593 / 600 *(575 warm)* | 512 / 37 MB | `jolt-check-node!` 865.1 → 165.3 ms (-80.9% head-to-head; -81.2% vs 881 ms baseline); checker alloc 712.8 → 36.4 MB (-94.9%); 0 A/B diffs across 34,928 forms; oracle `965603` exact match |
+| 2026-12-10 | `com-e9680260-4` Defer Tier-0 fn body packing (`interp.ss`) | `7ba0bc7b8` | 6.33 *(med. of 3)* | 7.42 *(511 `.jirc`)* | 7.42 / 7.42 *(Run 1, 0 workers)* | 1.63 *(Run 2, med. of 3)* | 534 / 534 *(519 warm)* | 512 / 37 MB | `ce-tier0-try-eval` 1,629 → 626.9 ms (-1.00 s, -61.5%; 16,346 deferred / 0 eager); `tier-retained` 32.6 MB; Run 2 warm hit -1.01 s; oracle `965603` exact match |
 
 ## Summary Log — `portable200k` Head-to-Head vs `light-cljs` (`.cljc`, 199,135 lines, 562 namespaces)
 
@@ -22,6 +23,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-10 | Jolt `com-e9680260-10` (`.jirc`) | `79cdd7541` | 9.10 | 9.85 / 9.85 *(Run 1, +0.75 s vs uncached)* | 2.81 *(Run 2, med. of 3)* | 688 / 801 *(611 warm)* | 563 / 40 MB | 562/562 `hit-ir`, 0 corrupt, 0 fallback; `(workload.main/run 1 1)` = `172778` exact match |
 | 2026-12-10 | Jolt `com-e9680260-8` (`reader.ss`) | `d98dc6b05` | 8.04 *(med. of 3)* | 9.27 / 9.27 *(Run 1)* | 2.63 *(Run 2, med. of 3)* | 640 / 608 *(584 warm)* | 563 / 40 MB | `jolt-read-stable` 444.2 → 214.6 ms (-51.7% head-to-head; -58.0% vs 511 ms baseline); reader alloc 274.4 → 94.2 MB (-66%); oracle `172778` exact match |
 | 2026-12-10 | Jolt `com-e9680260-7` (`types*.clj`) | `a949e3163` | 7.99 *(med. of 3)* | 9.69 / 9.69 *(Run 1)* | 3.04 *(Run 2, med. of 3)* | 606 / 610 *(585 warm)* | 563 / 40 MB | `jolt-check-node!` 1,041.2 → 176.4 ms (-83.1% head-to-head; -80.5% vs 906 ms baseline); checker alloc 783.9 → 39.7 MB (-94.9%); 0 A/B diffs across 38,176 forms; oracle `172778` exact match |
+| 2026-12-10 | Jolt `com-e9680260-4` (`interp.ss`) | `7ba0bc7b8` | 6.91 *(med. of 3)* | 8.52 / 8.52 *(Run 1)* | 1.77 *(Run 2, med. of 3)* | 547 / 549 *(535 warm)* | 563 / 40 MB | `ce-tier0-try-eval` 1,820 → 711.7 ms (-1.11 s, -60.9%; 17,871 deferred / 0 eager); `tier-retained` 52.2 → 36.6 MB; Run 2 warm hit -1.27 s; oracle `172778` exact match |
 
 ## Exclusive Phase Breakdown (`clj200k`)
 
@@ -31,6 +33,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | Baseline (`d380ee7c9`) | `TWO_STAGE=0 ASYNC=1` | 467 | 771 | 4,155 | 1,003 | 1,871 | 355 | 963 | 9,090 | 840 | 19.17 / 2.13 |
 | `com-e9680260-8` (`d98dc6b05`) | `CACHE=0` (read phase) | 195 *(215 `portable200k`)* | — | — | — | — | — | — | — | — | *(reader -66% alloc)* |
 | `com-e9680260-7` (`a949e3163`) | `CACHE=0` (type-check phase) | — | — | — | 165 *(176 `portable200k`)* | — | — | — | — | — | *(checker -94.9% alloc: 713 → 36 MB)* |
+| `com-e9680260-4` (`7ba0bc7b8`) | `CACHE=0` (Tier-0 pack phase) | — | — | — | — | 627 *(712 `portable200k`)* | — | — | — | — | *(`tier-retained` 32.6 / 36.6 MB)* |
 
 ## Detailed Per-Pellet Entries
 
@@ -96,4 +99,25 @@ Every pellet appends one summary row per table (and a short dated note below wit
   - Run 2 (warm `.jirc`, median of 3): **3.04 s** (`3040.0 / 2997.7 / 3052.9 ms`, RSS **585 MB**).
   - Oracle check `(workload.main/run 1 1)`: `172778` exact match (cold == warm). A/B parity of `check-form` vs `infer` across all **38,176** analyzed forms: **0 diffs**.
 - Verified with `make -C jolt selfhost rettype infer inferscaling wp narrow unit corpus smoke gambitcheck iridentity attributioncheck` (+19 new regression tests in `jolt/host/chez/run-infer.ss`).
+
+### `com-e9680260-4`: Defer Tier-0 function body packing until first invocation (`host/chez/interp.ss`) (2026-12-10, commit `7ba0bc7b8`)
+- Deferred Tier-0 prescan, `const-fold`/`numeric/annotate`, liveness analysis, closure compilation, and `t0-pack` for outermost capture-free `:fn` nodes in `jolt/host/chez/interp.ss`:
+  - Single-pass validation and compact bytevector + object-pool encoding (`t0-pack-fn-ir` -> `t0-packed-ir`) using a single-table keyword ID dispatch (`t0-ir-kw-to-id`), snapshotting protocol call sites (keyed by `(ns, name, argc)`) and non-core var cells (so lazy fns survive `remove-ns` / `zj-reset!`), reserving nested `fnsrc` slots, and installing a lightweight arity-wrapper trampoline preserving arity mask, variadic registration, class hooks, metadata, and `fnsrc` metadata.
+  - Per-OS-thread packing scratch buffers tagged with `(get-thread-id)` and checked out atomically with `box-cas!` so forked threads, preemptive fibers, re-entrancy, and throws never share a live scratch buffer.
+  - Lock-free first-invocation compilation (`t0-force-lazy!`, matching `rt.ss` `deferred-fn-force!`) with atomic commit under `t0-lazy-mu` (no `'compiling` state or `condition-wait`, preventing deadlocks under interrupts and fibers); `t0-live-consts` and nested `fn-classes` are committed only for the winning compile.
+  - Direct IR hot tier-up (`t0-compile-fn-ir`) from `t0-packed-ir` without re-analyzing source text or retaining `xlog`, plus lazy callsite scanning on `t0-flush-callsites!`.
+  - Added 9 regression checks in `jolt/test/chez/tier0-test.ss` covering deferred arity/variadic/`apply` over infinite seqs, immediate `defmacro` calls, 8-thread concurrent first calls with literal identity, protocol redefinition/arity snapshots, `remove-ns` var-cell snapshots, and hot IR tier-up.
+- **`clj200k`** (Chez 10.4.1 release binary, median of 3):
+  - Exclusive `ce-tier0-try-eval` (`tier0-pack`) phase: **1,629 ms** (baseline) → **626.9 ms** (`626.9 / 626.5 / 667.7 ms`, **-1,002 ms / -61.5%**; of which `t0-pack-fn-ir` is `343.5 ms` across **16,346** deferred / **0** eager `:fn` nodes). `tier-retained`: **32.6 MB** (vs ~48 MB baseline).
+  - Uncached (`JOLT_AOT_CACHE=0`, median of 3): **6.33 s** (`6344.9 / 6332.5 / 6298.3 ms`, real `6.45 s`, RSS **534 MB**; down from 6.87 s / 593 MB after `-7` and 7.79 s / 701 MB baseline).
+  - Run 1 (cold `.jirc`): **7.42 s** (`7419.0 ms`, real `7.54 s`, RSS **534 MB**), **512 files / 37 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **1.63 s** (`1633.7 / 1661.1 / 1618.1 ms`, RSS **519 MB**; down from 2.64 s / 575 MB after `-7`, **-1.01 s / -38.3%**).
+  - Oracle check `(workload.main/run 1 1)`: `965603` exact match (cold == warm).
+- **`portable200k`** (Chez 10.4.1 release binary, median of 3):
+  - Exclusive `ce-tier0-try-eval` (`tier0-pack`) phase: **1,820 ms** (baseline) → **711.7 ms** (`711.7 / 663.9 / 718.6 ms`, **-1,108 ms / -60.9%**; of which `t0-pack-fn-ir` is `385.9 ms` across **17,871** deferred / **0** eager `:fn` nodes). `tier-retained`: **36.6 MB** (vs **52.2 MB** baseline, **-30%**).
+  - Uncached (`JOLT_AOT_CACHE=0`, median of 3): **6.91 s** (`6924.0 / 6860.9 / 6906.4 ms`, real `7.02 s`, RSS **547 MB**; down from 7.99 s / 606 MB after `-7` and 8.85 s / 682 MB baseline).
+  - Run 1 (cold `.jirc`): **8.52 s** (`8521.7 ms`, real `8.65 s`, RSS **549 MB**), **563 files / 40 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **1.77 s** (`1787.3 / 1772.2 / 1744.3 ms`, RSS **535 MB**; down from 3.04 s / 585 MB after `-7`, **-1.27 s / -41.8%**).
+  - Oracle check `(workload.main/run 1 1)`: `172778` exact match (cold == warm).
+- Verified with `make -C jolt -j1 tier0 tier0seam tier0census deferredfn fnform threadsafety unit corpus smoke tier0parity attributioncheck`.
 
