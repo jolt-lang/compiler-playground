@@ -2699,8 +2699,34 @@
 ;; it, so a later recompile from the stored source (the runtime specializer,
 ;; specialize.ss spec-owner-reg; Tier-0's tier-up, interp.ss t0-tierup!) is
 ;; only faithful while this has not moved since the source was registered.
+;;
+;; Two counters. This one moves for what reaches every namespace: a macro, a
+;; protocol, a type, a namespace removed. A refer, an unmap, or a def taking a
+;; name over from a refer changes what the name means in ONE namespace, and
+;; moves only that namespace's (jolt-ns-resolve-bump!), so the sites of every
+;; other namespace stay faithful. A site keeps jolt-resolve-epoch-in its own
+;; namespace: the sum of both, which, as neither ever goes down, is the same
+;; only while neither has moved.
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
+(define jolt-ns-epochs (make-hashtable string-hash string=?))
+(define jolt-ns-epochs-mu (make-mutex))
+(define (jolt-ns-epoch-box ns)
+  (or (hashtable-ref jolt-ns-epochs ns #f)
+      (jolt-with-mutex jolt-ns-epochs-mu
+        (or (hashtable-ref jolt-ns-epochs ns #f)
+            (let ((b (box 0)))
+              (hashtable-set! jolt-ns-epochs ns b)
+              b)))))
+(define (jolt-ns-resolve-bump! ns)
+  (if (string? ns)
+      (let ((b (jolt-ns-epoch-box ns)))
+        (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
+      (jolt-resolve-epoch-bump!)))
+(define (jolt-resolve-epoch-in ns)
+  (if (string? ns)
+      (fx+ jolt-resolve-epoch (unbox (jolt-ns-epoch-box ns)))
+      jolt-resolve-epoch))
 (define (var-root-set! c v)
   (when var-root-write-hook (var-root-write-hook c))
   (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
@@ -3115,9 +3141,10 @@
     c))
 ;; Does this DECLARED metadata map ask for a dynamic var? Only a def consults it
 ;; — see def-var! on why the flag is not read back out of the metadata later.
+(define kw-dynamic (keyword #f "dynamic"))
 (define (var-meta-dynamic? m)
   (and m (not (jolt-nil? m))
-       (jolt-truthy? (jolt-get m (keyword #f "dynamic")))))
+       (jolt-truthy? (jolt-get m kw-dynamic))))
 ;; A runtime-defined DYNAMIC var (the *earmuffed* core vars): tagged :dynamic so
 ;; push-thread-bindings accepts it — with no meta entry a var is non-dynamic and
 ;; binding throws, like the JVM.
@@ -3641,6 +3668,13 @@
 ;; clock (as the JVM does) mixed with pid and thread id so two threads starting
 ;; inside the same nanosecond still diverge, and a counter so that even a
 ;; coarse clock cannot hand out one seed twice.
+;;
+;; The flag holds the id of the thread that seeded, not #t: a forked thread
+;; inherits a thread parameter's value AND Chez copies the parent's random state
+;; into it, so a #t flag made every thread forked after its parent drew replay
+;; the parent's stream from the same point, all of them alike. A thread id is
+;; unique among live threads, and the parent is alive while it forks, so an
+;; inherited id never names the child.
 (define random-seeded? (make-thread-parameter #f))
 (define random-seed-counter 0)
 (define random-seed-mutex (make-mutex))
@@ -3657,11 +3691,11 @@
                            (* 2246822519 n))))
     ;; random-seed's domain is 1 .. 2^32-1
     (random-seed (+ 1 (modulo mix 4294967294)))
-    (random-seeded? #t)))
+    (random-seeded? (get-thread-id))))
 
 ;; Every jolt-level draw goes through this, never `random` directly.
 (define (jolt-random n)
-  (unless (random-seeded?) (seed-random!))
+  (unless (eqv? (random-seeded?) (get-thread-id)) (seed-random!))
   (random n))
 
 ;; --- OS entropy ---------------------------------------------------------------
@@ -3672,16 +3706,48 @@
 ;; and password-reset links, where guessable means forgeable. The bytes behind a
 ;; UUID therefore come from the OS, not from any seeded PRNG.
 ;;
-;; Resolved lazily on first use and cached, never at load time: in a built binary
-;; top-level forms run during heap build, so a port opened there would be baked
-;; into the image and be a stale descriptor — shared by every process started
-;; from it — by the time anything drew from it.
-(define entropy-source 'unset)      ; 'unset | #f | input port (posix) | procedure (windows)
+;; Resolved lazily on first use and cached per process (keyed by get-process-id),
+;; never at load time: in a built binary top-level forms run during heap build,
+;; so a descriptor or buffered bytes from build time would be stale or shared
+;; across every process started from the image.
+;;
+;; Each thread keeps a private 4 KiB CSPRNG refill buffer keyed by both
+;; get-thread-id (child threads inherit Chez thread-parameters) and
+;; get-process-id (guards heap images and POSIX fork). Fibers on one carrier
+;; share get-thread-id and entropy-buf-param, so fast-path draws run with
+;; interrupts disabled (preventing timer preemption mid-draw), while refills
+;; fill a fresh local bytevector outside disable-interrupts and publish it
+;; atomically. Consumed slices are zeroed immediately so issued tokens do not
+;; linger in the buffer. On POSIX, arc4random_buf (macOS/BSD/glibc>=2.36)
+;; refills without a file descriptor or mutex; hosts without it fall back to a
+;; mutex-guarded /dev/urandom read.
+(define entropy-buf-size 4096)
+(define entropy-source-mutex (make-mutex))
+(define entropy-source 'unset)      ; 'unset | #f | (lambda (bv n) -> boolean)
+(define entropy-source-pid #f)
+(define entropy-buf-param (make-thread-parameter #f)) ; #f | #(tid pid bv pos end)
+
+(define (entropy-open-arc4random)
+  (let ((f (jolt-foreign-proc-safe "arc4random_buf" '(u8* size_t) 'void)))
+    (and f (lambda (bv n) (f bv n) #t))))
 
 (define (entropy-open-urandom)
   (guard (e (#t #f))
     (and (file-exists? "/dev/urandom")
-         (open-file-input-port "/dev/urandom" (file-options) (buffer-mode none)))))
+         (let ((p (open-file-input-port "/dev/urandom" (file-options) (buffer-mode none))))
+           (and p
+                (lambda (bv n)
+                  ;; Serialize reads on the shared port across threads; short
+                  ;; reads are legal on a character device — loop to n.
+                  (jolt-with-mutex entropy-source-mutex
+                    (let loop ((got 0))
+                      (or (fx>=? got n)
+                          (let ((k (get-bytevector-n! p bv got (fx- n got))))
+                            (and (fixnum? k) (fx>? k 0) (loop (fx+ got k)))))))))))))
+
+(define (entropy-open-posix)
+  (or (entropy-open-arc4random)
+      (entropy-open-urandom)))
 
 ;; Windows has no /dev/urandom. BCryptGenRandom with a null algorithm handle and
 ;; BCRYPT_USE_SYSTEM_PREFERRED_RNG (2) is the documented system CSPRNG;
@@ -3705,47 +3771,139 @@
                (lambda (bv n) (f bv n)))))))
 
 (define (jolt-entropy-source)
-  (when (eq? entropy-source 'unset)
-    (set! entropy-source
-          (if (eq? (sa-os-family) 'windows)
-              (entropy-open-windows)
-              (entropy-open-urandom))))
-  entropy-source)
+  (let ((pid (get-process-id)))
+    (if (and (not (eq? entropy-source 'unset)) (eqv? entropy-source-pid pid))
+        entropy-source
+        (jolt-with-mutex entropy-source-mutex
+          (when (or (eq? entropy-source 'unset) (not (eqv? entropy-source-pid pid)))
+            (set! entropy-source
+                  (if (eq? (sa-os-family) 'windows)
+                      (entropy-open-windows)
+                      (entropy-open-posix)))
+            (set! entropy-source-pid pid))
+          entropy-source))))
 
 (define entropy-warned? #f)
 (define (entropy-warn-once!)
   (unless entropy-warned?
-    (set! entropy-warned? #t)
-    ;; Loud, once: silently degrading a CSPRNG to a clock-seeded PRNG is how
-    ;; guessable session ids ship. Uniqueness still holds; unpredictability does not.
-    ;; Not under JOLT_WARNINGS (#1292): it fires only when the process really
-    ;; has no entropy source, which no platform jolt ships lacks, so it is
-    ;; never noise, and opting in to a security downgrade's notice is wrong.
-    (display "jolt: no OS entropy source available -- random-uuid is falling back to the seeded PRNG\n"
-             (console-error-port))))
+    (let ((emit? (jolt-with-mutex entropy-source-mutex
+                   (if entropy-warned?
+                       #f
+                       (begin (set! entropy-warned? #t) #t)))))
+      (when emit?
+        ;; Loud, once: silently degrading a CSPRNG to a clock-seeded PRNG is how
+        ;; guessable session ids ship. Uniqueness still holds; unpredictability does not.
+        ;; Not under JOLT_WARNINGS (#1292): it fires only when the process really
+        ;; has no entropy source, which no platform jolt ships lacks, so it is
+        ;; never noise, and opting in to a security downgrade's notice is wrong.
+        (display "jolt: no OS entropy source available -- random-uuid is falling back to the seeded PRNG\n"
+                 (console-error-port))))))
 
-;; `n` bytes from the OS CSPRNG. Falls back to the seeded PRNG only if the host
-;; offers no entropy source at all, which on every platform jolt ships is never.
-(define (jolt-random-bytes n)
-  (let ((bv (make-bytevector n 0))
-        (src (jolt-entropy-source)))
+;; Refill a fresh 4 KiB bytevector from the OS CSPRNG outside
+;; disable-interrupts so a mutex-guarded /dev/urandom read or any guard never
+;; runs with interrupts disabled. Returns the filled bytevector or #f.
+(define (entropy-fill-fresh-buf)
+  (let ((src (jolt-entropy-source)))
+    (if (procedure? src)
+        (let ((bv (make-bytevector entropy-buf-size 0)))
+          (if (guard (e (#t #f)) (src bv entropy-buf-size))
+              bv
+              #f))
+        #f)))
+
+(define (entropy-clear-slice! bv off n)
+  (let loop ((i off) (end (fx+ off n)))
     (cond
-      ((and (port? src)
-            (guard (e (#t #f))
-              ;; short reads are legal on a character device — loop to n
-              (let loop ((got 0))
-                (or (fx>=? got n)
-                    (let ((k (get-bytevector-n! src bv got (fx- n got))))
-                      (and (fixnum? k) (fx>? k 0) (loop (fx+ got k))))))))
-       bv)
-      ((and (procedure? src) (guard (e (#t #f)) (src bv n))) bv)
+      ((fx<=? (fx+ i 8) end)
+       (bytevector-u64-set! bv i 0 (endianness little))
+       (loop (fx+ i 8) end))
+      ((fx<? i end)
+       (bytevector-u8-set! bv i 0)
+       (loop (fx+ i 1) end)))))
+
+;; Publish a freshly filled buffer (already consumed up to `used`) as the
+;; current carrier thread's buffer, unless another fiber on this carrier
+;; already installed a buffer with at least as many bytes remaining. Zeroes
+;; whichever remaining tail is discarded outside disable-interrupts.
+(define (entropy-publish-buf! new-bv used)
+  (let ((discard-bv #f) (discard-off 0) (discard-len 0))
+    (disable-interrupts)
+    (let* ((st (entropy-buf-param))
+           (tid (get-thread-id))
+           (pid (get-process-id))
+           (avail (fx- entropy-buf-size used)))
+      (if (and st
+               (eqv? (vector-ref st 0) tid)
+               (eqv? (vector-ref st 1) pid)
+               (fx>=? (fx- (vector-ref st 4) (vector-ref st 3)) avail))
+          (begin
+            (set! discard-bv new-bv)
+            (set! discard-off used)
+            (set! discard-len avail))
+          (begin
+            (when (and st
+                       (eqv? (vector-ref st 0) tid)
+                       (eqv? (vector-ref st 1) pid))
+              (let ((old-pos (vector-ref st 3))
+                    (old-end (vector-ref st 4)))
+                (when (fx<? old-pos old-end)
+                  (set! discard-bv (vector-ref st 2))
+                  (set! discard-off old-pos)
+                  (set! discard-len (fx- old-end old-pos)))))
+            (entropy-buf-param (vector tid pid new-bv used entropy-buf-size)))))
+    (enable-interrupts)
+    (when (and discard-bv (fx>? discard-len 0))
+      (entropy-clear-slice! discard-bv discard-off discard-len))))
+
+(define (entropy-fallback-fill! bv n)
+  (entropy-warn-once!)
+  (let loop ((i 0))
+    (if (fx=? i n)
+        bv
+        (begin (bytevector-u8-set! bv i (jolt-random 256))
+               (loop (fx+ i 1))))))
+
+;; `n` bytes from the OS CSPRNG. Small draws come from the calling carrier
+;; thread's 4 KiB CSPRNG buffer (zero locking on the hot path, interrupts
+;; disabled across check/copy/zero/advance so fibers sharing a carrier cannot
+;; preempt mid-draw); large draws go straight to the OS source. Falls back to
+;; the seeded PRNG only if the host offers no entropy source at all, which on
+;; every platform jolt ships is never.
+(define (jolt-random-bytes n)
+  (let ((bv (make-bytevector n 0)))
+    (cond
+      ((fx=? n 0) bv)
+      ((fx<=? n 1024)
+       (disable-interrupts)
+       (let ((st (entropy-buf-param))
+             (tid (get-thread-id))
+             (pid (get-process-id)))
+         (if (and st
+                  (eqv? (vector-ref st 0) tid)
+                  (eqv? (vector-ref st 1) pid)
+                  (fx<=? (fx+ (vector-ref st 3) n) (vector-ref st 4)))
+             (let ((src-bv (vector-ref st 2))
+                   (pos (vector-ref st 3)))
+               (bytevector-copy! src-bv pos bv 0 n)
+               (entropy-clear-slice! src-bv pos n)
+               (vector-set! st 3 (fx+ pos n))
+               (enable-interrupts)
+               bv)
+             (begin
+               (enable-interrupts)
+               (let ((fresh (entropy-fill-fresh-buf)))
+                 (if fresh
+                     (begin
+                       (bytevector-copy! fresh 0 bv 0 n)
+                       (entropy-clear-slice! fresh 0 n)
+                       (entropy-publish-buf! fresh n)
+                       bv)
+                     (entropy-fallback-fill! bv n)))))))
       (else
-       (entropy-warn-once!)
-       (let loop ((i 0))
-         (if (fx=? i n)
+       (let ((src (jolt-entropy-source)))
+         (if (and (procedure? src) (guard (e (#t #f)) (src bv n)))
              bv
-             (begin (bytevector-u8-set! bv i (jolt-random 256))
-                    (loop (fx+ i 1)))))))))
+             (entropy-fallback-fill! bv n)))))))
 
 ;; collection constructors + rand: bind the public
 ;; clojure.core names hash-map/hash-set/array-map/set/rand to the existing
@@ -3830,6 +3988,59 @@
 ;; in post-prelude.ss.
 (load "host/chez/natives-misc.ss")
 
+;; Chez fast path for random-uuid: draw 16 bytes directly from the calling
+;; carrier thread's CSPRNG buffer into signed 64-bit (msb, lsb) without
+;; allocating a temporary bytevector or formatting a 36-char string. Interrupts
+;; stay disabled across the buffer read/zero/advance so fibers on the same
+;; carrier cannot preempt mid-draw; refills run outside disable-interrupts into
+;; a fresh local bytevector.
+(define (jolt-chez-random-uuid)
+  (disable-interrupts)
+  (let ((st (entropy-buf-param))
+        (tid (get-thread-id))
+        (pid (get-process-id)))
+    (if (and st
+             (eqv? (vector-ref st 0) tid)
+             (eqv? (vector-ref st 1) pid)
+             (fx<=? (fx+ (vector-ref st 3) 16) (vector-ref st 4)))
+        (let ((pos (vector-ref st 3))
+              (bv (vector-ref st 2)))
+          (bytevector-u8-set! bv (fx+ pos 6)
+            (fxior (fxand (bytevector-u8-ref bv (fx+ pos 6)) #x0f) #x40))
+          (bytevector-u8-set! bv (fx+ pos 8)
+            (fxior (fxand (bytevector-u8-ref bv (fx+ pos 8)) #x3f) #x80))
+          (let ((msb (bytevector-s64-ref bv pos (endianness big)))
+                (lsb (bytevector-s64-ref bv (fx+ pos 8) (endianness big))))
+            (bytevector-u64-set! bv pos 0 (endianness little))
+            (bytevector-u64-set! bv (fx+ pos 8) 0 (endianness little))
+            (vector-set! st 3 (fx+ pos 16))
+            (enable-interrupts)
+            (make-juuid msb lsb #f)))
+        (begin
+          (enable-interrupts)
+          (let ((fresh (entropy-fill-fresh-buf)))
+            (if fresh
+                (begin
+                  (bytevector-u8-set! fresh 6
+                    (fxior (fxand (bytevector-u8-ref fresh 6) #x0f) #x40))
+                  (bytevector-u8-set! fresh 8
+                    (fxior (fxand (bytevector-u8-ref fresh 8) #x3f) #x80))
+                  (let ((msb (bytevector-s64-ref fresh 0 (endianness big)))
+                        (lsb (bytevector-s64-ref fresh 8 (endianness big))))
+                    (bytevector-u64-set! fresh 0 0 (endianness little))
+                    (bytevector-u64-set! fresh 8 0 (endianness little))
+                    (entropy-publish-buf! fresh 16)
+                    (make-juuid msb lsb #f)))
+                (let ((bv (entropy-fallback-fill! (make-bytevector 16 0) 16)))
+                  (bytevector-u8-set! bv 6
+                    (fxior (fxand (bytevector-u8-ref bv 6) #x0f) #x40))
+                  (bytevector-u8-set! bv 8
+                    (fxior (fxand (bytevector-u8-ref bv 8) #x3f) #x80))
+                  (make-juuid (bytevector-s64-ref bv 0 (endianness big))
+                              (bytevector-s64-ref bv 8 (endianness big))
+                              #f))))))))
+(set! jolt-random-uuid jolt-chez-random-uuid)
+
 ;; format / printf: the %-directive engine. After natives-misc.ss + converters.ss
 ;; (jolt-str-render-one).
 (load "host/chez/natives-format.ss")
@@ -3895,6 +4106,17 @@
 ;; caught value travels back in a record of its own type, which the body can
 ;; never return.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
+;; Fast lexical sentinel-throw lowering (backend_scheme/sentinel.clj).
+;; jolt-lex-bt is a private pair a lexical sentinel throw hands to an enclosing
+;; try's call/1cc escape continuation; jolt-sentinel-exception? checks the fast
+;; path for `(catch Exception ...)` without full instance? dispatch.
+(define jolt-lex-bt (list 'jolt-lex-bt))
+(define (jolt-sentinel-exception? v)
+  (and (jolt-ex-info-record? v)
+       (let ((cn (jolt-ex-info-record-class-name v)))
+         (or (equal? cn "java.lang.Exception")
+             (eq? cn jolt-ex-info-class-name)
+             (exception-isa? cn "java.lang.Exception")))))
 ;; (jolt-guard-body k body): BODY run with a handler installed that escapes to
 ;; the one-shot continuation K with the raised value in a jolt-caught; BODY's
 ;; value otherwise. The back end writes the rest around it -- (call/1cc (lambda
@@ -3942,7 +4164,7 @@
 ;; (fibers.ss), an escape still runs AFTER, and a resume still rewinds through
 ;; IN. IN is not called on entry: a finally's is the marker, which does nothing.
 ;; AFTER is the emitted cleanup thunk; the back end masks both edges around this
-;; form with the counted-lock depth, as it masked dynamic-wind's (emit-try).
+;; form with the counted-lock depth, as it masked dynamic-wind's (sentinel.clj emit-standard-try).
 ;; The push and the pop are procedures for the compile-time reason jolt-guard-body
 ;; gives.
 (define (jolt-wind-enter! in after)
@@ -3979,6 +4201,14 @@
               (if (or (sa-record-slot c 6) (eq? c star-ns-cell))
                   (var-cell-deref-bound c)
                   (sa-record-slot c 2))))))
+;; A defn's self-call guard (calls.clj defn-self-call): its var's root, read
+;; raw as the JVM's getRawRoot reads a var that is not dynamic, and whether a
+;; root R is the defn's own procedure F or the stand-in or Tier-0 arity wrapper
+;; around it (rt.ss jolt-make-deferred-fn), which the guard then remembers.
+(sa-define-sourced-syntax jolt-var-root
+  (syntax-rules () ((_ c) (sa-record-slot c 2))))
+(define (jolt-self-root? r f)
+  (or (eq? r f) (and (wrapper-procedure? r) (eq? (wrapper-procedure-procedure r) f))))
 ;; Guarded inlining (host-contract.ss hc-guarded-inline?, #1713). A def whose
 ;; body a later caller may splice stamps its var with a token naming that
 ;; compilation of the body: jolt-inline-mark! records cell -> (root . token).
@@ -4022,8 +4252,8 @@
 ;; fixes the field count, and so the exact child type and the slot, so the
 ;; per-arity accessor's own type test is redundant. A redefinition installs a
 ;; fresh descriptor (protocols.ss make-deftype-ctor), never a different layout
-;; under the same one. Field I sits after the base's four (desc ext hasheq meta);
-;; a type of more than eight keeps its fields in jrec*'s vector, the slot after.
+;; under the same one. Field I sits after the base's four (desc ext hasheq meta),
+;; at every width (records.ss define-jrec-family).
 ;; The test in front of an indexed vector read (backend_scheme.clj
 ;; emit-vec-idx-read): V a vector and K an index into it. pvec? and pvec-cnt
 ;; are a record predicate and accessor, each a call through its top-level
@@ -4039,8 +4269,13 @@
   (syntax-rules () ((_ o i) (sa-record-slot o (fx+ 4 i)))))
 (define-syntax jrec-slot-set!/u
   (syntax-rules () ((_ o i v) (sa-record-slot-set! o (fx+ 4 i) v))))
-(define-syntax jrec*-slot/u
-  (syntax-rules () ((_ o i) (sa-uvector-ref (sa-record-slot o 4) i))))
+;; (jrec-wide/i n desc a ...): a record of a type of N > 8 fields, built by the
+;; back end's inlined positional ctor (calls.clj emit-record-ctor): one
+;; allocation of the width's record type, as make-jrecN is for the declared
+;; family. N is a literal, so the rtd is one published-vector read.
+(define-syntax jrec-wide/i
+  (syntax-rules ()
+    ((_ n desc a ...) (sa-record (jrec-wide-rtd n) desc jolt-nil 0 jolt-nil a ...))))
 ;; (= a b) at two arguments, open-coded on Chez (calls.clj native-op). Clojure's
 ;; Util.equiv decides a pair of base scalars (nil, a number, a keyword, a
 ;; symbol, a string, a char, a boolean) by kind: a char, a boolean or a keyword
@@ -4165,9 +4400,7 @@
     ((_ m k site d ...)
      (let ((c (vector-ref site 1)))
        (if (and (pair? c) (eq? (car c) (jrec-pic-desc/i m)))
-           (if (record? m (record-type-descriptor jrec*))
-               (jrec*-slot/u m (cdr c))
-               (jrec-slot/u m (cdr c)))
+           (jrec-slot/u m (cdr c))
            (jolt-kw-get-site m k site d ...))))))
 ;; (instance? T x) on Chez (backend_scheme.clj emit-site-cache-invoke): the hit of
 ;; records-interop.ss's jolt-instance-site, open-coded. The site's state is
@@ -4305,20 +4538,15 @@
          (if (and c (record? o (record-type-descriptor jrec))
                   (eq? (sa-record-slot o 0) (car c))
                   (not (fx=? (caar method-dispatch-arms) arm-priority-user-override)))
-             (let ((p (cdr c)))
-               (if (fx<? p 0)
-                   (sa-uvector-ref (sa-record-slot o 4) (fx- -1 p))
-                   (sa-record-slot o p)))
+             (sa-record-slot o (cdr c))
              (jrec-field-site-ref site o name)))))))
-(define-syntax jrec*-slot-set!/u
-  (syntax-rules () ((_ o i v) (sa-uvector-set! (sa-record-slot o 4) i v))))
 ;; The unchecked loads above name record slots by number, so a field added to
 ;; var-cell or to the jrec base, or a reordered one, would read the wrong slot
 ;; with no type test to catch it. Check every number against a built instance
 ;; as the runtime loads, so a layout change fails the boot naming this place.
 (let ((c (make-var-cell 'ns 'name 'root #f #f #f 'dyn #f))
       (r (make-jrec2 'desc 'ext 0 'meta 'f0 'f1))
-      (s (make-jrec* 'desc 'ext 0 'meta (vector 'v0)))
+      (s (jrec-wide/i 9 'desc 'v0 'v1 'v2 'v3 'v4 'v5 'v6 'v7 'v8))
       (fail (lambda (what)
               (error 'rt.ss (string-append "record layout moved under an unchecked slot load: " what
                                            " (update the slot numbers in jolt-var-fn / jrec-*/u)")))))
@@ -4326,8 +4554,8 @@
     (fail "var-cell root / dyn-bound?"))
   (unless (and (eq? (jrec-pic-desc/i r) 'desc) (eq? (jrec-slot/u r 0) 'f0) (eq? (jrec-slot/u r 1) 'f1))
     (fail "jrec desc / inline fields"))
-  (unless (eq? (jrec*-slot/u s 0) 'v0)
-    (fail "jrec* value vector")))
+  (unless (and (eq? (jrec-pic-desc/i s) 'desc) (eq? (jrec-slot/u s 0) 'v0) (eq? (jrec-slot/u s 8) 'v8))
+    (fail "wide jrec inline fields")))
 
 ;; java.lang.String method interop: jolt-string-method, the
 ;; portable String/CharSequence surface record-method-dispatch falls through to on
@@ -4445,6 +4673,7 @@
 ;; collections, over the jx registry jutil-views.ss keeps.
 (lazy-load "host/chez/java/jutil-concurrent.ss")
 (lazy-load "host/chez/java/array-deque.ss")        ; java.util.ArrayDeque, a ring buffer
+(lazy-load "host/chez/java/hex-format.ss")         ; java.util.HexFormat
 
 ;; java.io byte/char streams (FileInputStream/…/ByteArrayOutputStream/Buffered*)
 ;; over Chez ports. After io.ss (extends its slurp/__close/reader-jhost?) and

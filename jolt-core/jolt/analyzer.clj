@@ -48,17 +48,17 @@
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
                                                current-form-position]]
-            [jolt.analyzer.hints :refer [jvm-boolean-prim? recur-prim-args hint-of
+            [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
                                          host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
-                                         with-ret-nhint with-def-ret-nhint site-reenv with-local-info drop-local-kinds with-param-kinds
+                                         with-ret-nhint with-def-ret-nhint site-reenv with-local-info drop-shadowed with-param-kinds
                                          fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          host-call-node
                                          binding-unbox-kind prim-init-cast-kind prim-cast-node]]
-            [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params
+            [jolt.analyzer.tree :refer [check-recur-tails! check-recur-tails-since! recur-mark count-recur! fn-free-names check-fn-arities uniquify-params
                                         macro-trail-attr macro-fn-arities]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
@@ -234,15 +234,7 @@
 ;; type hint and its JVM primitive type. An outer ^String s used to lend its hint
 ;; to an inner, unhinted s, since add-hint only ever adds.
 (defn- add-locals [env names]
-  (-> env
-      (update :locals #(reduce conj % names))
-      (update :hints #(reduce dissoc % names))
-      (update :dcasts #(reduce dissoc % names))
-      (update :pcasts #(reduce dissoc % names))
-      (update :jclasses #(reduce dissoc % names))
-      (update :jlocals #(reduce dissoc % names))
-      (update :jprims #(reduce dissoc % names))
-      (drop-local-kinds names)))
+  (drop-shadowed (assoc env :locals (reduce conj (:locals env) names)) names))
 ;; &env value handed to a macro: a map of each in-scope local SYMBOL to nil
 ;; (Clojure's &env maps locals to compiler binding objects; consumers like
 ;; core.logic's matche only read its keys to tell locals from fresh pattern vars).
@@ -404,8 +396,9 @@
         ;; One of the two recur-target roots (the other is loop*): the body is
         ;; where a recur against THIS arity may legally sit, so it is where the
         ;; tail-position check starts.
+        seen (recur-mark)
         body-node (analyze-body ctx body (dissoc env* :body-cx) (or (:body-cx env*) :return))
-        _ (check-recur-tails! body-node)
+        _ (check-recur-tails-since! seen body-node)
         arity {:params fixed
                :body body-node}
         ;; carry record param hints (name -> ctor-key) for the inference to seed
@@ -482,7 +475,9 @@
 (defn- analyze-fn [ctx form items env]
   (let [env0 env
         named (form-sym? (nth items 1))
-        fn-name (when named (form-sym-name (nth items 1)))
+        ;; a defn's fn: its name labels the class and trace frames only, and a
+        ;; self-call goes through defn-var, as the reference's unnamed fn's does
+        [fn-name defn-var self] (fn-name+defn-var (compile-ns ctx) items named (:def-dynamic? env))
         rest-items (if named (drop 2 items) (drop 1 items))
         env (fn-objx-env ctx form items env named fn-name rest-items)
         fn-class (:fn-class env)
@@ -491,7 +486,7 @@
         node (cond
                (form-vec? first*)
                (fn-node fn-name [(analyze-arity-with-ret ctx (first rest-items) (rest rest-items)
-                                                         env fn-name)])
+                                                         env self)])
                (form-list? first*)
                (fn-node fn-name
                         (check-fn-arities
@@ -502,7 +497,7 @@
                                                    (str "fn* clause " (pr-str clause)
                                                         " should be a list of a parameter vector and a body")))
                                  (let [cl (vec (form-elements clause))]
-                                   (analyze-arity-with-ret ctx (first cl) (rest cl) env fn-name)))
+                                   (analyze-arity-with-ret ctx (first cl) (rest cl) env self)))
                                rest-items)))
                :else (analysis-error :analyze/invalid-fn-parameters
                                      "Parameter declaration should be a vector"))
@@ -522,12 +517,14 @@
         ;; the two are equal and not identical, and the back end has no cheap way to
         ;; discover the relationship — jolt seqs do not cache their hash, so testing
         ;; equality costs the subtree the sharing was meant to save.
-        free-names (fn-free-names (:arities node) fn-name)
+        ;; a local the body names is free only if bound outside the literal:
+        ;; with none in scope (a top-level defn) there is nothing to walk for
+        free-names (if (empty? (:locals env0)) [] (fn-free-names (:arities node) fn-name))
         node (assoc node
                     :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
                     :free-names free-names
-                    :reenv (site-reenv env0 free-names *file* (unit-line-base)))
-        node (if fn-class (assoc node :class fn-class) node)
+                    :reenv (site-reenv (le/site-env env0 (:deferred? env)) free-names *file* (unit-line-base)))
+        node (cond-> node fn-class (assoc :class fn-class) defn-var (assoc :defn-var defn-var))
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
         ;; (backend_scheme.clj emit-fn)
@@ -729,7 +726,7 @@
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag)) node-meta)
+        (let [node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic)))) (tag->nkind tag)) node-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 
@@ -888,9 +885,10 @@
     (check-recur-tails! body-node)
     ;; its source and env, for Tier-0 to compile it mid-run (interp.ss t0-osr)
     {:op :loop :bindings pairs :body body-node :src-form form
-     :reenv (site-reenv (with-local-info env0 env*) nil *file* (unit-line-base))}))
+     :reenv (site-reenv (with-local-info (le/site-env env0 false) env*) nil *file* (unit-line-base))}))
 
 (defn- analyze-recur [ctx form items env]
+  (count-recur!)
   (let [arity (:recur-arity env)
         n (dec (count items))]
     (when-not (:recur env)

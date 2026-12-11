@@ -764,17 +764,20 @@
 ;;   :floats   the same flvector path, but an element is a Float: it reads back
 ;;             :float (the double an fl op takes, a jfloat anywhere else) and a
 ;;             store rounds to single precision.
-;;   :longs :ints :bytes :objects
-;;             the kind's own backing (fxvector/bytevector/vector) read direct, but
+;;   :longs :ints :bytes :objects :chars :shorts :booleans
+;;             the kind's own backing (fxvector/bytevector/vector/string) read direct, but
 ;;             no result type (it can widen past a fixnum) and no jolt-nth walk.
+;; the JVM's own class-name spellings too: ^"[Ljava.lang.Object;" is how
+;; tools.reader hints its pushback buffer, ^"[D" a double array
+(def ^:private akind-of-tag
+  {"doubles" :doubles "[D" :doubles "floats" :floats "[F" :floats
+   "longs" :longs "[J" :longs "ints" :ints "[I" :ints
+   "bytes" :bytes "[B" :bytes "objects" :objects "[Ljava.lang.Object;" :objects
+   "chars" :chars "[C" :chars "shorts" :shorts "[S" :shorts
+   "booleans" :booleans "[Z" :booleans})
 (defn- tag->akind [t]
   (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
-    ;; the JVM's own class-name spellings too: ^"[Ljava.lang.Object;" is how
-    ;; tools.reader hints its pushback buffer, ^"[D" a double array
-    (cond (or (= s "doubles") (= s "[D")) :doubles (or (= s "floats") (= s "[F")) :floats
-          (or (= s "longs") (= s "[J")) :longs (or (= s "ints") (= s "[I")) :ints
-          (or (= s "bytes") (= s "[B")) :bytes (or (= s "objects") (= s "[Ljava.lang.Object;")) :objects
-          :else nil)))
+    (when s (get akind-of-tag s))))
 (defn ahint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->akind (get m :tag)))))
 
@@ -825,8 +828,16 @@
 (defn with-local-info [env env*] (merge env (select-keys env* local-info-keys)))
 ;; ENV with the numeric and array kinds of NAMES forgotten (a new binding
 ;; shadows them)
-(defn drop-local-kinds [env names]
-  (reduce (fn [e k] (cond-> e (k e) (update k #(reduce dissoc % names)))) env [:nkinds :akinds]))
+;; New locals shadow what the env knew about the same names. Each table is
+;; rebuilt only when it holds one of them: an update per table copied the whole
+;; env (and assoc'd an absent table as nil) at every binding.
+(defn drop-shadowed [env names]
+  (reduce (fn [e k]
+            (let [m (get e k)]
+              (if (and m (some (fn [n] (contains? m n)) names))
+                (assoc e k (reduce dissoc m names))
+                e)))
+          env [:hints :dcasts :pcasts :jclasses :jlocals :jprims :nkinds :akinds]))
 ;; ENV with the params' numeric and array kinds (PP: parse-params), for a site
 ;; analyzed again with them as plain locals (Tier-0 loop OSR, interp.ss
 ;; t0-osr-source)
@@ -1027,6 +1038,18 @@
 ;; a reader that lowers ^meta on a collection to (with-meta <vec> <meta>) puts it
 ;; in the third element. A non-numeric tag (^String [x]) still yields nil, so
 ;; class hints on an arglist stay ignored exactly as before.
+;; A fn* form's name; for a defn's fn (^:jolt/defn on the name) the var
+;; [ns name dynamic?] it is the root of; and the name its arities bind to the fn
+;; itself, which a defn's do not. The reference's defn leaves its fn unnamed, so a
+;; self-call in the body resolves through the var: with-redefs, alter-var-root
+;; (memoize) and a re-def all reach the recursion.
+(defn fn-name+defn-var [ns items named dynamic?]
+  (let [s (when named (nth items 1))
+        nm (when named (form-sym-name s))
+        m (when named (form-sym-meta s))
+        dv (when (and (map? m) (get m :jolt/defn)) [ns nm (boolean dynamic?)])]
+    [nm dv (when-not dv nm)]))
+
 ;; An arglist's own metadata, written directly or as the (with-meta [...] m)
 ;; form a macro leaves when it attaches it.
 (defn arglist-meta [form]

@@ -516,6 +516,14 @@
   (cond ((or (string=? method-name "name") (string=? method-name "getName"))
          (jolt-symbol #f (jns-name obj)))
         ((string=? method-name "toString") (jns-name obj))
+        ;; findInternedVar(Symbol): the var this namespace interns under the
+        ;; symbol (a declared one too), else nil — a referred var, a class
+        ;; mapping and a qualified symbol are not interns here.
+        ((and (string=? method-name "findInternedVar") (pair? rest) (null? (cdr rest)))
+         (let* ((sym (car rest))
+                (c (and (symbol-t? sym) (not (symbol-t-ns sym))
+                        (var-cell-lookup (jns-name obj) (symbol-t-name sym)))))
+           (if (and c (var-cell-defined? c) (not (ns-cell-class-mapping? c))) c jolt-nil)))
         (else (dispatch-miss obj method-name rest))))
 
 ;; clojure.lang.Var interop.
@@ -1426,13 +1434,14 @@
 (def-var! "clojure.core" "__deftype-slot-set!" jrec-slot-write!)
 ;; The box holds (desc . place): the receiver's descriptor and where the field
 ;; sits in a record of it -- the record slot (4 + I, after the base's desc ext
-;; hasheq meta) for a type of up to eight fields, or -1 - I into jrec*'s value
-;; vector. A descriptor fixes its type's field count, so the place holds while
-;; the receiver has that descriptor. Chez's emitted code reads the hit itself,
-;; as an unchecked load (rt.ss jrec-field-site-ref/i); this file is shared with
-;; the Gambit runtime, so the read here goes through the field's index.
+;; hasheq meta) for a type whose fields are inline (every width on Chez, up to
+;; jrec-inline-max on Gambit), or -1 - I into a Gambit jrec*'s value vector. A
+;; descriptor fixes its type's field count, so the place holds while the
+;; receiver has that descriptor. Chez's emitted code reads the hit itself, as an
+;; unchecked load (rt.ss jrec-field-site-ref/i); this file is shared with the
+;; Gambit runtime, so the read here goes through the field's index.
 (define (jrec-field-place obj i)
-  (if (fx<=? (jrdesc-nfields (jrec-desc obj)) 8) (fx+ 4 i) (fx- -1 i)))
+  (if (fx<=? (jrdesc-nfields (jrec-desc obj)) jrec-inline-max) (fx+ 4 i) (fx- -1 i)))
 (define (jrec-place-ref o p)
   (jrec-field-ref o (if (fx<? p 0) (fx- -1 p) (fx- p 4))))
 (define (jrec-field-site-ref site obj method-name)

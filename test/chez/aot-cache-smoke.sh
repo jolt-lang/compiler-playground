@@ -12,6 +12,10 @@
 #   3 — bypass semantics                (:reload, install-owned never cached)
 #   4 — performance gate                (cold vs warm wall-clock)
 
+# A miss publishes on the FIRST run here: what this checks is the artifact a
+# miss writes and the hit that follows it (loader.ss aot-two-stage? defers
+# publishing to a namespace's second miss).
+export JOLT_AOT_TWO_STAGE=0
 set -e
 
 pass=0
@@ -688,8 +692,10 @@ CLJ
 # resolves only because the require evaluated in an earlier form. The || true
 # matters under set -e — a raising jolt otherwise kills the whole script before
 # the FAIL branch can say which case died.
+# In-process compile: the warm run checks for a hit, which a background worker
+# still compiling on a loaded machine would miss.
 vrun() {
-  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_v" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache_v" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps) (jolt.deps/add-deps {:deps {'vlib/vlib {:local/root \"$v\"}}})
     (def b0 *warn-on-reflection*)
     (require 'vlib.core)
