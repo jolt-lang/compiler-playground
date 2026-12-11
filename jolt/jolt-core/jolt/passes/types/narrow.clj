@@ -33,7 +33,8 @@
 ;; might be nil — nil?/some?/record? can't be proven, so the runtime guard must
 ;; stay; this is what makes the narrowing sound).
 (defn- unprovable-type? [t]
-  (or (= t :any) (= t :truthy) (some? (decl-of t)) (nilable? t)))
+  (or (identical? t :any) (identical? t :truthy) (nil? t)
+      (and (map? t) (or (some? (decl-of t)) (nilable? t)))))
 ;; a bounded scalar union folds only when every member agrees
 (defn- pred-on-union [pname t defrec?]
   (let [vs (map (fn [m] (pred-on pname m defrec?)) (umembers t))]
@@ -42,12 +43,13 @@
 ;; the case table for a concrete, provably non-nil type
 (defn- pred-on-concrete [pname t defrec?]
   (case pname
-    "number?"  (or (= t :num) (= t :double))
-    "string?"  (= t :str)
-    "keyword?" (= t :kw)
+    "number?"  (or (identical? t :num) (identical? t :double))
+    "string?"  (identical? t :str)
+    "keyword?" (identical? t :kw)
     "record?"  (defrec-t? t defrec?)
     ;; a defrecord or a scalar is never a seq; anything else may be one
-    "seq?"     (when (or (= t :num) (= t :double) (= t :str) (= t :kw)
+    "seq?"     (when (or (identical? t :num) (identical? t :double)
+                         (identical? t :str) (identical? t :kw)
                          (defrec-t? t defrec?))
                  false)
     "nil?"     false
@@ -61,8 +63,8 @@
     ;; every type predicate are false. Without this arm the case table below folds
     ;; nil?->false / some?->true — the wrong constants, since it assumes every
     ;; concrete type is non-nil.
-    (= t :nil) (= pname "nil?")
-    (union-type? t) (pred-on-union pname t defrec?)
+    (identical? t :nil) (= pname "nil?")
+    (and (map? t) (union-type? t)) (pred-on-union pname t defrec?)
     :else (pred-on-concrete pname t defrec?)))
 ;; Is TAG (a struct's :type) a defrecord? Read off the shape registry, so a tag
 ;; with no shape — or one whose shape predates the flag — answers false, which
@@ -78,26 +80,25 @@
 ;; Flow-sensitive nil narrowing: in (if (some? x) ..) / (if x ..) / (if (nil? x) ..)
 ;; a nilable-struct local x is proven non-nil in one branch, so its field reads
 ;; bare-index and unbox there. Only a nilable local narrows — nothing else changes.
-(defn- test-local [test pred-name]
-  (when (= :invoke (get test :op))
-    (let [f (get test :fn) args (get test :args)]
-      (when (and (= :var (get f :op)) (= "clojure.core" (get f :ns))
-                 (= pred-name (get f :name))
-                 (= 1 (count args)) (= :local (get (nth args 0) :op)))
-        (get (nth args 0) :name)))))
 ;; a type test narrows a local whose type says nothing it would contradict: no
 ;; structural info, a declared hint, a scalar union, or :num tested by double?
 (defn- narrowable? [cur t]
-  (or (nil? cur) (= cur :any) (= cur :truthy) (some? (decl-of cur)) (union-type? cur)
-      (and (= cur :num) (= t :double))))
+  (or (nil? cur) (identical? cur :any) (identical? cur :truthy)
+      (and (map? cur) (or (some? (decl-of cur)) (union-type? cur)))
+      (and (identical? cur :num) (identical? t :double))))
 (defn- narrow-type-tests [tenv test]
-  (reduce-kv (fn [te nm pred]
-               (let [t (get type-test-preds pred)]
-                 (if (narrowable? (get te nm) t) (assoc te nm t) te)))
-             tenv (truthy-type-tests test)))
+  (let [tests (truthy-type-tests test)]
+    (if (zero? (count tests))
+      tenv
+      (reduce-kv (fn [te nm pred]
+                   (let [t (get type-test-preds pred)]
+                     (if (narrowable? (get te nm) t) (assoc te nm t) te)))
+                 tenv tests))))
 
 (defn- narrow-nonnil [tenv nm]
-  (let [t (get tenv nm)] (if (nilable? t) (assoc tenv nm (strip-nilable t)) tenv)))
+  (when (pos? (count tenv))
+    (let [t (get tenv nm)]
+      (when (nilable? t) (assoc tenv nm (strip-nilable t))))))
 ;; --- declared ^Record params ------------------------------------------------
 ;; A ^Record hint the program wrote (:uphints) is a declaration, not a proof:
 ;; Clojure's (:x p), record? and nil? look at the value whatever p is hinted, and
@@ -169,25 +170,43 @@
 
 ;; [then-tenv else-tenv] for an `if` whose test narrows a nilable local, is a
 ;; declared-record guard (each tested local is that record in the then-branch),
-;; or type-tests locals (truthy-type-tests, then-branch only).
-(declare if-narrow-nil)
+;; or type-tests locals (truthy-type-tests, then-branch only). Returns nil when
+;; neither branch narrows (avoids allocating a pair vector on the common path).
+(defn if-narrow-or-nil [test tenv env]
+  (case (get test :op)
+    :invoke
+    (let [f (get test :fn)]
+      (if (and (identical? :var (get f :op)) (= "clojure.core" (get f :ns)))
+        (let [args (get test :args)]
+          (when (and (= 1 (count args)) (identical? :local (get (nth args 0) :op)))
+            (let [nm (get (nth args 0) :name)]
+              (case (get f :name)
+                "some?"    (when-let [t' (narrow-nonnil tenv nm)] [t' tenv])
+                "nil?"     (when-let [t' (narrow-nonnil tenv nm)] [tenv t'])
+                "double?"  (when (narrowable? (get tenv nm) :double) [(assoc tenv nm :double) tenv])
+                "string?"  (when (narrowable? (get tenv nm) :str) [(assoc tenv nm :str) tenv])
+                "keyword?" (when (narrowable? (get tenv nm) :kw) [(assoc tenv nm :kw) tenv])
+                "number?"  (when (narrowable? (get tenv nm) :num) [(assoc tenv nm :num) tenv])
+                nil))))
+        (when (and (some? (get test :rec-guard))
+                   (let [shapes (get env :record-shapes)] (and shapes (pos? (count shapes)))))
+          (let [rg (rec-guard-pairs test)
+                shapes (get env :record-shapes)
+                te' (reduce (fn [te g]
+                              (let [x (nth g 0) ck (nth g 2) ent (get shapes ck)]
+                                (if (and ent (identical? :local (get x :op)))
+                                  (assoc te (get x :name) (record-type-from-entry ent ck type-depth shapes))
+                                  te)))
+                            tenv rg)]
+            (when-not (identical? te' tenv) [te' tenv])))))
+    :local
+    (when-let [t' (narrow-nonnil tenv (get test :name))] [t' tenv])
+    :let
+    (let [bs (get test :bindings) body (get test :body)]
+      (when (and (= 1 (count bs)) (identical? :if (get body :op)))
+        (let [te' (narrow-type-tests tenv test)]
+          (when-not (identical? te' tenv) [te' tenv]))))
+    nil))
+
 (defn if-narrow [test tenv env]
-  (let [r (if-narrow-nil test tenv env)]
-    [(narrow-type-tests (nth r 0) test) (nth r 1)]))
-(defn- if-narrow-nil [test tenv env]
-  (let [somev (test-local test "some?")
-        nilv (test-local test "nil?")
-        rg (rec-guard-pairs test)]
-    (cond
-      (= :local (get test :op)) [(narrow-nonnil tenv (get test :name)) tenv]
-      somev [(narrow-nonnil tenv somev) tenv]
-      nilv [tenv (narrow-nonnil tenv nilv)]
-      rg (let [shapes (get env :record-shapes)]
-           [(reduce (fn [te g]
-                      (let [x (nth g 0) ck (nth g 2) ent (get shapes ck)]
-                        (if (and ent (= :local (get x :op)))
-                          (assoc te (get x :name) (record-type-from-entry ent ck type-depth shapes))
-                          te)))
-                    tenv rg)
-            tenv])
-      :else [tenv tenv])))
+  (or (if-narrow-or-nil test tenv env) [tenv tenv]))

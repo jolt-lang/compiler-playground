@@ -13,27 +13,37 @@
 ;; error domain only when EVERY member is — if any member is an
 ;; accepted type the call is accepted (no false positive).
 (defn- not-number? [t]
-  (if (union-type? t)
-    (every? not-number? (umembers t))
-    (or (= t :str) (= t :kw) (= t :phm)
-        (struct-type? t) (vec-type? t) (set-type? t))))
+  (cond
+    (or (identical? t :any) (identical? t :num) (identical? t :double)
+        (identical? t :nil) (identical? t :truthy) (nil? t)) false
+    (or (identical? t :str) (identical? t :kw) (identical? t :phm)) true
+    (map? t) (if (union-type? t)
+               (every? not-number? (umembers t))
+               (or (struct-type? t) (vec-type? t) (set-type? t)))
+    :else false))
 
 ;; concrete non-seqable scalars: seq/count/first/nth provably throw on these.
 ;; (Strings and collections ARE seqable/countable; :truthy is ambiguous; :nil
 ;; and :any are accepted.) A union throws only when every member does.
 (defn- not-seqable? [t]
-  (if (union-type? t)
-    (every? not-seqable? (umembers t))
-    (or (= t :num) (= t :kw))))
+  (cond
+    (or (identical? t :num) (identical? t :kw)) true
+    (map? t) (if (union-type? t)
+               (every? not-seqable? (umembers t))
+               false)
+    :else false))
 
 ;; concrete non-callable values: calling them throws "Cannot call X
 ;; as a function". Only :num and :str — keywords/maps/vectors/sets are IFn,
 ;; :truthy/:any/:nil are ambiguous (accepted). A union is non-callable only when
 ;; every member is.
 (defn not-callable? [t]
-  (if (union-type? t)
-    (every? not-callable? (umembers t))
-    (or (= t :num) (= t :str))))
+  (cond
+    (or (identical? t :num) (identical? t :str)) true
+    (map? t) (if (union-type? t)
+               (every? not-callable? (umembers t))
+               false)
+    :else false))
 
 ;; arithmetic / numeric ops: EVERY argument must be a number — the registry's
 ;; :num-args? set.
@@ -97,33 +107,85 @@
                  (== (get node :val) (get node :val))))))
 
 (defn- emit-diag! [env level m]
-  (swap! (get env :diags) conj (assoc m :level level)))
+  (when-not (get env :dead?)
+    (swap! (get env :diags) conj (assoc m :level level))))
 
 ;; A proven violation inside a catching try is someone testing for the throw.
 (defn- proven-level [env] (if (get env :caught?) :warn :error))
 
-(defn- num-arg-diag! [cn args arg-types i pos env]
-  (let [t (nth arg-types i) node (nth args i)
-        dt (decl-of t)]
+(defn check-num-arg!
+  "Check one argument of a non-min/max numeric op without allocating an arg-types vector."
+  [cn node t i pos env]
+  (when-not (or (identical? t :any) (identical? t :num) (identical? t :double)
+                (identical? t :nil) (identical? t :truthy) (nil? t))
     (cond
       (not-number? t)
-      (let [nan-out? (and (contains? #{"min" "max"} cn)
-                          (some (fn [j] (and (not= j i) (maybe-nan? (nth args j) (nth arg-types j))))
-                                (range (count args))))]
-        (emit-diag! env (if nan-out? :warn (proven-level env))
-                    {:op cn :argpos i :type (type-name t) :pos pos
-                     :msg (str "`" cn "` requires a number, but " (arg-phrase i node)
-                               " is " (type-name t)
-                               (if nan-out?
-                                 ", so this throws unless another argument is NaN"
-                                 ", so this call always throws"))}))
-      (and dt (not-number? dt))
-      (emit-diag! env :warn
-                  {:op cn :argpos i :type (type-name dt) :pos pos
+      (emit-diag! env (proven-level env)
+                  {:op cn :argpos i :type (type-name t) :pos pos
                    :msg (str "`" cn "` requires a number, but " (arg-phrase i node)
-                             " is hinted as " (type-name dt)
-                             "; if the hint is right this call always throws")})
+                             " is " (type-name t) ", so this call always throws")})
+      (map? t)
+      (let [dt (decl-of t)]
+        (when (and dt (not-number? dt))
+          (emit-diag! env :warn
+                      {:op cn :argpos i :type (type-name dt) :pos pos
+                       :msg (str "`" cn "` requires a number, but " (arg-phrase i node)
+                                 " is hinted as " (type-name dt)
+                                 "; if the hint is right this call always throws")})))
       :else nil)))
+
+(defn check-num-minmax-arg!
+  "Check one argument of min/max (where another maybe-NaN argument downgrades :error to :warn)."
+  [cn args arg-types i pos env]
+  (let [t (nth arg-types i)]
+    (when-not (or (identical? t :any) (identical? t :num) (identical? t :double)
+                  (identical? t :nil) (identical? t :truthy) (nil? t))
+      (let [node (nth args i)]
+        (cond
+          (not-number? t)
+          (let [n (count args)
+                nan-out? (loop [j 0]
+                           (cond (>= j n) false
+                                 (and (not= j i) (maybe-nan? (nth args j) (nth arg-types j))) true
+                                 :else (recur (inc j))))]
+            (emit-diag! env (if nan-out? :warn (proven-level env))
+                        {:op cn :argpos i :type (type-name t) :pos pos
+                         :msg (str "`" cn "` requires a number, but " (arg-phrase i node)
+                                   " is " (type-name t)
+                                   (if nan-out?
+                                     ", so this throws unless another argument is NaN"
+                                     ", so this call always throws"))}))
+          (map? t)
+          (let [dt (decl-of t)]
+            (when (and dt (not-number? dt))
+              (emit-diag! env :warn
+                          {:op cn :argpos i :type (type-name dt) :pos pos
+                           :msg (str "`" cn "` requires a number, but " (arg-phrase i node)
+                                     " is hinted as " (type-name dt)
+                                     "; if the hint is right this call always throws")})))
+          :else nil)))))
+
+(defn check-seq-arg!
+  "Check arg 0 of a seq/count/nth op without allocating an arg-types vector."
+  [cn node t pos env]
+  (when-not (or (identical? t :any) (identical? t :str) (identical? t :nil)
+                (identical? t :double) (identical? t :truthy) (identical? t :phm) (nil? t))
+    (let [need (if (= cn "count") "a countable collection" "a seqable")]
+      (cond
+        (not-seqable? t)
+        (emit-diag! env (proven-level env)
+                    {:op cn :argpos 0 :type (type-name t) :pos pos
+                     :msg (str "`" cn "` requires " need ", but " (arg-phrase 0 node)
+                               " is " (type-name t) ", so this call always throws")})
+        (map? t)
+        (let [dt (decl-of t)]
+          (when (and dt (not-seqable? dt))
+            (emit-diag! env :warn
+                        {:op cn :argpos 0 :type (type-name dt) :pos pos
+                         :msg (str "`" cn "` requires " need ", but " (arg-phrase 0 node)
+                                   " is hinted as " (type-name dt)
+                                   "; if the hint is right this call always throws")})))
+        :else nil))))
 
 (defn check-invoke
   "If node is a core-op call whose argument type is in the op's error domain,
@@ -134,29 +196,22 @@
   (cond
     (and (contains? num-ops cn)
          (not (and (= 1 (count args)) (contains? op-registry/arg1-identity-ops cn))))
-    (run! (fn [i] (num-arg-diag! cn args arg-types i pos env)) (range (count args)))
+    (let [n (count args)
+          mm? (or (= cn "min") (= cn "max"))]
+      (loop [i 0]
+        (when (< i n)
+          (if mm?
+            (check-num-minmax-arg! cn args arg-types i pos env)
+            (check-num-arg! cn (nth args i) (nth arg-types i) i pos env))
+          (recur (inc i)))))
     (and (contains? seq-ops cn) (> (count args) 0))
-    (let [t (nth arg-types 0) dt (decl-of t)
-          need (if (= cn "count") "a countable collection" "a seqable")]
-      (cond
-        (not-seqable? t)
-        (emit-diag! env (proven-level env)
-                    {:op cn :argpos 0 :type (type-name t) :pos pos
-                     :msg (str "`" cn "` requires " need ", but " (arg-phrase 0 (nth args 0))
-                               " is " (type-name t) ", so this call always throws")})
-        (and dt (not-seqable? dt))
-        (emit-diag! env :warn
-                    {:op cn :argpos 0 :type (type-name dt) :pos pos
-                     :msg (str "`" cn "` requires " need ", but " (arg-phrase 0 (nth args 0))
-                               " is hinted as " (type-name dt)
-                               "; if the hint is right this call always throws")})
-        :else nil))
+    (check-seq-arg! cn (nth args 0) (nth arg-types 0) pos env)
     :else nil))
 
 (defn check-callee
   "Calling a value proven not to be a function: :error (or :warn when caught)."
   [callee-node callee-t pos env]
-  (when (not-callable? callee-t)
+  (when (and (some? callee-t) (not (identical? callee-t :any)) (not-callable? callee-t))
     (emit-diag! env (proven-level env)
                 {:op :call :type (type-name callee-t) :pos pos
                  :msg (str "cannot call " (type-name callee-t)

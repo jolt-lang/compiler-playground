@@ -264,6 +264,41 @@
             (lv "(loop [x \"a\" i 0] (if (< i 1) (recur 1 (inc i)) (+ x 1)))") "0/0/0")
 (gate-check "a dead hint is lint only"            (lv "(fn [^short n] n)") "0/0/1")
 
+;; --- non-rebuilding check-form parity edge cases -----------------------------
+;; Nested error order, dead branch suppression, HOFs, conj/into, struct/nilable
+;; field lookups, and-chains, 3+/4+ numeric args, host-call return types, and
+;; exact message/level/pos equality with infer-based checking.
+(gate-check "nested + error order preserves inner-before-outer"
+            (let ((ds (check-form U (anode "(+ :a (+ 1 :b))") #f)))
+              (and (= 2 (jolt-count ds))
+                   (gate-sub? (jolt-get (jolt-nth ds 0) (kw "msg") "") ":b")
+                   (gate-sub? (jolt-get (jolt-nth ds 1) (kw "msg") "") ":a")))
+            #t)
+(gate-check "4-arg + flags bad 4th arg"           (lv "(+ 1 2 3 :k)") "1/0/0")
+(gate-check "3-arg + flags bad 2nd arg"           (lv "(+ 1 \"s\" 3)") "1/0/0")
+(gate-check "dead branch under folded pred silent"
+            (lv "(let [x 5] (if (string? x) (+ x :k) (+ x 1)))") "0/0/0")
+(gate-check "dead branch under literal false silent"
+            (lv "(if false (+ 1 :k) (+ 1 2))") "0/0/0")
+(gate-check "live branch under literal false checked"
+            (lv "(if false (+ 1 2) (+ 1 :k))") "1/0/0")
+(gate-check "fn arg to call downgrades to warn"   (lv "(foo (fn [] (count :a)))") "0/1/0")
+(gate-check "and-chain narrows both conjuncts"
+            (lv "(fn [x y] (if (and (string? x) (keyword? y)) (+ x y) 0))") "2/0/0")
+(gate-check "struct field lookup flows type"      (lv "(let [m {:a \"s\"}] (+ (:a m) 1))") "1/0/0")
+(gate-check "get lookup flows type"               (lv "(let [m {:a \"s\"}] (+ (get m :a) 1))") "1/0/0")
+(gate-check "conj preserves vector elem type"     (lv "(+ (first (conj [:a] :b)) 1)") "1/0/0")
+(gate-check "into preserves vector elem type"     (lv "(+ (first (into [:a] [:b])) 1)") "1/0/0")
+(gate-check "union of non-numbers errors"         (lv "(fn [c] (+ (if c \"s\" :k) 1))") "1/0/0")
+(gate-check "union with number accepted"          (lv "(fn [c] (+ (if c \"s\" 1) 1))") "0/0/0")
+(gate-check "host-call string method flows :str"  (lv "(fn [s] (+ (.trim (str s)) 1))") "1/0/0")
+(gate-check "host-call length flows :num"         (lv "(fn [s] (count (.length (str s))))") "1/0/0")
+(gate-check "def with leaf init is empty"         (lv "(def leaf-only 42)") "0/0/0")
+(gate-check "def with :meta-expr still checked"
+            (lv "(def ^{:test (fn [] (+ 1 :k))} meta-checked 42)") "1/0/0")
+(gate-check "defmacro body still checked"
+            (lv "(defmacro bad-mac [] (+ 1 :k))") "1/0/0")
+
 (set-record-shapes! U (jolt-hash-map))
 
 (gate-summary "infer")

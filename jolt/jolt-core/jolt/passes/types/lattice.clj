@@ -32,8 +32,14 @@
 (defn vec-type? [t] (some? (velem t)))
 (defn set-type? [t] (some? (selem t)))
 (defn struct-type? [t] (some? (sfields t)))
-(defn mk-vec [t] {:vec (if t t :any)})
-(defn mk-set [t] {:set (if t t :any)})
+(def vec-any {:vec :any})
+(def vec-num {:vec :num})
+(def set-any {:set :any})
+(defn mk-vec [t]
+  (cond (or (nil? t) (identical? t :any)) vec-any
+        (identical? t :num) vec-num
+        :else {:vec t}))
+(defn mk-set [t] (if (or (nil? t) (identical? t :any)) set-any {:set t}))
 (defn mk-struct [fs] {:struct fs})
 
 ;; Bounded union types (RFC 0006). A union {:union #{T...}} records
@@ -48,7 +54,9 @@
 ;; lacks), so specialization treats it exactly like :any — codegen is
 ;; unchanged; only the checker reads inside it.
 (def union-cap 4)
-(defn scalar-t? [t] (or (= t :num) (= t :str) (= t :kw) (= t :truthy) (= t :phm)))
+(defn scalar-t? [t]
+  (or (identical? t :num) (identical? t :str) (identical? t :kw)
+      (identical? t :truthy) (identical? t :phm)))
 (defn union-type? [t] (some? (get t :union)))
 (defn umembers [t] (get t :union))
 (defn union-of
@@ -79,16 +87,23 @@
 ;; folds no predicate and isn't truthy. It is erased where a type leaves its
 ;; function (call arguments, returns, constructor arguments), since an unhinted
 ;; callee isn't bound by its caller's hint.
-(defn decl [t] {:decl t})
-(defn decl-of [t] (get t :decl))
+(def decl-str {:decl :str})
+(def decl-kw {:decl :kw})
+(defn decl [t]
+  (cond (identical? t :str) decl-str
+        (identical? t :kw) decl-kw
+        :else {:decl t}))
+(defn decl-of [t] (when (map? t) (get t :decl)))
 (defn erase-decl
   "`t` with a declared type, at the top or as a collection's elements, widened
   to :any. A record's declared field types are its own and stay."
   [t]
-  (cond (some? (decl-of t)) :any
-        (vec-type? t) (mk-vec (erase-decl (velem t)))
-        (set-type? t) (mk-set (erase-decl (selem t)))
-        :else t))
+  (if (map? t)
+    (cond (some? (get t :decl)) :any
+          (some? (get t :vec)) (mk-vec (erase-decl (get t :vec)))
+          (some? (get t :set)) (mk-set (erase-decl (get t :set)))
+          :else t)
+    t))
 
 (declare join-t)
 (defn merge-fields
@@ -143,47 +158,54 @@
     (if (and ma mb) (union-of (reduce conj ma mb)) :any)))
 (defn join-t [a b]
   (cond
-    (= a b) a
+    (identical? a b) a
+    (or (identical? a :any) (identical? b :any)) :any
     (nil? a) b
     (nil? b) a
-    (or (= a :nil) (= b :nil)) (join-with-nil (if (= a :nil) b a))
+    (= a b) a
+    (or (identical? a :nil) (identical? b :nil)) (join-with-nil (if (identical? a :nil) b a))
     ;; :double is a flonum refinement of :num: two doubles stay :double (caught by
     ;; = above), but a double joined with anything else loses the flonum guarantee
     ;; and widens to :num before joining — so a param is :double only when EVERY
     ;; contributing value is a flonum, which is what makes the hintless fl-op sound.
-    (or (= a :double) (= b :double))
-      (join-t (if (= a :double) :num a) (if (= b :double) :num b))
-    (and (struct-type? a) (struct-type? b)) (join-structs a b)
-    (and (vec-type? a) (vec-type? b)) (mk-vec (join-t (velem a) (velem b)))
-    (and (set-type? a) (set-type? b)) (mk-set (join-t (selem a) (selem b)))
+    (or (identical? a :double) (identical? b :double))
+      (join-t (if (identical? a :double) :num a) (if (identical? b :double) :num b))
+    (and (map? a) (map? b))
+      (cond
+        (and (struct-type? a) (struct-type? b)) (join-structs a b)
+        (and (vec-type? a) (vec-type? b)) (mk-vec (join-t (velem a) (velem b)))
+        (and (set-type? a) (set-type? b)) (mk-set (join-t (selem a) (selem b)))
+        :else (join-scalars a b))
     :else (join-scalars a b)))
 (defn join [a b] (join-t a b))
 ;; depth cap (RFC 0005): truncate a type below depth d to :any, so recursive data
 ;; can't make an infinite type and the inter-procedural fixpoint stays finite.
 (def type-depth 4)
 (defn cap [t d]
-  (cond
-    (<= d 0) (if (or (struct-type? t) (vec-type? t) (set-type? t)) :any t)
-    (struct-type? t)
-      ;; capping truncates VALUES below depth d, but the KEY SET is unchanged, so
-      ;; a complete :shape survives — keep it so nested/container field reads can
-      ;; still bare-index. cap recurses into fields, so a nested
-      ;; shaped value (a vec3 inside a hit-info) keeps its own :shape too.
-      (let [capped (mk-struct (reduce (fn [m k] (assoc m k (cap (get (sfields t) k) (dec d))))
-                                      {} (keys (sfields t))))
-            ;; the record :type tag (and :shape) are independent of field-value
-            ;; depth, so they survive truncation — a record read from a deep
-            ;; container keeps its identity, so devirtualization, record? folding,
-            ;; and the record fast path still fire on it.
-            capped (if (get t :shape) (assoc capped :shape (get t :shape)) capped)
-            capped (if (get t :type) (assoc capped :type (get t :type)) capped)]
-        capped)
-    (vec-type? t) (mk-vec (cap (velem t) (dec d)))
-    (set-type? t) (mk-set (cap (selem t) (dec d)))
-    :else t))
+  (if (not (map? t))
+    t
+    (cond
+      (<= d 0) (if (or (struct-type? t) (vec-type? t) (set-type? t)) :any t)
+      (struct-type? t)
+        ;; capping truncates VALUES below depth d, but the KEY SET is unchanged, so
+        ;; a complete :shape survives — keep it so nested/container field reads can
+        ;; still bare-index. cap recurses into fields, so a nested
+        ;; shaped value (a vec3 inside a hit-info) keeps its own :shape too.
+        (let [capped (mk-struct (reduce (fn [m k] (assoc m k (cap (get (sfields t) k) (dec d))))
+                                        {} (keys (sfields t))))
+              ;; the record :type tag (and :shape) are independent of field-value
+              ;; depth, so they survive truncation — a record read from a deep
+              ;; container keeps its identity, so devirtualization, record? folding,
+              ;; and the record fast path still fire on it.
+              capped (if (get t :shape) (assoc capped :shape (get t :shape)) capped)
+              capped (if (get t :type) (assoc capped :type (get t :type)) capped)]
+          capped)
+      (vec-type? t) (mk-vec (cap (velem t) (dec d)))
+      (set-type? t) (mk-set (cap (selem t) (dec d)))
+      :else t)))
 ;; raw-get-safe (a struct / record): a struct type. The field type of key
 ;; k, if known, else :any.
-(defn struct-safe? [t] (struct-type? t))
+(defn struct-safe? [t] (and (map? t) (some? (get t :struct))))
 ;; A field read off a NILABLE struct may yield nil (the receiver itself might be
 ;; nil), so the field's own type is joined with :nil. For a scalar field that widens
 ;; to :any — nil is not a safe scalar; for a RECORD field it stays a nilable record,
@@ -191,8 +213,8 @@
 ;; keep proving its layout instead of falling off to :any. A guard narrows the
 ;; receiver to non-nil first (strip-nilable), after which the real field types flow.
 (defn field-type [t k]
-  (if (struct-type? t)
-    (let [ft (get (sfields t) k :any)]
+  (if (and (map? t) (some? (get t :struct)))
+    (let [ft (get (get t :struct) k :any)]
       (if (get t :nilable) (join-t :nil ft) ft))
     :any))
 (defn nilable? [t] (and (map? t) (get t :nilable) true))
@@ -225,9 +247,14 @@
 ;; (vs a phm) when every value is non-nil/non-false, so a map literal is a struct
 ;; only when all its values have such a type. Collections are non-nil.
 (defn truthy-type? [t]
-  (or (= t :num) (= t :double) (= t :str) (= t :kw) (= t :truthy) (= t :phm)
-      (and (struct-type? t) (not (get t :nilable)))   ; a nilable struct may be nil
-      (vec-type? t) (set-type? t)))
+  (cond
+    (or (identical? t :any) (identical? t :nil) (nil? t)) false
+    (or (identical? t :num) (identical? t :double) (identical? t :str)
+        (identical? t :kw) (identical? t :truthy) (identical? t :phm)) true
+    (map? t) (or (and (some? (get t :struct)) (not (get t :nilable)))
+                 (some? (get t :vec))
+                 (some? (get t :set)))
+    :else false))
 
 ;; core fns whose result is a number (so it is non-nil/non-false and, for the
 ;; success-type checker, provably numeric) — the registry's :num-result? set.

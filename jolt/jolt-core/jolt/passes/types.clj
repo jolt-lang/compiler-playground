@@ -12,18 +12,19 @@
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
             [jolt.passes.types.check :refer
-             [type-name check-invoke check-callee register-user-fn!]]
+             [type-name check-invoke check-callee register-user-fn!
+              check-num-arg! check-num-minmax-arg! check-seq-arg! seq-ops]]
             [jolt.passes.types.lattice :refer
-             [velem vec-type? mk-vec mk-set mk-struct
+             [velem vec-type? mk-vec mk-set mk-struct vec-any vec-num set-any
               join-t join type-depth cap struct-safe? field-type
               mark-struct truthy-type? num-ret-fns vector-ret-fns
               str-ret-fns string-ns-ret-fns nilable?
-              interop-ret-type decl decl-of erase-decl]]
+              interop-ret-type decl decl-str decl-kw decl-of erase-decl]]
             [jolt.passes.types.records :refer
              [*field-type-box* record-type-from-entry record-t? map->-self-for-record?
               join-ctor-args derive-field-types shallow-field-type shallow-field-type-rich]]
             [jolt.passes.types.narrow :refer
-             [fold-preds defrec-tag-fn pure-node? if-narrow]]))
+             [fold-preds defrec-tag-fn pure-node? if-narrow if-narrow-or-nil]]))
 
 ;; --- engine state ------------------------------------------------------------
 ;; The walk threads an immutable `env` (mk-env) instead of reading scattered
@@ -649,13 +650,16 @@
 (def ^:private honoured-prim-tags
   "^long ^double ^int ^doubles ^floats ^longs ^ints ^bytes ^objects")
 (defn- report-dead-hints! [a node env]
-  (run! (fn [pr]
-          (swap! (get env :diags) conj
-                 {:op :hint :level :lint :pos (get node :pos)
-                  :msg (str "type hint ^" (nth pr 1) " on `" (nth pr 0)
-                            "` is ignored — jolt honours " honoured-prim-tags
-                            " on a binding")}))
-        (get a :dead-hints)))
+  (when-not (get env :dead?)
+    (when-let [dh (get a :dead-hints)]
+      (when (pos? (count dh))
+        (run! (fn [pr]
+                (swap! (get env :diags) conj
+                       {:op :hint :level :lint :pos (get node :pos)
+                        :msg (str "type hint ^" (nth pr 1) " on `" (nth pr 0)
+                                  "` is ignored — jolt honours " honoured-prim-tags
+                                  " on a binding")}))
+              dh)))))
 
 ;; The Chez primitive a clojure.core call over PROVEN-string operands lowers to,
 ;; or nil for "keep the generic call". This is the collection lattice reaching an
@@ -889,12 +893,11 @@
 ;; Each returns [type node'] like infer itself, which dispatches on :op to them.
 
 (defn- const-type [v]
-  (cond (and (number? v) (float? v)) :double   ; a flonum literal is :double
-        (number? v) :num
+  (cond (number? v) (if (float? v) :double :num)
         (string? v) :str
         (keyword? v) :kw
         (nil? v) :nil        ; a record|nil branch types as a nilable record
-        (= false v) :any     ; false is not struct-eligible
+        (false? v) :any      ; false is not struct-eligible
         :else :truthy))                  ; true, char, ... -> non-nil
 
 ;; The type a :local reads as when inference has nothing (t0 nil or :any).
@@ -1216,14 +1219,18 @@
   [params]
   (reduce (fn [e p] (assoc e p :any)) {} params))
 
+(declare check-walk)
+
 (defn- isolated-diag-count
   "Count of diagnostics typing body under tenv produces. Runs under a SUB-ENV
   with its own diags cell, so this probe never leaks into the real report (the
   shared calls/escapes/guard cells are intentionally still threaded — they are
   not read here). Runs the same checking inference as check-form."
   [body tenv env]
-  (let [sub (assoc env :diags (atom []))]
-    (infer body tenv sub)
+  (let [sub (assoc env :diags (atom []) :dead? false)]
+    (if (get env :check-only?)
+      (check-walk body tenv sub)
+      (infer body tenv sub))
     (count @(get sub :diags))))
 
 (defn- check-user-call
@@ -1236,50 +1243,826 @@
   concrete type can only ADD error-domain hits — so no false positive.
   Cycle-guarded (env's checking-set) so mutually recursive fns terminate."
   [key sig arg-types pos env]
-  (let [cset (get env :checking-set)]
-    (when (not (contains? @cset key))
-      (let [prev @cset]
-        (reset! cset (conj prev key))
-        (let [params (:params sig)
-              body (:body sig)
-              npar (count params)
-              nargs (count arg-types)
-              memo (get env :diag-memo)]
-          (if (not= npar nargs)
-            ;; arity is provably wrong regardless of types — report and stop (the
-            ;; per-arg type re-check would bind params positionally, meaningless
-            ;; under a mismatch)
-            (swap! (get env :diags) conj
-                   {:op :user-call :type :arity :level :warn :pos pos
-                    :msg (str "wrong number of args (" nargs ") passed to `"
-                              (:name sig) "` (expected " npar ")")})
-            ;; all-any-env is built once (was rebuilt per param), and each probe is
-            ;; memoized by [key i argtype] so the same fn re-checked across call
-            ;; sites in this form re-infers its body at most once per (param, type).
-            (let [base-env (all-any-env params)
-                  base (let [bk [:base key]]
-                         (if (contains? @memo bk)
-                           (get @memo bk)
-                           (let [b (isolated-diag-count body base-env env)]
-                             (swap! memo assoc bk b) b)))]
-              (reduce
-                (fn [_ i]
-                  (let [at (nth arg-types i)]
-                    (when (and (not= at :any) (not= at :truthy))
-                      (let [mk [:arg key i at]
-                            rejects (if (contains? @memo mk)
-                                      (get @memo mk)
-                                      (let [r (> (isolated-diag-count body (assoc base-env (nth params i) at) env) base)]
-                                        (swap! memo assoc mk r) r))]
-                        (when rejects
-                          (swap! (get env :diags) conj
-                                 {:op :user-call :argpos i :type (type-name at) :level :warn :pos pos
-                                  :msg (str "argument " (inc i) " to `" (:name sig)
-                                            "` is " (type-name at)
-                                            ", which its body provably rejects")})))))
-                  nil)
-                nil (range npar)))))
-        (reset! cset prev)))))
+  (when-not (get env :dead?)
+    (let [cset (get env :checking-set)]
+      (when (not (contains? @cset key))
+        (let [prev @cset]
+          (reset! cset (conj prev key))
+          (let [params (:params sig)
+                body (:body sig)
+                npar (count params)
+                nargs (count arg-types)
+                memo (get env :diag-memo)]
+            (if (not= npar nargs)
+              ;; arity is provably wrong regardless of types — report and stop (the
+              ;; per-arg type re-check would bind params positionally, meaningless
+              ;; under a mismatch)
+              (swap! (get env :diags) conj
+                     {:op :user-call :type :arity :level :warn :pos pos
+                      :msg (str "wrong number of args (" nargs ") passed to `"
+                                (:name sig) "` (expected " npar ")")})
+              ;; all-any-env is built once (was rebuilt per param), and each probe is
+              ;; memoized by [key i argtype] so the same fn re-checked across call
+              ;; sites in this form re-infers its body at most once per (param, type).
+              (let [base-env (if (get env :check-only?) {} (all-any-env params))
+                    base (let [bk [:base key]]
+                           (if (contains? @memo bk)
+                             (get @memo bk)
+                             (let [b (isolated-diag-count body base-env env)]
+                               (swap! memo assoc bk b) b)))]
+                (reduce
+                  (fn [_ i]
+                    (let [at (nth arg-types i)]
+                      (when (and (not= at :any) (not= at :truthy))
+                        (let [mk [:arg key i at]
+                              rejects (if (contains? @memo mk)
+                                        (get @memo mk)
+                                        (let [r (> (isolated-diag-count body (assoc base-env (nth params i) at) env) base)]
+                                          (swap! memo assoc mk r) r))]
+                          (when rejects
+                            (swap! (get env :diags) conj
+                                   {:op :user-call :argpos i :type (type-name at) :level :warn :pos pos
+                                    :msg (str "argument " (inc i) " to `" (:name sig)
+                                              "` is " (type-name at)
+                                              ", which its body provably rejects")})))))
+                    nil)
+                  nil (range npar)))))
+          (reset! cset prev))))))
+
+;; --- Non-rebuilding success-type check walk (RFC 0006) ----------------------
+;; check-form discards the annotated IR tree and only reads @diags. Walking
+;; directly for types (without [type node'] tuples, assoc-ir, keep-mapped,
+;; call-shape maps, or per-call arg vectors) cuts check-form overhead sharply
+;; while preserving identical types, narrowing, and diagnostic order/messages.
+
+(def ^:private no-defrec (fn [_] false))
+
+;; Single dispatch table for clojure.core call heads, derived from the same
+;; authoritative sets `infer` uses so the two walks cannot drift.
+(def ^:private core-op-info
+  (let [all-names (reduce conj #{"get" "reduce" "conj" "into" "range"}
+                          (concat fold-preds
+                                  (keys hof-table)
+                                  op-registry/num-arg-ops
+                                  seq-ops
+                                  dbl-arith-ops
+                                  elem-fns
+                                  op-registry/arg1-identity-ops
+                                  num-ret-fns
+                                  vector-ret-fns
+                                  str-ret-fns))]
+    (reduce
+      (fn [m cn]
+        (let [special (cond
+                        (contains? fold-preds cn) :pred
+                        (= cn "get") :get
+                        (= cn "reduce") :reduce
+                        (contains? hof-table cn) :hof
+                        (= cn "conj") :conj
+                        (= cn "into") :into
+                        (= cn "range") :range
+                        :else nil)
+              chk (cond
+                    (contains? op-registry/num-arg-ops cn)
+                    (cond (or (= cn "min") (= cn "max")) :num-minmax
+                          (contains? op-registry/arg1-identity-ops cn) :num-id1
+                          :else :num)
+                    (contains? seq-ops cn) :seq
+                    :else nil)
+              ret (cond
+                    (= cn "range") vec-num
+                    (contains? num-ret-fns cn) :num
+                    (contains? vector-ret-fns cn) vec-any
+                    (contains? str-ret-fns cn) :str
+                    :else :any)]
+          (assoc m cn {:special special
+                       :check chk
+                       :dbl? (contains? dbl-arith-ops cn)
+                       :elem? (contains? elem-fns cn)
+                       :id1? (contains? op-registry/arg1-identity-ops cn)
+                       :ret ret})))
+      {} all-names)))
+
+;; Omitting :any bindings keeps tenv empty ({}) for most top-level fns, avoiding
+;; hash-map allocations on fn/let entry and string hashing on :local lookups.
+(defn- bind-t [te nm t]
+  (if (or (nil? t) (identical? t :any))
+    (if (zero? (count te)) te (dissoc te nm))
+    (assoc te nm t)))
+
+(defn- check-fn-arg-env [a env]
+  (if (and (identical? :fn (get a :op)) (not (get env :caught?)))
+    (assoc env :caught? true)
+    env))
+
+(defn- dead-check-env [env]
+  (if (get env :dead?) env (assoc env :dead? true)))
+
+(defn- dbl-operand? [t node]
+  (or (identical? t :double) (identical? t :num) (identical? t :long) (int-lit-node? node)))
+
+(defn- check-tenv-le? [a b]
+  (every? (fn [e]
+            (let [ak (get a (key e))]
+              (and (some? ak) (type-le? ak (val e)))))
+          b))
+
+(defn- check-fn-seeded [node seeds tenv env]
+  (let [arities (get node :arities)
+        na (count arities)]
+    (if (zero? na)
+      :any
+      (loop [ai 0 acc nil]
+        (if (< ai na)
+          (let [a (nth arities ai)
+                params (get a :params)
+                np (count params)
+                pe (loop [i 0 e tenv]
+                     (if (< i np)
+                       (recur (inc i) (bind-t e (nth params i) (get seeds i)))
+                       e))
+                pe (if-let [rp (get a :rest)] (bind-t pe rp :any) pe)
+                rt (erase-decl (check-walk (get a :body) pe env))]
+            (recur (inc ai) (if (= ai 0) rt (join-t acc rt))))
+          acc)))))
+
+(defn- check-reduce-acc-type [fnode init-t et tenv env]
+  (if (identical? init-t :any)
+    :any
+    (let [memo (get env :acc-memo)
+          prev (when memo (get @memo fnode))
+          ctx [init-t et tenv]]
+      (if (and prev (= (nth prev 0) ctx))
+        (nth prev 1)
+        (let [sub (assoc env :dead? true :strict? false :acc-probe? true)
+              pc (when prev (nth prev 0))
+              start (if (and pc (type-le? (nth pc 0) init-t) (type-le? (nth pc 1) et)
+                             (check-tenv-le? (nth pc 2) tenv))
+                      (join-t init-t (nth prev 1))
+                      init-t)
+              r (loop [seed start rounds reduce-acc-rounds]
+                  (if (or (identical? seed :any) (= rounds 0))
+                    :any
+                    (let [nxt (join-t seed (check-fn-seeded fnode {0 seed 1 et} tenv sub))]
+                      (if (= nxt seed) seed (recur nxt (- rounds 1))))))]
+          (when memo (swap! memo assoc fnode [ctx r]))
+          r)))))
+
+(defn- check-reduce-hof [args n tenv env]
+  (let [three (>= n 3)
+        ct (check-walk (nth args (if three 2 1)) tenv env)
+        init-t (if three (check-walk (nth args 1) tenv env) :any)
+        et (if (and (map? ct) (vec-type? ct)) (velem ct) :any)
+        env (if (or (identical? init-t :any) (get env :acc-memo))
+              env
+              (assoc env :acc-memo (atom {})))
+        acc-t (check-reduce-acc-type (nth args 0) init-t et tenv env)]
+    (if (get env :acc-probe?)
+      acc-t
+      (let [cenv (if (get env :caught?) env (assoc env :caught? true))
+            fn-t (check-fn-seeded (nth args 0) {0 acc-t 1 et} tenv cenv)]
+        (join-t acc-t fn-t)))))
+
+(defn- check-seq-hof [cn args n tenv env]
+  (let [t1 (check-walk (nth args 1) tenv env)]
+    (loop [i 2]
+      (when (< i n)
+        (check-walk (nth args i) tenv env)
+        (recur (inc i))))
+    (let [et (if (and (map? t1) (vec-type? t1)) (velem t1) :any)
+          cenv (if (get env :caught?) env (assoc env :caught? true))
+          fn-t (check-fn-seeded (nth args 0) {0 et} tenv cenv)]
+      (cond (= cn "mapv") (mk-vec fn-t)
+            (= cn "filterv") (mk-vec et)
+            :else :any))))
+
+(defn- check-conj-into [fnode cn args n tenv env]
+  (let [base (check-walk (nth args 0) tenv env)]
+    (cond
+      (and (= cn "conj") (map? base) (vec-type? base))
+      (loop [i 1 el (velem base)]
+        (if (< i n)
+          (recur (inc i) (join-t el (check-walk (nth args i) tenv env)))
+          (mk-vec el)))
+      (and (= cn "into") (= 2 n) (map? base) (vec-type? base))
+      (let [t1 (check-walk (nth args 1) tenv env)]
+        (if (and (map? t1) (vec-type? t1))
+          (mk-vec (join-t (velem base) (velem t1)))
+          (if (get env :has-config?) (var-call-ret-type fnode env) :any)))
+      :else
+      (do
+        (loop [i 1]
+          (when (< i n)
+            (check-walk (nth args i) tenv env)
+            (recur (inc i))))
+        (if (get env :has-config?) (var-call-ret-type fnode env) :any)))))
+
+(defn- check-devirt-double? [fnode n t0 env]
+  (when (and (pos? n) (map? t0) (not (nilable? t0)))
+    (when-let [rtype (get t0 :type)]
+      (when-let [pm (protocol-method-of env fnode)]
+        (clone-double-ret? (:unit env) rtype (nth pm 0) (nth pm 1))))))
+
+(defn- check-var-call-slow [node fnode cn args n tenv env]
+  (let [ats (loop [i 0 acc []]
+              (if (< i n)
+                (let [a (nth args i)]
+                  (recur (inc i) (conj acc (check-walk a tenv (check-fn-arg-env a env)))))
+                acc))
+        pos (get node :pos)]
+    (when cn (check-invoke cn args ats pos env))
+    (when (get env :has-vtypes?)
+      (check-callee fnode (var-entry (get env :vtypes) fnode) pos env))
+    (when (get env :strict?)
+      (let [k (var-key fnode)
+            usig (get @(get env :user-sigs) k)]
+        (when usig (check-user-call k usig ats pos env))))
+    (let [t0 (when (pos? n) (nth ats 0))
+          maybe-dbl (and cn (contains? dbl-arith-ops cn)
+                         (loop [i 0 dbl? false]
+                           (if (< i n)
+                             (let [t (nth ats i)]
+                               (if (dbl-operand? t (nth args i))
+                                 (recur (inc i) (or dbl? (identical? t :double)))
+                                 false))
+                             dbl?)))
+          rt (cond
+               (= cn "range") vec-num
+               (and cn (contains? elem-fns cn) (pos? n))
+               (if (and (map? t0) (vec-type? t0)) (velem t0) :any)
+               maybe-dbl :double
+               (and cn (= 1 n) (contains? op-registry/arg1-identity-ops cn)) t0
+               :else (var-call-ret-type fnode env))]
+      (if (and (get env :has-config?) (check-devirt-double? fnode n t0 env))
+        :double
+        rt))))
+
+(defn- scalar-or-nil-t? [t]
+  (or (identical? t :any) (identical? t :num) (identical? t :double)
+      (identical? t :str) (identical? t :kw) (identical? t :nil)
+      (identical? t :truthy) (identical? t :phm) (nil? t)))
+
+(defn- check-core-call [node fnode cn info args n tenv env]
+  (if (get env :slow?)
+    (check-var-call-slow node fnode cn args n tenv env)
+    (let [chk (:check info)
+          pos (get node :pos)]
+      (cond
+        (or (identical? chk :num)
+            (and (identical? chk :num-id1) (not= n 1)))
+        (let [dbl? (:dbl? info)]
+          (case n
+            0 (:ret info)
+            1 (let [a0 (nth args 0)
+                    t0 (check-walk a0 tenv (check-fn-arg-env a0 env))]
+                (check-num-arg! cn a0 t0 0 pos env)
+                (if (and dbl? (identical? t0 :double)) :double (:ret info)))
+            2 (let [a0 (nth args 0)
+                    t0 (check-walk a0 tenv (check-fn-arg-env a0 env))
+                    a1 (nth args 1)
+                    t1 (check-walk a1 tenv (check-fn-arg-env a1 env))]
+                (check-num-arg! cn a0 t0 0 pos env)
+                (check-num-arg! cn a1 t1 1 pos env)
+                (if (and dbl?
+                         (or (identical? t0 :double) (identical? t1 :double))
+                         (dbl-operand? t0 a0) (dbl-operand? t1 a1))
+                  :double
+                  (:ret info)))
+            3 (let [a0 (nth args 0)
+                    t0 (check-walk a0 tenv (check-fn-arg-env a0 env))
+                    a1 (nth args 1)
+                    t1 (check-walk a1 tenv (check-fn-arg-env a1 env))
+                    a2 (nth args 2)
+                    t2 (check-walk a2 tenv (check-fn-arg-env a2 env))]
+                (check-num-arg! cn a0 t0 0 pos env)
+                (check-num-arg! cn a1 t1 1 pos env)
+                (check-num-arg! cn a2 t2 2 pos env)
+                (if (and dbl?
+                         (or (identical? t0 :double) (identical? t1 :double) (identical? t2 :double))
+                         (dbl-operand? t0 a0) (dbl-operand? t1 a1) (dbl-operand? t2 a2))
+                  :double
+                  (:ret info)))
+            (let [ats (loop [i 0 acc []]
+                        (if (< i n)
+                          (let [a (nth args i)]
+                            (recur (inc i) (conj acc (check-walk a tenv (check-fn-arg-env a env)))))
+                          acc))
+                  maybe-dbl (loop [i 0 all-num? dbl? any-dbl? false]
+                              (if (< i n)
+                                (let [t (nth ats i) a (nth args i)]
+                                  (check-num-arg! cn a t i pos env)
+                                  (recur (inc i)
+                                         (and all-num? (dbl-operand? t a))
+                                         (or any-dbl? (identical? t :double))))
+                                (and all-num? any-dbl?)))]
+              (if maybe-dbl :double (:ret info)))))
+
+        (identical? chk :num-id1) ; n == 1
+        (let [a0 (nth args 0)]
+          (check-walk a0 tenv (check-fn-arg-env a0 env)))
+
+        (identical? chk :num-minmax)
+        (if (= n 1)
+          (let [a0 (nth args 0)]
+            (check-walk a0 tenv (check-fn-arg-env a0 env)))
+          (let [ats (loop [i 0 acc []]
+                      (if (< i n)
+                        (let [a (nth args i)]
+                          (recur (inc i) (conj acc (check-walk a tenv (check-fn-arg-env a env)))))
+                        acc))]
+            (loop [i 0]
+              (when (< i n)
+                (check-num-minmax-arg! cn args ats i pos env)
+                (recur (inc i))))
+            (:ret info)))
+
+        (identical? chk :seq)
+        (let [t0 (if (pos? n)
+                   (let [a0 (nth args 0)
+                         t0 (check-walk a0 tenv (check-fn-arg-env a0 env))]
+                     (loop [i 1]
+                       (when (< i n)
+                         (let [a (nth args i)]
+                           (check-walk a tenv (check-fn-arg-env a env))
+                           (recur (inc i)))))
+                     (check-seq-arg! cn a0 t0 pos env)
+                     t0)
+                   :any)]
+          (if (and (:elem? info) (pos? n))
+            (if (and (map? t0) (vec-type? t0)) (velem t0) :any)
+            (:ret info)))
+
+        :else
+        (let [t0 (if (and (:elem? info) (pos? n))
+                   (let [a0 (nth args 0)
+                         t0 (check-walk a0 tenv (check-fn-arg-env a0 env))]
+                     (loop [i 1]
+                       (when (< i n)
+                         (let [a (nth args i)]
+                           (check-walk a tenv (check-fn-arg-env a env))
+                           (recur (inc i)))))
+                     t0)
+                   (do
+                     (loop [i 0]
+                       (when (< i n)
+                         (let [a (nth args i)]
+                           (check-walk a tenv (check-fn-arg-env a env))
+                           (recur (inc i)))))
+                     :any))]
+          (if (and (:elem? info) (pos? n))
+            (if (and (map? t0) (vec-type? t0)) (velem t0) :any)
+            (:ret info)))))))
+
+(defn- check-invoke-node [node tenv env]
+  (let [fnode (get node :fn)
+        fop (get fnode :op)
+        args (get node :args)
+        n (count args)]
+    (if (identical? fop :var)
+      (let [fns (get fnode :ns)]
+        (if (= fns "clojure.core")
+          (let [cn (get fnode :name)
+                info (get core-op-info cn)]
+            (if (nil? info)
+              (if (get env :slow?)
+                (check-var-call-slow node fnode cn args n tenv env)
+                (do
+                  (loop [i 0]
+                    (when (< i n)
+                      (let [a (nth args i)]
+                        (check-walk a tenv (check-fn-arg-env a env))
+                        (recur (inc i)))))
+                  :any))
+              (case (:special info)
+                :pred (if (= n 1)
+                        (do
+                          (check-walk (nth args 0) tenv env)
+                          (if (get env :has-config?) (var-call-ret-type fnode env) :any))
+                        (check-core-call node fnode cn info args n tenv env))
+                :get (if (and (>= n 2) (<= n 3)
+                              (identical? :const (get (nth args 1) :op))
+                              (keyword? (get (nth args 1) :val)))
+                       (let [mt (check-walk (nth args 0) tenv env)
+                             ft (if (scalar-or-nil-t? mt) :any (field-type mt (get (nth args 1) :val)))]
+                         (if (= n 3)
+                           (join-t ft (check-walk (nth args 2) tenv env))
+                           ft))
+                       (check-core-call node fnode cn info args n tenv env))
+                :reduce (if (and (>= n 2) (<= n 3)
+                                 (identical? :fn (get (nth args 0) :op)))
+                          (check-reduce-hof args n tenv env)
+                          (check-core-call node fnode cn info args n tenv env))
+                :hof (if (and (>= n 2) (identical? :fn (get (nth args 0) :op)))
+                       (check-seq-hof cn args n tenv env)
+                       (check-core-call node fnode cn info args n tenv env))
+                (:conj :into) (if (>= n 1)
+                                (check-conj-into fnode cn args n tenv env)
+                                (check-core-call node fnode cn info args n tenv env))
+                (check-core-call node fnode cn info args n tenv env))))
+          ;; non-clojure.core var call
+          (cond
+            (and (get env :has-shapes?) (some? (get node :rec-guard)))
+            (do
+              (loop [i 0]
+                (when (< i n)
+                  (check-walk (nth args i) tenv env)
+                  (recur (inc i))))
+              :any)
+            (get env :slow?)
+            (check-var-call-slow node fnode nil args n tenv env)
+            :else
+            (do
+              (loop [i 0]
+                (when (< i n)
+                  (let [a (nth args i)]
+                    (check-walk a tenv (check-fn-arg-env a env))
+                    (recur (inc i)))))
+              (if (and (= fns "clojure.string") (contains? string-ns-ret-fns (get fnode :name)))
+                :str
+                :any)))))
+      ;; non-:var callee (keyword lookup, :local, :fn, :host, arbitrary expr)
+      (if (and (identical? fop :const) (keyword? (get fnode :val)) (>= n 1) (<= n 2))
+        (let [mt (check-walk (nth args 0) tenv env)
+              ft (if (scalar-or-nil-t? mt) :any (field-type mt (get fnode :val)))]
+          (if (= n 2)
+            (join-t ft (check-walk (nth args 1) tenv env))
+            ft))
+        (let [callee-t (check-walk fnode tenv env)]
+          (loop [i 0]
+            (when (< i n)
+              (let [a (nth args i)]
+                (check-walk a tenv (check-fn-arg-env a env))
+                (recur (inc i)))))
+          (check-callee fnode callee-t (get node :pos) env)
+          (if (identical? fop :host)
+            (let [nm (get fnode :name)]
+              (cond (contains? num-ret-fns nm) :num
+                    (contains? vector-ret-fns nm) vec-any
+                    :else :any))
+            :any))))))
+
+;; Walk an :if test node and return :true / :false if `infer` would fold it to
+;; a constant boolean/literal, or nil otherwise.
+(defn- check-if-test [test tenv env]
+  (let [op (get test :op)]
+    (cond
+      (identical? op :const)
+      (let [v (get test :val)] (if (or (nil? v) (false? v)) :false :true))
+
+      (identical? op :invoke)
+      (let [fnode (get test :fn)
+            args (get test :args)
+            n (count args)]
+        (cond
+          (and (= n 1) (identical? :var (get fnode :op))
+               (= "clojure.core" (get fnode :ns))
+               (contains? fold-preds (get fnode :name)))
+          (let [arg0 (nth args 0)
+                at (check-walk arg0 tenv env)]
+            (when (pure-node? arg0)
+              (let [v (pred-on (get fnode :name) at
+                               (if (get env :has-shapes?) (defrec-tag-fn env) no-defrec))]
+                (when-not (nil? v) (if (false? v) :false :true)))))
+
+          (and (get env :has-shapes?) (some? (get test :rec-guard)))
+          (let [rg (get test :rec-guard)
+                nrg (count rg)
+                ats (loop [i 0 acc []]
+                      (if (< i n)
+                        (recur (inc i) (conj acc (check-walk (nth args i) tenv env)))
+                        acc))]
+            (when (and (pos? nrg)
+                       (loop [i 0]
+                         (cond (>= i n) true
+                               (pure-node? (nth args i)) (recur (inc i))
+                               :else false))
+                       (loop [i 0]
+                         (if (>= i nrg)
+                           true
+                           (let [t (nth ats (* 2 i))
+                                 tag (get (nth args (inc (* 2 i))) :val)]
+                             (if (and (record-t? t) (not (nilable? t)) (= tag (get t :type)))
+                               (recur (inc i))
+                               false)))))
+              :true))
+
+          :else (do (check-invoke-node test tenv env) nil)))
+
+      :else (do (check-walk test tenv env) nil))))
+
+(defn- check-if [node tenv env]
+  (let [test (get node :test)
+        settled (check-if-test test tenv env)
+        nr (if-narrow-or-nil test tenv env)
+        then-te (if nr (nth nr 0) tenv)
+        else-te (if nr (nth nr 1) tenv)]
+    (cond
+      (nil? settled)
+      (let [t1 (check-walk (get node :then) then-te env)
+            t2 (check-walk (get node :else) else-te env)]
+        (join-t t1 t2))
+
+      (identical? settled :false)
+      (do
+        (when (or (get env :strict?) (get env :loop-recurs))
+          (check-walk (get node :then) then-te (dead-check-env env)))
+        (check-walk (get node :else) else-te env))
+
+      :else ; :true
+      (let [t1 (check-walk (get node :then) then-te env)]
+        (when (or (get env :strict?) (get env :loop-recurs))
+          (check-walk (get node :else) else-te (dead-check-env env)))
+        t1))))
+
+(defn- check-fn [node tenv env]
+  (let [fenv (if (get env :in-loop?)
+               (assoc env :in-loop? false :loop-recurs nil)
+               env)
+        has-tenv0? (pos? (count tenv))
+        tenv (if (and has-tenv0? (get node :once))
+               (reduce (fn [e k] (if (contains? e k) (bind-t e k (join-t :nil (get e k))) e))
+                       tenv (or (get node :free-names) (keys tenv)))
+               tenv)
+        arities (get node :arities)
+        na (count arities)
+        has-shapes? (get env :has-shapes?)
+        shapes (when has-shapes? (get env :record-shapes))
+        has-tenv? (and has-tenv0? (pos? (count tenv)))
+        self (when (or has-tenv? has-shapes?) (get node :name))]
+    (loop [ai 0]
+      (when (< ai na)
+        (let [a (nth arities ai)
+              ph (when has-shapes? (get a :phints))
+              pe (if (and (not has-tenv?) (nil? ph))
+                   tenv
+                   (let [params (get a :params)
+                         np (count params)
+                         e (if has-tenv?
+                             (loop [i 0 e tenv]
+                               (if (< i np)
+                                 (recur (inc i) (dissoc e (nth params i)))
+                                 e))
+                             tenv)
+                         e (if ph
+                             (loop [i 0 e e]
+                               (if (< i (count ph))
+                                 (let [pr (nth ph i)
+                                       ck (nth pr 1)
+                                       ent (get shapes ck)]
+                                   (recur (inc i)
+                                          (if ent
+                                            (assoc e (nth pr 0) (record-type-from-entry ent ck type-depth shapes))
+                                            e)))
+                                 e))
+                             e)
+                         e (if-let [rp (get a :rest)] (if (pos? (count e)) (dissoc e rp) e) e)]
+                     (if self (if (pos? (count e)) (dissoc e self) e) e)))]
+          (report-dead-hints! a node env)
+          (check-walk (get a :body) pe fenv)
+          (recur (inc ai)))))
+    :any))
+
+(defn- check-loop [node tenv env]
+  (if (get env :loop-trial?)
+    :any
+    (let [binds (get node :bindings)
+          n (count binds)
+          init-tys (loop [i 0 te tenv acc []]
+                     (if (< i n)
+                       (let [b (nth binds i)
+                             t (check-walk (nth b 1) te env)]
+                         (recur (inc i) (bind-t te (nth b 0) t) (conj acc t)))
+                       acc))
+          any-concrete? (loop [i 0]
+                          (cond (>= i n) false
+                                (not (identical? (nth init-tys i) :any)) true
+                                :else (recur (inc i))))
+          body-env (fn [tys]
+                     (loop [i 0 te tenv]
+                       (if (< i n)
+                         (recur (inc i) (bind-t te (nth (nth binds i) 0) (nth tys i)))
+                         te)))
+          final-tys (if (not any-concrete?)
+                      init-tys
+                      (let [body (get node :body)]
+                        (loop [k 0 tys init-tys]
+                          (let [rs (atom [])
+                                tenv' (assoc env :in-loop? true :loop-recurs rs :loop-trial? true
+                                             :dead? true :strict? false)
+                                _ (check-walk body (body-env tys) tenv')
+                                rts @rs
+                                nrts (count rts)]
+                            (if (zero? nrts)
+                              tys
+                              (let [nxt (loop [i 0 out []]
+                                          (if (< i n)
+                                            (let [ti (loop [j 0 acc (nth tys i)]
+                                                       (if (< j nrts)
+                                                         (let [rt (nth rts j)]
+                                                           (recur (inc j)
+                                                                  (if (< i (count rt)) (join-t acc (nth rt i)) :any)))
+                                                         acc))]
+                                              (recur (inc i) (conj out ti)))
+                                            out))]
+                                (cond (= nxt tys) tys
+                                      (>= k loop-fixpoint-cap) (vec (repeat n :any))
+                                      :else (recur (inc k) nxt))))))))
+          lenv (if (and (get env :in-loop?) (nil? (get env :loop-recurs)))
+                 env
+                 (assoc env :in-loop? true :loop-recurs nil))]
+      (check-walk (get node :body) (body-env final-tys) lenv)
+      :any)))
+
+(defn- check-walk [node tenv env]
+  ;; Arms ordered by observed AST frequency on 200k-line workloads because `case`
+  ;; compiles to a linear `identical?` chain.
+  (case (get node :op)
+    :const
+    (let [v (get node :val)]
+      (cond (nil? v) :nil
+            (identical? v false) :any
+            (identical? v true) :truthy
+            (number? v) (if (float? v) :double :num)
+            (string? v) :str
+            (keyword? v) :kw
+            :else :truthy))
+
+    :invoke (check-invoke-node node tenv env)
+
+    :local
+    (let [t0 (when (pos? (count tenv)) (get tenv (get node :name)))]
+      (if (nil? t0)
+        (if (get env :has-shapes?)
+          (local-hint-type node :any env)
+          (let [h (get node :hint)]
+            (if (nil? h)
+              :any
+              (cond (identical? :str h) decl-str
+                    (identical? :kw h) decl-kw
+                    :else :any))))
+        t0))
+
+    :let
+    (let [binds (get node :bindings)
+          n (count binds)
+          te0 (if (get node :letrec)
+                (if (zero? (count tenv))
+                  tenv
+                  (loop [i 0 s tenv]
+                    (if (< i n)
+                      (recur (inc i) (dissoc s (nth (nth binds i) 0)))
+                      s)))
+                tenv)
+          te (loop [i 0 s te0]
+               (if (< i n)
+                 (let [b (nth binds i)
+                       t (check-walk (nth b 1) s env)]
+                   (recur (inc i) (bind-t s (nth b 0) t)))
+                 s))]
+      (check-walk (get node :body) te env))
+
+    :if (check-if node tenv env)
+
+    :fn (check-fn node tenv env)
+
+    :var
+    (if (get env :has-vtypes?)
+      (let [vt (var-entry (get env :vtypes) node)] (if vt vt :any))
+      :any)
+
+    (:quote :the-var :host :host-static :regex :inst :uuid :bigdec :the-ns
+     :ffi-layout :ffi-fn :load-time-value)
+    :any
+
+    :vector
+    (let [items (get node :items)
+          n (count items)]
+      (if (zero? n)
+        vec-any
+        (let [el (loop [i 1 acc (check-walk (nth items 0) tenv env)]
+                   (if (< i n)
+                     (recur (inc i) (join-t acc (check-walk (nth items i) tenv env)))
+                     acc))]
+          (cond (identical? el :any) vec-any
+                (scalar-or-nil-t? el) (mk-vec el)
+                :else (mk-vec (cap el 3))))))
+
+    :map
+    (let [pairs (get node :pairs)
+          n (count pairs)]
+      (if (zero? n)
+        :any
+        (loop [i 0 struct? true fmap {}]
+          (if (< i n)
+            (let [pr (nth pairs i)
+                  k (nth pr 0)
+                  _ (check-walk k tenv env)
+                  vt (check-walk (nth pr 1) tenv env)]
+              (if (and struct? (scalar-const? k) (truthy-type? vt))
+                (recur (inc i) true (assoc fmap (get k :val) (if (scalar-or-nil-t? vt) vt (cap vt 3))))
+                (recur (inc i) false nil)))
+            (if struct? (mk-struct fmap) :any)))))
+
+    :def
+    (do
+      (when (get env :strict?) (register-user-fn! node env))
+      (when-let [init (get node :init)] (check-walk init tenv env))
+      (when-let [me (get node :meta-expr)] (check-walk me tenv env))
+      :any)
+
+    :do
+    (let [ss (get node :statements)
+          n (count ss)]
+      (loop [i 0]
+        (when (< i n)
+          (check-walk (nth ss i) tenv env)
+          (recur (inc i))))
+      (check-walk (get node :ret) tenv env))
+
+    :loop (check-loop node tenv env)
+
+    :recur
+    (let [args (get node :args)
+          n (count args)
+          rs (when (get env :in-loop?) (get env :loop-recurs))]
+      (if rs
+        (let [ats (loop [i 0 acc []]
+                    (if (< i n)
+                      (recur (inc i) (conj acc (check-walk (nth args i) tenv env)))
+                      acc))]
+          (swap! rs conj ats))
+        (loop [i 0]
+          (when (< i n)
+            (check-walk (nth args i) tenv env)
+            (recur (inc i)))))
+      :any)
+
+    :throw (do (check-walk (get node :expr) tenv env) :any)
+
+    :try
+    (let [cb (get node :catch-body)
+          benv (if (and cb (not (get env :caught?))) (assoc env :caught? true) env)]
+      (check-walk (get node :body) tenv benv)
+      (when cb (check-walk cb tenv env))
+      (when-let [fin (get node :finally)] (check-walk fin tenv env))
+      :any)
+
+    :defmacro (do (check-walk (get node :fn) tenv env) :any)
+
+    :set
+    (let [items (get node :items)
+          n (count items)]
+      (if (zero? n)
+        set-any
+        (let [el (loop [i 1 acc (check-walk (nth items 0) tenv env)]
+                   (if (< i n)
+                     (recur (inc i) (join-t acc (check-walk (nth items i) tenv env)))
+                     acc))]
+          (cond (identical? el :any) set-any
+                (scalar-or-nil-t? el) (mk-set el)
+                :else (mk-set (cap el 3))))))
+
+    :host-call
+    (let [tt (check-walk (get node :target) tenv env)
+          args (get node :args)
+          n (count args)]
+      (loop [i 0]
+        (when (< i n)
+          (check-walk (nth args i) tenv env)
+          (recur (inc i))))
+      (let [target-t (or (get node :target-type)
+                         (cond (or (identical? :str tt) (and (map? tt) (identical? :str (decl-of tt)))) :str
+                               (or (identical? :kw tt) (and (map? tt) (identical? :kw (decl-of tt)))) :kw
+                               :else nil))
+            rt (when target-t (interop-ret-type target-t (get node :method)))]
+        (if rt rt :any)))
+
+    :coerce
+    (let [t (check-walk (get node :expr) tenv env)
+          k (get node :kind)]
+      (cond (identical? :double k) :double
+            (identical? :long k) :num
+            (identical? :float k) :num
+            (get node :cast-fn) :truthy
+            :else t))
+
+    :let-values
+    (do
+      (check-walk (get node :init) tenv env)
+      (let [te (if (zero? (count tenv))
+                 tenv
+                 (apply dissoc tenv (get node :names)))]
+        (check-walk (get node :body) te env)))
+
+    (do
+      (reduce-ir-children (fn [_ c] (check-walk c tenv env) nil) nil node)
+      :any)))
+
+(defn- leaf-op? [op]
+  (case op
+    (:const :var :quote :the-var :host :host-static :regex :inst :uuid :bigdec
+     :the-ns :ffi-layout :ffi-fn :load-time-value) true
+    false))
 
 ;; --- Inter-procedural driver API consumed by the back end -------------------
 (defn set-rtenv!
@@ -1311,15 +2094,39 @@
   def must precede its call — the same ordering RFC 0005 already assumes."
   ([unit node] (check-form unit node false))
   ([unit node strict?]
-   ;; the check IS the inference: one walk that types and emits diagnostics into
-   ;; this run's env. The optimization fixpoint runs with checking? false so it
-   ;; stays silent. Self-bind the field-type box (this is a standalone entry, not
-   ;; only reached under wp-infer!'s binding) so an untagged record field reads its
-   ;; inferred type, not :any.
-   (binding [*field-type-box* (:field-types unit)]
-     (let [env (mk-env unit true strict?)]
-       (infer node {} env)
-       (vec @(get env :diags))))))
+   (let [op (get node :op)]
+     (if (and (not strict?)
+              (or (leaf-op? op)
+                  (and (identical? op :def)
+                       (nil? (get node :meta-expr))
+                       (let [init (get node :init)]
+                         (or (nil? init) (leaf-op? (get init :op)))))))
+       []
+       (let [c @(:config unit)
+             rtenv (get c :rtenv)
+             vtypes (get c :vtypes)
+             shapes (get c :record-shapes)
+             pms (get c :protocol-methods)
+             has-shapes? (pos? (count shapes))
+             has-vtypes? (pos? (count vtypes))
+             has-config? (or has-shapes? (pos? (count rtenv)) (pos? (count pms)))
+             diags (atom [])
+             env (if (and (not strict?) (not has-config?) (not has-vtypes?))
+                   {:diags diags}
+                   {:rtenv rtenv :vtypes vtypes
+                    :record-shapes shapes :protocol-methods pms
+                    :has-shapes? has-shapes? :has-vtypes? has-vtypes? :has-config? has-config?
+                    :slow? true :checking? true :check-only? true :strict? strict?
+                    :diags diags
+                    :checking-set (when strict? (atom #{}))
+                    :diag-memo (when strict? (atom {}))
+                    :user-sigs (when strict? (:user-sigs unit))
+                    :unit unit})]
+         (if has-shapes?
+           (binding [*field-type-box* (:field-types unit)]
+             (check-walk node {} env))
+           (check-walk node {} env))
+         @diags)))))
 
 ;; A check's :error diagnostics are a compile error. The first one is the
 ;; message and names the position; the rest are listed under it, so one compile
