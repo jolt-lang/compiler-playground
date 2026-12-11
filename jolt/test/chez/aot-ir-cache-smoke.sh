@@ -728,5 +728,65 @@ else
   bad "(y) y1='$y1'(c=$y1_c,h=$y1_h,cor=$y1_cor) ver='$y_ver' y2='$y2'(h=$y2_h,m=$y2_m)"
 fi
 
+# (z) Already-loaded transitive deps read header-only after :reload and pin 0 bytevectors
+mkdir -p "$tmp/p_pin/src/pin" "$tmp/c_pin"
+echo '{:paths ["src"]}' > "$tmp/p_pin/deps.edn"
+cat > "$tmp/p_pin/src/pin/a.clj" <<'EOF'
+(ns pin.a)
+(defn va [] 20)
+EOF
+cat > "$tmp/p_pin/src/pin/b.clj" <<'EOF'
+(ns pin.b (:require [pin.a :as a]))
+(defmacro wrap-add [x] `(+ (a/va) ~x))
+(defn vb [] (wrap-add 2))
+EOF
+cat > "$tmp/p_pin/src/pin/c.clj" <<'EOF'
+(ns pin.c (:require [pin.a :as a] [pin.b :as b]))
+(defn val [] (+ (a/va) (b/vb)))
+EOF
+c_pin="$tmp/c_pin"
+z_pop="$(cd "$tmp/p_pin" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_pin" JOLT_QUIET=1 \
+         "$jolt" -e "(require (quote pin.c)) (println (pin.c/val))" 2>"$tmp/log" || true)"
+cat > "$tmp/z_inst.ss" <<'EOF'
+(let ()
+  (define full-cnt 0)
+  (define only-cnt 0)
+  (define file-cnt 0)
+  (define orig-hdr jirc-read-header)
+  (define orig-file jirc-read-file)
+  (set! jirc-read-header
+    (lambda args
+      (if (and (pair? (cddr args)) (caddr args))
+          (set! full-cnt (fx+ full-cnt 1))
+          (set! only-cnt (fx+ only-cnt 1)))
+      (apply orig-hdr args)))
+  (set! jirc-read-file
+    (lambda args
+      (set! file-cnt (fx+ file-cnt 1))
+      (apply orig-file args)))
+  (set-top-level-value! 'z-reset!
+    (lambda () (set! full-cnt 0) (set! only-cnt 0) (set! file-cnt 0)))
+  (set-top-level-value! 'z-summary
+    (lambda ()
+      (let-values (((ks vs) (hashtable-entries aot-jirc-hdr-memo)))
+        (let loop ((i 0) (memo 0) (pinned 0))
+          (if (fx=? i (vector-length ks))
+              (format "memo=~a pinned=~a full=~a only=~a file=~a"
+                      memo pinned full-cnt only-cnt file-cnt)
+              (let* ((v (vector-ref vs i))
+                     (bv (and (vector? v) (jirc-manifest-bv v))))
+                (loop (fx+ i 1)
+                      (fx+ memo 1)
+                      (if (bytevector? bv) (fx+ pinned 1) pinned)))))))))
+EOF
+z_expr="(require (quote jolt.scheme)) (jolt.scheme/eval-string \"(load \\\"$tmp/z_inst.ss\\\")\") (require (quote pin.a)) (require (quote pin.b)) (require (quote pin.b) :reload) (jolt.scheme/eval-string \"(z-reset!)\") (require (quote pin.c)) (println (pin.c/val) (jolt.scheme/eval-string \"(z-summary)\"))"
+z_out="$(cd "$tmp/p_pin" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_pin" JOLT_QUIET=1 \
+         "$jolt" -e "$z_expr" 2>"$tmp/log" || true)"
+if [ "$z_pop" = 42 ] && [ "$z_out" = "42 memo=3 pinned=0 full=1 only=2 file=0" ]; then
+  ok "(z) :reload + dependent require reads already-loaded deps header-only and pins 0 bytevectors"
+else
+  bad "(z) z_pop='$z_pop' z_out='$z_out'"
+fi
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]
