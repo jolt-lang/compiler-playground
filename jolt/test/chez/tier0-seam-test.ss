@@ -280,19 +280,43 @@
       (ok "ce-form-name-base matches jolt-form-name-base on boundary hashes" ok-base))
 
     ;; Macro probe skips form hashing on non-macros and macros that do not mint names,
-    ;; and stays deterministic on repeated loads of gensym-minting do-macros.
+    ;; forces form hashing when a macro expansion mints a gensym, and stays deterministic
+    ;; on repeated loads of gensym-minting do-macros.
     (let ((hash-calls 0)
+          (no-mint-calls #f)
+          (mint-calls #f)
           (orig-fh ce-form-hash))
       (jolt-compile-eval "(defmacro t0-plain-mac [x] `(+ ~x 2))" "user")
+      (jolt-compile-eval "(defmacro t0-gensym-do-mac [x] (let [g (gensym \"t0g\")] `(do (def ~g ~x) '~g)))" "user")
       (dynamic-wind
         (lambda ()
           (set! ce-form-hash (lambda (x) (set! hash-calls (+ hash-calls 1)) (orig-fh x))))
         (lambda ()
           (ce-expand-to-top-do (jolt-ce-read "(def t0-no-hash 1)") "user")
           (ce-expand-to-top-do (jolt-ce-read "(+ 1 2)") "user")
-          (ce-expand-to-top-do (jolt-ce-read "(t0-plain-mac 3)") "user"))
+          (ce-expand-to-top-do (jolt-ce-read "(t0-plain-mac 3)") "user")
+          (set! no-mint-calls hash-calls)
+          (ce-expand-to-top-do (jolt-ce-read "(t0-gensym-do-mac 3)") "user")
+          (set! mint-calls (- hash-calls no-mint-calls)))
         (lambda () (set! ce-form-hash orig-fh)))
-      (ok "ce-expand-to-top-do skips form hashing when no probe name is minted" (= 0 hash-calls)))))
+      (ok "ce-expand-to-top-do skips form hashing when no probe name is minted" (= 0 no-mint-calls))
+      (ok "ce-expand-to-top-do hashes form when a macro expansion mints a gensym" (> mint-calls 0))
+      (let ((sym1 #f)
+            (sym-second #f)
+            (sym2 #f))
+        (parameterize ((jolt-form-occurrences (make-hashtable string-hash string=?)))
+          (set! sym1 (jolt-compile-eval-form (jolt-ce-read "(t0-gensym-do-mac 7)") "user"))
+          (set! sym-second (jolt-compile-eval-form (jolt-ce-read "(t0-gensym-do-mac 7)") "user")))
+        (parameterize ((jolt-form-occurrences (make-hashtable string-hash string=?)))
+          (set! sym2 (jolt-compile-eval-form (jolt-ce-read "(t0-gensym-do-mac 7)") "user")))
+        (ok "gensym-minting do-macro mints deterministic name across fresh loads"
+            (and (symbol-t? sym1)
+                 (symbol-t? sym2)
+                 (string=? (symbol-t-name sym1) (symbol-t-name sym2))))
+        (ok "gensym-minting do-macro mints distinct names for repeated forms in one load"
+            (and (symbol-t? sym1)
+                 (symbol-t? sym-second)
+                 (not (string=? (symbol-t-name sym1) (symbol-t-name sym-second)))))))))
 
 ;; --- IR op coverage ----------------------------------------------------------
 ;; jolt.ir/node-ops is the IR's own list of ops. Each must be compiled by Tier-0
