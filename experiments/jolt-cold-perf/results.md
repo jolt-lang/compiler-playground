@@ -9,6 +9,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | 2026-12-10 | Baseline (`jolt/main` `d380ee7c9`) | `d380ee7c9` | 7.79 *(6.89 `CHECK=0`)* | 8.37 *(0 `.so`)* | 19.74 / 33.70 *(51.61 sync)* | 1.46 *(Run 3)* | 701 / 766 | 2,556 / 211 MB | 2 misses before warm under default `TWO_STAGE=1` |
 | 2026-12-10 | `com-e9680260-10` Single-file binary IR cache (`.jirc`) | `79cdd7541` | 7.84 | 9.55 *(511 `.jirc`)* | 9.55 / 9.55 *(Run 1, 0 workers)* | 2.65 *(Run 2, med. of 3)* | 659 / 766 *(583 warm)* | 512 / 37 MB | 511/511 `hit-ir`, 0 corrupt, 0 fallback; `(workload.main/run 1 1)` = `965603` exact match |
+| 2026-12-10 | `com-e9680260-8` Optimize Chez reader (`reader.ss`) | `d98dc6b05` | 7.17 *(med. of 3)* | 8.31 *(511 `.jirc`)* | 8.31 / 8.31 *(Run 1, 0 workers)* | 2.38 *(Run 2, med. of 3)* | 648 / 643 *(574 warm)* | 512 / 37 MB | `jolt-read-stable` 369.7 → 195.2 ms (-47.2% head-to-head; -53.3% vs 418 ms baseline); reader alloc 251.4 → 86.3 MB (-66%); oracle `965603` exact match |
 
 ## Summary Log — `portable200k` Head-to-Head vs `light-cljs` (`.cljc`, 199,135 lines, 562 namespaces)
 
@@ -18,6 +19,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-10 | `light-cljs` (`--jobs 8`) | `7f104867b` | — | 4.68 *(4.94 full)* | — | 628 | 1,129 / 90 MB | `cache.write-ms` 18.5 ms |
 | 2026-12-10 | Jolt Baseline (`jolt/main` `d380ee7c9`) | `d380ee7c9` | 8.85 *(7.64 `CHECK=0`)* | 9.32 Run 1 / 21.50 fg / 37.04 warm *(56.51 sync)* | 1.52 *(Run 3)* | 682 / 794 | 2,811–3,373 / 229 MB | `TWO_STAGE=0 ASYNC=1` fg/warm; default `TWO_STAGE=1` Run 2 is 21.66 fg / 36.96 warm |
 | 2026-12-10 | Jolt `com-e9680260-10` (`.jirc`) | `79cdd7541` | 9.10 | 9.85 / 9.85 *(Run 1, +0.75 s vs uncached)* | 2.81 *(Run 2, med. of 3)* | 688 / 801 *(611 warm)* | 563 / 40 MB | 562/562 `hit-ir`, 0 corrupt, 0 fallback; `(workload.main/run 1 1)` = `172778` exact match |
+| 2026-12-10 | Jolt `com-e9680260-8` (`reader.ss`) | `d98dc6b05` | 8.04 *(med. of 3)* | 9.27 / 9.27 *(Run 1)* | 2.63 *(Run 2, med. of 3)* | 640 / 608 *(584 warm)* | 563 / 40 MB | `jolt-read-stable` 444.2 → 214.6 ms (-51.7% head-to-head; -58.0% vs 511 ms baseline); reader alloc 274.4 → 94.2 MB (-66%); oracle `172778` exact match |
 
 ## Exclusive Phase Breakdown (`clj200k`)
 
@@ -25,6 +27,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Baseline (`d380ee7c9`) | `CACHE=0` | 418 | 797 | 3,496 | 881 | 1,629 | 313 | — | — | — | 5.07 / 1.03 |
 | Baseline (`d380ee7c9`) | `TWO_STAGE=0 ASYNC=1` | 467 | 771 | 4,155 | 1,003 | 1,871 | 355 | 963 | 9,090 | 840 | 19.17 / 2.13 |
+| `com-e9680260-8` (`d98dc6b05`) | `CACHE=0` (read phase) | 195 *(215 `portable200k`)* | — | — | — | — | — | — | — | — | *(reader -66% alloc)* |
 
 ## Detailed Per-Pellet Entries
 
@@ -48,4 +51,24 @@ Every pellet appends one summary row per table (and a short dated note below wit
   - Run 2 (warm `hit-ir`, 3 runs): **3.10 s / 2.71 s / 2.81 s** (median **2.81 s**, RSS **611–612 MB**; down from 21.66 s second-miss). 562/562 `hit-ir`, 0 `miss-ir`, 0 corrupt, 0 fallback.
   - Oracle check `(workload.main/run 1 1)`: `172778` exact match (cold == warm).
 - Verified with `test/chez/aot-ir-cache-smoke.sh` (10/10 passed) and `test/chez/aot-two-stage-smoke.sh` (5/5 passed). Note: full CI gate suite skipped per user request in playground.
+
+### `com-e9680260-8`: Optimize Chez Clojure reader (`host/chez/reader.ss`) throughput (2026-12-10, commit `d98dc6b05`)
+- Optimized `jolt/host/chez/reader.ss` (no other Jolt files touched):
+  - 128-byte ASCII flag, hex-digit, and form-dispatch bytevector tables with inline syntax helpers (`%rdr-ws?`, `%rdr-terminator?`, `%rdr-skip-ws`, etc.) and fixnum inner loops (full Unicode fallback for codepoints >= 128).
+  - Unified local-`letrec` reader engine (`rdr-read-form-with`) with 1–2 arg known local calls (`rdr-read-form-at`, `rdr-read-seq-push`, `rdr-read-token-in`, `rdr-read-keyword-in`, `rdr-read-dispatch-in`), inline `#\space`/`#\newline` tracking synced with a mutable per-thread cursor + top-level `prev` checkpoint (eliminating `jolt-read-stable` re-scans from byte 0).
+  - Per-thread direct-mapped caches of immortal `symstr` cells (16,384 slots) and bare `keyword-t` objects (4,096 slots), validated by `(get-thread-id)` and reset in `rdr-default-modes!`, avoiding throwaway `substring` allocations and `values.ss` `eq` front-cache churn.
+  - Zero-allocation fast paths for plain decimal fixnums, escape-free string literals, regex literals, and `nil`/`true`/`false`; reusable per-thread scratch element stack (`elem-buf`) building `cseqn` lists and `pvec` vectors without temporary conses; direct `make-pmap` for position/tag/set metadata and positioned map/set duplicate checks without `guard`/`rdr-at` continuation captures; skipping outer `cseqn`/pos-meta on `#?` resolution; presence flags guarding `rdr-ctor-call?`/`rdr-eval-result?`.
+- **`clj200k`** (Chez 10.4.1 release binary, median of 3):
+  - Exclusive `jolt-read-stable` phase: **369.7 ms** (head-to-head base `362.0 / 409.0 / 369.7`) → **195.2 ms** (`195.2 / 402.4 / 184.3`, **-47.2%** vs base, **-53.3%** vs 418 ms baseline). Standalone reader microbench: **253.7 → 101.9 ms** (-60%), alloc **251.4 → 86.3 MB** (-66%).
+  - Uncached (`JOLT_AOT_CACHE=0`, median of 3): **7.17 s** (`7166.39 / 7146.76 / 7193.67 ms`, real `7.28 s`, RSS **648 MB**).
+  - Run 1 (cold `.jirc`): **8.31 s** (`8306.50 ms`, real `8.68 s`, RSS **643 MB**), **512 files / 37 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **2.38 s** (`2340.54 / 2413.20 / 2376.02 ms`, RSS **574 MB**).
+  - Oracle check `(workload.main/run 1 1)`: `965603` exact match (cold == warm).
+- **`portable200k`** (Chez 10.4.1 release binary, median of 3):
+  - Exclusive `jolt-read-stable` phase: **444.2 ms** (head-to-head base `444.2 / 528.3 / 441.1`) → **214.6 ms** (`193.2 / 214.6 / 215.1`, **-51.7%** vs base, **-58.0%** vs 511 ms baseline; well below 250 ms target). Standalone reader microbench: **279.4 → 117.3 ms** (-58%), alloc **274.4 → 94.2 MB** (-66%).
+  - Uncached (`JOLT_AOT_CACHE=0`, median of 3): **8.04 s** (`8127.37 / 8041.73 / 7973.10 ms`, real `8.14 s`, RSS **640 MB**).
+  - Run 1 (cold `.jirc`): **9.27 s** (`9267.33 ms`, real `9.40 s`, RSS **608 MB**), **563 files / 40 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **2.63 s** (`2680.43 / 2631.46 / 2588.32 ms`, RSS **584 MB**).
+  - Oracle check `(workload.main/run 1 1)`: `172778` exact match (cold == warm).
+- Verified with deep AST + `:line`/`:column`/`:file` metadata + symbol-pooling + map-order parity check across 120 corpus files (3,165 top-level forms, 0 mismatches), plus `make -C jolt readscaling utf8decode unit corpus smoke errorreport portcheck attributioncheck`.
 
