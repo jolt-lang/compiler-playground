@@ -1371,6 +1371,20 @@
       ns (analyze-qualified-symbol ctx form nm ns env)
       :else (analyze-global-symbol ctx form nm env))))
 
+;; Special forms analyze-special has a dispatch arm for — the subset of the host
+;; contract's reserved words (jolt.host/form-special?) the analyzer lowers itself.
+;; The two differ deliberately (e.g. interop heads like `new`/`.` are reserved but
+;; analyzed in analyze-list), so keep them in sync by intent, not by equality.
+;; Kept as a var alongside the fast char-dispatch below because
+;; host/chez/run-gosm.ss introspects @#'jolt.analyzer/handled to ensure
+;; clojure.core.async/sm-opaque covers every analyzer special form. Keep in sync
+;; with handled-special-bare, handled-special-name, and analyze-special.
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private handled
+  #{"quote" "if" "do" "def" "fn*" "let*" "loop*" "recur" "throw" "try"
+    "syntax-quote" "var" "letfn*" "set!" "defmacro"
+    "monitor-enter" "monitor-exit" "load-time-value"})
+
 ;; The handled special form a call head names, or nil. Dispatches on the first
 ;; character first so non-special call heads (+, get, assoc, map, ...) reject
 ;; without string hashing or map lookups.
