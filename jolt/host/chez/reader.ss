@@ -267,13 +267,18 @@
 ;; inherits the enclosing form's, which is the right answer.
 (define rdr-suppress-pos (make-thread-parameter #f))
 
-;; Per-thread reader caches + line/column cursor + scratch element stack:
-;;   #(tid sym-cache kw-cache cur-s cur-k cur-line cur-col prev-k prev-line prev-col elem-buf sp)
+;; Per-thread reader caches + line/column cursor + checked-out scratch buffer:
+;;   #(tid sym-cache kw-cache cur-s cur-k cur-line cur-col prev-k prev-line prev-col elem-buf)
 ;; Validated against (get-thread-id) so even a thread forked without
 ;; rdr-default-modes! never shares mutable vectors with its parent.
 ;; sym-cache holds only immortal symstr cells from symbol-string-pool;
 ;; kw-cache holds only immortal bare keyword-t objects from keyword-table-bare;
-;; elem-buf slots are cleared to #f on pop (and on top-level reset after throw).
+;; elem-buf is checked out atomically (set to #f) on entry to rdr-read-form-with
+;; and returned only on clean normal exit (with all slots cleared to #f and
+;; length <= 4096). Nested re-entrant reads (#_ discard callbacks, *reader-resolver*,
+;; #=, dispatch macros, #:ns{}, record ctors), exceptions, and preemptive fiber
+;; switches on the same carrier thread therefore never share a live elem-buf or
+;; leave stale slots behind.
 (define rdr-sym-cache-size 16384)
 (define rdr-sym-cache-mask (fx- rdr-sym-cache-size 1))
 (define rdr-kw-cache-size 4096)
@@ -287,8 +292,7 @@
                            (make-vector rdr-sym-cache-size #f)
                            (make-vector rdr-kw-cache-size #f)
                            #f 0 1 1 0 1 1
-                           (make-vector 512 #f)
-                           0)))
+                           (make-vector 256 #f))))
           (rdr-state-param nst)
           nst))))
 
@@ -1168,7 +1172,7 @@
     (let loop ((k k0) (line l0) (ls (fx- k0 (fx- c0 1))))
       (if (fx>=? k i)
           (let ((col (fx+ (fx- k ls) 1)))
-            (unless same?
+            (unless (eq? (vector-ref st 3) s)
               (vector-set! st 3 s)
               (vector-set! st 7 0) (vector-set! st 8 1) (vector-set! st 9 1))
             (vector-set! st 4 k)
@@ -2107,9 +2111,11 @@
 (define (rdr-read-form-with s i0 end st stamps-pos? pos-file origin edn? scan? pre-skipped?)
   (let* ((sym-cache (vector-ref st 1))
          (kw-cache (vector-ref st 2))
-         (elem-buf (vector-ref st 10))
-         (sp0 (vector-ref st 11))
-         (sp sp0)
+         (elem-buf (let ((b (vector-ref st 10)))
+                     (if b
+                         (begin (vector-set! st 10 #f) b)
+                         (make-vector 256 #f))))
+         (sp 0)
          (origin-match? (and origin (eq? (vector-ref origin 0) s)))
          (ck 0)
          (cl 1)
@@ -2138,8 +2144,7 @@
             (when (fx<? k old-len)
               (vector-set! nb k (vector-ref elem-buf k))
               (cp (fx+ k 1))))
-          (set! elem-buf nb)
-          (vector-set! st 10 nb)))
+          (set! elem-buf nb)))
       (vector-set! elem-buf sp x)
       (set! sp (fx+ sp 1)))
     (define (rdr-buf->list base top meta)
@@ -2447,11 +2452,7 @@
            (let-values (((form j) (rdr-read-form-in (fx+ i 1))))
              (when (eq? form rdr-eof) (rdr-eof-error s i "EOF while reading"))
              (when stamps-pos? (rdr-flush-pos!))
-             (vector-set! st 11 sp)
-             (let ((res (rdr-mark-eval-result (jolt-compile-eval-form form (chez-current-ns)))))
-               (vector-set! st 11 sp0)
-               (set! elem-buf (vector-ref st 10))
-               (values res j))))
+             (values (rdr-mark-eval-result (jolt-compile-eval-form form (chez-current-ns))) j)))
           ((#\?)
            (let ((q (fx+ i 1)))
              (when (fx>=? q end) (rdr-eof-error s q "EOF while reading character"))
@@ -2472,21 +2473,13 @@
                            (if (eq? form rdr-eof) (rdr-read-form-in j2) (values form j2))))))))))
           ((#\:)
            (when stamps-pos? (rdr-flush-pos!))
-           (vector-set! st 11 sp)
-           (let-values (((m j) (rdr-read-ns-map s (fx+ i 1) end)))
-             (vector-set! st 11 sp0)
-             (set! elem-buf (vector-ref st 10))
-             (values m j)))
+           (rdr-read-ns-map s (fx+ i 1) end))
           (else
            (let ((entry (and (not edn?) (rdr-dispatch-macro-ref c))))
              (if entry
                  (begin
                    (when stamps-pos? (rdr-flush-pos!))
-                   (vector-set! st 11 sp)
-                   (let-values (((v j) (rdr-apply-dispatch-macro entry s i end)))
-                     (vector-set! st 11 sp0)
-                     (set! elem-buf (vector-ref st 10))
-                     (values v j)))
+                   (rdr-apply-dispatch-macro entry s i end))
                  (let-values (((tok j) (rdr-read-token s i end)))
                    (let-values (((form k) (rdr-read-form-in j)))
                      (when (eq? form rdr-eof) (rdr-eof-error s j "EOF while reading"))
@@ -2617,6 +2610,8 @@
       (when (fx<? ck i0) (rdr-sync-pos! i0)))
     (let-values (((form j) (if pre-skipped? (rdr-read-form-at i0) (rdr-read-form-in i0))))
       (when stamps-pos? (rdr-flush-pos!))
+      (when (fx<=? (vector-length elem-buf) 4096)
+        (vector-set! st 10 elem-buf))
       (values form j))))
 
 (define (rdr-read-form s i end)
