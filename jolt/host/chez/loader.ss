@@ -2092,7 +2092,9 @@
     ((eq? aot-readers-digest-memo 'unset)
      (set! aot-readers-digest-memo 'computing)
      (let* ((names (sort string<? (aot-reader-namespaces)))
-            (d (fold-left (lambda (h ns) (aot-hash-mix h (aot-ns-digest ns))) 17 names)))
+            (entries (aot-reader-entries))
+            (d1 (fold-left (lambda (h ns) (aot-hash-mix h (aot-ns-digest ns))) 17 names))
+            (d (fold-left (lambda (h e) (aot-hash-mix h (aot-content-hash e))) d1 entries)))
        (set! aot-readers-digest-memo d)
        d))
     ((eq? aot-readers-digest-memo 'computing) 17)
@@ -2391,6 +2393,27 @@
                                      (else #f))))
                        (if (and ns (not (member ns acc))) (cons ns acc) acc)))
                    '()))))
+;; Canonical sorted "tag->target" entries of *data-readers* so editing
+;; data_readers.{jolt,clj,cljc} (e.g. remapping a tag to another fn in the same
+;; reader namespace) moves aot-readers-digest even when reader sources are unchanged.
+(define (aot-reader-entries)
+  (let ((tbl (guard (e (#t #f)) (data-readers-table))))
+    (if (not (pmap? tbl))
+        '()
+        (sort string<?
+              (pmap-fold tbl
+                         (lambda (k v acc)
+                           (let ((ks (cond ((symbol-t? k) (jolt-pr-str k))
+                                           ((string? k) k)
+                                           (else #f)))
+                                 (vs (cond ((symbol-t? v) (jolt-pr-str v))
+                                           ((var-cell? v)
+                                            (string-append (var-cell-ns v) "/" (var-cell-name v)))
+                                           (else #f))))
+                             (if (and ks vs)
+                                 (cons (string-append ks "->" vs) acc)
+                                 acc)))
+                         '())))))
 ;; Publish now, or queue it on the reader batch or the open compile of a reader
 ;; namespace other than NAME. A namespace a data reader's namespace requires
 ;; compiles inside that namespace's compile, so a base computed then folds a
