@@ -2371,6 +2371,102 @@
                 (lambda () (set! t0-tierup-budget b0)))))))
       (lambda () (set! t0-tierup-threshold prev-threshold))))
 
+  ;; --- Lazy Tier-0 function body packing ------------------------------------
+  (with-tier0 "1"
+    (lambda ()
+      (let ((ev (lambda (s) (jolt-compile-eval s "user"))))
+        ;; 1. Uninvoked defn stays deferred with exact arity/variadic/meta/class,
+        ;;    and swaps its trampoline on first invocation.
+        (ev "(defn ^{:doc \"lazy-doc\"} t0-lazy-var ([x] x) ([x y & more] [x y (take 2 more)]))")
+        (let* ((f (var-deref "user" "t0-lazy-var"))
+               (p0 (wrapper-procedure-procedure f)))
+          (ok "lazy-t0: wrapper created with stub fspec before first call"
+              (and (wrapper-procedure? f)
+                   (t0-fn-data? (wrapper-procedure-data f))
+                   (not (t0-fn-spec-single-arity (t0-fn-data-spec (wrapper-procedure-data f))))))
+          (ok "lazy-t0: arity mask, variadic arity, fn?, meta, and class match before first call"
+              (and (= (procedure-arity-mask f) (bitwise-ior 2 (- 4)))
+                   (eqv? (variadic-fixed-arity-of f) 2)
+                   (eq? (ev "(fn? t0-lazy-var)") #t)
+                   (equal? (ev "(:doc (meta #'t0-lazy-var))") "lazy-doc")
+                   (string? (jolt-class-name f))))
+          (ok "lazy-t0: first call via apply over infinite seq answers without realizing"
+              (eq? (ev "(= [10 20 [0 1]] (apply t0-lazy-var 10 20 (range)))") #t))
+          (ok "lazy-t0: wrapper procedure replaced after first call"
+              (not (eq? (wrapper-procedure-procedure f) p0))))
+
+        ;; 2. defmacro defined earlier in the same load executes immediately.
+        (ok "lazy-t0: defmacro invoked immediately after definition"
+            (eqv? (ev "(do (defmacro t0-lazy-mac [x] `(+ ~x 10)) (t0-lazy-mac 32))") 42))
+
+        ;; 3. Concurrent first calls across 8 threads + literal identity across calls & tier-up.
+        (ev "(defn t0-lazy-conc [x] [(* x x) [1 2 3]])")
+        (let* ((f (var-deref "user" "t0-lazy-conc"))
+               (p0 (wrapper-procedure-procedure f))
+               (n 8)
+               (res (make-vector n #f))
+               (go (box #f)))
+          (let ((ts (map (lambda (i)
+                           (fork-thread
+                             (lambda ()
+                               (let spin () (unless (unbox go) (spin)))
+                               (vector-set! res i (jolt-invoke f i)))))
+                         (iota n))))
+            (set-box! go #t)
+            (let wait ()
+              (unless (for-all (lambda (i) (vector-ref res i)) (iota n))
+                (sleep (make-time 'time-duration 1000000 0))
+                (wait))))
+          (let ((lit0 (pvec-nth-d (vector-ref res 0) 1 jolt-nil)))
+            (ok "lazy-t0: 8 concurrent first calls all return exact results with shared literal identity"
+                (and (not (eq? (wrapper-procedure-procedure f) p0))
+                     (for-all (lambda (i)
+                                (let ((v (vector-ref res i)))
+                                  (and (eqv? (pvec-nth-d v 0 jolt-nil) (* i i))
+                                       (eq? (pvec-nth-d v 1 jolt-nil) lit0))))
+                              (iota n))))))
+
+        ;; 4. Protocol call-site snapshot & arity-specific matching.
+        (ev "(defprotocol T0LazyP (t0-lp-call [this x]))")
+        (ev "(defrecord T0LazyR [] T0LazyP (t0-lp-call [_ x] (+ x 100)))")
+        (ev "(defn t0-lp-user [r] [(t0-lp-call r 5) (try (t0-lp-call r) (catch Throwable _ :arity-err))])")
+        ;; Redefine protocol before first call; snapshot from load time must hold.
+        (ev "(defprotocol T0LazyP (t0-lp-call [this x]))")
+        (ok "lazy-t0: protocol call-site snapshot & arity-specific matching"
+            (eq? (ev "(= [105 :arity-err] (t0-lp-user (->T0LazyR)))") #t))
+
+        ;; 5. Non-core var cells are snapshotted at definition time: remove-ns
+        ;;    (and even recreating the ns) before first call still resolves the
+        ;;    original var cells, matching eager Tier-0 and JVM Clojure.
+        (ev "(do (ns t0-lazy-rmns) (def v 10) (defn f [x] (+ x v)) (in-ns 'user))")
+        (let ((f (var-deref "t0-lazy-rmns" "f")))
+          (ev "(remove-ns 't0-lazy-rmns)")
+          (ev "(do (ns t0-lazy-rmns) (def v 999) (in-ns 'user))")
+          (ok "lazy-t0: var cells snapshotted at load time survive remove-ns + recreate"
+              (eqv? (jolt-invoke f 5) 15))
+          (ev "(remove-ns 't0-lazy-rmns)"))
+
+        ;; 6. Tier-up of a lazy fn directly from compact IR preserves result and literal identity.
+        (let ((prev-th t0-tierup-threshold))
+          (dynamic-wind
+            (lambda () (set! t0-tierup-threshold 5))
+            (lambda ()
+              (ev "(defn t0-lazy-hot [x] [(+ x 1) {:k :v}])")
+              (let* ((f (var-deref "user" "t0-lazy-hot"))
+                     (r0 (jolt-invoke f 1))
+                     (lit0 (pvec-nth-d r0 1 jolt-nil))
+                     (t0 (stat-ref (jolt-tier0-stats) 'tiered-up)))
+                (let lp ((i 0))
+                  (when (< i 10)
+                    (jolt-invoke f i)
+                    (lp (+ i 1))))
+                (let ((r1 (jolt-invoke f 41)))
+                  (ok "lazy-t0: hot lazy fn tiers up via IR and preserves literal identity"
+                      (and (> (stat-ref (jolt-tier0-stats) 'tiered-up) t0)
+                           (eqv? (pvec-nth-d r1 0 jolt-nil) 42)
+                           (eq? (pvec-nth-d r1 1 jolt-nil) lit0))))))
+            (lambda () (set! t0-tierup-threshold prev-th)))))))
+
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))
 
