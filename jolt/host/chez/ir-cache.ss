@@ -15,22 +15,63 @@
 ;; or Chez compile-file on the critical path.
 
 (define jirc-magic-bv (string->utf8 "JOLTIR01"))
-(define jirc-format-version 3)
+(define jirc-format-version 4)
 (define jirc-header-len 36)
 
-;; --- 64-bit dual-lane fixnum checksum (zero allocation) -----------------------
+;; --- 64-bit 4-lane word-at-a-time fixnum checksum (zero allocation) ----------
 ;; Computes two independent 32-bit unsigned hashes over bv[start .. start+len).
+;; Processes 16 bytes per iteration as four little-endian u32 words using 28-bit
+;; prime multipliers (max product (2^32-1)*(2^28-1) < 2^60-1, never overflows
+;; 61-bit signed fixnums), folding high product bits back on every step so any
+;; bit flip diffuses across both halves, followed by an avalanche finalizer.
+(define (jirc-fmix32 h)
+  (let* ((h (sa-ufxand (sa-ufxxor h (sa-ufxsra h 16)) #xFFFFFFFF))
+         (h (sa-ufxand (sa-ufx* h 268435399) #xFFFFFFFF))
+         (h (sa-ufxand (sa-ufxxor h (sa-ufxsra h 15)) #xFFFFFFFF))
+         (h (sa-ufxand (sa-ufx* h 268435367) #xFFFFFFFF)))
+    (sa-ufxand (sa-ufxxor h (sa-ufxsra h 16)) #xFFFFFFFF)))
+
 (define (jirc-bv-hash2 bv start len)
-  (let ((end (fx+ start len)))
-    (let loop ((i start) (h1 2166136261) (h2 5381))
-      (if (fx>=? i end)
-          (values h1 h2)
-          (let ((b (bytevector-u8-ref bv i)))
-            (loop (fx+ i 1)
-                  (fxlogand (fx* (fxlogxor h1 b) 16777619) #xFFFFFFFF)
-                  (fxlogand (fx+ (fx+ (fxsll (fxlogand h2 #x07FFFFFF) 5) h2)
-                                 (fxlogxor b (fx- i start)))
-                            #xFFFFFFFF)))))))
+  (unless (and (bytevector? bv)
+               (fixnum? start) (fixnum? len)
+               (fx>=? start 0) (fx>=? len 0)
+               (fx<=? (fx+ start len) (bytevector-length bv)))
+    (error 'jirc-bv-hash2 "invalid bytevector range" start len))
+  (let* ((end (sa-ufx+ start len))
+         (end16 (sa-ufx- end 15))
+         (m1 268435399)
+         (m2 268435367)
+         (m3 268435361)
+         (m4 268435337))
+    (let loop ((i start)
+               (h1 (sa-ufxand (sa-ufxxor 2166136261 len) #xFFFFFFFF))
+               (h2 (sa-ufxand (sa-ufxxor 5381
+                                         (sa-ufxand (sa-ufx* (sa-ufxand len #xFFFFFFFF) 16777619)
+                                                    #xFFFFFFFF))
+                              #xFFFFFFFF))
+               (h3 374761393)
+               (h4 668265263))
+      (if (sa-ufx<? i end16)
+          (let* ((p1 (sa-ufx* (sa-ufxxor h1 (sa-ubytevector-u32-le-ref bv i)) m1))
+                 (p2 (sa-ufx* (sa-ufxxor h2 (sa-ubytevector-u32-le-ref bv (sa-ufx+ i 4))) m2))
+                 (p3 (sa-ufx* (sa-ufxxor h3 (sa-ubytevector-u32-le-ref bv (sa-ufx+ i 8))) m3))
+                 (p4 (sa-ufx* (sa-ufxxor h4 (sa-ubytevector-u32-le-ref bv (sa-ufx+ i 12))) m4)))
+            (loop (sa-ufx+ i 16)
+                  (sa-ufxand (sa-ufxxor p1 (sa-ufxsra p1 28)) #xFFFFFFFF)
+                  (sa-ufxand (sa-ufxxor p2 (sa-ufxsra p2 28)) #xFFFFFFFF)
+                  (sa-ufxand (sa-ufxxor p3 (sa-ufxsra p3 28)) #xFFFFFFFF)
+                  (sa-ufxand (sa-ufxxor p4 (sa-ufxsra p4 28)) #xFFFFFFFF)))
+          (let ((a (jirc-fmix32 (sa-ufxand (sa-ufxxor (sa-ufx* h1 16777619) h3) #xFFFFFFFF)))
+                (b (jirc-fmix32 (sa-ufxand (sa-ufxxor (sa-ufx* h2 16777619) h4) #xFFFFFFFF))))
+            (let tail ((i i) (h1 a) (h2 b))
+              (if (sa-ufx>=? i end)
+                  (let* ((f1 (jirc-fmix32 (sa-ufxand (sa-ufxxor h1 (sa-ufxsra h2 13)) #xFFFFFFFF)))
+                         (f2 (jirc-fmix32 (sa-ufxand (sa-ufxxor h2 (sa-ufxsra f1 11)) #xFFFFFFFF))))
+                    (values f1 f2))
+                  (let ((c (sa-ubytevector-u8-ref bv i)))
+                    (tail (sa-ufx+ i 1)
+                          (sa-ufxand (sa-ufx* (sa-ufxxor h1 c) 16777619) #xFFFFFFFF)
+                          (sa-ufxand (sa-ufx* (sa-ufxxor h2 c) m1) #xFFFFFFFF))))))))))
 
 ;; --- growable bytevector writer ----------------------------------------------
 (define (jirc-make-writer cap)
@@ -310,8 +351,10 @@
 
 ;; --- manifest encode / decode ------------------------------------------------
 ;; Manifest record vector:
-;;   #(kind full-key deps res-ctx res ct-state cti payload-off payload-len ph1 ph2)
+;;   #(kind full-key deps res-ctx res ct-state cti payload-off payload-len ph1 ph2 bv)
 ;; ct-state: 'unknown | 'relevant | <surface-string>
+;; bv: optional full-file bytevector captured by jirc-read-header when read-full?
+;;     is true; cleared to #f once consumed or discarded so stale files can GC.
 (define (jirc-manifest-kind m)        (vector-ref m 0))
 (define (jirc-manifest-full-key m)    (vector-ref m 1))
 (define (jirc-manifest-deps m)        (vector-ref m 2))
@@ -323,6 +366,8 @@
 (define (jirc-manifest-payload-len m) (vector-ref m 8))
 (define (jirc-manifest-ph1 m)         (vector-ref m 9))
 (define (jirc-manifest-ph2 m)         (vector-ref m 10))
+(define (jirc-manifest-bv m)          (vector-ref m 11))
+(define (jirc-manifest-bv-set! m v)   (vector-set! m 11 v))
 
 (define (jirc-encode-manifest runtime-fp kind full-key deps res-ctx res ct-state cti)
   (let ((w (jirc-make-writer 512)))
@@ -352,43 +397,44 @@
                 cti))
     (jirc-w-slice w)))
 
-(define (jirc-decode-manifest bv start len runtime-fp payload-off payload-len ph1 ph2)
-  (call/1cc
-    (lambda (fail-k)
-      (let* ((r (jirc-make-reader bv start (fx+ start len) fail-k))
-             (fp (jirc-r-utf8! r)))
-        (unless (string=? fp runtime-fp) (fail-k #f))
-        (let* ((kind (jirc-r-u8! r))
-               (full-key (jirc-r-utf8! r)))
-          (cond
-            ((fx=? kind 1)
-             (let* ((nd (jirc-r-varint! r))
-                    (deps (let loop ((i 0) (acc '()))
-                            (if (fx=? i nd) (reverse acc)
-                                (loop (fx+ i 1) (cons (jirc-r-utf8! r) acc)))))
-                    (res-ctx (jirc-r-u64! r))
-                    (nr (jirc-r-varint! r))
-                    (res (let loop ((i 0) (acc '()))
-                           (if (fx=? i nr) (reverse acc)
-                               (loop (fx+ i 1) (cons (jirc-r-utf8! r) acc)))))
-                    (ct-tag (jirc-r-u8! r))
-                    (ct-state (cond
-                                ((fx=? ct-tag 1) 'relevant)
-                                ((fx=? ct-tag 2) (jirc-r-utf8! r))
-                                ((fx=? ct-tag 0) 'unknown)
-                                (else (fail-k #f))))
-                    (nc (jirc-r-varint! r))
-                    (cti (let loop ((i 0) (acc '()))
-                           (if (fx=? i nc) (reverse acc)
-                               (let* ((d (jirc-r-utf8! r))
-                                      (sf (jirc-r-utf8! r)))
-                                 (loop (fx+ i 1) (cons (cons d sf) acc)))))))
+(define (jirc-decode-manifest bv start len runtime-fp payload-off payload-len ph1 ph2 . opt-bv)
+  (let ((full-bv (and (pair? opt-bv) (car opt-bv))))
+    (call/1cc
+      (lambda (fail-k)
+        (let* ((r (jirc-make-reader bv start (fx+ start len) fail-k))
+               (fp (jirc-r-utf8! r)))
+          (unless (string=? fp runtime-fp) (fail-k #f))
+          (let* ((kind (jirc-r-u8! r))
+                 (full-key (jirc-r-utf8! r)))
+            (cond
+              ((fx=? kind 1)
+               (let* ((nd (jirc-r-varint! r))
+                      (deps (let loop ((i 0) (acc '()))
+                              (if (fx=? i nd) (reverse acc)
+                                  (loop (fx+ i 1) (cons (jirc-r-utf8! r) acc)))))
+                      (res-ctx (jirc-r-u64! r))
+                      (nr (jirc-r-varint! r))
+                      (res (let loop ((i 0) (acc '()))
+                             (if (fx=? i nr) (reverse acc)
+                                 (loop (fx+ i 1) (cons (jirc-r-utf8! r) acc)))))
+                      (ct-tag (jirc-r-u8! r))
+                      (ct-state (cond
+                                  ((fx=? ct-tag 1) 'relevant)
+                                  ((fx=? ct-tag 2) (jirc-r-utf8! r))
+                                  ((fx=? ct-tag 0) 'unknown)
+                                  (else (fail-k #f))))
+                      (nc (jirc-r-varint! r))
+                      (cti (let loop ((i 0) (acc '()))
+                             (if (fx=? i nc) (reverse acc)
+                                 (let* ((d (jirc-r-utf8! r))
+                                        (sf (jirc-r-utf8! r)))
+                                   (loop (fx+ i 1) (cons (cons d sf) acc)))))))
+                 (unless (fx=? (vector-ref r 1) (fx+ start len)) (fail-k #f))
+                 (vector 1 full-key deps res-ctx res ct-state cti payload-off payload-len ph1 ph2 full-bv)))
+              ((fx=? kind 2)
                (unless (fx=? (vector-ref r 1) (fx+ start len)) (fail-k #f))
-               (vector 1 full-key deps res-ctx res ct-state cti payload-off payload-len ph1 ph2)))
-            ((fx=? kind 2)
-             (unless (fx=? (vector-ref r 1) (fx+ start len)) (fail-k #f))
-             (vector 2 full-key '() 0 '() 'unknown '() payload-off payload-len ph1 ph2))
-            (else (fail-k #f))))))))
+               (vector 2 full-key '() 0 '() 'unknown '() payload-off payload-len ph1 ph2 full-bv))
+              (else (fail-k #f)))))))))
 
 ;; Check 36-byte fixed header prefix in bv[0..36).
 ;; Returns (values mlen plen mh1 mh2 ph1 ph2) or (values #f #f #f #f #f #f).
@@ -412,27 +458,63 @@
               (bytevector-u32-ref bv 28 (endianness little))
               (bytevector-u32-ref bv 32 (endianness little)))))
 
-;; Read ONLY the manifest header of a .jirc file (without reading the payload).
-;; Returns a jirc-manifest vector or #f.
-(define (jirc-read-header path runtime-fp)
-  (guard (e (else #f))
-    (and (string? runtime-fp)
-         (file-exists? path)
-         (let ((p (open-file-input-port path)))
-           (guard (e (else (close-port p) #f))
-             (let ((hdr (get-bytevector-n p jirc-header-len)))
-               (let-values (((mlen plen mh1 mh2 ph1 ph2) (jirc-parse-fixed-header hdr)))
-                 (if (or (not mlen) (fx>? mlen 16777216)) ; 16 MiB manifest sanity cap
-                     (begin (close-port p) #f)
-                     (let ((mbv (get-bytevector-n p mlen)))
-                       (close-port p)
-                       (if (or (eof-object? mbv) (not (fx=? (bytevector-length mbv) mlen)))
-                           #f
-                           (let-values (((ch1 ch2) (jirc-bv-hash2 mbv 0 mlen)))
-                             (if (and (fx=? ch1 mh1) (fx=? ch2 mh2))
-                                 (jirc-decode-manifest mbv 0 mlen runtime-fp
-                                                       (fx+ jirc-header-len mlen) plen ph1 ph2)
-                                 #f))))))))))))
+;; Read an entire .jirc file into a single exact-sized bytevector without
+;; get-bytevector-all's intermediate buffer copies. Returns bytevector or #f.
+(define (jirc-read-all-bytes path)
+  (and (file-exists? path)
+       (let ((p (open-file-input-port path (file-options) (buffer-mode none))))
+         (guard (e (else (close-port p) #f))
+           (let ((flen (file-length p)))
+             (if (or (not (fixnum? flen)) (fx<? flen jirc-header-len))
+                 (begin (close-port p) #f)
+                 (let ((bv (make-bytevector flen)))
+                   (let loop ((off 0))
+                     (if (fx=? off flen)
+                         (begin (close-port p) bv)
+                         (let ((got (get-bytevector-n! p bv off (fx- flen off))))
+                           (if (or (eof-object? got) (fx<=? got 0))
+                               (begin (close-port p) #f)
+                               (loop (fx+ off got)))))))))))))
+
+;; Read the manifest header of a .jirc file.
+;; When READ-FULL? is true, reads the whole file in one open/read/close and
+;; attaches the raw bytevector in slot 11 so a warm hit can verify the payload
+;; checksum and decode directly without reopening the file or re-hashing/re-decoding
+;; the manifest. Returns a jirc-manifest vector or #f.
+(define (jirc-read-header path runtime-fp . opt)
+  (let ((read-full? (and (pair? opt) (car opt))))
+    (guard (e (else #f))
+      (and (string? runtime-fp)
+           (if read-full?
+               (let ((bv (jirc-read-all-bytes path)))
+                 (and (bytevector? bv)
+                      (let-values (((mlen plen mh1 mh2 ph1 ph2) (jirc-parse-fixed-header bv)))
+                        (and mlen
+                             (fx<=? mlen 16777216) ; 16 MiB manifest sanity cap
+                             (fx=? (bytevector-length bv)
+                                   (fx+ jirc-header-len (fx+ mlen plen)))
+                             (let-values (((ch1 ch2) (jirc-bv-hash2 bv jirc-header-len mlen)))
+                               (and (fx=? ch1 mh1) (fx=? ch2 mh2)
+                                    (jirc-decode-manifest bv jirc-header-len mlen runtime-fp
+                                                          (fx+ jirc-header-len mlen) plen
+                                                          ph1 ph2 bv)))))))
+               (and (file-exists? path)
+                    (let ((p (open-file-input-port path)))
+                      (guard (e (else (close-port p) #f))
+                        (let ((hdr (get-bytevector-n p jirc-header-len)))
+                          (let-values (((mlen plen mh1 mh2 ph1 ph2) (jirc-parse-fixed-header hdr)))
+                            (if (or (not mlen) (fx>? mlen 16777216)) ; 16 MiB manifest sanity cap
+                                (begin (close-port p) #f)
+                                (let ((mbv (get-bytevector-n p mlen)))
+                                  (close-port p)
+                                  (if (or (eof-object? mbv) (not (fx=? (bytevector-length mbv) mlen)))
+                                      #f
+                                      (let-values (((ch1 ch2) (jirc-bv-hash2 mbv 0 mlen)))
+                                        (if (and (fx=? ch1 mh1) (fx=? ch2 mh2))
+                                            (jirc-decode-manifest mbv 0 mlen runtime-fp
+                                                                  (fx+ jirc-header-len mlen) plen
+                                                                  ph1 ph2 #f)
+                                            #f)))))))))))))))
 
 ;; --- payload encoder ---------------------------------------------------------
 ;; Encodes (stamps, units) into a single bytevector with per-file interned
@@ -1384,6 +1466,15 @@
                   (cons stamps units))))))))))
 
 ;; --- file I/O: atomic write & full-file verified read ------------------------
+;; Atomic monotonic counter so concurrent writes from multiple OS threads or
+;; fibers in the same process never collide on a temp filename.
+(define jirc-tmp-seq (box 0))
+(define (jirc-next-tmp-seq!)
+  (let loop ()
+    (let* ((n (unbox jirc-tmp-seq))
+           (n2 (fx+ n 1)))
+      (if (box-cas! jirc-tmp-seq n n2) n2 (loop)))))
+
 (define (jirc-write-file! path runtime-fp kind full-key deps res-ctx res ct-state cti stamps units)
   (and (string? runtime-fp)
        (let ((pw (jirc-encode-payload stamps units)))
@@ -1393,7 +1484,10 @@
                      (mbv (jirc-encode-manifest runtime-fp kind full-key deps res-ctx res ct-state cti))
                      (mlen (bytevector-length mbv))
                      (hdr (make-bytevector jirc-header-len))
-                     (tmp (string-append path ".tmp" (number->string (get-process-id)))))
+                     (tmp (string-append path ".tmp"
+                                         (number->string (get-process-id)) "-"
+                                         (number->string (get-thread-id)) "-"
+                                         (number->string (jirc-next-tmp-seq!)))))
                 (let-values (((mh1 mh2) (jirc-bv-hash2 mbv 0 mlen))
                              ((ph1 ph2) (jirc-bv-hash2 pbv 0 plen)))
                   (bytevector-copy! jirc-magic-bv 0 hdr 0 8)
@@ -1415,17 +1509,31 @@
                     (rename-replace! tmp path)
                     #t)))))))
 
-;; Read, checksum-verify, and decode a .jirc artifact.
+;; Verify the payload checksum of a pre-read .jirc bytevector + decoded manifest
+;; and decode the payload (zero file re-open, zero manifest re-hash/re-decode).
+;; The full payload checksum is verified before anything in the payload is
+;; decoded, preserving the safety invariant relied on by lazy fn body decode.
+;; Returns (cons stamps units) or #f on any mismatch/corruption.
+(define (jirc-decode-verified-file hdr bv)
+  (guard (e (else #f))
+    (and (vector? hdr)
+         (bytevector? bv)
+         (let ((poff (jirc-manifest-payload-off hdr))
+               (plen (jirc-manifest-payload-len hdr))
+               (ph1  (jirc-manifest-ph1 hdr))
+               (ph2  (jirc-manifest-ph2 hdr)))
+           (and (fx=? (bytevector-length bv) (fx+ poff plen))
+                (let-values (((cph1 cph2) (jirc-bv-hash2 bv poff plen)))
+                  (and (fx=? cph1 ph1) (fx=? cph2 ph2)
+                       (jirc-decode-payload bv poff plen))))))))
+
+;; Read, checksum-verify, and decode a .jirc artifact from disk.
+;; Used for secondary variant files or when no pre-read bytevector is available.
 ;; Returns (cons stamps units) or #f on any mismatch/corruption.
 (define (jirc-read-file path runtime-fp expected-full-key)
   (guard (e (else #f))
     (and (string? runtime-fp)
-         (file-exists? path)
-         (let* ((p (open-file-input-port path))
-                (bv (guard (e (else (close-port p) #f))
-                      (let ((b (get-bytevector-all p)))
-                        (close-port p)
-                        b))))
+         (let ((bv (jirc-read-all-bytes path)))
            (and (bytevector? bv)
                 (let-values (((mlen plen mh1 mh2 ph1 ph2) (jirc-parse-fixed-header bv)))
                   (and mlen
@@ -1433,7 +1541,7 @@
                        (let-values (((cmh1 cmh2) (jirc-bv-hash2 bv jirc-header-len mlen)))
                          (and (fx=? cmh1 mh1) (fx=? cmh2 mh2)
                               (let ((hdr (jirc-decode-manifest bv jirc-header-len mlen runtime-fp
-                                                               (fx+ jirc-header-len mlen) plen ph1 ph2)))
+                                                               (fx+ jirc-header-len mlen) plen ph1 ph2 #f)))
                                 (and hdr
                                      (string=? (jirc-manifest-full-key hdr) expected-full-key)
                                      (let-values (((cph1 cph2)

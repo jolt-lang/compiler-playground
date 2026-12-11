@@ -1245,7 +1245,9 @@
         (and (vector? cached) cached)
         (let* ((fp (aot-runtime-fingerprint))
                (hdr (and own fp
-                         (jirc-read-header (aot-jirc-primary-path (aot-base-for-own name own)) fp))))
+                         (jirc-read-header (aot-jirc-primary-path (aot-base-for-own name own))
+                                           fp
+                                           (aot-ir-cache-enabled?)))))
           (jolt-with-mutex ldr-tbl-mu
             (hashtable-set! aot-jirc-hdr-memo name (or hdr 'none)))
           hdr))))
@@ -2465,6 +2467,12 @@
                     (obase (aot-base-for-own name own)))
                (if (pair? captured)
                    (let* ((rctx (aot-res-ctx name))
+                          (prev-hdr0 (aot-jirc-header name own))
+                          (prev-hdr (and prev-hdr0
+                                         (fx>? (string-length (jirc-manifest-full-key prev-hdr0)) 0)
+                                         (begin
+                                           (jolt-with-mutex ldr-tbl-mu (jirc-manifest-bv-set! prev-hdr0 #f))
+                                           prev-hdr0)))
                           (assumed (aot-assumed-inert name own))
                           (ct-state (if (aot-narrow?)
                                         (if (aot-ct-relevant? name) 'relevant (aot-ns-surface name))
@@ -2483,7 +2491,7 @@
                      ;; before aot-publish-when-readers-settle! writes the .jirc file.
                      (jolt-with-mutex ldr-tbl-mu
                        (hashtable-set! aot-jirc-hdr-memo name
-                                       (vector 1 "" sorted-deps rctx sorted-res ct-state cti 0 0 0 0))
+                                       (vector 1 "" sorted-deps rctx sorted-res ct-state cti 0 0 0 0 #f))
                        (hashtable-delete! aot-dep-digest-memo name)
                        (hashtable-delete! aot-res-digest-memo name)
                        (hashtable-delete! aot-ct-state-memo name)
@@ -2495,7 +2503,7 @@
                        (lambda ()
                          (aot-publish-ir-artifact! name own obase sorted-deps rctx sorted-res
                                                    ct-state cti (reverse (vector-ref stamps 1))
-                                                   captured))))
+                                                   captured prev-hdr))))
                    (begin
                      (aot-write-sidecars! name own obase deps res)
                      (aot-publish-when-readers-settle!
@@ -2517,12 +2525,11 @@
           ;; what waited on it goes ahead either way
           (aot-settle! name)))
       (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-open-compiles name)))))
-(define (aot-publish-ir-artifact! name own obase deps rctx res ct-state cti stamps units)
+(define (aot-publish-ir-artifact! name own obase deps rctx res ct-state cti stamps units old-hdr)
   (let* ((fp (aot-runtime-fingerprint))
          (full-key (aot-full-key-suffix name own deps res))
          (primary (aot-jirc-primary-path obase))
          (secondary (string-append obase "-" full-key ".jirc"))
-         (old-hdr (and fp (jirc-read-header primary fp)))
          (use-secondary?
           (and old-hdr
                (fx=? (jirc-manifest-kind old-hdr) 1)
@@ -2548,7 +2555,7 @@
             (if use-secondary?
                 (hashtable-set! aot-jirc-hdr-memo name old-hdr)
                 (hashtable-set! aot-jirc-hdr-memo name
-                                (vector 1 full-key deps rctx res ct-state cti 0 0 0 0))))
+                                (vector 1 full-key deps rctx res ct-state cti 0 0 0 0 #f))))
           (aot-info (string-append "cached-ir " name)))
         (begin
           (aot-info (string-append "ir-fallback " name))
@@ -2729,10 +2736,13 @@
   (let ((hdr (aot-jirc-header name own)))
     (cond
       ((and hdr (string=? (jirc-manifest-full-key hdr) full-key))
-       (aot-jirc-primary-path obase))
+       (cons (aot-jirc-primary-path obase) hdr))
       (else
+       ;; Primary didn't match full-key; release any pre-read bytevector immediately.
+       (when hdr
+         (jolt-with-mutex ldr-tbl-mu (jirc-manifest-bv-set! hdr #f)))
        (let ((sec (string-append base ".jirc")))
-         (and (file-exists? sec) sec))))))
+         (and (file-exists? sec) (cons sec #f)))))))
 (define (aot-replay-ir-units! units)
   (let loop ((us units))
     (unless (null? us)
@@ -2764,7 +2774,7 @@
                   (error 'aot-replay-ir-units! "tier0 punted during IR cache replay"))
                 (ce-run-thunk #f thunk #f)))))
       (loop (cdr us)))))
-(define (aot-safe-load-ir-or-recompile name file source jirc-path full-key assumed-now)
+(define (aot-safe-load-ir-or-recompile name file source jirc-path jirc-hdr full-key assumed-now)
   (let ((defs (vector name (make-hashtable string-hash string=?))))
     (define (recover! why)
       (aot-info (string-append why " ir-cache for " name ", recompiling"))
@@ -2773,7 +2783,14 @@
       (aot-undo-captured-defs! defs)
       (let ((ks (force source)))
         (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) 'ir)))))
-    (let ((decoded (jirc-read-file jirc-path (aot-runtime-fingerprint) full-key)))
+    (let* ((pre-bv (and jirc-hdr
+                        (jolt-with-mutex ldr-tbl-mu
+                          (let ((b (jirc-manifest-bv jirc-hdr)))
+                            (jirc-manifest-bv-set! jirc-hdr #f)
+                            b))))
+           (decoded (if pre-bv
+                        (jirc-decode-verified-file jirc-hdr pre-bv)
+                        (jirc-read-file jirc-path (aot-runtime-fingerprint) full-key))))
       (if (not decoded)
           (recover! "corrupt")
           (let ((state (guard (e (else 'corrupt))
@@ -2920,13 +2937,15 @@
                            '() deps)))
        (cond
          ((file-exists? so)
+          (when (and ir-hit (cdr ir-hit))
+            (jolt-with-mutex ldr-tbl-mu (jirc-manifest-bv-set! (cdr ir-hit) #f)))
           (aot-info (string-append "hit " name))
           (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
             (aot-safe-load-or-recompile name file source base assumed-now)))
          (ir-hit
           (aot-info (string-append "hit-ir " name))
           (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
-            (aot-safe-load-ir-or-recompile name file source ir-hit full-key assumed-now)))
+            (aot-safe-load-ir-or-recompile name file source (car ir-hit) (cdr ir-hit) full-key assumed-now)))
          ((and (aot-tier0-cache-mode?) (not (aot-cache-writable?)))
           (aot-info (string-append "miss-readonly " name))
           (let ((ks (force source)))

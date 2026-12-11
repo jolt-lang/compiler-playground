@@ -622,5 +622,91 @@ else
   bad "(u) ok=$u_ok tmps=$u_tmps jirc=$u_jirc so=$u_so warm='$u_warm' h=$u_h m=$u_m corrupt=$u_cor"
 fi
 
+# (v) Same-length single-bit payload corruption (valid manifest) detected on single-open warm hit
+v_jirc="$(find "$c_cc" -name '*cc.core*.jirc' | head -1)"
+"$jolt" -e "(require (quote jolt.scheme)) (jolt.scheme/eval-string \"(let* ((p \\\"$v_jirc\\\") (bv (call-with-port (open-file-input-port p) get-bytevector-all)) (i (- (bytevector-length bv) 1))) (bytevector-u8-set! bv i (fxxor (bytevector-u8-ref bv i) 1)) (call-with-port (open-file-output-port p (file-options no-fail)) (lambda (o) (put-bytevector o bv))))\")" >/dev/null 2>"$tmp/log" || true
+v1="$(cd "$tmp/p_cc" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_cc" JOLT_DEBUG=1 JOLT_QUIET=1 \
+      "$jolt" -e "$cc_expr" 2>"$tmp/log" || true)"
+v1_cor="$(grep -c 'corrupt ir-cache for cc\.core' "$tmp/log" || true)"
+v2="$(cd "$tmp/p_cc" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_cc" JOLT_DEBUG=1 JOLT_QUIET=1 \
+      "$jolt" -e "$cc_expr" 2>"$tmp/log" || true)"
+v2_h="$(grep -c '\[jolt.aot\] hit-ir cc\.' "$tmp/log" || true)"
+v2_cor="$(grep -c 'corrupt ir-cache' "$tmp/log" || true)"
+if [ "$v1" = 42 ] && [ "$v1_cor" = 1 ] && [ "$v2" = 42 ] && [ "$v2_h" = 3 ] && [ "$v2_cor" = 0 ]; then
+  ok "(v) same-length single-bit payload corruption detected and repaired on warm hit"
+else
+  bad "(v) v1='$v1' cor=$v1_cor v2='$v2' h=$v2_h cor2=$v2_cor"
+fi
+
+# (w) Single-open / single-manifest-decode invariant on warm Run 2 + single header probe on Run 1
+c_so1="$tmp/c_so1"
+mkdir -p "$c_so1"
+cat > "$tmp/w_inst.ss" <<'EOF'
+(let ()
+  (define cnts (make-eq-hashtable))
+  (define (inc! k) (hashtable-set! cnts k (fx+ 1 (hashtable-ref cnts k 0))))
+  (define (wrap k f) (lambda args (inc! k) (apply f args)))
+  (set! jirc-read-header (wrap 'hdr jirc-read-header))
+  (set! jirc-read-file (wrap 'file jirc-read-file))
+  (set! jirc-decode-manifest (wrap 'man jirc-decode-manifest))
+  (set! jirc-decode-verified-file (wrap 'ver jirc-decode-verified-file))
+  (set! jirc-bv-hash2 (wrap 'hash jirc-bv-hash2))
+  (set-top-level-value! 'w-summary
+    (lambda ()
+      (format "hdr=~a file=~a man=~a ver=~a hash=~a"
+              (hashtable-ref cnts 'hdr 0)
+              (hashtable-ref cnts 'file 0)
+              (hashtable-ref cnts 'man 0)
+              (hashtable-ref cnts 'ver 0)
+              (hashtable-ref cnts 'hash 0)))))
+EOF
+w_expr="(require (quote jolt.scheme)) (jolt.scheme/eval-string \"(load \\\"$tmp/w_inst.ss\\\")\") (require (quote cc.core)) (println (cc.core/answer) (jolt.scheme/eval-string \"(w-summary)\"))"
+w1="$(cd "$tmp/p_cc" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_so1" JOLT_QUIET=1 "$jolt" -e "$w_expr" 2>"$tmp/log" || true)"
+w2="$(cd "$tmp/p_cc" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_so1" JOLT_QUIET=1 "$jolt" -e "$w_expr" 2>"$tmp/log" || true)"
+if [ "$w1" = "42 hdr=3 file=0 man=0 ver=0 hash=6" ] \
+   && [ "$w2" = "42 hdr=3 file=0 man=3 ver=3 hash=6" ]; then
+  ok "(w) Run 1 probes header 1x/ns and warm Run 2 opens+decodes manifest 1x/ns (0 re-opens)"
+else
+  bad "(w) w1='$w1' w2='$w2'"
+fi
+
+# (x) Concurrent multi-thread jirc-write-file! to same path uses thread-safe temp paths
+c_mt="$tmp/c_mt"
+mkdir -p "$c_mt"
+cat > "$tmp/x_mt.ss" <<EOF
+(set-top-level-value! 'x-run
+  (lambda ()
+    (let* ((target "$c_mt/shared.jirc")
+           (mu (make-mutex))
+           (cv (make-condition))
+           (done 0)
+           (ok 0)
+           (n 8))
+      (do ((i 0 (fx+ i 1))) ((fx=? i n))
+        (fork-thread
+          (lambda ()
+            (let ((r (and (jirc-write-file! target "fp-mt" 1 "fk-mt" '() 0 '() 'unknown '() '() '())
+                          (jirc-write-file! target "fp-mt" 1 "fk-mt" '() 0 '() 'unknown '() '() '()))))
+              (with-mutex mu
+                (when r (set! ok (fx+ ok 1)))
+                (set! done (fx+ done 1))
+                (when (fx=? done n) (condition-signal cv)))))))
+      (with-mutex mu
+        (let wait ()
+          (unless (fx=? done n)
+            (condition-wait cv mu)
+            (wait))))
+      (let* ((hdr (jirc-read-header target "fp-mt" #t))
+             (dec (and hdr (jirc-decode-verified-file hdr (jirc-manifest-bv hdr)))))
+        (format "ok=~a/~a dec=~a" ok n (and (pair? dec) #t))))))
+EOF
+x_out="$("$jolt" -e "(require (quote jolt.scheme)) (jolt.scheme/eval-string \"(load \\\"$tmp/x_mt.ss\\\")\") (println (jolt.scheme/eval-string \"(x-run)\"))" 2>"$tmp/log" || true)"
+x_tmps="$(find "$c_mt" -name '*.tmp*' | wc -l | tr -d ' ')"
+if [ "$x_out" = "ok=8/8 dec=#t" ] && [ "$x_tmps" = 0 ]; then
+  ok "(x) concurrent multi-thread jirc-write-file! to same path succeeds cleanly (8 threads, 0 .tmp)"
+else
+  bad "(x) out='$x_out' tmps=$x_tmps"
+fi
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]
