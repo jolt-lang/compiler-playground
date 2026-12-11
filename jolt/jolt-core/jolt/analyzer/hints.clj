@@ -31,10 +31,14 @@
    "identical?" 2 "=" 2 "==" 2 "<" 2 "<=" 2 ">" 2 ">=" 2})
 (defn jvm-boolean-prim? [node env]
   (case (:op node)
-    :local (= :boolean (get (:jprims env) (:name node)))
+    :local (when-let [jp (:jprims env)] (= :boolean (get jp (:name node))))
     :invoke (let [f (:fn node)]
-              (and (= :var (:op f)) (= "clojure.core" (str (:ns f)))
-                   (let [nm (str (:name f)) n (count (:args node))]
+              (and (= :var (:op f))
+                   (let [ns (:ns f)]
+                     (= "clojure.core" (if (string? ns) ns (str ns))))
+                   (let [fnm (:name f)
+                         nm (if (string? fnm) fnm (str fnm))
+                         n (count (:args node))]
                      (or (= n (get jvm-boolean-inlines nm))
                          ;; (instance? C x) with a class as written: an InstanceOfExpr
                          (and (= "instance-check" nm) (= 2 n)
@@ -110,17 +114,18 @@
 ;; rejects an argument that provably is not at compile time. :recur-prims holds
 ;; each recur slot's primitive, :recur-locals its name.
 (defn- check-recur-prims! [env args]
-  (doseq [[i prim] (map-indexed vector (:recur-prims env))
-          :when prim
-          :let [had (if (= :boolean prim)
-                      (jvm-non-boolean-class (nth args i) env)
-                      (jvm-non-prim-class (nth args i) prim))]
-          :when had]
-    (analysis-error :analyze/invalid-recur
-                    (str " recur arg for primitive local: "
-                         (nth (:recur-locals env) i)
-                         " is not matching primitive, had: " had
-                         ", needed: " (name prim)))))
+  (when-let [prims (:recur-prims env)]
+    (doseq [[i prim] (map-indexed vector prims)
+            :when prim
+            :let [had (if (= :boolean prim)
+                        (jvm-non-boolean-class (nth args i) env)
+                        (jvm-non-prim-class (nth args i) prim))]
+            :when had]
+      (analysis-error :analyze/invalid-recur
+                      (str " recur arg for primitive local: "
+                           (nth (:recur-locals env) i)
+                           " is not matching primitive, had: " had
+                           ", needed: " (name prim))))))
 
 ;; The recur's arguments, checked, and each one bound for a ^long/^double fn
 ;; parameter (:recur-nkinds) coerced as the parameter was on entry (the bare
@@ -132,7 +137,7 @@
 (defn recur-prim-args [env args]
   (check-recur-prims! env args)
   (let [nkinds (:recur-nkinds env)]
-    (if (some some? nkinds)
+    (if (and nkinds (some some? nkinds))
       (mapv (fn [k arg]
               (if (and k (not (and (= :const (:op arg))
                                    (= (name k) (const-jvm-class (:val arg))))))
@@ -197,8 +202,21 @@
   (when (= :host-new (get init :op))
     (cond (sb-tag? (get init :class)) :sb
           (sbuf-tag? (get init :class)) :sbuf)))
+(defn- set-li-bit [env bit]
+  (let [m (:li-mask env)]
+    (if (and m (not (zero? (bit-and m bit))))
+      env
+      (assoc env :li-mask (bit-or (or m 0) bit)))))
 (defn add-hint [env nm h]
-  (if h (assoc env :hints (assoc (:hints env) nm h)) env))
+  (if h (set-li-bit (assoc env :hints (assoc (:hints env) nm h)) 1) env))
+(defn add-dcast [env nm k]
+  (if k (set-li-bit (assoc env :dcasts (assoc (:dcasts env) nm k)) 2) env))
+(defn add-pcast [env nm k]
+  (if k (set-li-bit (assoc env :pcasts (assoc (:pcasts env) nm k)) 4) env))
+(defn add-jprim [env nm k]
+  (if k (set-li-bit (assoc env :jprims (assoc (:jprims env) nm k)) 32) env))
+(defn add-akind [env nm k]
+  (if k (set-li-bit (assoc env :akinds (assoc (:akinds env) nm k)) 128) env))
 
 ;; --- the receiver class a host call is resolved against ----------------------
 ;; The JVM compiler resolves (.m x args) to one method when it knows x's class,
@@ -396,7 +414,7 @@
 ;; local is the char[] one).
 (defn init-jclass [ctx init env] (node-jclass ctx init env))
 (defn add-jclass [env nm c]
-  (if c (assoc env :jclasses (assoc (:jclasses env) nm c)) env))
+  (if c (set-li-bit (assoc env :jclasses (assoc (:jclasses env) nm c)) 8) env))
 
 ;; --- the JVM type of an argument ---------------------------------------------
 ;; What the JVM compiler types an expression as when it picks a method for it:
@@ -554,7 +572,8 @@
 (defn binding-jlocal [ctx bsym init env]
   (let [m (form-sym-meta bsym) tag (when m (get m :tag))]
     (if tag (tag-jtype ctx tag) {:init init :env env :memo (volatile! nil)})))
-(defn add-jlocal [env nm j] (assoc env :jlocals (assoc (:jlocals env) nm j)))
+(defn add-jlocal [env nm j]
+  (set-li-bit (assoc env :jlocals (assoc (:jlocals env) nm j)) 16))
 (defn- local-jtype [ctx nm env]
   (let [j (get (:jlocals env) nm)
         t (cond (string? j) j
@@ -825,42 +844,107 @@
 ;; fn -- plus the FILE and LINE-BASE its classes are numbered from.
 (def ^:private local-info-keys [:hints :dcasts :pcasts :jclasses :jlocals :jprims :nkinds :akinds])
 ;; ENV with what ENV* (a loop's body env) knows about each local
-(defn with-local-info [env env*] (merge env (select-keys env* local-info-keys)))
+(defn with-local-info [env env*]
+  (let [m* (or (:li-mask env*) 255)]
+    (if (zero? m*)
+      env
+      (assoc (merge env (select-keys env* local-info-keys))
+             :li-mask (bit-or (or (:li-mask env) 0) m*)))))
 ;; ENV with the numeric and array kinds of NAMES forgotten (a new binding
-;; shadows them)
-;; New locals shadow what the env knew about the same names. Each table is
-;; rebuilt only when it holds one of them: an update per table copied the whole
-;; env (and assoc'd an absent table as nil) at every binding.
+;; shadows them). :li-mask tracks which of the 8 local-info tables exist in env
+;; (nil means unknown/external reenv -> check all 8), so bindings skip absent
+;; tables without scanning env 8 times.
+(defn- drop-k1 [e k nm]
+  (let [m (get e k)]
+    (if (and m (contains? m nm))
+      (assoc e k (dissoc m nm))
+      e)))
+(defn drop-shadowed-1 [env nm]
+  (let [mask (or (:li-mask env) 255)]
+    (if (zero? mask)
+      env
+      (cond-> env
+        (not (zero? (bit-and mask 1)))   (drop-k1 :hints nm)
+        (not (zero? (bit-and mask 2)))   (drop-k1 :dcasts nm)
+        (not (zero? (bit-and mask 4)))   (drop-k1 :pcasts nm)
+        (not (zero? (bit-and mask 8)))   (drop-k1 :jclasses nm)
+        (not (zero? (bit-and mask 16)))  (drop-k1 :jlocals nm)
+        (not (zero? (bit-and mask 32)))  (drop-k1 :jprims nm)
+        (not (zero? (bit-and mask 64)))  (drop-k1 :nkinds nm)
+        (not (zero? (bit-and mask 128))) (drop-k1 :akinds nm)))))
+(defn- drop-kn [e k names]
+  (let [m (get e k)]
+    (if (and m (pos? (count m)))
+      (let [n (count names)]
+        (loop [i 0 m* m]
+          (if (< i n)
+            (let [nm (nth names i)]
+              (recur (inc i) (if (contains? m* nm) (dissoc m* nm) m*)))
+            (if (identical? m* m) e (assoc e k m*)))))
+      e)))
 (defn drop-shadowed [env names]
-  (reduce (fn [e k]
-            (let [m (get e k)]
-              (if (and m (some (fn [n] (contains? m n)) names))
-                (assoc e k (reduce dissoc m names))
-                e)))
-          env [:hints :dcasts :pcasts :jclasses :jlocals :jprims :nkinds :akinds]))
+  (let [mask (or (:li-mask env) 255)]
+    (if (or (zero? mask) (zero? (count names)))
+      env
+      (if (= 1 (count names))
+        (drop-shadowed-1 env (nth names 0))
+        (cond-> env
+          (not (zero? (bit-and mask 1)))   (drop-kn :hints names)
+          (not (zero? (bit-and mask 2)))   (drop-kn :dcasts names)
+          (not (zero? (bit-and mask 4)))   (drop-kn :pcasts names)
+          (not (zero? (bit-and mask 8)))   (drop-kn :jclasses names)
+          (not (zero? (bit-and mask 16)))  (drop-kn :jlocals names)
+          (not (zero? (bit-and mask 32)))  (drop-kn :jprims names)
+          (not (zero? (bit-and mask 64)))  (drop-kn :nkinds names)
+          (not (zero? (bit-and mask 128))) (drop-kn :akinds names))))))
 ;; ENV with the params' numeric and array kinds (PP: parse-params), for a site
 ;; analyzed again with them as plain locals (Tier-0 loop OSR, interp.ss
 ;; t0-osr-source)
 (defn with-param-kinds [env pp]
-  (let [put (fn [k] (fn [e pr] (assoc-in e [k (nth pr 0)] (nth pr 1))))]
-    (as-> env e (reduce (put :nkinds) e (:nhints pp)) (reduce (put :akinds) e (:ahints pp)))))
+  (let [nh (:nhints pp)
+        ah (:ahints pp)
+        env (if (pos? (count nh))
+              (set-li-bit (assoc env :nkinds (reduce (fn [m pr] (assoc m (nth pr 0) (nth pr 1))) (or (:nkinds env) {}) nh)) 64)
+              env)]
+    (if (pos? (count ah))
+      (set-li-bit (assoc env :akinds (reduce (fn [m pr] (assoc m (nth pr 0) (nth pr 1))) (or (:akinds env) {}) ah)) 128)
+      env)))
 ;; A :jlocals entry whose type was already asked for is kept as that type
 ;; (local-jtype answers either the same): not its init and the env it was bound
 ;; in, which the site would otherwise keep.
 (defn- settled-jlocals [m]
-  (reduce-kv (fn [acc nm j]
-               (let [v (when (and (map? j) (not (:tag j)) (:memo j)) @(:memo j))]
-                 (if (some? v) (assoc acc nm v) acc)))
-             m m))
+  (if (zero? (count m))
+    m
+    (reduce-kv (fn [acc nm j]
+                 (let [v (when (and (map? j) (not (:tag j)) (:memo j)) @(:memo j))]
+                   (if (some? v) (assoc acc nm v) acc)))
+               m m)))
+(defn- trim-reenv-k [e env k names empty-names? jlocals?]
+  (if-let [m (get env k)]
+    (if empty-names?
+      (assoc e k {})
+      (let [m (if names (select-keys m names) m)]
+        (assoc e k (if jlocals? (settled-jlocals m) m))))
+    e))
 (defn site-reenv [env names file line-base]
-  (reduce (fn [e k] (if-let [m (get env k)]
-                      (let [m (if names (select-keys m names) m)]
-                        (assoc e k (if (= k :jlocals) (settled-jlocals m) m)))
-                      e))
-          (assoc (apply dissoc env :locals :recur :recur-arity :recur-prims :recur-blocked
-                        :recur-casts :recur-nkinds local-info-keys)
-                 :jolt.analyzer/file file :jolt.analyzer/line-base line-base)
-          local-info-keys))
+  (let [mask (or (:li-mask env) 255)
+        empty-names? (and names (zero? (count names)))
+        base (if (and (nil? (:recur env)) (nil? (:recur-blocked env)))
+               (dissoc env :locals :li-mask)
+               (dissoc env :locals :recur :recur-arity :recur-prims :recur-blocked
+                       :recur-casts :recur-nkinds :li-mask))
+        base (assoc base :jolt.analyzer/file file :jolt.analyzer/line-base line-base)]
+    (if (zero? mask)
+      base
+      (cond-> base
+        (not (zero? (bit-and mask 1)))   (trim-reenv-k env :hints names empty-names? false)
+        (not (zero? (bit-and mask 2)))   (trim-reenv-k env :dcasts names empty-names? false)
+        (not (zero? (bit-and mask 4)))   (trim-reenv-k env :pcasts names empty-names? false)
+        (not (zero? (bit-and mask 8)))   (trim-reenv-k env :jclasses names empty-names? false)
+        (not (zero? (bit-and mask 16)))  (trim-reenv-k env :jlocals names empty-names? true)
+        (not (zero? (bit-and mask 32)))  (trim-reenv-k env :jprims names empty-names? false)
+        (not (zero? (bit-and mask 64)))  (trim-reenv-k env :nkinds names empty-names? false)
+        (not (zero? (bit-and mask 128))) (trim-reenv-k env :akinds names empty-names? false)))))
 
 ;; ---- functional-interface coercion of a hinted let binding (Clojure 1.12) ---
 ;; (let [^java.util.function.Predicate p even?] (.test p 2)): a binding hinted
@@ -968,12 +1052,11 @@
 (defn- conj-hint [acc k nm h]
   (if h (update acc k conj [nm h]) acc))
 
-;; One fixed parameter: its name, and each hint it carries filed under its kind.
-(defn- add-param [ctx acc p]
-  (let [nm (form-sym-name p) h (hint-of ctx p) ph (phint-of ctx p)
+(defn- add-param-meta [ctx acc nm p]
+  (let [h (hint-of ctx p) ph (phint-of ctx p)
         nh (nhint-of ctx p) ah (ahint-of ctx p) dh (dead-hint-of ctx p)
         proven? (and ph (phint-proven? p))]
-    (-> (update acc :fixed conj nm)
+    (-> acc
         (conj-hint :hints nm h)
         (conj-hint :phints nm (when proven? ph))
         (conj-hint :uphints nm (when (and ph (not proven?)) ph))
@@ -990,24 +1073,27 @@
                     "Bad rest parameter, expected symbol"))
   (form-sym-name r))
 
+(def ^:private empty-param-hints
+  {:hints [] :phints [] :uphints [] :nhints [] :ahints [] :dhints [] :jclasses [] :jlocals []})
+
 (defn parse-params [ctx pvec]
-  ;; :hints is a vector of [name hint] pairs (vector, not a map, so the caller
-  ;; folds it with a plain reduce — no reduce-over-map in the kernel subset).
-  ;; :phints is the parallel vector of [name ctor-key] for PROVEN record param
-  ;; hints, carrying the specific type for the inference to seed; :uphints is the
-  ;; same for the hints a program wrote, which the optimizing passes turn into a
-  ;; type test on the param (jolt.passes.types guard-declared-records).
-  (loop [i 0 acc {:fixed [] :rest nil :hints [] :phints [] :uphints [] :nhints []
-                  :ahints [] :dhints [] :jclasses [] :jlocals []}]
-    (if (< i (count pvec))
-      (let [p (nth pvec i)]
-        (when-not (form-sym? p)
-          (analysis-error :analyze/invalid-fn-parameters
-                          "Bad parameter, expected symbol"))
-        (if (= "&" (form-sym-name p))
-          (recur (+ i 2) (assoc acc :rest (rest-param-name (nth pvec (inc i)))))
-          (recur (inc i) (add-param ctx acc p))))
-      acc)))
+  ;; Accumulate :fixed in a plain vector and only allocate/update hint vectors
+  ;; when a param actually carries metadata (the rare case).
+  (let [n (count pvec)]
+    (loop [i 0 fixed [] rst nil meta-acc nil]
+      (if (< i n)
+        (let [p (nth pvec i)]
+          (when-not (form-sym? p)
+            (analysis-error :analyze/invalid-fn-parameters
+                            "Bad parameter, expected symbol"))
+          (let [nm (form-sym-name p)]
+            (if (= "&" nm)
+              (recur (+ i 2) fixed (rest-param-name (nth pvec (inc i))) meta-acc)
+              (if (nil? (form-sym-meta p))
+                (recur (inc i) (conj fixed nm) rst meta-acc)
+                (recur (inc i) (conj fixed nm) rst
+                       (add-param-meta ctx (or meta-acc empty-param-hints) nm p))))))
+        (assoc (or meta-acc empty-param-hints) :fixed fixed :rest rst)))))
 
 ;; A reader that lowers ^meta on a collection to a runtime (with-meta <coll> <meta>)
 ;; form (the Chez data reader) wraps an arglist vector carrying a return-type hint

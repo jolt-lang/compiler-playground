@@ -524,15 +524,34 @@
 
 ;; leaves and any op with no child nodes have no layout and fold to acc
 (defn reduce-ir-children [f acc node]
-  (let [layout (get ir-child-layout (get node :op))]
-    (loop [i 0 acc acc]
-      (if (>= i (count layout))
+  (case (:op node)
+    (:const :local :var :the-var :host :host-static :quote :regex :inst :uuid :bigdec :the-ns :ffi-layout :ffi-fn :load-time-value)
+    acc
+    :invoke
+    (reduce f (f acc (:fn node)) (:args node))
+    :if
+    (f (f (f acc (:test node)) (:then node)) (:else node))
+    :do
+    (f (reduce f acc (:statements node)) (:ret node))
+    :let
+    (f (reduce (fn [a b] (f a (nth b 1))) acc (:bindings node)) (:body node))
+    :vector
+    (reduce f acc (:items node))
+    :map
+    (reduce (fn [a pr] (f (f a (nth pr 0)) (nth pr 1))) acc (:pairs node))
+    :set
+    (reduce f acc (:items node))
+    (let [layout (get ir-child-layout (get node :op))]
+      (if (nil? layout)
         acc
-        (let [slot (nth layout i) shape (nth slot 1) v (get node (nth slot 0))]
-          (recur (inc i)
-                 (if (and (= shape :opt) (not v))
-                   acc
-                   (reduce-ir-child f acc shape v))))))))
+        (loop [i 0 acc acc]
+          (if (>= i (count layout))
+            acc
+            (let [slot (nth layout i) shape (nth slot 1) v (get node (nth slot 0))]
+              (recur (inc i)
+                     (if (and (= shape :opt) (not v))
+                       acc
+                       (reduce-ir-child f acc shape v))))))))))
 
 (defn reduce-ir-children-with-path
   "Fold f (acc child path) over the same children as reduce-ir-children.

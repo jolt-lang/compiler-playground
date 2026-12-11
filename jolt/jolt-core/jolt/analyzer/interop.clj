@@ -14,23 +14,25 @@
 ;; access to the host-call dispatcher). analyze-set! and analyze-list both read
 ;; it.
 (defn field-head? [nm]
-  (and (> (count nm) 2) (= ".-" (subs nm 0 2))))
+  (and (> (count nm) 2) (= \. (nth nm 0)) (= \- (nth nm 1))))
 
 ;; Host interop method call. `(.method target arg*)` — a head that
 ;; starts with "." but not ".-" (field access stays punted). Analyzes to a
 ;; :host-call node; the Chez back end lowers it to a jolt-host-call dispatch.
 (defn method-head? [nm]
   (and (> (count nm) 1)
-       (= "." (subs nm 0 1))
-       (not (= "-" (subs nm 1 2)))     ; .-field is field access
-       (not (= "." (subs nm 1 2)))))   ; .. is the threading macro, not .method
+       (= \. (nth nm 0))
+       (let [c1 (nth nm 1)]
+         (and (not= \- c1)     ; .-field is field access
+              (not= \. c1))))) ; .. is the threading macro, not .method
 
 ;; A constructor head: `Class.` — a symbol ending in "." (but not the member
 ;; access `.method` / `..` forms). `(Class. args*)` builds an instance.
 (defn ctor-head? [nm]
-  (and (> (count nm) 1)
-       (= "." (subs nm (dec (count nm)) (count nm)))
-       (not (= "." (subs nm 0 1)))))
+  (let [n (count nm)]
+    (and (> n 1)
+         (= \. (nth nm (dec n)))
+         (not= \. (nth nm 0)))))
 
 ;; ---- Clojure 1.12 qualified methods and array class symbols ----------------
 ;; The JVM descriptor letter of each primitive an array class symbol may name
@@ -42,8 +44,10 @@
 ;; `Component/N` names an N-dimensional array class (Compiler.maybeArrayClass):
 ;; a qualified symbol whose name is ONE digit 1-9.
 (defn array-class-dims [nm]
-  (when (and (= 1 (count nm)) (contains? #{"1" "2" "3" "4" "5" "6" "7" "8" "9"} nm))
-    (parse-long nm)))
+  (when (= 1 (count nm))
+    (case nm
+      "1" 1 "2" 2 "3" 3 "4" 4 "5" 5 "6" 6 "7" 7 "8" 8 "9" 9
+      nil)))
 
 ;; The JVM name of the array class `cname/dims` names — "[[J" for long/2,
 ;; "[Ljava.lang.String;" for String/1 — or nil when cname is no class. The
@@ -177,36 +181,21 @@
 ;; long-kind (Jolt's integer-box model), routing to jolt-int-cast so the JVM int
 ;; range is still enforced. Returns {:kind .. :cast-fn ..} or nil. n is the full
 ;; item count (head + args).
+(def ^:private num-cast-table
+  {"double"          {:kind :double :cast-fn "jolt-double"}
+   "long"            {:kind :long   :cast-fn "jolt-long-cast"}
+   "int"             {:kind :long   :cast-fn "jolt-int-cast"}
+   "float"           {:kind :float  :cast-fn "jolt-float"}
+   "byte"            {:kind :long   :cast-fn "jolt-byte-cast"}
+   "short"           {:kind :long   :cast-fn "jolt-short-cast"}
+   "char"            {:kind nil     :cast-fn "jolt-char"}
+   "unchecked-long"  {:kind :long   :cast-fn "jolt-unchecked-long"}
+   "unchecked-int"   {:kind :long   :cast-fn "jolt-unchecked-int"}
+   "unchecked-float" {:kind :float  :cast-fn "jolt-unchecked-float"}})
+
 (defn num-cast [hname n]
   (when (= n 2)
-    (cond (= hname "double") {:kind :double :cast-fn "jolt-double"}
-          (= hname "long")   {:kind :long   :cast-fn "jolt-long-cast"}
-          (= hname "int")    {:kind :long   :cast-fn "jolt-int-cast"}
-          (= hname "float")  {:kind :float  :cast-fn "jolt-float"}
-          ;; byte/short narrow to a RANGE, so their answer is a fixnum on every
-          ;; tower jolt has (jolt-checked-cast returns a value inside [lo,hi] or
-          ;; throws) — :long, the same kind `int` takes, and for the same reason.
-          ;; Being in this table is what keeps (byte v) from costing more than the
-          ;; store it feeds: outside it, a var-deref + jolt-invoke1 wrap
-          ;; jolt-byte-cast's two fixnum compares for 17.9ns an element, in exactly
-          ;; the shape every byte-filling loop is written in.
-          (= hname "byte")   {:kind :long   :cast-fn "jolt-byte-cast"}
-          (= hname "short")  {:kind :long   :cast-fn "jolt-short-cast"}
-          ;; char is a cast too, but its answer is not a numeric operand: kind
-          ;; nil, which numeric/an and the back end's cond read as "no kind";
-          ;; types.clj's :coerce arm answers :truthy (a char's type) for a cast
-          ;; with no kind, never the operand's type. Being a :coerce node is what
-          ;; lets a proven-double operand take the inline window (:fl-arg).
-          (= hname "char")   {:kind nil     :cast-fn "jolt-char"}
-          ;; the unchecked casts are casts too: a primitive long/int on the JVM,
-          ;; so the result feeds the :long lattice the same way. Their wrap
-          ;; result can be a bignum past the 61-bit fixnum, which is the case
-          ;; every :long consumer already guards (the jolt-l* fixnum? tests) —
-          ;; the same reason a ^long param is admitted. Before this they were
-          ;; ordinary var calls and left every loop counter they fed untyped.
-          (= hname "unchecked-long") {:kind :long :cast-fn "jolt-unchecked-long"}
-          (= hname "unchecked-int")  {:kind :long :cast-fn "jolt-unchecked-int"}
-          (= hname "unchecked-float") {:kind :float :cast-fn "jolt-unchecked-float"})))
+    (get num-cast-table hname)))
 
 ;; The compile-time hook over calls through a var (jolt.host/invoke-rewriter,
 ;; nil unless something bound jolt.host/*invoke-rewrite*): (f var-ns var-name
