@@ -1429,9 +1429,10 @@
 ;; file on Chez; absent on Gambit, bootstrap/gen-seed, and compiler-dropped
 ;; builds). Probed via sa-baked-global so Gambit (which ##includes this file
 ;; without interp.ss) carries no unbound global references.
-(define ce-tier0-try-eval (sa-baked-global 'jolt-tier0-try-eval))
-(define ce-tier0-enabled? (sa-baked-global 't0-enabled?))
-(define ce-tier0-punt     (sa-baked-global 't0-punt))
+(define ce-tier0-try-eval    (sa-baked-global 'jolt-tier0-try-eval))
+(define ce-tier0-enabled?    (sa-baked-global 't0-enabled?))
+(define ce-tier0-punt        (sa-baked-global 't0-punt))
+(define ce-tier0-packed-sink (sa-baked-global 't0-ir-packed-sink))
 
 ;; BASE is the line the unit's lines are relative to (ce-unit-line-base), bound
 ;; as it runs; #f for a Tier-0 thunk, whose IR carries absolute lines.
@@ -1512,11 +1513,20 @@
                                         (jolt-name-frame frame)
                                         (jolt-eval-site-armed #f))
                            (ce-analyze-form form ns armed))))
-            (let* ((saved5 (if (procedure? (vector-ref frame 9)) #f (vector-ref frame 5)))
+            (let* ((ircap0 (jolt-ir-capture))
+                   (psink (and (vector? ircap0) (not (vector-ref ircap0 1))
+                               (procedure? ce-tier0-packed-sink)
+                               (box '())))
+                   (saved5 (if (procedure? (vector-ref frame 9)) #f (vector-ref frame 5)))
                    (thunk-or-punt
-                    (parameterize ((jolt-name-frame frame)
-                                   (hc-expansion-log xlog))
-                      (ce-tier0-try-eval node ctx ns armed form outer))))
+                    (if psink
+                        (parameterize ((jolt-name-frame frame)
+                                       (hc-expansion-log xlog)
+                                       (ce-tier0-packed-sink psink))
+                          (ce-tier0-try-eval node ctx ns armed form outer))
+                        (parameterize ((jolt-name-frame frame)
+                                       (hc-expansion-log xlog))
+                          (ce-tier0-try-eval node ctx ns armed form outer)))))
               (if (eq? thunk-or-punt ce-tier0-punt)
                   (begin
                     (let ((ircap (jolt-ir-capture)))
@@ -1538,9 +1548,10 @@
                     ;; Record #f (never base 0) when the lazy name frame was not forced so replay
                     ;; cannot silently mint colliding slot 0..5 names from base 0.
                     (when (and (vector? ircap) (not (vector-ref ircap 1)))
-                      (let ((nb (vector-ref frame 9)))
+                      (let ((nb (vector-ref frame 9))
+                            (pf (and psink (unbox psink))))
                         (vector-set! ircap 0
-                                     (cons (vector ns base armed (if (procedure? nb) #f nb) node)
+                                     (cons (vector ns base armed (if (procedure? nb) #f nb) node pf)
                                            (vector-ref ircap 0)))))
                     ;; the IR the thunk interprets carries absolute lines
                     (ce-run-thunk cap thunk-or-punt #f))))))

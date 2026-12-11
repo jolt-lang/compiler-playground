@@ -471,7 +471,10 @@
           ;; #f in eager compile; list of #(ns nm cell) snapshotted at pack time
           (mutable var-cells)
           ;; #f in eager compile; pre-allocated t0-tier when forcing a lazy fn
-          (mutable lazy-tier))
+          (mutable lazy-tier)
+          ;; #f outside .jirc Run-1 capture (or when passes ran); box collecting
+          ;; (fn-node . t0-prepacked-fn) pairs for direct .jirc serialization.
+          (mutable packed-sink))
   ;; A compile starts from the top-level inputs below; every other field is
   ;; per-scope state the compile fills in as it descends, so it starts empty.
   (protocol
@@ -487,8 +490,8 @@
              #f '()                     ; callsites fn-classes
              '() #f #f                  ; known-procs cur-line node-line
              #f #f #f                   ; fn-def-site fn-ln-site-ln fn-ln-site
-             #f #f #f #f))))            ; in-fn? proto-shims var-cells lazy-tier
-  (nongenerative jolt-t0-cctx-v11))
+             #f #f #f #f #f))))         ; in-fn? proto-shims var-cells lazy-tier packed-sink
+  (nongenerative jolt-t0-cctx-v12))
 
 (define-record-type t0-recur-target
   ;; unused: a mask of the target's own slots its body never reads (a loop
@@ -528,6 +531,42 @@
 (define-record-type t0-packed-ir
   (fields bv objs line-base file fnsrc-form)
   (nongenerative jolt-t0-packed-ir-v1))
+
+;; Lazy slice into a verified .jirc payload bytevector holding a deferred :fn's
+;; (optional fnsrc-form, pbv, pobjs). Decoded on demand into a t0-packed-ir on
+;; first invocation, hot tier-up, callsite flush, or image embedding.
+(define-record-type t0-jirc-lazy-pk
+  (fields bv start len has-fform? line-base file tables decode-fn resolved-box)
+  (nongenerative jolt-t0-jirc-lazy-pk-v1))
+
+(define (t0-resolve-packed-ir pk)
+  (if (t0-jirc-lazy-pk? pk)
+      (let* ((b (t0-jirc-lazy-pk-resolved-box pk))
+             (r (unbox b)))
+        (or r
+            (let ((real-pk ((t0-jirc-lazy-pk-decode-fn pk) pk)))
+              (unless (t0-packed-ir? real-pk)
+                (error 't0-resolve-packed-ir "failed to decode lazy .jirc function body"))
+              ;; box-cas! is a weak CAS (ARM64 LL/SC) and may fail spuriously;
+              ;; retry until either we publish real-pk or observe another winner.
+              (let loop ()
+                (or (unbox b)
+                    (if (box-cas! b #f real-pk)
+                        real-pk
+                        (loop)))))))
+      pk))
+
+;; Pre-packed outermost capture-free :fn serialized directly in .jirc (v3+):
+;; decoded straight into a Tier-0 deferred stub without materializing Clojure
+;; IR pmap/pvec trees or re-running t0-pack-fn-ir on warm cache hits.
+(define-record-type t0-prepacked-fn
+  (fields pk fn-name cls src-ns fnsrc-ns mask vfixed single-arity?
+          nested-fnsrc eval-site-k var-refs proto-sites renv-idxs)
+  (nongenerative jolt-t0-prepacked-fn-v1))
+
+;; Active only during .jirc Run-1 capture (compile-eval.ss probes via
+;; sa-baked-global so Gambit stays independent of interp.ss).
+(define t0-ir-packed-sink (make-thread-parameter #f))
 
 ;; Deferred Tier-0 compilation state shared across all wrapper instances of one
 ;; lazy :fn site. Compiled outside t0-lazy-mu on first invocation; first winner
@@ -598,7 +637,11 @@
                                           (or (vector-ref boxed i) (any (fx+ i 1))))))
                               (jolt-hash-map
                                 (keyword #f "kind") (keyword #f "fnsrc")
-                                (keyword #f "form") (vector-ref src 1)
+                                (keyword #f "form")
+                                (let ((f (vector-ref src 1)))
+                                  (if (t0-jirc-lazy-pk? f)
+                                      (t0-packed-ir-fnsrc-form (t0-resolve-packed-ir f))
+                                      f))
                                 (keyword #f "ns") (vector-ref src 2)
                                 (keyword #f "frees") frees
                                 (keyword #f "vals")
@@ -625,7 +668,11 @@
                        (not (exists (lambda (b) b) (vector->list (vector-ref src 4))))
                        (begin
                          (cons (vector-ref src 0)
-                               (vector (vector-ref src 1) (vector-ref src 2) (vector-ref src 3)
+                               (vector (let ((f (vector-ref src 1)))
+                                         (if (t0-jirc-lazy-pk? f)
+                                             (t0-packed-ir-fnsrc-form (t0-resolve-packed-ir f))
+                                             f))
+                                       (vector-ref src 2) (vector-ref src 3)
                                        (let loop ((i (fx- (vector-length caps) 1)) (acc '()))
                                          (if (fx<? i 0)
                                              (apply jolt-vector acc)
@@ -2270,6 +2317,7 @@
          (file-str #f)
          (proto-shims '())
          (var-cells '())
+         (renv-idxs '())
          (nested-fnsrc 0)
          (last-renv #f)
          (last-renv-int #f)
@@ -2511,7 +2559,9 @@
                         ((fx=? kid 10)
                          (unless is-outer-fn?
                            (put-u8! 8)
-                           (put-vu! (put-obj! (intern-renv-cached v)))
+                           (let ((ri (put-obj! (intern-renv-cached v))))
+                             (set! renv-idxs (cons ri renv-idxs))
+                             (put-vu! ri))
                            (put-vu! (put-obj! (if (pmap? v) (t0-ir-get v t0-kw-def-name*) jolt-nil)))
                            (put-vu! (put-obj! (if (pmap? v) (t0-ir-get v t0-kw-line-base) jolt-nil)))))
                         (else ; kid = 11 (t0-kw-src-form)
@@ -2563,13 +2613,15 @@
           (vector (make-t0-packed-ir rbv robj line-base file-str fnsrc-form)
                   proto-shims
                   nested-fnsrc
-                  var-cells))))))
+                  var-cells
+                  renv-idxs))))))
 
-(define (t0-unpack-fn-ir pk)
-  (let ((bv (t0-packed-ir-bv pk))
-        (objs (t0-packed-ir-objs pk))
-        (file-str (t0-packed-ir-file pk))
-        (pos 0))
+(define (t0-unpack-fn-ir pk0)
+  (let* ((pk (t0-resolve-packed-ir pk0))
+         (bv (t0-packed-ir-bv pk))
+         (objs (t0-packed-ir-objs pk))
+         (file-str (t0-packed-ir-file pk))
+         (pos 0))
     (define (get-u8!)
       (let ((b (bytevector-u8-ref bv pos)))
         (set! pos (fx+ pos 1))
@@ -2646,10 +2698,11 @@
 ;; ever punts after numeric/annotate). References compile-eval.ss globals inside
 ;; lambdas per interp.ss load-order contract.
 (define t0-ir-tierup-count 0)
-(define (t0-compile-fn-ir pk ns def-name dyn owner)
+(define (t0-compile-fn-ir pk0 ns def-name dyn owner)
   (ce-with-site-dyn dyn
     (lambda ()
-      (let* ((cnt (jolt-with-mutex t0-tierup-mu
+      (let* ((pk (t0-resolve-packed-ir pk0))
+             (cnt (jolt-with-mutex t0-tierup-mu
                     (set! t0-ir-tierup-count (fx+ t0-ir-tierup-count 1))
                     t0-ir-tierup-count))
              (lb (t0-packed-ir-line-base pk))
@@ -2701,11 +2754,17 @@
   (and t0-tierup-threshold
        (jolt-with-mutex t0-tierup-mu
          (begin (t0-reclaim!) (< t0-retained t0-tierup-budget)))
-       (let* ((size (fx+ (bytevector-length (t0-packed-ir-bv pk))
-                         (fx* 8 (vector-length (t0-packed-ir-objs pk)))
-                         t0-site-overhead))
+       (let* ((lazy-pk? (t0-jirc-lazy-pk? pk))
+              (size (if lazy-pk?
+                        (fx+ (t0-jirc-lazy-pk-len pk) t0-site-overhead)
+                        (fx+ (bytevector-length (t0-packed-ir-bv pk))
+                             (fx* 8 (vector-length (t0-packed-ir-objs pk)))
+                             t0-site-overhead)))
+              (fstr (if lazy-pk?
+                        (t0-jirc-lazy-pk-file pk)
+                        (t0-packed-ir-file pk)))
               (tier (make-t0-tier t0-tierup-threshold 'cold #f '() 0 pk size
-                                  (t0-packed-ir-file pk) ns def-name
+                                  fstr ns def-name
                                   #f jolt-nil jolt-nil
                                   empty-pvec #f #f #f #t
                                   (jolt-resolve-epoch-in ns) (t0-site-dyn)
@@ -2723,7 +2782,7 @@
                           (t0-tier-packed tier))))))
     (when pk
       (let* ((pending (box #f))
-             (ir-mode? (t0-packed-ir? pk))
+             (ir-mode? (or (t0-packed-ir? pk) (t0-jirc-lazy-pk? pk)))
              (cmp (and (not ir-mode?)
                        (or t0-ce-compile-fn
                            (let ((f (sa-baked-global 'ce-compile-fn-form)))
@@ -2780,8 +2839,9 @@
 ;; Collects live-const registrations in a local list so only the winning thread
 ;; commits them to `t0-live-consts` and `fn-form-tbl`.
 ;; Returns (values spec-or-#f fallback-proc-or-#f fn-classes cs-list live-consts).
-(define (t0-compile-lazy-body lazy pk)
-  (let* ((node (t0-unpack-fn-ir pk))
+(define (t0-compile-lazy-body lazy pk0)
+  (let* ((pk (t0-resolve-packed-ir pk0))
+         (node (t0-unpack-fn-ir pk))
          (fform (t0-packed-ir-fnsrc-form pk))
          (node (if (and (not (t0-lazy-def-init? lazy)) fform (not (jolt-nil? fform)))
                    (jolt-assoc1 node t0-kw-src-form fform)
@@ -4764,8 +4824,9 @@
                              (init-nd (pvec-nth-d b 1 jolt-nil)))
                         (unless (and (string? nm)
                                      (not (member nm seen))
-                                     (pmap? init-nd)
-                                     (eq? (jolt-get init-nd t0-kw-op jolt-nil) t0-kw-fn))
+                                     (or (t0-prepacked-fn? init-nd)
+                                         (and (pmap? init-nd)
+                                              (eq? (jolt-get init-nd t0-kw-op jolt-nil) t0-kw-fn))))
                           (t0-punt! cctx 'unsupported-op 'letrec-shape))
                         (loop (fx+ i 1)
                               (cons (cons nm (cons (fx+ base i) #t)) e)
@@ -6494,6 +6555,126 @@
                              (t0-linfo-once-slot enclosing-li)
                              t0-base-fn))))
 
+;; Shared deferred-fn stub builder for both Run-1 t0-compile-fn and Run-2
+;; .jirc warm-hit t0-compile-prepacked-fn so both paths stay identical.
+(define (t0-finish-deferred-fn cctx pk proto-shims nested-fnsrc var-cells
+                               mask vfixed single-arity?
+                               fn-name has-self? cls src-ns src-form
+                               def-info0 def-init? source-reg?
+                               fnsrc-ns fnsrc-nm fn-site fn-frame fn-rec fn-def-fqn
+                               free-names)
+  (let* ((fnsrc-base (and (fx>? nested-fnsrc 0)
+                          (t0-reserve-fnsrc-slots! cctx nested-fnsrc)))
+         (def? (and def-init? fn-def-fqn #t))
+         (tier-ns (if def?
+                      (car fn-def-fqn)
+                      (if (string? src-ns) src-ns (t0-cctx-ns cctx))))
+         (tier-def (and def? (cdr fn-def-fqn)))
+         (tier-owner (and fnsrc-nm (not def-init?) fnsrc-nm))
+         (tier (t0-make-lazy-tier pk tier-ns tier-def tier-owner))
+         (src-vec (and fnsrc-nm
+                       (vector fnsrc-nm src-form
+                               (if (string? src-ns) src-ns fnsrc-ns)
+                               free-names t0-empty-frame)))
+         (stub-fspec (make-t0-fn-spec mask vfixed #f #f single-arity?
+                                      #f #f #f cls #f src-vec tier))
+         (cs-tok (and (t0-cctx-trace? cctx)
+                      (t0-cctx-callsites cctx)
+                      (let ((tok (vector 'deferred-cs pk fn-site
+                                         (and has-self? fn-name)
+                                         source-reg? fnsrc-ns
+                                         (t0-cctx-fnsrc-def cctx)
+                                         fnsrc-base)))
+                        (t0-cctx-callsites-set!
+                          cctx (cons tok (t0-cctx-callsites cctx)))
+                        tok)))
+         (lazy (make-t0-lazy 'pending #f pk #f
+                             (t0-cctx-ns cctx) def-info0
+                             (t0-cctx-trace? cctx) source-reg?
+                             (t0-cctx-num? cctx)
+                             (and (not tier) (t0-site-dyn))
+                             fnsrc-ns (t0-cctx-fnsrc-def cctx)
+                             fnsrc-base fnsrc-nm
+                             fn-site fn-frame fn-rec fn-def-fqn def-init?
+                             proto-shims var-cells cs-tok tier)))
+    (lambda (frame) (t0-instantiate-lazy lazy stub-fspec))))
+
+;; Fast warm-hit compilation of a pre-packed outermost capture-free :fn loaded
+;; from .jirc v3+: skips IR-map decoding and t0-pack-fn-ir, re-snapshotting
+;; only current-process var cells and protocol call sites.
+(define (t0-compile-prepacked-fn pf cctx)
+  (let* ((pk (t0-prepacked-fn-pk pf))
+         (fn-name (t0-prepacked-fn-fn-name pf))
+         (has-self? (string? fn-name))
+         (cls (t0-prepacked-fn-cls pf))
+         (src-ns (t0-prepacked-fn-src-ns pf))
+         (def-info0 (t0-cctx-def-info cctx))
+         (def-init? (and def-info0 (vector-ref def-info0 4)))
+         (source-reg? (t0-cctx-source-reg? cctx))
+         (qname (and has-self? def-init? source-reg?
+                     (or (vector-ref def-info0 2)
+                         (string-append (t0-munge-name (vector-ref def-info0 0))
+                                        "/" (t0-munge-name fn-name)))))
+         (fnsrc-ns (t0-cctx-fnsrc-ns cctx))
+         (src-form (if (t0-jirc-lazy-pk? pk)
+                       (if (t0-jirc-lazy-pk-has-fform? pk) pk jolt-nil)
+                       (or (t0-packed-ir-fnsrc-form pk) jolt-nil)))
+         (fnsrc-nm (and (not def-init?)
+                        (not (jolt-nil? src-form))
+                        (string? fnsrc-ns)
+                        (not (t0-fnsrc-system-ns? fnsrc-ns))
+                        (let ((sns (if (string? src-ns) src-ns fnsrc-ns)))
+                          (and (string? sns)
+                               (or (eq? sns fnsrc-ns)
+                                   (not (t0-fnsrc-system-ns? sns)))
+                               (t0-next-fnsrc-name cctx (and has-self? fn-name))))))
+         (fn-site (and has-self?
+                       (or qname fnsrc-nm (t0-munge-name fn-name))))
+         (fn-frame (or fn-site fnsrc-nm))
+         (fn-rec (and def-info0 has-self? (vector-ref def-info0 3)))
+         (fn-def-fqn (and def-info0 (cons (vector-ref def-info0 0)
+                                          (vector-ref def-info0 1)))))
+    (when def-info0 (t0-cctx-def-info-set! cctx #f))
+    (when (and fnsrc-nm cls)
+      (t0-cctx-fn-classes-set! cctx (cons (cons fnsrc-nm cls) (t0-cctx-fn-classes cctx))))
+    (let* ((ps (t0-prepacked-fn-proto-sites pf))
+           (proto-shims
+            (if (not ps)
+                '()
+                (let ((n (vector-length ps)))
+                  (let lp ((i 0) (acc '()))
+                    (if (fx>=? i n)
+                        acc
+                        (let* ((vns (sa-uvector-ref ps i))
+                               (vnm (sa-uvector-ref ps (fx+ i 1)))
+                               (argc (sa-uvector-ref ps (fx+ i 2)))
+                               (pkk (hc-protocol-call-key #f vns vnm argc)))
+                          (lp (fx+ i 3)
+                              (if (pvec? pkk)
+                                  (cons (vector vns vnm argc pkk (protocol-fn-of vns vnm)) acc)
+                                  acc))))))))
+           (vr (t0-prepacked-fn-var-refs pf))
+           (var-cells
+            (if (not vr)
+                '()
+                (let ((n (vector-length vr)))
+                  (let lp ((i 0) (acc '()))
+                    (if (fx>=? i n)
+                        acc
+                        (let* ((vns (sa-uvector-ref vr i))
+                               (vnm (sa-uvector-ref vr (fx+ i 1)))
+                               (c (var-cell-lookup vns vnm)))
+                          (lp (fx+ i 2)
+                              (if c (cons (vector vns vnm c) acc) acc)))))))))
+      (t0-finish-deferred-fn
+        cctx pk proto-shims (t0-prepacked-fn-nested-fnsrc pf) var-cells
+        (t0-prepacked-fn-mask pf) (t0-prepacked-fn-vfixed pf)
+        (t0-prepacked-fn-single-arity? pf)
+        fn-name has-self? cls src-ns src-form
+        def-info0 def-init? source-reg?
+        fnsrc-ns fnsrc-nm fn-site fn-frame fn-rec fn-def-fqn
+        empty-pvec))))
+
 (define (t0-compile-fn node cctx env)
   (let* ((free-names (t0-ir-get node t0-kw-free-names))
          (arities (t0-ir-get node t0-kw-arities))
@@ -6513,12 +6694,13 @@
                                         "/" (t0-munge-name fn-name)))))
          (fnsrc-ns (t0-cctx-fnsrc-ns cctx))
          (src-form (t0-ir-get node t0-kw-src-form))
+         (raw-src-ns (let ((sn (t0-ir-get node t0-kw-src-ns)))
+                       (and (string? sn) sn)))
          (fnsrc-nm (and (not def-init?)
                         (not (jolt-nil? src-form))
                         (string? fnsrc-ns)
                         (not (t0-fnsrc-system-ns? fnsrc-ns))
-                        (let* ((sn (t0-ir-get node t0-kw-src-ns))
-                               (src-ns (if (string? sn) sn fnsrc-ns)))
+                        (let ((src-ns (or raw-src-ns fnsrc-ns)))
                           (and (string? src-ns)
                                (or (eq? src-ns fnsrc-ns)
                                    (not (t0-fnsrc-system-ns? src-ns)))
@@ -6554,14 +6736,13 @@
                                       fn-site fn-frame fn-rec fn-def-fqn)))
                         (t0-cctx-num?-set! cctx prev-num)
                         (t0-wrap-fn-instantiator node cctx fspec cap-slots nc2)))))
-                ;; Deferred! Compute arity mask/vfixed, reserve nested fnsrc slots,
-                ;; allocate tier within budget, and return lazy instantiator.
+                ;; Deferred! Compute arity mask/vfixed, record prepacked entry
+                ;; for .jirc Run-1 capture if active, and build lazy stub.
                 (let* ((pk (vector-ref pack-res 0))
                        (proto-shims (vector-ref pack-res 1))
                        (nested-fnsrc (vector-ref pack-res 2))
                        (var-cells (vector-ref pack-res 3))
-                       (fnsrc-base (and (fx>? nested-fnsrc 0)
-                                        (t0-reserve-fnsrc-slots! cctx nested-fnsrc)))
+                       (renv-idxs (vector-ref pack-res 4))
                        (na (pvec-count arities))
                        (mask 0)
                        (vfixed #f))
@@ -6577,41 +6758,47 @@
                               (set! vfixed nf))
                             (set! mask (bitwise-ior mask (bitwise-arithmetic-shift-left 1 nf)))))
                       (lp (fx+ i 1))))
-                  (let* ((def? (and def-init? fn-def-fqn #t))
-                         (tier-ns (if def?
-                                      (car fn-def-fqn)
-                                      (let ((sn (t0-ir-get node t0-kw-src-ns)))
-                                        (if (string? sn) sn (t0-cctx-ns cctx)))))
-                         (tier-def (and def? (cdr fn-def-fqn)))
-                         (tier-owner (and fnsrc-nm (not def-init?) fnsrc-nm))
-                         (tier (t0-make-lazy-tier pk tier-ns tier-def tier-owner))
-                         (src-vec (and fnsrc-nm
-                                       (vector fnsrc-nm src-form
-                                               (let ((sn (t0-ir-get node t0-kw-src-ns)))
-                                                 (if (string? sn) sn fnsrc-ns))
-                                               free-names t0-empty-frame)))
-                         (stub-fspec (make-t0-fn-spec mask vfixed #f #f (fx=? na 1)
-                                                      #f #f #f cls #f src-vec tier))
-                         (cs-tok (and (t0-cctx-trace? cctx)
-                                      (t0-cctx-callsites cctx)
-                                      (let ((tok (vector 'deferred-cs pk fn-site
-                                                         (and has-self? fn-name)
-                                                         source-reg? fnsrc-ns
-                                                         (t0-cctx-fnsrc-def cctx)
-                                                         fnsrc-base)))
-                                        (t0-cctx-callsites-set!
-                                          cctx (cons tok (t0-cctx-callsites cctx)))
-                                        tok)))
-                         (lazy (make-t0-lazy 'pending #f pk #f
-                                             (t0-cctx-ns cctx) def-info0
-                                             (t0-cctx-trace? cctx) source-reg?
-                                             (t0-cctx-num? cctx)
-                                             (and (not tier) (t0-site-dyn))
-                                             fnsrc-ns (t0-cctx-fnsrc-def cctx)
-                                             fnsrc-base fnsrc-nm
-                                             fn-site fn-frame fn-rec fn-def-fqn def-init?
-                                             proto-shims var-cells cs-tok tier)))
-                    (lambda (frame) (t0-instantiate-lazy lazy stub-fspec))))))
+                  (let ((psink (t0-cctx-packed-sink cctx)))
+                    (when psink
+                      (let* ((fn-fnsrc-ns (let ((v (t0-ir-get node t0-kw-fnsrc-ns)))
+                                            (and (string? v) v)))
+                             (esk (and (t0-cctx-armed cctx)
+                                       (t0-eval-site-key node #f #t)))
+                             (vrefs (if (null? var-cells)
+                                        #f
+                                        (let* ((n (length var-cells))
+                                               (v (make-vector (fx* n 2))))
+                                          (let lp ((l var-cells) (i 0))
+                                            (unless (null? l)
+                                              (let ((e (car l)))
+                                                (sa-uvector-set! v i (vector-ref e 0))
+                                                (sa-uvector-set! v (fx+ i 1) (vector-ref e 1)))
+                                              (lp (cdr l) (fx+ i 2))))
+                                          v)))
+                             (psites (if (null? proto-shims)
+                                         #f
+                                         (let* ((n (length proto-shims))
+                                                (v (make-vector (fx* n 3))))
+                                           (let lp ((l proto-shims) (i 0))
+                                             (unless (null? l)
+                                               (let ((e (car l)))
+                                                 (sa-uvector-set! v i (vector-ref e 0))
+                                                 (sa-uvector-set! v (fx+ i 1) (vector-ref e 1))
+                                                 (sa-uvector-set! v (fx+ i 2) (vector-ref e 2)))
+                                               (lp (cdr l) (fx+ i 3))))
+                                           v)))
+                             (pf (make-t0-prepacked-fn
+                                   pk fn-name cls raw-src-ns fn-fnsrc-ns
+                                   mask vfixed (fx=? na 1) nested-fnsrc esk
+                                   vrefs psites renv-idxs)))
+                        (set-box! psink (cons (cons node pf) (unbox psink))))))
+                  (t0-finish-deferred-fn
+                    cctx pk proto-shims nested-fnsrc var-cells
+                    mask vfixed (fx=? na 1)
+                    fn-name has-self? cls raw-src-ns src-form
+                    def-info0 def-init? source-reg?
+                    fnsrc-ns fnsrc-nm fn-site fn-frame fn-rec fn-def-fqn
+                    free-names))))
           (let-values (((fspec cap-slots nc2)
                         (t0-compile-fn-eager-core
                           node cctx env def-info0 def-init? fnsrc-nm
@@ -6633,9 +6820,14 @@
          (source-reg? (t0-cctx-source-reg? cctx))
          (pos (t0-ir-get node t0-kw-pos))
          (init-nd (and (not no-init?) (t0-ir-get node t0-kw-init)))
-         (init-is-fn? (and (pmap? init-nd)
-                           (eq? (t0-ir-get init-nd t0-kw-op) t0-kw-fn)))
-         (init-nm (and init-is-fn? (t0-ir-get init-nd t0-kw-name)))
+         (init-pf? (t0-prepacked-fn? init-nd))
+         (init-is-fn? (or init-pf?
+                          (and (pmap? init-nd)
+                               (eq? (t0-ir-get init-nd t0-kw-op) t0-kw-fn))))
+         (init-nm (and init-is-fn?
+                       (if init-pf?
+                           (t0-prepacked-fn-fn-name init-nd)
+                           (t0-ir-get init-nd t0-kw-name))))
          (def-init-match? (and init-is-fn?
                                (or (not (string? init-nm))
                                    (and (string? nm) (string=? init-nm nm)))))
@@ -7335,56 +7527,81 @@
 
 ;; Compile an IR node with `:eval-site` bracketing matching backend_scheme.clj `emit`.
 (define (t0-compile-node node cctx env next-slot max-box recur-target tail?)
-  (unless (pmap? node)
-    (t0-punt! cctx 'unsupported-op 'unknown))
-  (let* ((op (t0-ir-get node t0-kw-op))
-         (armed (t0-cctx-armed cctx))
-         (def? (and armed (eq? op t0-kw-def)))
-         (k (and armed (t0-eval-site-key node def? #t)))
-         (nl (and (t0-cctx-trace? cctx) (t0-node-line node)))
-         (prev-nline (t0-cctx-node-line cctx))
-         (prev-line (and nl (t0-cctx-cur-line cctx))))
-    (t0-cctx-node-line-set! cctx nl)
-    (when nl (t0-cctx-cur-line-set! cctx nl))
-    (let ((t0-res
-           (if k
-               (let ((prev-at (t0-cctx-site-at cctx))
-                     (prev-used (t0-cctx-site-used cctx))
-                     (prev-init (t0-cctx-site-init cctx)))
-                 (when prev-used (set-box! prev-used #t))
-                 (if (not (fx=? k prev-at))
-                     (let* ((init-nd (and def? (t0-ir-get node t0-kw-init)))
-                            (init-op (and (pmap? init-nd) (t0-ir-get init-nd t0-kw-op)))
-                            (used (and def?
-                                       (box (not (or (not init-nd) (jolt-nil? init-nd)
-                                                     (eq? init-op t0-kw-const)
-                                                     (eq? init-op t0-kw-fn)
-                                                     (eq? init-op t0-kw-var)
-                                                     (eq? init-op t0-kw-quote))))))
-                            (fn #f))
-                       (t0-cctx-site-at-set! cctx k)
-                       (t0-cctx-site-used-set! cctx (or used prev-used))
-                       (t0-cctx-site-init-set! cctx (if def? init-nd prev-init))
-                       (set! fn (t0-compile-node-body node op cctx env next-slot max-box recur-target tail?))
-                       (t0-cctx-site-at-set! cctx prev-at)
-                       (t0-cctx-site-used-set! cctx prev-used)
-                       (t0-cctx-site-init-set! cctx prev-init)
-                       (cond
-                         ((and used (not (unbox used))) fn)
-                         ((and def? (fxzero? prev-at)) fn)
-                         ((or (fxzero? prev-at) (eq? node prev-init))
-                          (lambda (frame)
-                            (jolt-eval-site-in k)
-                            (fn frame)))
-                         (else
-                          (lambda (frame)
-                            (jolt-eval-site-in k)
-                            (jolt-eval-site-out prev-at (fn frame))))))
-                     (t0-compile-node-body node op cctx env next-slot max-box recur-target tail?)))
-               (t0-compile-node-body node op cctx env next-slot max-box recur-target tail?))))
-      (t0-cctx-node-line-set! cctx prev-nline)
-      (when nl (t0-cctx-cur-line-set! cctx prev-line))
-      t0-res)))
+  (if (t0-prepacked-fn? node)
+      (let* ((armed (t0-cctx-armed cctx))
+             (k (and armed (t0-prepacked-fn-eval-site-k node))))
+        (if k
+            (let ((prev-at (t0-cctx-site-at cctx))
+                  (prev-used (t0-cctx-site-used cctx)))
+              (when prev-used (set-box! prev-used #t))
+              (if (not (fx=? k prev-at))
+                  (let ((fn #f))
+                    (t0-cctx-site-at-set! cctx k)
+                    (set! fn (t0-compile-prepacked-fn node cctx))
+                    (t0-cctx-site-at-set! cctx prev-at)
+                    (cond
+                      ((or (fxzero? prev-at) (eq? node (t0-cctx-site-init cctx)))
+                       (lambda (frame)
+                         (jolt-eval-site-in k)
+                         (fn frame)))
+                      (else
+                       (lambda (frame)
+                         (jolt-eval-site-in k)
+                         (jolt-eval-site-out prev-at (fn frame))))))
+                  (t0-compile-prepacked-fn node cctx)))
+            (t0-compile-prepacked-fn node cctx)))
+      (begin
+        (unless (pmap? node)
+          (t0-punt! cctx 'unsupported-op 'unknown))
+        (let* ((op (t0-ir-get node t0-kw-op))
+               (armed (t0-cctx-armed cctx))
+               (def? (and armed (eq? op t0-kw-def)))
+               (k (and armed (t0-eval-site-key node def? #t)))
+               (nl (and (t0-cctx-trace? cctx) (t0-node-line node)))
+               (prev-nline (t0-cctx-node-line cctx))
+               (prev-line (and nl (t0-cctx-cur-line cctx))))
+          (t0-cctx-node-line-set! cctx nl)
+          (when nl (t0-cctx-cur-line-set! cctx nl))
+          (let ((t0-res
+                 (if k
+                     (let ((prev-at (t0-cctx-site-at cctx))
+                           (prev-used (t0-cctx-site-used cctx))
+                           (prev-init (t0-cctx-site-init cctx)))
+                       (when prev-used (set-box! prev-used #t))
+                       (if (not (fx=? k prev-at))
+                           (let* ((init-nd (and def? (t0-ir-get node t0-kw-init)))
+                                  (init-op (and (pmap? init-nd) (t0-ir-get init-nd t0-kw-op)))
+                                  (used (and def?
+                                             (box (not (or (not init-nd) (jolt-nil? init-nd)
+                                                           (t0-prepacked-fn? init-nd)
+                                                           (eq? init-op t0-kw-const)
+                                                           (eq? init-op t0-kw-fn)
+                                                           (eq? init-op t0-kw-var)
+                                                           (eq? init-op t0-kw-quote))))))
+                                  (fn #f))
+                             (t0-cctx-site-at-set! cctx k)
+                             (t0-cctx-site-used-set! cctx (or used prev-used))
+                             (t0-cctx-site-init-set! cctx (if def? init-nd prev-init))
+                             (set! fn (t0-compile-node-body node op cctx env next-slot max-box recur-target tail?))
+                             (t0-cctx-site-at-set! cctx prev-at)
+                             (t0-cctx-site-used-set! cctx prev-used)
+                             (t0-cctx-site-init-set! cctx prev-init)
+                             (cond
+                               ((and used (not (unbox used))) fn)
+                               ((and def? (fxzero? prev-at)) fn)
+                               ((or (fxzero? prev-at) (eq? node prev-init))
+                                (lambda (frame)
+                                  (jolt-eval-site-in k)
+                                  (fn frame)))
+                               (else
+                                (lambda (frame)
+                                  (jolt-eval-site-in k)
+                                  (jolt-eval-site-out prev-at (fn frame))))))
+                           (t0-compile-node-body node op cctx env next-slot max-box recur-target tail?)))
+                     (t0-compile-node-body node op cctx env next-slot max-box recur-target tail?))))
+            (t0-cctx-node-line-set! cctx prev-nline)
+            (when nl (t0-cctx-cur-line-set! cctx prev-line))
+            t0-res)))))
 
 (define (t0-leaf-op? op)
   (or (eq? op t0-kw-const) (eq? op t0-kw-var) (eq? op t0-kw-the-var)
@@ -7463,8 +7680,11 @@
               (loop (fx+ i 1)))))))
     (define (walk nd)
       (unless punt
-        (if (not (pmap? nd))
-            (set! punt (cons 'unsupported-op 'unknown))
+        (cond
+          ((t0-prepacked-fn? nd) #f)
+          ((not (pmap? nd))
+           (set! punt (cons 'unsupported-op 'unknown)))
+          (else
             (let ((op (t0-ir-get nd t0-kw-op)))
               (cond
                 ((eq? op t0-kw-local)
@@ -7626,7 +7846,7 @@
                 ((eq? op t0-kw-bigdec)
                  (set! has-source? #t))
                 (else
-                 (set! punt (cons 'unsupported-op (t0-op->symbol op)))))))))
+                 (set! punt (cons 'unsupported-op (t0-op->symbol op))))))))))
     (walk node)
     (values punt
             (cond
@@ -7663,9 +7883,10 @@
         (if reason
             (t0-record-punt! reason #f)
             (let* ((is-map? (pmap? node))
+                   (is-pf? (and (not is-map?) (t0-prepacked-fn? node)))
                    (op (and is-map? (t0-ir-get node t0-kw-op))))
               (let-values (((early-punt needs-passes?)
-                            (if (and is-map? (t0-leaf-op? op))
+                            (if (or is-pf? (and is-map? (t0-leaf-op? op)))
                                 (values #f #f)
                                 (t0-prescan node))))
                 (if early-punt
@@ -7678,6 +7899,7 @@
                                  (trace? (and (jolt-ce-trace-frames?) #t))
                                  (source-reg? (t0-source-reg?))
                                  (num? (eq? needs-passes? 'all))
+                                 (psink (and (not needs-passes?) (t0-ir-packed-sink)))
                                  (top-fnsrc-ns
                                   (or (and is-map?
                                            (let ((v (t0-ir-get prepared t0-kw-ns)))
@@ -7685,15 +7907,17 @@
                                       (and is-map?
                                            (let ((v (t0-ir-get prepared t0-kw-fnsrc-ns)))
                                              (and (string? v) v)))
+                                      (and is-pf? (t0-prepacked-fn-fnsrc-ns prepared))
                                       (and (string? ns) ns)))
                                  (res (call/1cc
                                         (lambda (punt-k)
                                          (parameterize ((t0-pack-memo (box #f)))
                                           (let ((top-li (make-t0-linfo #f 0 #f)))
-                                            (unless (and is-map? (t0-leaf-op? op))
+                                            (unless (or is-pf? (and is-map? (t0-leaf-op? op)))
                                               (t0-analyze-liveness prepared '() 0 0 top-li))
                                             (set! cctx (make-t0-cctx punt-k armed ns trace? source-reg? num?
                                                                      top-li top-fnsrc-ns))
+                                            (when psink (t0-cctx-packed-sink-set! cctx psink))
                                             (t0-compile-node prepared cctx '() 0 max-box #f #f)))))))
                             (if (pair? res)
                                 (t0-record-punt! (car res) (cdr res))

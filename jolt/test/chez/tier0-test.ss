@@ -6,6 +6,7 @@
 ;;             JOLT_CORPUS_LIMIT=200 chez --script test/chez/tier0-test.ss --census
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
+(load "host/chez/ir-cache.ss")
 
 (define total 0)
 (define fails 0)
@@ -2645,6 +2646,154 @@
                          (equal? (caar (vector-ref r-scan 4)) "jfn$<NS>/m2$1/mhelper")
                          (equal? (caar (vector-ref r-scan 5)) "jfn$<NS>/outer$0/afterm")))))
             (lambda () (set-tf! #f)))))))
+
+  ;; .jirc v3 pre-packed lazy fn round-trip: verify zero eager body decode on
+  ;; replay, concurrent 8-thread first invocation, var-cell & protocol-site
+  ;; re-snapshotting, image-embed-plan/fnsrc lazy form resolution, and
+  ;; corrupt-slice rejection.
+  (with-tier0 "1"
+    (lambda ()
+      (let ()
+      (define (ev s) (jolt-load-string s))
+      (define (capture-and-roundtrip forms-src)
+        (let ((ircap (vector '() #f)))
+          (parameterize ((jolt-ir-capture ircap))
+            (jolt-load-string forms-src))
+          (set-chez-ns! "user")
+          (let* ((units (reverse (vector-ref ircap 0)))
+                 (pw (jirc-encode-payload '() units))
+                 (pbv (and pw (vector-ref pw 0)))
+                 (plen (and pw (vector-ref pw 1))))
+            (and pw (jirc-decode-payload pbv 0 plen)))))
+      (define (replay-units! units)
+        (for-each
+          (lambda (u)
+            (unless (eq? (vector-ref u 0) 'warn)
+              (let* ((uns (vector-ref u 0))
+                     (lb (vector-ref u 1))
+                     (armed (vector-ref u 2))
+                     (nb (vector-ref u 3))
+                     (nd (vector-ref u 4)))
+                (unless (string=? uns (chez-current-ns)) (set-chez-ns! uns))
+                (let* ((frame (if nb
+                                  (make-jolt-name-frame nb)
+                                  (make-lazy-jolt-name-frame
+                                    (lambda () (error 'test "unforced frame forced")))))
+                       (thunk (parameterize ((jolt-name-frame frame)
+                                             (jolt-emit-line-base lb)
+                                             (hc-expansion-log #f))
+                                (jolt-tier0-try-eval nd #f uns armed #f #f))))
+                  (unless (eq? thunk t0-punt)
+                    (thunk))))))
+          units)
+        (set-chez-ns! "user"))
+      ;; 1. Pre-packed fn stays lazy across decode & replay, handles 8-thread
+      ;;    concurrent first call, nested fn, and literal identity.
+      (let* ((src "(ns t0jirc.v3a)
+                   (def offset 100)
+                   (defn adder [x]
+                     (let [lit [1 2 3]
+                           inner (fn [y] (+ y offset))]
+                       [(inner x) lit]))")
+             (dec (capture-and-roundtrip src)))
+        (ev "(remove-ns 't0jirc.v3a)")
+        (let* ((units (and dec (cdr dec)))
+               (adder-pf (let lp ((us (or units '())))
+                           (and (pair? us)
+                                (let* ((nd (vector-ref (car us) 4))
+                                       (init (and (pmap? nd) (t0-ir-get nd t0-kw-init))))
+                                  (if (and (t0-prepacked-fn? init)
+                                           (equal? (t0-prepacked-fn-fn-name init) "adder"))
+                                      init
+                                      (lp (cdr us)))))))
+               (lpk (and adder-pf (t0-prepacked-fn-pk adder-pf)))
+               (lazy-before-replay? (and (t0-jirc-lazy-pk? lpk)
+                                         (not (unbox (t0-jirc-lazy-pk-resolved-box lpk))))))
+          (when units (replay-units! units))
+          (let* ((lazy-after-replay? (and (t0-jirc-lazy-pk? lpk)
+                                          (not (unbox (t0-jirc-lazy-pk-resolved-box lpk)))))
+                 (f (var-deref "t0jirc.v3a" "adder"))
+                 ;; Remove namespace BEFORE first invocation to test var-cell re-snapshot!
+                 (_rm (ev "(remove-ns 't0jirc.v3a)"))
+                 (nt 8)
+                 (res (make-vector nt #f))
+                 (done (make-vector nt #f))
+                 (mu (make-mutex))
+                 (cv (make-condition))
+                 (ready 0))
+            (do ((i 0 (+ i 1))) ((= i nt))
+              (let ((idx i))
+                (fork-thread
+                  (lambda ()
+                    (with-mutex mu
+                      (set! ready (+ ready 1))
+                      (if (= ready nt)
+                          (condition-broadcast cv)
+                          (let w () (when (< ready nt) (condition-wait cv mu) (w)))))
+                    (vector-set! res idx (guard (e (else (list 'err e))) (jolt-invoke f (+ idx 1))))
+                    (with-mutex mu
+                      (vector-set! done idx #t)
+                      (condition-broadcast cv))))))
+            (with-mutex mu
+              (let w ()
+                (when (let any ((i 0)) (and (< i nt) (or (not (vector-ref done i)) (any (+ i 1)))))
+                  (condition-wait cv mu) (w))))
+            (let* ((lit0 (let ((r0 (vector-ref res 0))) (and (pvec? r0) (pvec-nth-d r0 1 #f))))
+                   (all-ok?
+                    (let lp ((i 0))
+                      (or (= i nt)
+                          (let ((r (vector-ref res i)))
+                            (and (pvec? r)
+                                 (equal? (pvec-nth-d r 0 #f) (+ 100 i 1))
+                                 (eq? (pvec-nth-d r 1 #f) lit0)
+                                 (lp (+ i 1)))))))
+                   (resolved-after? (and (t0-jirc-lazy-pk? lpk)
+                                         (t0-packed-ir? (unbox (t0-jirc-lazy-pk-resolved-box lpk))))))
+              (ok "jirc-v3: pre-packed fn stays lazy through decode+replay, survives remove-ns + 8-thread race"
+                  (and lazy-before-replay? lazy-after-replay? all-ok? resolved-after?))))))
+      ;; 2. Protocol-site re-snapshot after .jirc replay survives later protocol redef.
+      (let* ((src "(ns t0jirc.v3p)
+                   (defprotocol P (pm [this]))
+                   (defrecord R [x] P (pm [this] (+ x 10)))
+                   (defn call-pm [r] (pm r))")
+             (dec (capture-and-roundtrip src)))
+        (ev "(remove-ns 't0jirc.v3p)")
+        (when dec (replay-units! (cdr dec)))
+        (let* ((r-ctor (var-deref "t0jirc.v3p" "->R"))
+               (call-pm (var-deref "t0jirc.v3p" "call-pm"))
+               (inst (jolt-invoke r-ctor 32)))
+          (ev "(in-ns 't0jirc.v3p) (defprotocol P (pm [this])) (in-ns 'user)")
+          (let ((got (guard (e (else 'err)) (jolt-invoke call-pm inst))))
+            (ev "(remove-ns 't0jirc.v3p)")
+            (ok "jirc-v3: protocol call-site re-snapshot survives protocol redefinition"
+                (equal? got 42)))))
+      ;; 3. Anonymous fn loaded via .jirc resolves fnsrc form lazily in image hooks.
+      (let* ((src "(ns t0jirc.v3f)
+                   (def box-f (atom nil))
+                   (reset! box-f (fn [z] (+ z 7)))")
+             (dec (capture-and-roundtrip src)))
+        (ev "(remove-ns 't0jirc.v3f)")
+        (when dec (replay-units! (cdr dec)))
+        (let* ((af (jolt-deref (var-deref "t0jirc.v3f" "box-f")))
+               (plan (and (procedure? image-embed-plan-hook) (image-embed-plan-hook af)))
+               (form (and (pmap? plan) (jolt-get plan (keyword #f "form") jolt-nil)))
+               (called (jolt-invoke af 5)))
+          (ev "(remove-ns 't0jirc.v3f)")
+          (ok "jirc-v3: image-embed-plan-hook resolves lazy fnsrc-form to Clojure form"
+              (and (pmap? plan) (cseq? form) (equal? called 12)))))
+      ;; 4. Truncated/corrupt .jirc v3 payload returns #f cleanly.
+      (let* ((src "(ns t0jirc.v3c) (defn g [x] (+ x 1))")
+             (ircap (vector '() #f)))
+        (parameterize ((jolt-ir-capture ircap))
+          (jolt-load-string src))
+        (set-chez-ns! "user")
+        (let* ((pw (jirc-encode-payload '() (reverse (vector-ref ircap 0))))
+               (pbv (vector-ref pw 0))
+               (plen (vector-ref pw 1)))
+          (ev "(remove-ns 't0jirc.v3c)")
+          (ok "jirc-v3: truncated packed-fn payload rejected cleanly"
+              (and (not (jirc-decode-payload pbv 0 (max 0 (- plen 3))))
+                   (not (jirc-decode-payload pbv 0 (quotient plen 2))))))))))
 
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))
