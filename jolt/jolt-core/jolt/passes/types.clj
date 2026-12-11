@@ -1680,13 +1680,26 @@
               (if (and (= fns "clojure.string") (contains? string-ns-ret-fns (get fnode :name)))
                 :str
                 :any)))))
-      ;; non-:var callee (keyword lookup, :local, :fn, :host, arbitrary expr)
-      (if (and (identical? fop :const) (keyword? (get fnode :val)) (>= n 1) (<= n 2))
+      ;; non-:var callee (keyword lookup, :host get lookup, :local, :fn, :host, arbitrary expr)
+      (cond
+        (and (identical? fop :const) (keyword? (get fnode :val)) (>= n 1) (<= n 2))
         (let [mt (check-walk (nth args 0) tenv env)
               ft (if (scalar-or-nil-t? mt) :any (field-type mt (get fnode :val)))]
           (if (= n 2)
             (join-t ft (check-walk (nth args 1) tenv env))
             ft))
+
+        (and (identical? fop :host) (= "get" (get fnode :name))
+             (>= n 2) (<= n 3)
+             (identical? :const (get (nth args 1) :op))
+             (keyword? (get (nth args 1) :val)))
+        (let [mt (check-walk (nth args 0) tenv env)
+              ft (if (scalar-or-nil-t? mt) :any (field-type mt (get (nth args 1) :val)))]
+          (if (= n 3)
+            (join-t ft (check-walk (nth args 2) tenv env))
+            ft))
+
+        :else
         (let [callee-t (check-walk fnode tenv env)]
           (loop [i 0]
             (when (< i n)

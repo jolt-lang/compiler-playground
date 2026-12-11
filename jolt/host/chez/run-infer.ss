@@ -301,4 +301,424 @@
 
 (set-record-shapes! U (jolt-hash-map))
 
+;; --- check-walk vs infer diagnostic parity gate ------------------------------
+;; `check-form` uses the dedicated non-rebuilding `check-walk`, while
+;; `run-inference` with check-mode on (`(mk-env unit true strict?)`) still runs
+;; the `infer`-based checker. Both walks implement the same typing, narrowing,
+;; dead-arm, and diagnostic rules and must produce identical diagnostic vectors
+;; (same msg, level, pos, fields, and order) in non-strict and strict mode, with
+;; and without record-shapes / vtypes / rtenv installed.
+(let ()
+  (define new-unit   (var-deref "jolt.passes.types" "new-unit"))
+  (define set-rtenv! (var-deref "jolt.passes.types" "set-rtenv!"))
+  (define coerce-node (var-deref "jolt.ir" "coerce-node"))
+  (define kw-usigs   (kw "user-sigs"))
+  (define kw-actual  (kw "actual"))
+
+  (define parity-shapes
+    (jolt-hash-map
+      "user/->P"
+      (jolt-hash-map (kw "fields") (jolt-vector (kw "x") (kw "y") (kw "s") (kw "q"))
+                     (kw "tags")   (jolt-vector jolt-nil "double" "str" "user/->Q")
+                     (kw "type")   "user.P"
+                     (kw "record") #t)
+      "user/->Q"
+      (jolt-hash-map (kw "fields") (jolt-vector (kw "k") (kw "n"))
+                     (kw "tags")   (jolt-vector "kw" "num")
+                     (kw "type")   "user.Q"
+                     (kw "record") #t)
+      "user/->DT"
+      (jolt-hash-map (kw "fields") (jolt-vector (kw "a"))
+                     (kw "tags")   (jolt-vector "str")
+                     (kw "type")   "user.DT"
+                     (kw "record") #f)))
+
+  (define parity-vtypes
+    (jolt-hash-map
+      "user/v-num"    (kw "num")
+      "user/v-str"    (kw "str")
+      "user/v-kw"     (kw "kw")
+      "user/v-vec"    (jolt-hash-map (kw "vec") (kw "str"))
+      "user/v-struct" (jolt-hash-map (kw "struct")
+                                     (jolt-hash-map (kw "a") (kw "str")
+                                                    (kw "n") (kw "num")))))
+
+  (define parity-rtenv
+    (jolt-hash-map
+      "user/ret-str" (kw "str")
+      "user/ret-num" (kw "num")
+      "user/ret-kw"  (kw "kw")))
+
+  (define (make-unit cfg?)
+    (let ((u (new-unit)))
+      (when cfg?
+        (set-record-shapes! u parity-shapes)
+        (set-vtypes! u parity-vtypes)
+        (set-rtenv! u parity-rtenv))
+      u))
+
+  (define (clear-usigs! u)
+    (jolt-reset! (jolt-get u kw-usigs) (jolt-hash-map)))
+
+  ;; Run check-form and check-mode run-inference on identical IR nodes and verify
+  ;; exact diagnostic vector equality (msg, level, pos, fields, and order).
+  ;; Returns total diagnostic count across the batch.
+  (define (verify-parity-batch label items strict? cfg? reset-per-item?)
+    (let ((u-check (make-unit cfg?))
+          (u-infer (make-unit cfg?))
+          (diffs 0)
+          (non-empty 0)
+          (total-diags 0))
+      (set-check-mode! u-infer #t strict?)
+      (for-each
+        (lambda (item)
+          (when (and strict? reset-per-item?)
+            (clear-usigs! u-check)
+            (clear-usigs! u-infer))
+          (let* ((desc (car item))
+                 (ir   (cdr item))
+                 (d1   (check-form u-check ir strict?))
+                 (_    (run-inference u-infer ir))
+                 (d2   (take-diags! u-infer))
+                 (c1   (jolt-count d1)))
+            (when (> c1 0)
+              (set! non-empty (+ non-empty 1))
+              (set! total-diags (+ total-diags c1)))
+            (unless (jolt= d1 d2)
+              (set! diffs (+ diffs 1))
+              (when (<= diffs 5)
+                (printf "  PARITY DIFF [~a] ~a\n    check: ~a\n    infer: ~a\n"
+                        label desc (jolt-pr-str d1) (jolt-pr-str d2))))))
+        items)
+      (gate-check (string-append "parity " label " (0 diffs)") diffs 0)
+      (gate-check (string-append "parity " label " (non-empty diags observed)")
+                  (> non-empty 0) #t)
+      total-diags))
+
+  ;; Curated diagnostic-rich snippets covering every typing, narrowing,
+  ;; pred-fold, dead-arm, HOF, loop/recur, interop, record-shape, vtypes,
+  ;; rtenv, strict user-fn, and diagnostic-level rule.
+  (define parity-snippets
+    '(;; core numeric & seq error domains + arity unrolling + nested order
+      "(+ 1 :k)"
+      "(+ 1 2)"
+      "(+ 1 \"s\" 3)"
+      "(+ 1 2 3 :k)"
+      "(+ 1 2 3 4 :k \"s\")"
+      "(+ :a (+ 1 :b))"
+      "(do\n  (+ 1 :a)\n  (count 5)\n  (\"s\" 1))"
+      "(+ \"s\")"
+      "(* :k)"
+      "(min \"s\")"
+      "(max :k)"
+      "(min \"s\" 1)"
+      "(min \"s\" ##NaN)"
+      "(fn [x] (min x \"s\"))"
+      "(fn [x] (max \"s\" x))"
+      "(count 5)"
+      "(count :a)"
+      "(count [1 2])"
+      "(count (+ 1 2))"
+      "(count (+ 1.0 2))"
+      "(first 5)"
+      "(rest :k)"
+      "(next 42)"
+      "(seq :k)"
+      "(nth 5 0)"
+      "(:k 5)"
+      "(5 1)"
+      "(\"s\" 1)"
+      "(fn [c] ((if c 1 \"s\") 2))"
+      "(fn [c] ((if c :k \"s\") 2))"
+      "(+ 1 (count :k))"
+      ;; let / letfn / do / throw / try / catch / finally
+      "(let [x :k] (+ x 1))"
+      "(let [x 1 y \"s\" x y] (+ x 1))"
+      "(let [x \"s\"] (letfn [(a [n] (b n)) (b [n] (+ n x))] (a 1)))"
+      "(let [a \"s\"] (letfn [(a [n] (+ a 1))] (a 1)))"
+      "(do (+ 1 :k) (count :a) 2)"
+      "(throw (ex-info \"boom\" {:a (+ 1 :k)}))"
+      "(try (count :a) (catch Exception e :x))"
+      "(try (count :a) (finally (count :b)))"
+      "(try (+ \"s\" 1) (catch Exception e (+ 1 :k)) (finally (count 5)))"
+      "(foo (fn [] (count :a)))"
+      ;; if dead-branch folding & flow narrowing
+      "(if true (+ 1 :k) (count 5))"
+      "(if false (+ 1 :k) (+ 1 2))"
+      "(if false (+ 1 2) (+ 1 :k))"
+      "(if nil (+ 1 :k) (count :a))"
+      "(let [x 5] (if (string? x) (+ x :k) (+ x 1)))"
+      "(let [x 5] (if (number? x) (+ x 1) (+ x :k)))"
+      "(let [x :k] (if (keyword? x) (+ x 1) (count 5)))"
+      "(let [x nil] (if (nil? x) (+ 1 :k) (count 5)))"
+      "(let [x nil] (if (some? x) (+ 1 :k) (count 5)))"
+      "(let [x \"s\"] (if (seq? x) (+ 1 :k) (+ x 1)))"
+      "(fn [x] (if (string? x) (+ x 1) 0))"
+      "(fn [x] (if (string? x) 0 (+ x 1)))"
+      "(fn [x] (if (keyword? x) (count x) 0))"
+      "(fn [x] (if (number? x) (count x) 0))"
+      "(fn [x] (if (double? x) (count x) 0))"
+      "(fn [x y] (if (and (string? x) (keyword? y)) (+ x y) 0))"
+      "(fn [^String s] (if (string? s) (+ s 1) (+ s 2)))"
+      "(fn [c] (let [x (if c \"s\" :k)] (if (number? x) (count 5) (+ x 1))))"
+      "(fn [c] (+ (if c \"s\" :k) 1))"
+      "(fn [c] (+ (if c \"s\" 1) 1))"
+      ;; HOFs, reduce fixpoint, nested reduce, conj/into, elem-fns, range
+      "(mapv (fn [x] (+ x 1)) [:a :b])"
+      "(mapv (fn [x] (+ x 1)) [1 2])"
+      "(map (fn [x y] (+ x y)) [:a :b] [1 2])"
+      "(filter (fn [x] (+ x 1)) [:a :b])"
+      "(filterv (fn [x] true) [:a :b])"
+      "(+ (first (filterv (fn [x] true) [:a :b])) 1)"
+      "(+ (first (mapv (fn [x] (str x)) [1 2])) 1)"
+      "(keep (fn [x] (+ x 1)) [\"s\"])"
+      "(remove (fn [x] (count x)) [1 2])"
+      "(run! (fn [x] (+ x 1)) [:a])"
+      "(mapcat (fn [x] [(+ x 1)]) [:a])"
+      "(reduce (fn [acc x] (+ acc x)) 0 [:a])"
+      "(reduce (fn [acc x] (+ acc x)) \"s\" [1 2])"
+      "(reduce (fn [acc x] (if x \"s\" acc)) \"a\" [1 2])"
+      "(reduce (fn [acc x] (if x (foo x) acc)) \"a\" [1 2])"
+      "(reduce (fn [a x] (reduce (fn [b y] (+ a b y)) \"s\" [:k])) \"t\" [1 2])"
+      "(reduce (fn [a x] (+ a x)) 0 [:a] :extra)"
+      "(+ (first (conj [:a] :b)) 1)"
+      "(+ (first (into [:a] [:b])) 1)"
+      "(+ (first (into [] [:a])) 1)"
+      "(count (first (range 10)))"
+      "(+ (second [\"a\" \"b\"]) 1)"
+      "(+ (last [:a :b]) 1)"
+      "(+ (peek [:a :b]) 1)"
+      "(+ (nth [:a :b] 0) 1)"
+      "(+ (rand-nth [:a :b]) 1)"
+      ;; maps, structs, sets, depth cap, keyword/get lookup
+      "(let [m {:a \"s\"}] (+ (:a m) 1))"
+      "(let [m {:a \"s\"}] (+ (:a m :k) 1))"
+      "(let [m {:a \"s\"}] (+ (:missing m :k) 1))"
+      "(let [m {:a \"s\"}] (+ (get m :a) 1))"
+      "(let [m {:a \"s\"}] (+ (get m :a :k) 1))"
+      "(let [m {:a \"s\"}] (get m :a 0 :extra))"
+      "(let [m {:a {:b {:c {:d {:e \"s\"}}}}}] (+ (:e (:d (:c (:b (:a m))))) 1))"
+      "(+ #{:a :b} 1)"
+      ;; loop / recur fixpoint, shadowing, nested loops/fns
+      "(let [p \"s\"] (loop [p 3] (+ p 1)))"
+      "(let [p 1] (loop [p \"s\" q (+ p 1)] q))"
+      "(loop [x \"a\" i 0] (if (< i 1) (recur 1 (inc i)) (+ x 1)))"
+      "(loop [x \"a\" i 0] (if (< i 1) (recur :k (inc i)) (+ x 1)))"
+      "(loop [p (->P 1 2.0 \"s\" (->Q :k 1)) i 0] (if (< i 3) (recur (->P 2 3.0 \"t\" (->Q :k 2)) (inc i)) (+ p 1)))"
+      "(loop [p (->P 1 2.0 \"s\" (->Q :k 1)) i 0] (if (< i 3) (recur [i] (inc i)) (+ p 1)))"
+      "(loop [p (->P 1 2.0 \"s\" (->Q :k 1)) i 0] (if (< i 3) (do (loop [p [1] j 0] (if (< j 1) (recur [2] (inc j)) p)) (recur (->P 2 3.0 \"t\" (->Q :k 2)) (inc i))) (+ p 1)))"
+      "(loop [p (->P 1 2.0 \"s\" (->Q :k 1)) i 0] (if (< i 3) (do ((fn [p] (if p (recur nil) p)) 1) (recur (->P 2 3.0 \"t\" (->Q :k 2)) (inc i))) (+ p 1)))"
+      "(loop [x \"a\"] (if false (recur 1) (+ x 1)))"
+      ;; fn hints, dead-hints, self-shadowing, rest-shadowing, ^:once
+      "(fn [^String s] (+ s 1))"
+      "(fn [^Keyword k] (count k))"
+      "(fn [^short n] n)"
+      "(let [f \"s\"] ((fn f [] (+ f 1))))"
+      "(let [r \"s\"] ((fn [& r] (+ r 1)) 1))"
+      "(let [p (->P 1 2.0 \"s\" (->Q :k 1))] (^:once fn [] (if (nil? p) (+ 1 :k) (+ (:s p) 1))))"
+      ;; host-call, clojure.string, coerce, def, defmacro
+      "(fn [s] (+ (.trim (str s)) 1))"
+      "(fn [s] (count (.length (str s))))"
+      "(fn [^String s] (+ (.toUpperCase s) 1))"
+      "(fn [^Keyword k] (+ (.getName k) 1))"
+      "(fn [s] (+ (clojure.string/upper-case s) 1))"
+      "(let [c (char 97)] (if (number? c) (+ 1 :k) 0))"
+      "(def leaf-only 42)"
+      "(def bare-uninit)"
+      "(def ^{:test (fn [] (+ 1 :k))} meta-checked 42)"
+      "(defmacro bad-mac [] (+ 1 :k))"
+      "(StringBuilder. (+ 1 :k))"
+      ;; record shapes, nilable records, defrecord vs deftype pred-fold
+      "(+ (->P 1 2.0 \"s\" (->Q :k 1)) 1)"
+      "(+ (:s (->P 1 2.0 \"s\" (->Q :k 1))) 1)"
+      "(count (:k (:q (->P 1 2.0 \"s\" (->Q :k 1)))))"
+      "(count (:n (:q (->P 1 2.0 \"s\" (->Q :k 1)))))"
+      "(fn [c] (let [p (if c (->P 1 2.0 \"s\" (->Q :k 1)) nil)] (if (some? p) (+ (:s p) 1) (+ (:s p) 1))))"
+      "(fn [c] (let [p (if c (->P 1 2.0 \"s\" (->Q :k 1)) nil)] (if (nil? p) (+ 1 2) (+ (:s p) 1))))"
+      "(fn [c] (let [p (if c (->P 1 2.0 \"s\" (->Q :k 1)) nil)] (if p (+ (:s p) 1) 0)))"
+      "(let [p (->P 1 2.0 \"s\" (->Q :k 1))] (if (record? p) (+ 1 2) (+ 1 :k)))"
+      "(let [p (->P 1 2.0 \"s\" (->Q :k 1))] (if (seq? p) (+ 1 :k) (+ 1 2)))"
+      "(let [d (->DT \"s\")] (if (record? d) (+ 1 :k) (+ 1 2)))"
+      "(let [d (->DT \"s\")] (if (seq? d) (+ 1 :k) (+ 1 2)))"
+      ;; vtypes & rtenv (active when cfg? is true)
+      "(v-num 1)"
+      "(v-str 1)"
+      "(+ v-str 1)"
+      "(count v-num)"
+      "(+ (first v-vec) 1)"
+      "(+ (:a v-struct) 1)"
+      "(count (:n v-struct))"
+      "(+ (ret-str) 1)"
+      "(count (ret-num))"
+      "((ret-str) 1)"
+      "(count (ret-kw))"
+      ;; strict user-fn checking (within one form)
+      "(do (defn f [x] (+ x 1)) (f :k))"
+      "(do (defn g [x] x) (g 1 2))"
+      "(do (defn h [x] (+ x 1)) (h 3))"
+      "(do (defn rf [x] (+ x (rf x))) (rf :k))"
+      "(do (if false (defn df [x] (+ x 1)) nil) (df :k))"
+      "(do (defn ^:redef rf2 [x] (+ x 1)) (rf2 :k))"
+      "(do (defn vf ([x] (+ x 1)) ([x y] (+ x y))) (vf :k))"
+      "(do (defn already-bad [x] (do (+ 1 :a) (+ x 1))) (already-bad :k))"))
+
+  (define snippet-items
+    (map (lambda (s) (cons s (anode s))) parity-snippets))
+
+  ;; Constructed IR nodes for pass/host shapes that plain source doesn't emit:
+  ;; :host "get" lookup (2-arg & 3-arg), :rec-guard narrowing/folding,
+  ;; :local :rec-hint, :fn :phints, :let-values, :coerce, and fallback :set-var.
+  (define (local-ir nm)
+    (jolt-hash-map (kw "op") (kw "local") (kw "name") nm))
+  (define (plus-1-ir expr-ir)
+    (jolt-hash-map (kw "op") (kw "invoke")
+                   (kw "fn") (jolt-hash-map (kw "op") (kw "var")
+                                            (kw "ns") "clojure.core" (kw "name") "+")
+                   (kw "args") (jolt-vector expr-ir
+                                            (jolt-hash-map (kw "op") (kw "const") (kw "val") 1))))
+  (define (kw-get-ir k-kw target-ir)
+    (jolt-hash-map (kw "op") (kw "invoke")
+                   (kw "fn") (jolt-hash-map (kw "op") (kw "const") (kw "val") k-kw)
+                   (kw "args") (jolt-vector target-ir)))
+  (define (host-get-ir m-ir k-kw . opt-def)
+    (jolt-hash-map (kw "op") (kw "invoke")
+                   (kw "fn") (jolt-hash-map (kw "op") (kw "host") (kw "name") "get")
+                   (kw "args") (if (null? opt-def)
+                                   (jolt-vector m-ir (jolt-hash-map (kw "op") (kw "const") (kw "val") k-kw))
+                                   (jolt-vector m-ir
+                                                (jolt-hash-map (kw "op") (kw "const") (kw "val") k-kw)
+                                                (car opt-def)))))
+  (define (rec-guard-if-ir local-nm then-ir else-ir)
+    (jolt-hash-map
+      (kw "op") (kw "if")
+      (kw "test") (jolt-hash-map
+                    (kw "op") (kw "invoke")
+                    (kw "fn") (jolt-hash-map (kw "op") (kw "var") (kw "ns") "jolt.host" (kw "name") "rec-type?")
+                    (kw "args") (jolt-vector (local-ir local-nm)
+                                             (jolt-hash-map (kw "op") (kw "const") (kw "val") "user.P"))
+                    (kw "rec-guard") (jolt-vector "user/->P"))
+      (kw "then") then-ir
+      (kw "else") else-ir))
+
+  (define constructed-items
+    (list
+      (cons "host-get 2-arg struct"
+            (plus-1-ir (host-get-ir (anode "{:a \"s\"}") (kw "a"))))
+      (cons "host-get 3-arg struct union"
+            (plus-1-ir (host-get-ir (anode "{:a \"s\"}") (kw "a") (anode ":k"))))
+      (cons "host-get 2-arg record"
+            (plus-1-ir (host-get-ir (anode "(->P 1 2.0 \"s\" (->Q :k 1))") (kw "s"))))
+      (cons "host-get fn-arg not caught"
+            (host-get-ir (anode "{:a 1}") (kw "a") (anode "(fn [] (count :k))")))
+      (cons "rec-guard narrows then branch"
+            (jolt-hash-map
+              (kw "op") (kw "fn")
+              (kw "arities")
+              (jolt-vector
+                (jolt-hash-map (kw "params") (jolt-vector "p")
+                               (kw "body") (rec-guard-if-ir "p" (plus-1-ir (local-ir "p"))
+                                                                (plus-1-ir (local-ir "p")))))))
+      (cons "rec-guard folds proven record"
+            (jolt-hash-map
+              (kw "op") (kw "let")
+              (kw "bindings") (jolt-vector (jolt-vector "p" (anode "(->P 1 2.0 \"s\" (->Q :k 1))")))
+              (kw "body") (rec-guard-if-ir "p" (anode "(+ 1 2)") (anode "(+ 1 :k)"))))
+      (cons "local with :rec-hint"
+            (plus-1-ir (jolt-hash-map (kw "op") (kw "local") (kw "name") "p" (kw "rec-hint") "user/->P")))
+      (cons "fn arity with :phints"
+            (jolt-hash-map
+              (kw "op") (kw "fn")
+              (kw "arities")
+              (jolt-vector
+                (jolt-hash-map (kw "params") (jolt-vector "p")
+                               (kw "phints") (jolt-vector (jolt-vector "p" "user/->P"))
+                               (kw "body") (jolt-hash-map
+                                             (kw "op") (kw "do")
+                                             (kw "statements") (jolt-vector (plus-1-ir (local-ir "p")))
+                                             (kw "ret") (plus-1-ir (kw-get-ir (kw "s") (local-ir "p"))))))))
+      (cons "let-values shadows outer local"
+            (jolt-hash-map
+              (kw "op") (kw "let")
+              (kw "bindings") (jolt-vector (jolt-vector "x" (anode "\"s\"")))
+              (kw "body") (jolt-hash-map (kw "op") (kw "let-values")
+                                         (kw "names") (jolt-vector "x")
+                                         (kw "init") (anode "(+ 1 :k)")
+                                         (kw "body") (plus-1-ir (local-ir "x")))))
+      (cons "let-values preserves unshadowed outer local"
+            (jolt-hash-map
+              (kw "op") (kw "let")
+              (kw "bindings") (jolt-vector (jolt-vector "x" (anode "\"s\"")))
+              (kw "body") (jolt-hash-map (kw "op") (kw "let-values")
+                                         (kw "names") (jolt-vector "y")
+                                         (kw "init") (anode "(+ 1 :k)")
+                                         (kw "body") (plus-1-ir (local-ir "x")))))
+      (cons "coerce :double walks expr"
+            (coerce-node (kw "double") (anode "(+ 1 :k)")))
+      (cons "coerce :long feeds count error"
+            (jolt-hash-map (kw "op") (kw "invoke")
+                           (kw "fn") (jolt-hash-map (kw "op") (kw "var") (kw "ns") "clojure.core" (kw "name") "count")
+                           (kw "args") (jolt-vector (coerce-node (kw "long") (anode "x")))))
+      (cons "fallback :set-var walks child"
+            (jolt-hash-map (kw "op") (kw "set-var")
+                           (kw "the-var") (jolt-hash-map (kw "op") (kw "the-var") (kw "ns") "user" (kw "name") "sink")
+                           (kw "val") (anode "(+ 1 :k)")))))
+
+  ;; Cross-form strict sequence: user-sigs accumulate across forms without reset.
+  (define cross-form-items
+    (map (lambda (s) (cons s (anode s)))
+         '("(defn cf-add1 [x] (+ x 1))"
+           "(cf-add1 :k)"
+           "(cf-add1 1 2)"
+           "(cf-add1 3)"
+           "(cf-add1 \"s\")"
+           "(defn cf-rec [x] (+ x (cf-rec x)))"
+           "(cf-rec :k)"
+           "(if false (defn cf-dead [x] (count x)) nil)"
+           "(cf-dead 5)")))
+
+  ;; Run snippets + constructed IR + cross-form sequence across all 4 modes.
+  (let* ((d-ns-bare (verify-parity-batch "snippets/non-strict/bare" snippet-items #f #f #t))
+         (d-st-bare (verify-parity-batch "snippets/strict/bare"     snippet-items #t #f #t))
+         (d-ns-cfg  (verify-parity-batch "snippets/non-strict/cfg"  snippet-items #f #t #t))
+         (d-st-cfg  (verify-parity-batch "snippets/strict/cfg"      snippet-items #t #t #t)))
+    (gate-check "parity strict mode adds diags over non-strict" (> d-st-bare d-ns-bare) #t)
+    (gate-check "parity cfg (shapes/vtypes/rtenv) adds diags over bare" (> d-ns-cfg d-ns-bare) #t)
+    (gate-check "parity strict+cfg adds diags over strict/bare" (> d-st-cfg d-st-bare) #t))
+  (for-each
+    (lambda (mode)
+      (let ((mlabel (car mode)) (strict? (cadr mode)) (cfg? (caddr mode)))
+        (verify-parity-batch (string-append "constructed/" mlabel) constructed-items strict? cfg? #t)
+        (when strict?
+          (verify-parity-batch (string-append "cross-form/" mlabel) cross-form-items #t cfg? #f))))
+    '(("non-strict/bare" #f #f)
+      ("strict/bare"     #t #f)
+      ("non-strict/cfg"  #f #t)
+      ("strict/cfg"      #t #t)))
+
+  ;; Fixed corpus parity: every analyzable form in test/chez/corpus.edn across
+  ;; all 4 modes (non-strict/strict x bare/configured).
+  (let* ((corpus (jolt-read-string
+                   (call-with-input-file "test/chez/corpus.edn" get-string-all)))
+         (n (jolt-count corpus))
+         (ctx (make-analyze-ctx "user"))
+         (corpus-items
+           (let loop ((i 0) (acc '()))
+             (if (= i n)
+                 (reverse acc)
+                 (let* ((row (jolt-nth corpus i))
+                        (src (jolt-get row kw-actual jolt-nil)))
+                   (if (string? src)
+                       (let ((ir (guard (e (else #f)) (analyze ctx (jolt-ce-read src)))))
+                         (loop (+ i 1) (if ir (cons (cons (format "corpus[~a]" i) ir) acc) acc)))
+                       (loop (+ i 1) acc)))))))
+    (gate-check "parity corpus analyzed >= 8000 forms" (>= (length corpus-items) 8000) #t)
+    (for-each
+      (lambda (mode)
+        (verify-parity-batch (string-append "corpus/" (car mode))
+                             corpus-items (cadr mode) (caddr mode) #t))
+      '(("non-strict/bare" #f #f)
+        ("strict/bare"     #t #f)
+        ("non-strict/cfg"  #f #t)
+        ("strict/cfg"      #t #t)))))
+
 (gate-summary "infer")
