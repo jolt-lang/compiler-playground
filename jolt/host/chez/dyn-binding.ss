@@ -441,9 +441,9 @@
              (new (apply jolt-invoke f old args)))
         (iref-validate v new)
         (var-root-set! v new)
-        (unless (var-cell-defined? v)
-          (var-cell-defined?-set! v #t)
-          (jolt-ns-resolve-bump! (var-cell-ns v)))
+        ;; Leave var-cell-defined? untouched: Var.alterRoot / Var.bindRoot only
+        ;; update the var's root and never re-intern an unmapped var into its
+        ;; namespace mapping.
         (iref-notify v old new)
         new))))
 
