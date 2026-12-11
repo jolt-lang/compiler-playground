@@ -14,6 +14,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-10 | `com-e9680260-4` Defer Tier-0 fn body packing (`interp.ss`) | `7ba0bc7b8` | 6.33 *(med. of 3)* | 7.42 *(511 `.jirc`)* | 7.42 / 7.42 *(Run 1, 0 workers)* | 1.63 *(Run 2, med. of 3)* | 534 / 534 *(519 warm)* | 512 / 37 MB | `ce-tier0-try-eval` 1,629 → 626.9 ms (-1.00 s, -61.5%; 16,346 deferred / 0 eager); `tier-retained` 32.6 MB; Run 2 warm hit -1.01 s; oracle `965603` exact match |
 | 2026-12-10 | `com-e9680260-6` Optimize macro probe & lazy form hashing (`compile-eval.ss`) | `fa0142a13` | 6.01 *(med. of 3)* | 7.05 *(511 `.jirc`)* | 7.05 / 7.05 *(Run 1, 0 workers)* | 1.56 *(Run 2, med. of 3)* | 443 / 522 *(516 warm)* | 512 / 37 MB | `ce-expand-to-top-do` 648.4 → 318.8 ms head-to-head (-50.8%; 316.1 ms post-rebase, -60.3% vs 797 ms baseline); total alloc 3.83 GB (-350 MB head-to-head), GC 0.68 s; oracle `965603` exact match |
 | 2026-12-11 | `com-e9680260-5` Reduce analyzer string-hash & pmap overhead | `4e4b8179e` | 4.46 *(med. of 3)* | 5.61 *(511 `.jirc`)* | 5.61 / 5.61 *(Run 1, 0 workers)* | 1.59 *(Run 2, med. of 3)* | 512 / 512 *(502 warm)* | 512 / 37 MB | `jolt-ce-analyze` 3,496 → 2,677.5 ms (-23.4% vs baseline; `ce-analyze-form` 2,895.1 ms; -40.7% head-to-head pre-rebase); analyze alloc 2,790 → 1,658 MB (-40.6%); total alloc 5.07 → 2.54 GB (-49.8%), GC 1.03 → 0.58 s; oracle `965603` exact match |
+| 2026-12-11 | `com-e9680260-25` Fix `portcheck` on `interp.ss:$primitive` | `a82ad9ecd` | 3.97 *(med. of 3)* | 5.47 *(511 `.jirc`)* | 5.47 / 5.47 *(Run 1, 0 workers)* | 1.53 *(Run 2, med. of 3)* | 512 / 509 *(512 warm)* | 512 / 37 MB | `portcheck` PASS (0 findings); `t0-pack-fn-ir` excl-GC head-to-head: 284.8 → 287.1 ms cold (+0.8%), 220.1 → 222.1 ms warm (+0.9%; warm require 1,531.4 → 1,533.1 ms); oracle `965603` exact match |
 
 ## Summary Log — `portable200k` Head-to-Head vs `light-cljs` (`.cljc`, 199,135 lines, 562 namespaces)
 
@@ -28,6 +29,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-10 | Jolt `com-e9680260-4` (`interp.ss`) | `7ba0bc7b8` | 6.91 *(med. of 3)* | 8.52 / 8.52 *(Run 1)* | 1.77 *(Run 2, med. of 3)* | 547 / 549 *(535 warm)* | 563 / 40 MB | `ce-tier0-try-eval` 1,820 → 711.7 ms (-1.11 s, -60.9%; 17,871 deferred / 0 eager); `tier-retained` 52.2 → 36.6 MB; Run 2 warm hit -1.27 s; oracle `172778` exact match |
 | 2026-12-10 | Jolt `com-e9680260-6` (`compile-eval.ss` / macro probe) | `fa0142a13` | 6.35 *(med. of 3)* | 8.00 / 8.00 *(Run 1)* | 1.79 *(Run 2, med. of 3)* | 540 / 542 *(545 warm)* | 563 / 40 MB | `ce-expand-to-top-do` 713.3 → 354.6 ms head-to-head (-50.3%; 358.4 ms post-rebase, -52.0% vs 747 ms baseline); total alloc 4.18 GB (-380 MB head-to-head), GC 0.79 s; oracle `172778` exact match |
 | 2026-12-11 | Jolt `com-e9680260-5` (analyzer + host) | `4e4b8179e` | 4.81 *(med. of 3)* | 6.33 / 6.33 *(Run 1)* | 1.78 *(Run 2, med. of 3)* | 528 / 527 *(511 warm)* | 563 / 40 MB | `jolt-ce-analyze` 4,235 → 2,964.2 ms (-30.0% vs baseline; `ce-analyze-form` 3,200.0 ms; -32.8% head-to-head pre-rebase); analyze alloc 3,061 → 1,820 MB (-40.5%); total alloc 5.65 → 2.78 GB (-50.9%), GC 1.32 → 0.65 s; oracle `172778` exact match |
+| 2026-12-11 | Jolt `com-e9680260-25` (`interp.ss` `portcheck`) | `a82ad9ecd` | 4.45 *(med. of 3)* | 5.65 / 5.65 *(Run 1)* | 1.54 *(Run 2, med. of 3)* | 533 / 536 *(522 warm)* | 563 / 40 MB | `portcheck`/`adaptercheck`/`gambitcheck` PASS; `sa-u*` macros preserve unchecked Chez codegen; oracle `172778` exact match |
 
 ## Exclusive Phase Breakdown (`clj200k`)
 
@@ -234,5 +236,24 @@ Every pellet appends one summary row per table (and a short dated note below wit
    - Quadratic string concat in `jolt.backend-scheme` (`9.68–10.59 s`, `+13.7–14.9 GB` alloc in `TWO_STAGE=0`; also impacts `jolt build`, `clojure.core/compile`, `direct-linking`, `JOLT_TRACE=1`).
    - Single-threaded `--aot-worker` (`17.92–20.53 s` worker tail, `34.1–37.4 s` total-to-warm in `TWO_STAGE=0`/`IR_CACHE=0`).
    - Legacy `.scm` retention (`81.8–89.4 MB`) and 4–5 separate sidecar files (`2,556–3,373` files) in `TWO_STAGE=0`/`IR_CACHE=0`.
+
+### `com-e9680260-25`: Fix `portcheck` CI gate failure on `host/chez/interp.ss:$primitive` (2026-12-11, commit `a82ad9ecd`)
+- Replaced the 8 raw `#3%` primitive calls (6 lines: 2283, 2294, 2311, 2317, 2559, 2560) in `jolt/host/chez/interp.ss` `t0-pack-fn-ir` with portable `capability-unchecked` adapter macros:
+  - Used existing `sa-uvector-set!` / `sa-uvector-ref` for the 7 vector operations (matching existing `sa-uvector-ref` calls in `t0-pack-fn-ir`).
+  - Added `sa-ubytevector-u8-ref` and `sa-ubytevector-u8-set!` to `jolt/host/scheme-adapter/CONTRACT.txt`, `jolt/host/chez/scheme-adapter-runtime.ss`, `jolt/host/gambit/scheme-adapter-runtime.ss`, `jolt/host/gambit/gambitcheck.ss`, and `jolt/host/scheme-adapter/guile.ss`.
+  - Release builds compile at `(optimize-level 2)` (`build-jolt.ss:422`), not level 3: testing plain `bytevector-u8-set!` regressed `t0-pack-fn-ir` (GC-excluded, 16,346 calls) by **+5.4% cold** (`283.8 → 299.1 ms`) and **+3.9% warm** (`211.4 → 219.6 ms`), whereas `sa-ubytevector-u8-set!` preserves the exact `#3%` Chez expansion with zero regression.
+- **Head-to-head `t0-pack-fn-ir` on `clj200k`** (interleaved 3x vs unmodified `97d5b40b7`, 16,346 calls):
+  - Cold (`JOLT_AOT_CACHE=0`, excl-GC median): **284.8 ms** (`281.0 / 284.8 / 297.0 ms`) → **287.1 ms** (`282.8 / 287.1 / 296.7 ms`, **+0.8%**, noise floor; wall median `330.0 ms` vs `340 ms` baseline).
+  - Warm (`JOLT_AOT_CACHE=1` Run 2, excl-GC median): **220.1 ms** (`219.0 / 232.2 / 220.1 ms`) → **222.1 ms** (`224.7 / 222.1 / 218.6 ms`, **+0.9%**, noise floor; warm require median `1,531.4 → 1,533.1 ms`, +0.1%).
+- **`clj200k`** (Chez 10.4.1 release binary, median of 3):
+  - Uncached (`JOLT_AOT_CACHE=0`): **3.97 s** (`4328.0 / 3972.2 / 3961.8 ms`, real `4.09 s`, RSS **512 MB**).
+  - Run 1 (cold `.jirc`): **5.47 s** (`5469.9 ms`, real `5.58 s`, RSS **509 MB**), **512 files / 37 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **1.53 s** (`1559.8 / 1533.0 / 1530.1 ms`, real `1.65 s`, RSS **512 MB**).
+  - Oracle check `(workload.main/run 1 1)`: `965603` exact match (cold == warm).
+- **`portable200k`** (Chez 10.4.1 release binary, median of 3):
+  - Uncached (`JOLT_AOT_CACHE=0`): **4.45 s** (`4765.1 / 4447.3 / 4361.2 ms`, real `4.56 s`, RSS **533 MB**).
+  - Run 1 (cold `.jirc`): **5.65 s** (`5647.1 ms`, real `5.75 s`, RSS **536 MB**), **563 files / 40 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **1.54 s** (`1540.3 / 1523.7 / 1598.6 ms`, real `1.64 s`, RSS **522 MB**).
+  - Oracle check `(workload.main/run 1 1)`: `172778` exact match (cold == warm).
 
 
