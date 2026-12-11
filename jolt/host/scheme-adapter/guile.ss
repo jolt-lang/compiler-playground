@@ -219,6 +219,8 @@
 ;;   sa-uvector-ref sa-uvector-set!       UNIMPLEMENTED  Guile: vector-ref /
 ;;   sa-ustring-ref sa-ustring-set!       vector-set! / string-ref / string-set! (degradation), or the
 ;;                                        unchecked accessors when the port is tuned.
+;;   sa-ubytevector-u8-ref                UNIMPLEMENTED  Guile: bytevector-u8-ref /
+;;   sa-ubytevector-u8-set!               bytevector-u8-set! (R6RS).
 ;;   sa-uflvector-ref sa-uflvector-set!   UNIMPLEMENTED  Guile: f64vector-ref /
 ;;                                        f64vector-set! (SRFI 4) as the degradation.
 ;;   sa-ubytevector-ieee-{single,double}-native-{ref,set!}

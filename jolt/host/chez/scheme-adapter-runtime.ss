@@ -2524,6 +2524,8 @@
 (define-syntax sa-uvector-set! (syntax-rules () ((_ v i x) (#3%vector-set! v i x))))
 (define-syntax sa-ustring-ref (syntax-rules () ((_ s i) (#3%string-ref s i))))
 (define-syntax sa-ustring-set! (syntax-rules () ((_ s i c) (#3%string-set! s i c))))
+(define-syntax sa-ubytevector-u8-ref (syntax-rules () ((_ bv i) (#3%bytevector-u8-ref bv i))))
+(define-syntax sa-ubytevector-u8-set! (syntax-rules () ((_ bv i b) (#3%bytevector-u8-set! bv i b))))
 (define-syntax sa-uflvector-ref (syntax-rules () ((_ v i) (#3%flvector-ref v i))))
 (define-syntax sa-uflvector-set! (syntax-rules () ((_ v i x) (#3%flvector-set! v i x))))
 (define-syntax sa-ubytevector-ieee-single-native-ref
