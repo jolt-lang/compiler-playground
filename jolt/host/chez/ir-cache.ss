@@ -15,7 +15,7 @@
 ;; or Chez compile-file on the critical path.
 
 (define jirc-magic-bv (string->utf8 "JOLTIR01"))
-(define jirc-format-version 1)
+(define jirc-format-version 2)
 (define jirc-header-len 36)
 
 ;; --- 64-bit dual-lane fixnum checksum (zero allocation) -----------------------
@@ -687,7 +687,11 @@
                             (jirc-w-varint! bw (if (fixnum? lb) lb 0)))
                           (jirc-w-u8! bw (if (vector-ref u 2) 1 0))
                           (let ((nb (vector-ref u 3)))
-                            (jirc-w-svarint! bw (if (integer? nb) nb 0)))
+                            (cond
+                              ((not nb) (jirc-w-svarint! bw -1))
+                              ((and (integer? nb) (exact? nb) (> nb 0))
+                               (jirc-w-svarint! bw nb))
+                              (else (bail-k #f))))
                           (enc-val! (vector-ref u 4)))))
                   units)
 
@@ -926,7 +930,11 @@
                                             (lb0 (jirc-r-varint! r))
                                             (lb (if (fx=? lb0 0) #f lb0))
                                             (armed (fx=? (jirc-r-u8! r) 1))
-                                            (nb (jirc-r-svarint! r))
+                                            (nb0 (jirc-r-svarint! r))
+                                            (nb (cond
+                                                  ((eqv? nb0 -1) #f)
+                                                  ((> nb0 0) nb0)
+                                                  (else (fail-k #f))))
                                             (nd (dec-val!)))
                                        (loop (fx+ i 1)
                                              (cons (vector uns lb armed nb nd) acc))))

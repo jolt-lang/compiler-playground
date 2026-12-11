@@ -2719,10 +2719,21 @@
                   (nb  (vector-ref u 3))
                   (nd  (vector-ref u 4)))
               (unless (string=? uns (chez-current-ns)) (set-chez-ns! uns))
-              (let ((thunk (parameterize ((jolt-name-frame (make-jolt-name-frame nb))
-                                          (jolt-emit-line-base lb)
-                                          (hc-expansion-log #f))
-                             (ce-tier0-try-eval nd #f uns armed #f #f))))
+              (let* ((frame (cond
+                              ((not nb)
+                               (make-lazy-jolt-name-frame
+                                 (lambda ()
+                                   (error 'aot-replay-ir-units!
+                                          "unforced name frame attempted to mint a name during IR cache replay"))))
+                              ((and (integer? nb) (exact? nb) (> nb 0))
+                               (make-jolt-name-frame nb))
+                              (else
+                               (error 'aot-replay-ir-units!
+                                      "invalid name-frame base during IR cache replay" nb))))
+                     (thunk (parameterize ((jolt-name-frame frame)
+                                           (jolt-emit-line-base lb)
+                                           (hc-expansion-log #f))
+                              (ce-tier0-try-eval nd #f uns armed #f #f))))
                 (when (eq? thunk ce-tier0-punt)
                   (error 'aot-replay-ir-units! "tier0 punted during IR cache replay"))
                 (ce-run-thunk #f thunk #f)))))

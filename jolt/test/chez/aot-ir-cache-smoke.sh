@@ -187,5 +187,31 @@ else
   bad "(j) hot function failed: out='$out'"
 fi
 
+# (k) Mixed unforced defs and top-level anonymous fns round-trip cleanly via .jirc
+mkdir -p "$tmp/p4/src/nf"
+cat > "$tmp/p4/src/nf/core.clj" <<'EOF'
+(ns nf.core)
+(def base-a 10)
+(def base-b 20)
+(def fns (atom []))
+(swap! fns conj (fn [x] (+ x base-a)))
+(swap! fns conj (fn [x] (+ x base-b)))
+(defn run [] (mapv (fn [f] (f 5)) @fns))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p4/deps.edn"
+c4="$(mktemp -d)"
+nf1="$(cd "$tmp/p4" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c4" JOLT_DEBUG=1 JOLT_QUIET=1 \
+       "$jolt" -e '(require (quote nf.core)) (println (nf.core/run))' 2>"$tmp/log" || true)"
+m1="$(grep -c '\[jolt.aot\] cached-ir nf\.core' "$tmp/log" || true)"
+nf2="$(cd "$tmp/p4" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c4" JOLT_DEBUG=1 JOLT_QUIET=1 \
+       "$jolt" -e '(require (quote nf.core)) (println (nf.core/run))' 2>"$tmp/log" || true)"
+h2="$(grep -c '\[jolt.aot\] hit-ir nf\.core' "$tmp/log" || true)"
+rm -rf "$c4"
+if [ "$nf1" = "[15 25]" ] && [ "$m1" = 1 ] && [ "$nf2" = "[15 25]" ] && [ "$h2" = 1 ]; then
+  ok "(k) mixed unforced defs + top-level anon fns round-trip cleanly via .jirc"
+else
+  bad "(k) nf1='$nf1' m1=$m1 nf2='$nf2' h2=$h2"
+fi
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]

@@ -1530,10 +1530,12 @@
                         (vector-set! frame 5 (or saved5 (vector-ref frame 9))))
                       (ce-capture-unit! cap (emit node ctx) base))
                     ;; Binary IR cache capture: record analyzed IR node directly (zero Scheme emit).
+                    ;; Record #f (never base 0) when the lazy name frame was not forced so replay
+                    ;; cannot silently mint colliding slot 0..5 names from base 0.
                     (when (and (vector? ircap) (not (vector-ref ircap 1)))
                       (let ((nb (vector-ref frame 9)))
                         (vector-set! ircap 0
-                                     (cons (vector ns base armed (if (procedure? nb) 0 nb) node)
+                                     (cons (vector ns base armed (if (procedure? nb) #f nb) node)
                                            (vector-ref ircap 0)))))
                     ;; the IR the thunk interprets carries absolute lines
                     (ce-run-thunk cap thunk-or-punt #f))))))

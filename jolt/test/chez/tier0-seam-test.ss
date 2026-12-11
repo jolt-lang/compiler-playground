@@ -412,5 +412,162 @@
   (ok (format "osr: it tiered up (~a)" (- t0-stat-tiered tiered0)) (> t0-stat-tiered tiered0))
   (ok "osr: no tier-up failed" (= t0-stat-tier-failed failed0)))
 
+;; --- .jirc IR capture & replay name-frame sentinel ---------------------------
+;; Units whose lazy name frame was never forced during capture must record #f
+;; (never base 0). Replaying them keeps lexical slots 6..7 usable, refuses any
+;; slot 0..5 minting instead of silently colliding on base 0, and forced units
+;; preserve distinct per-form bases >= 2^42 across encode/decode/replay.
+(load "host/chez/loader.ss")
+(let* ((capture-units
+         (lambda (srcs)
+           (jolt-with-form-occurrences
+             (lambda ()
+               (let ((ircap (vector '() #f)))
+                 (parameterize ((jolt-ir-capture ircap))
+                   (for-each (lambda (s) (jolt-compile-eval-form (jolt-ce-read s) "user")) srcs))
+                 (and (not (vector-ref ircap 1))
+                      (reverse (vector-ref ircap 0))))))))
+       (unforced-units (capture-units '("(def t0-jirc-unforced-a 1)"
+                                        "(def t0-jirc-unforced-b 2)")))
+       (forced-units (capture-units '("(fn [x] (+ x 1))"
+                                      "(fn [x] (+ x 1))"))))
+  (ok "jirc capture: unforced units captured" (and (list? unforced-units) (= 2 (length unforced-units))))
+  (ok "jirc capture: unforced units record #f name-base (not 0)"
+      (and (list? unforced-units)
+           (eq? #f (vector-ref (car unforced-units) 3))
+           (eq? #f (vector-ref (cadr unforced-units) 3))))
+  (ok "jirc capture: forced anon-fn units record distinct bases >= 2^42"
+      (and (list? forced-units)
+           (= 2 (length forced-units))
+           (let ((b1 (vector-ref (car forced-units) 3))
+                 (b2 (vector-ref (cadr forced-units) 3)))
+             (and (integer? b1) (exact? b1) (>= b1 (expt 2 42))
+                  (integer? b2) (exact? b2) (>= b2 (expt 2 42))
+                  (not (= b1 b2))))))
+  ;; Payload encode/decode round-trip & base-0 rejection
+  (let* ((all-units (append unforced-units forced-units))
+         (pw (jirc-encode-payload '() all-units))
+         (dec (and pw (jirc-decode-payload (vector-ref pw 0) 0 (vector-ref pw 1))))
+         (dec-units (and dec (cdr dec))))
+    (ok "jirc encode/decode round-trips unforced (#f) and forced bases"
+        (and (list? dec-units)
+             (= 4 (length dec-units))
+             (eq? #f (vector-ref (list-ref dec-units 0) 3))
+             (eq? #f (vector-ref (list-ref dec-units 1) 3))
+             (= (vector-ref (car forced-units) 3) (vector-ref (list-ref dec-units 2) 3))
+             (= (vector-ref (cadr forced-units) 3) (vector-ref (list-ref dec-units 3) 3))))
+    ;; Wire-level decode rejects nb = 0 (and nb < -1) and decodes -1 as #f
+    (let ((make-raw-nb-payload
+            (lambda (nb-val)
+              (let ((w (jirc-make-writer 64)))
+                (jirc-w-varint! w 1)
+                (jirc-w-utf8! w "user")
+                (jirc-w-varint! w 0)
+                (jirc-w-varint! w 0)
+                (jirc-w-varint! w 0)
+                (jirc-w-varint! w 1)
+                (jirc-w-u8! w 0)
+                (jirc-w-varint! w 0)
+                (jirc-w-varint! w 0)
+                (jirc-w-u8! w 0)
+                (jirc-w-svarint! w nb-val)
+                (jirc-w-u8! w jirc-tag-nil)
+                (jirc-decode-payload (vector-ref w 0) 0 (vector-ref w 1))))))
+      (ok "jirc decode rejects wire nb = 0" (eq? #f (make-raw-nb-payload 0)))
+      (ok "jirc decode rejects wire nb = -2" (eq? #f (make-raw-nb-payload -2)))
+      (let ((d-unforced (make-raw-nb-payload -1)))
+        (ok "jirc decode maps wire nb = -1 to #f"
+            (and (pair? d-unforced)
+                 (= 1 (length (cdr d-unforced)))
+                 (eq? #f (vector-ref (cadr d-unforced) 3))))))
+    (let* ((u0 (car unforced-units))
+           (bad-zero (vector (vector-ref u0 0) (vector-ref u0 1) (vector-ref u0 2) 0 (vector-ref u0 4)))
+           (bad-neg1 (vector (vector-ref u0 0) (vector-ref u0 1) (vector-ref u0 2) -1 (vector-ref u0 4)))
+           (bad-neg2 (vector (vector-ref u0 0) (vector-ref u0 1) (vector-ref u0 2) -2 (vector-ref u0 4))))
+      (ok "jirc encode rejects base 0" (eq? #f (jirc-encode-payload '() (list bad-zero))))
+      (ok "jirc encode rejects negative base -1" (eq? #f (jirc-encode-payload '() (list bad-neg1))))
+      (ok "jirc encode rejects negative base -2" (eq? #f (jirc-encode-payload '() (list bad-neg2))))
+      (ok "aot-replay-ir-units! rejects base 0 unit"
+          (guard (e (#t (and (who-condition? e)
+                             (eq? (condition-who e) 'aot-replay-ir-units!))))
+            (aot-replay-ir-units! (list bad-zero))
+            #f)))
+    ;; Normal replay of decoded unforced units succeeds
+    (ok "aot-replay-ir-units! succeeds for unforced units that do not mint slots 0..5"
+        (and (list? dec-units)
+             (begin
+               (aot-replay-ir-units! (list (list-ref dec-units 0) (list-ref dec-units 1)))
+               (and (equal? 1 (ev "t0-jirc-unforced-a"))
+                    (equal? 2 (ev "t0-jirc-unforced-b"))))))
+    ;; Unforced unit replay allows lexical slots 6..7, but raises on any slot 0..5 mint
+    (when (list? dec-units)
+      (let ((orig-try ce-tier0-try-eval)
+            (s6 #f) (s7 #f) (slot-refused #t))
+        (dynamic-wind
+          (lambda ()
+            (set! ce-tier0-try-eval
+                  (lambda (node ctx ns armed form outer)
+                    (set! s6 (jolt-name-frame-next! 6))
+                    (set! s7 (jolt-name-frame-next! 7))
+                    (lambda () #f))))
+          (lambda ()
+            (aot-replay-ir-units! (list (list-ref dec-units 0))))
+          (lambda () (set! ce-tier0-try-eval orig-try)))
+        (ok "unforced replay frame allows lexical slots 6..7 from 1"
+            (and (equal? 1 s6) (equal? 1 s7)))
+        (for-each
+          (lambda (slot)
+            (let ((raised? #f))
+              (dynamic-wind
+                (lambda ()
+                  (set! ce-tier0-try-eval
+                        (lambda (node ctx ns armed form outer)
+                          (jolt-name-frame-next! slot)
+                          (lambda () #f))))
+                (lambda ()
+                  (guard (e (#t (set! raised? (and (who-condition? e)
+                                                   (eq? (condition-who e) 'aot-replay-ir-units!)))))
+                    (aot-replay-ir-units! (list (list-ref dec-units 0)))))
+                (lambda () (set! ce-tier0-try-eval orig-try)))
+              (unless raised? (set! slot-refused #f))))
+          '(0 1 2 3 4 5))
+        (ok "unforced replay frame refuses minting from any slot 0..5" slot-refused))
+      ;; Concrete failure scenario: replaying a real anon-fn IR node under an unforced
+      ;; (#f) frame cannot silently mint jfn$user/$1; it raises instead and registers nothing.
+      (let* ((fn-u (list-ref dec-units 2))
+             (unforced-fn-u (vector (vector-ref fn-u 0) (vector-ref fn-u 1)
+                                    (vector-ref fn-u 2) #f (vector-ref fn-u 4)))
+             (registered '())
+             (orig-reg image-register-fn-class!)
+             (raised? #f))
+        (dynamic-wind
+          (lambda ()
+            (set! image-register-fn-class!
+                  (lambda (nm cls)
+                    (set! registered (cons nm registered))
+                    (orig-reg nm cls))))
+          (lambda ()
+            (guard (e (#t (set! raised? (and (who-condition? e)
+                                             (eq? (condition-who e) 'aot-replay-ir-units!)))))
+              (aot-replay-ir-units! (list unforced-fn-u))))
+          (lambda () (set! image-register-fn-class! orig-reg)))
+        (ok "replaying anon-fn IR under unforced (#f) frame raises instead of colliding on base 0"
+            (and raised? (null? registered))))
+      ;; Forced anon-fn units replay cleanly with distinct slot-5 names (no collision)
+      (let ((seen-names '())
+            (orig-reg image-register-fn-class!))
+        (dynamic-wind
+          (lambda ()
+            (set! image-register-fn-class!
+                  (lambda (nm cls)
+                    (set! seen-names (cons nm seen-names))
+                    (orig-reg nm cls))))
+          (lambda ()
+            (aot-replay-ir-units! (list (list-ref dec-units 2) (list-ref dec-units 3))))
+          (lambda () (set! image-register-fn-class! orig-reg)))
+        (ok "replaying two forced anon-fn units registers distinct fn names"
+            (and (= 2 (length seen-names))
+                 (not (string=? (car seen-names) (cadr seen-names)))))))))
+
 (printf "tier0-seam: ~a checks, ~a failure(s)\n" total fails)
 (exit (if (= fails 0) 0 1))
