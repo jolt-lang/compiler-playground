@@ -391,25 +391,47 @@
 ;; Slots: 0 gensym, 1 #() params, 2 read-time syntax-quote, 3 compile-time
 ;; syntax-quote, 4 analyzer locals, 5 a namespace's anon fn literals (registered
 ;; names, so unique per form), 6 back-end labels, 7 inline renames (both lexical,
-;; so from 0). Slot 8 is the owning thread.
+;; so from 0). Slot 8 is the owning thread. Slot 9 is the frame's base once
+;; initialized, or a zero-arg thunk computing the base lazily on first use of
+;; slots 0..5.
 (define jolt-name-frame (make-thread-parameter #f))
 (define (make-jolt-name-frame base)
-  (let ((v (make-vector 9 0)) (q (expt 2 18)))
+  (let ((v (make-vector 10 0)))
     (vector-set! v 0 base)
-    (vector-set! v 1 (+ base q))
-    (vector-set! v 2 (+ base (* 2 q)))
-    (vector-set! v 3 (+ base (* 3 q)))
+    (vector-set! v 1 (+ base 262144))
+    (vector-set! v 2 (+ base 524288))
+    (vector-set! v 3 (+ base 786432))
     (vector-set! v 4 base)
     (vector-set! v 5 base)
     (vector-set! v 8 (get-thread-id))
+    (vector-set! v 9 base)
     v))
+(define (make-lazy-jolt-name-frame init-thunk)
+  (let ((v (make-vector 10 0)))
+    (vector-set! v 8 (get-thread-id))
+    (vector-set! v 9 init-thunk)
+    v))
+(define (jolt-name-frame-force! f)
+  (let ((init (vector-ref f 9)))
+    (when (procedure? init)
+      (let ((base (parameterize ((jolt-name-frame #f)) (init))))
+        (vector-set! f 0 (+ (vector-ref f 0) base))
+        (vector-set! f 1 (+ (vector-ref f 1) (+ base 262144)))
+        (vector-set! f 2 (+ (vector-ref f 2) (+ base 524288)))
+        (vector-set! f 3 (+ (vector-ref f 3) (+ base 786432)))
+        (vector-set! f 4 (+ (vector-ref f 4) base))
+        (vector-set! f 5 (+ (vector-ref f 5) base))
+        (vector-set! f 9 base)))))
 ;; The next number from SLOT of this thread's frame, or #f outside one.
 (define (jolt-name-frame-next! slot)
   (let ((f (jolt-name-frame)))
     (and f (eqv? (vector-ref f 8) (get-thread-id))
-         (let ((n (+ (vector-ref f slot) 1)))
-           (vector-set! f slot n)
-           n))))
+         (begin
+           (when (and (< slot 6) (procedure? (vector-ref f 9)))
+             (jolt-name-frame-force! f))
+           (let ((n (+ (vector-ref f slot) 1)))
+             (vector-set! f slot n)
+             n)))))
 
 ;; gensym: per-process counter. The bump and the read are ONE step — a bare
 ;; (set! c (+ c 1)) followed by a read of c is a read-modify-write, and two

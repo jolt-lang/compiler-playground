@@ -1139,6 +1139,132 @@
 (define ce-expand-1-top-cell #f)
 ;; Returned for an expander that threw: a macro may expand to #f itself.
 (define ce-expand-failed (list 'expand-failed))
+;; Precomputed constants and O(1) special-form head table for the top-level
+;; macro probe and per-form name-frame seeding.
+(define ce-2^20 (expt 2 20))
+(define ce-2^39 (expt 2 39))
+(define ce-2^39-mask (- ce-2^39 1))
+(define ce-2^42 (expt 2 42))
+(define ce-wide-fx? (fixnum? 1152921504606846975))
+(define ce-empty-seq-hash (mix-coll-hash 1 0))
+(define ce-special-names-ht
+  (let ((h (make-hashtable string-hash string=?)))
+    (for-each (lambda (s) (hashtable-set! h s #t)) hc-special-names)
+    h))
+(define (ce-special-head? name)
+  (or (hashtable-contains? ce-special-names-ht name)
+      (hc-interop-head? name)))
+;; Lock-free structural form hash matching jolt-hash without populating the
+;; global weak seq-hasheq-tbl or walking jolt-hash-arms on every AST list.
+(define (ce-form-hash x)
+  (cond
+    ((symbol-t? x) (or (symbol-t-khash x) (symbol-hasheq x)))
+    ((keyword-t? x) (keyword-t-khash x))
+    ((cseq? x)
+     (let loop ((s x) (n 0) (h 1))
+       (cond
+         ((or (jolt-nil? s) (null? s)) (mix-coll-hash h n))
+         ((cseq? s)
+          (let* ((nh (i32 (+ (* 31 h) (ce-form-hash (cseq-first s)))))
+                 (t (cseq-tail s)))
+            (cond
+              ((cseq? t) (loop t (fx+ n 1) nh))
+              ((or (jolt-nil? t) (null? t)) (mix-coll-hash nh (fx+ n 1)))
+              (else
+               (seq-hash-refuse-unbounded! s)
+               (loop (jolt-seq (seq-more s)) (fx+ n 1) nh)))))
+         (else
+          (loop (jolt-seq (seq-more s))
+                (fx+ n 1)
+                (i32 (+ (* 31 h) (ce-form-hash (seq-first s)))))))))
+    ((pvec? x)
+     (let ((c (pvec-hasheq x)))
+       (if (and (fixnum? c) (not (fx=? c 0)))
+           c
+           (let ((n (pvec-count x)))
+             (let loop ((i 0) (h 1))
+               (if (fx=? i n)
+                   (let ((r (mix-coll-hash h n)))
+                     (pvec-hasheq-set! x r)
+                     r)
+                   (let-values (((leaf off) (pv-leaf-for x i)))
+                     (let ((run (fxmin (fx- (vector-length leaf) off) (fx- n i))))
+                       (let cloop ((j 0) (h h))
+                         (if (fx>=? j run)
+                             (loop (fx+ i run) h)
+                             (cloop (fx+ j 1)
+                                    (i32 (+ (* 31 h)
+                                            (ce-form-hash (vector-ref leaf (fx+ off j))))))))))))))))
+    ((fixnum? x) (murmur3-hash-long-flat x))
+    ((string? x) (string-hasheq x))
+    ((jolt-nil? x) 0)
+    ((empty-list-t? x) ce-empty-seq-hash)
+    ((char? x) (char->integer x))
+    ((boolean? x) (if x 1231 1237))
+    ((pmap? x)
+     (let ((c (pmap-hasheq x)))
+       (if (and (fixnum? c) (not (fx=? c 0)))
+           c
+           (let* ((r (pmap-root x))
+                  (sum (if (not (hnode? r))
+                           (let ((len (vector-length r)))
+                             (let loop ((i 0) (acc 0))
+                               (if (fx>=? i len)
+                                   acc
+                                   (let* ((kh (ce-form-hash (vector-ref r i)))
+                                          (vh (ce-form-hash (vector-ref r (fx+ i 1))))
+                                          (eh (mix-coll-hash (i32 (+ (* 31 (i32 (+ 31 kh))) vh)) 2)))
+                                     (loop (fx+ i 2) (add32 acc eh))))))
+                           (pmap-fold x
+                             (lambda (k v acc)
+                               (let* ((kh (ce-form-hash k))
+                                      (vh (ce-form-hash v))
+                                      (eh (mix-coll-hash (i32 (+ (* 31 (i32 (+ 31 kh))) vh)) 2)))
+                                 (add32 acc eh)))
+                             0)))
+                  (h (mix-coll-hash sum (pmap-cnt x))))
+             (pmap-hasheq-set! x h)
+             h))))
+    ((pset? x)
+     (let ((c (pset-hasheq x)))
+       (if (and (fixnum? c) (not (fx=? c 0)))
+           c
+           (let ((h (mix-coll-hash
+                     (pset-fold x (lambda (e acc) (add32 acc (ce-form-hash e))) 0)
+                     (pset-count x))))
+             (pset-hasheq-set! x h)
+             h))))
+    (else (jolt-hash x))))
+;; Same value as jolt-form-name-base, using a captured jolt-form-occurrences
+;; table, precomputed powers of 2, string-hasheq, and fixnum math on 64-bit hosts.
+(define (ce-form-name-base h ns tag t)
+  (let* ((occ (cond
+                ((not t) 0)
+                ((eq? t 'process)
+                 (jolt-with-mutex jolt-form-eval-count-mutex
+                   (set! jolt-form-eval-count (+ jolt-form-eval-count 1))
+                   (- 0 jolt-form-eval-count)))
+                (else
+                 (let* ((k (if (fx=? (string-length tag) 0)
+                               (string-append ns ":" (number->string h))
+                               (string-append tag ns ":" (number->string h))))
+                        (n (hashtable-ref t k 0)))
+                   (hashtable-set! t k (+ n 1))
+                   n))))
+         (hns (string-hasheq ns)))
+    (if (and ce-wide-fx?
+             (fixnum? h) (fx>=? h -2147483648) (fx<=? h 2147483647)
+             (fixnum? hns) (fx>=? hns -2147483648) (fx<=? hns 2147483647)
+             (fixnum? occ) (fx>? occ -100000000) (fx<? occ 100000000))
+        (let* ((p1 (fx+ (fx* (fxand h #xffff) 2654435761)
+                        (fxsll (fxand (fx* (fxsra h 16) 2654435761) #x7fffff) 16)))
+               (p2 (fx* hns 40503))
+               (p3 (fx* occ 2246822519))
+               (m (fxand (fx+ (fx+ p1 p2) p3) ce-2^39-mask)))
+          (fx+ ce-2^42 (fxsll m 20)))
+        (let ((m (bitwise-and (+ (* h 2654435761) (* hns 40503) (* occ 2246822519))
+                              ce-2^39-mask)))
+          (+ ce-2^42 (* m ce-2^20))))))
 (define (ce-expand-1-top ctx f)
   (unless ce-expand-1-top-cell
     (set! ce-expand-1-top-cell (var-cell-lookup "jolt.analyzer" "expand-1-top")))
@@ -1147,26 +1273,54 @@
         (jolt-invoke (var-cell-root ce-expand-1-top-cell) ctx f)
         (hc-expand-1 ctx f))))
 (define (ce-expand-to-top-do form ns)
-  (if (cseq? form)
-      (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "x:"))))
-        (ce-expand-to-top-do* form ns))
-      #f))
-(define (ce-expand-to-top-do* form ns)
-  (let ((ctx (make-analyze-ctx ns)))
-    (let loop ((f form) (n 0) (chain '()))
-      (cond
-        ((> n 100) chain)                 ; runaway expansion; leave it to the analyzer
-        ((ce-top-do? f) (cons 'do f))
-        ((and (cseq? f)
-              (let ((h (seq-first f)))
-                (and (symbol-t? h)
-                     (not (hc-special? (symbol-t-name h)))
-                     (hc-macro? ctx h))))
-         (let ((x (ce-expand-1-top ctx f)))
-           (if (eq? x ce-expand-failed)
-               chain
-               (loop x (+ n 1) (cons (cons f x) chain)))))
-        (else chain)))))
+  (if (not (cseq? form))
+      #f
+      (let ((h (cseq-first form)))
+        (if (not (symbol-t? h))
+            '()
+            (let ((hname (symbol-t-name h)))
+              (cond
+                ((and (string=? hname "do") (jolt-nil? (hc-sym-ns h)))
+                 (cons 'do form))
+                ((ce-special-head? hname) '())
+                (else
+                 ;; Check whether the head is a macro before allocating a name
+                 ;; frame, hashing the form, or populating rtab/clean tables.
+                 (let ((ctx (make-chez-actx ns 'skip 'skip)))
+                   (if (not (macro-var? (hc-resolve-cell* ctx h)))
+                       '()
+                       (let ((occ (jolt-form-occurrences)))
+                         (parameterize ((jolt-name-frame
+                                         (make-lazy-jolt-name-frame
+                                          (lambda () (ce-form-name-base (ce-form-hash form) ns "x:" occ)))))
+                           (ce-expand-to-top-do* ctx form))))))))))))
+(define (ce-expand-to-top-do* ctx form)
+  (let ((x0 (ce-expand-1-top ctx form)))
+    (if (eq? x0 ce-expand-failed)
+        '()
+        (let loop ((f x0) (n 1) (chain (list (cons form x0))))
+          (cond
+            ((> n 100) chain)             ; runaway expansion; leave it to the analyzer
+            ((not (cseq? f)) chain)
+            (else
+             (let ((h (cseq-first f)))
+               (if (not (symbol-t? h))
+                   chain
+                   (let ((hname (symbol-t-name h)))
+                     (cond
+                       ((and (string=? hname "do") (jolt-nil? (hc-sym-ns h)))
+                        (cons 'do f))
+                       ((ce-special-head? hname) chain)
+                       ((hc-macro? ctx h)
+                        ;; Enable rtab/clean caching if a macro chain goes past 2 steps.
+                        (when (fx=? n 2)
+                          (chez-actx-rtab-set! ctx #f)
+                          (chez-actx-clean-set! ctx #f))
+                        (let ((x (ce-expand-1-top ctx f)))
+                          (if (eq? x ce-expand-failed)
+                              chain
+                              (loop x (fx+ n 1) (cons (cons f x) chain)))))
+                       (else chain)))))))))))
 
 ;; Compile + eval ONE already-read form in ns `ns`; returns the value.
 ;;
@@ -1205,6 +1359,37 @@
           (pvec? form) (pmap? form) (pset? form))
       (jolt-compile-eval-form* form ns outer)
       form))
+;; Unroll a top-level (do ...) form's children in a single pass, computing
+;; pos-src's reader position once instead of per child and walking realized cseq
+;; tails directly without building an intermediate list.
+(define (ce-eval-top-do-children pos-src do-form ns outer)
+  (let* ((sp (hc-form-position pos-src))
+         (has-sp (pmap? sp))
+         (t0 (cseq-tail do-form))
+         (s0 (cond
+               ((or (cseq? t0) (jolt-nil? t0) (null? t0)) t0)
+               (else (jolt-seq (seq-more do-form))))))
+    (let loop ((s s0) (result jolt-nil) (cur ns))
+      (if (or (jolt-nil? s) (null? s))
+          result
+          (let* ((c0 (if (cseq? s) (cseq-first s) (seq-first s)))
+                 (c (if (and has-sp (cseq? c0))
+                        (let ((dm (jolt-meta c0)))
+                          (if (or (jolt-nil? dm) (jolt-nil? (jolt-get dm hc-kw-line)))
+                              (jolt-with-meta c0
+                                (if (pmap? dm)
+                                    (pmap-fold-fwd sp (lambda (k v acc) (jolt-assoc1 acc k v)) dm)
+                                    sp))
+                              c0))
+                        c0))
+                 (next (if (cseq? s)
+                           (let ((t (cseq-tail s)))
+                             (if (or (cseq? t) (jolt-nil? t) (null? t))
+                                 t
+                                 (jolt-seq (seq-more s))))
+                           (jolt-seq (seq-more s))))
+                 (r (jolt-compile-eval-form/outer c cur outer)))
+            (loop next r (chez-current-ns)))))))
 (define (jolt-compile-eval-form* form ns outer)
   ;; Written with set-chez-ns! and guarded by a difference test, so this is
   ;; exactly what an (in-ns …) in the form itself would do — including the one
@@ -1217,11 +1402,7 @@
     ;; set-chez-ns!), and the next subform must be ANALYZED in that ns so its defs
     ;; land there and its refs resolve (cross-ns def/require in one program).
     ((ce-top-do? form)
-     (let loop ((fs (cdr (seq->list form))) (result jolt-nil) (cur ns))
-       (if (null? fs)
-           result
-           (let ((r (jolt-compile-eval-form/outer (hc-propagate-pos form (car fs)) cur outer)))
-             (loop (cdr fs) r (chez-current-ns))))))
+     (ce-eval-top-do-children form form ns outer))
     ;; a macro call whose expansion is a (do ...): unroll the expansion the same
     ;; way (each child re-enters, so nested macro-to-do chains unroll too). The
     ;; children are macro-built and carry no reader position, so each list child
@@ -1234,13 +1415,9 @@
      (jolt-enter-form! form)
      (let ((probe (ce-expand-to-top-do form ns)))
        (if (and (pair? probe) (eq? (car probe) 'do))
-           (let ((expansion (cdr probe)))
-             (jolt-compile-eval-form/outer
-               (apply jolt-list
-                      (cons (seq-first expansion)
-                            (map (lambda (c) (hc-propagate-pos form c))
-                                 (cdr (seq->list expansion)))))
-               ns (or outer form)))
+           (begin
+             (unless (string=? ns (chez-current-ns)) (set-chez-ns! ns))
+             (ce-eval-top-do-children form (cdr probe) ns (or outer form)))
            (ce-compile-eval-one form ns outer probe))))))
 
 ;; Tier-0 interpreter seam (host/chez/interp.ss, loaded immediately before this
@@ -1309,7 +1486,9 @@
              (procedure? ce-tier0-enabled?)
              (ce-tier0-enabled?))
         (let* ((armed (jolt-eval-site-armed))
-               (frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "")))
+               (occ (jolt-form-occurrences))
+               (frame (make-lazy-jolt-name-frame
+                       (lambda () (ce-form-name-base (ce-form-hash form) ns "" occ))))
                ;; emitted from the pre-analyzed IR, relative to the form's base
                (emit (lambda (node ctx)
                        (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed)))
@@ -1328,7 +1507,7 @@
                                         (jolt-name-frame frame)
                                         (jolt-eval-site-armed #f))
                            (ce-analyze-form form ns armed))))
-            (let* ((saved5 (vector-ref frame 5))
+            (let* ((saved5 (if (procedure? (vector-ref frame 9)) #f (vector-ref frame 5)))
                    (thunk-or-punt
                     (parameterize ((jolt-name-frame frame)
                                    (hc-expansion-log xlog))
@@ -1337,7 +1516,8 @@
                   (begin
                     (let ((ircap (jolt-ir-capture)))
                       (when (vector? ircap) (vector-set! ircap 1 #t)))
-                    (vector-set! frame 5 saved5)
+                    (unless (procedure? (vector-ref frame 9))
+                      (vector-set! frame 5 (or saved5 (vector-ref frame 9))))
                     (ce-run-emitted (emit node ctx) form ns outer base))
                   (let ((cap (jolt-aot-capture))
                         (ircap (jolt-ir-capture)))
@@ -1346,13 +1526,15 @@
                     ;; eval, then run the Tier-0 thunk. Reset frame slot 5 first so
                     ;; emitted jfn$ literal names match Tier-0 and compiled runs.
                     (when (and cap (jolt-aot-tier0-tee))
-                      (vector-set! frame 5 saved5)
+                      (unless (procedure? (vector-ref frame 9))
+                        (vector-set! frame 5 (or saved5 (vector-ref frame 9))))
                       (ce-capture-unit! cap (emit node ctx) base))
                     ;; Binary IR cache capture: record analyzed IR node directly (zero Scheme emit).
                     (when (and (vector? ircap) (not (vector-ref ircap 1)))
-                      (vector-set! ircap 0
-                                   (cons (vector ns base armed (vector-ref frame 0) node)
-                                         (vector-ref ircap 0))))
+                      (let ((nb (vector-ref frame 9)))
+                        (vector-set! ircap 0
+                                     (cons (vector ns base armed (if (procedure? nb) 0 nb) node)
+                                           (vector-ref ircap 0)))))
                     ;; the IR the thunk interprets carries absolute lines
                     (ce-run-thunk cap thunk-or-punt #f))))))
         (begin

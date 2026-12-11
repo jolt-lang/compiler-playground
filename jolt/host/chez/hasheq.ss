@@ -480,13 +480,38 @@
 ;; hash-ordered and hash-unordered operate over a Jolt seq (cseq/nil).
 ;; Called from seq.ss (seq-hash) and collections.ss (jolt-coll-hash).
 
+;; Fast element hash for hash-ordered: hashes nested realized cseqs directly
+;; without acquiring seq-hasheq-mu or inserting ephemeral interior sublists
+;; into the global weak seq-hasheq-tbl.
+(define (hash-ordered-elem e)
+  (cond
+    ((symbol-t? e) (or (symbol-t-khash e) (symbol-hasheq e)))
+    ((keyword? e) (keyword-t-khash e))
+    ((fixnum? e) (murmur3-hash-long-flat e))
+    ((string? e) (string-hasheq e))
+    ((cseq? e)
+     (seq-hash-refuse-unbounded! e)
+     (hash-ordered e))
+    ((jolt-nil? e) 0)
+    (else (jolt-hasheq e))))
+
 (define (hash-ordered xs)
   (let loop ((xs xs) (n 0) (h 1))
-    (if (jolt-nil? xs)
-        (mix-coll-hash h n)
-        (loop (jolt-seq (seq-more xs))
-              (hash-fx+ n 1)
-              (i32 (hash-fx+ (hash-fx* 31 h) (jolt-hasheq (seq-first xs))))))))
+    (cond
+      ((or (jolt-nil? xs) (null? xs)) (mix-coll-hash h n))
+      ((cseq? xs)
+       (let* ((k (cseq-kind xs))
+              (e (if (and (fx>=? k 25) (fx<=? k 33)) (seq-first xs) (cseq-head xs)))
+              (nh (i32 (hash-fx+ (hash-fx* 31 h) (hash-ordered-elem e))))
+              (t (cseq-tail xs)))
+         (cond
+           ((cseq? t) (loop t (hash-fx+ n 1) nh))
+           ((or (jolt-nil? t) (null? t)) (mix-coll-hash nh (hash-fx+ n 1)))
+           (else (loop (jolt-seq (seq-more xs)) (hash-fx+ n 1) nh)))))
+      (else
+       (loop (jolt-seq (seq-more xs))
+             (hash-fx+ n 1)
+             (i32 (hash-fx+ (hash-fx* 31 h) (hash-ordered-elem (seq-first xs)))))))))
 
 ;; jolt-hasheq with its two commonest map keys and values answered inline: a
 ;; keyword's cached hash and a fixnum's murmur, ahead of the dispatch cond.
@@ -804,7 +829,7 @@
                           (loop (fx+ i run) h)
                           (cloop (fx+ j 1)
                                  (i32 (hash-fx+ (hash-fx* 31 h)
-                                              (jolt-hasheq (vector-ref leaf (fx+ off j))))))))))))))))
+                                              (hash-ordered-elem (vector-ref leaf (fx+ off j))))))))))))))))
 
 ;; Seq hasheq, cached per HEAD object — the JVM's ASeq._hasheq. A cseq chain is
 ;; memoized-lazy: realized cells never change, so the ordered hash of a given

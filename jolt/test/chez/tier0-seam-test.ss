@@ -233,7 +233,66 @@
             (ok "ce-run-thunk sets eval-site cell to ce-form-site" (equal? 0 site-in-thunk))
             (ok "ce-run-thunk disables jolt-aot-capture inside thunk" (eq? #f cap-in-thunk))
             (ok "non-punt thunk writes nothing to aot-capture" (= 0 (string-length (get-output-string p))))))
-        (lambda () (set! ce-tier0-try-eval orig-try))))))
+        (lambda () (set! ce-tier0-try-eval orig-try))))
+
+    ;; Lazy jolt-name-frame + ce-form-hash + ce-form-name-base parity & determinism
+    (let* ((called 0)
+           (f (make-lazy-jolt-name-frame (lambda () (set! called (+ called 1)) (expt 2 42)))))
+      (parameterize ((jolt-name-frame f))
+        ;; Lexical slots 6 and 7 start from 0 and must not force base computation.
+        (ok "lazy frame slot 6 starts at 1 without forcing" (equal? 1 (jolt-name-frame-next! 6)))
+        (ok "lazy frame slot 7 starts at 1 without forcing" (equal? 1 (jolt-name-frame-next! 7)))
+        (ok "lazy frame stays unforced after slots 6..7" (= 0 called))
+        ;; First use of slots 0..5 forces once and offsets correctly.
+        (ok "lazy frame slot 5 forces base + 1" (equal? (+ (expt 2 42) 1) (jolt-name-frame-next! 5)))
+        (ok "lazy frame slot 0 starts at base + 1" (equal? (+ (expt 2 42) 1) (jolt-name-frame-next! 0)))
+        (ok "lazy frame slot 1 starts at base + 2^18 + 1"
+            (equal? (+ (expt 2 42) 262145) (jolt-name-frame-next! 1)))
+        (ok "lazy frame thunk invoked exactly once" (= 1 called))))
+
+    (let ((ok-hash #t) (ok-base #t))
+      (for-each
+        (lambda (src)
+          (let ((form (jolt-ce-read src)))
+            (unless (= (ce-form-hash form) (jolt-hash form))
+              (set! ok-hash #f))))
+        '("(defn foo [x y] (+ x y))"
+          "(defrecord R [a b] P (m [_] {:k [1 2 3] :s #{:a :b} :e () :n nil :t true :f false :c \\a}))"
+          "(let [{:keys [a b c d e f g h i j]} m] [a b c d e f g h i j])"
+          "()"))
+      (ok "ce-form-hash matches jolt-hash across nested Clojure forms" ok-hash)
+      (for-each
+        (lambda (h)
+          (let ((t1 (make-hashtable string-hash string=?))
+                (t2 (make-hashtable string-hash string=?)))
+            (for-each
+              (lambda (_)
+                (unless (= (parameterize ((jolt-form-occurrences t1))
+                             (jolt-form-name-base h "user" "x:"))
+                           (ce-form-name-base h "user" "x:" t2))
+                  (set! ok-base #f))
+                (unless (= (parameterize ((jolt-form-occurrences t1))
+                             (jolt-form-name-base h "user" ""))
+                           (ce-form-name-base h "user" "" t2))
+                  (set! ok-base #f)))
+              '(0 1))))
+        '(0 1 -1 65535 -65536 2147483647 -2147483648))
+      (ok "ce-form-name-base matches jolt-form-name-base on boundary hashes" ok-base))
+
+    ;; Macro probe skips form hashing on non-macros and macros that do not mint names,
+    ;; and stays deterministic on repeated loads of gensym-minting do-macros.
+    (let ((hash-calls 0)
+          (orig-fh ce-form-hash))
+      (jolt-compile-eval "(defmacro t0-plain-mac [x] `(+ ~x 2))" "user")
+      (dynamic-wind
+        (lambda ()
+          (set! ce-form-hash (lambda (x) (set! hash-calls (+ hash-calls 1)) (orig-fh x))))
+        (lambda ()
+          (ce-expand-to-top-do (jolt-ce-read "(def t0-no-hash 1)") "user")
+          (ce-expand-to-top-do (jolt-ce-read "(+ 1 2)") "user")
+          (ce-expand-to-top-do (jolt-ce-read "(t0-plain-mac 3)") "user"))
+        (lambda () (set! ce-form-hash orig-fh)))
+      (ok "ce-expand-to-top-do skips form hashing when no probe name is minted" (= 0 hash-calls)))))
 
 ;; --- IR op coverage ----------------------------------------------------------
 ;; jolt.ir/node-ops is the IR's own list of ops. Each must be compiled by Tier-0

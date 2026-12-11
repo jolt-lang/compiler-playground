@@ -337,10 +337,11 @@
   ;; test Tier-0 uses to trust what it compiled. Not during a mint's unwalked
   ;; pass or a build's ordinal walk, which answer per position in the file.
   (let ((nc (symbol-t-ncell sym))
-        (cns (chez-actx-cns ctx)))
-    (if (or (not nc) (not (string? cns)) hc-mint-unwalked (jolt-form-ordinal))
+        (cns (chez-actx-cns ctx))
+        (rtab (chez-actx-rtab ctx)))
+    (if (or (eq? rtab 'skip) (not nc) (not (string? cns)) hc-mint-unwalked (jolt-form-ordinal))
         (hc-resolve-cell* ctx sym)
-        (let* ((tab (or (chez-actx-rtab ctx)
+        (let* ((tab (or rtab
                         (let ((h (make-eq-hashtable))) (chez-actx-rtab-set! ctx h) h)))
                (sns (symbol-t-ns sym))
                (sns (and (string? sns) sns))
@@ -467,12 +468,22 @@
             (when order (rdr-map-order-set! c order)))
           c))))
 
-(define (hc-walk-items visit clean items)
-  (let loop ((xs items) (acc '()) (changed #f))
+;; Scan a plain Scheme list without allocating while elements are unchanged;
+;; only construct a new list if visit/walk changes at least one element.
+(define (hc-walk-list-items visit clean items)
+  (let loop ((xs items) (idx 0))
     (if (null? xs)
-        (values (reverse acc) changed)
-        (let ((y (hc-walk-form visit clean (car xs))))
-          (loop (cdr xs) (cons y acc) (or changed (not (eq? y (car xs)))))))))
+        (values items #f)
+        (let* ((e (car xs))
+               (y (hc-walk-form visit clean e)))
+          (if (eq? y e)
+              (loop (cdr xs) (fx+ idx 1))
+              (let ((rev-pre (let take ((p items) (k idx) (acc '()))
+                               (if (fx=? k 0) acc (take (cdr p) (fx- k 1) (cons (car p) acc))))))
+                (let rest ((rs (cdr xs)) (acc (cons y rev-pre)))
+                  (if (null? rs)
+                      (values (reverse acc) #t)
+                      (rest (cdr rs) (cons (hc-walk-form visit clean (car rs)) acc))))))))))
 
 (define (hc-walk-map visit clean form)
   (let ((ty (jolt-get form hc-kw-jolt-type)))
@@ -491,12 +502,33 @@
        (let ((order (rdr-map-order-ref form)))
          (if order
              ;; rdr-make-map re-registers the source order for the rebuilt map
-             (let-values (((kvs changed) (hc-walk-items visit clean order)))
+             (let-values (((kvs changed) (hc-walk-list-items visit clean order)))
                (if changed (hc-keep-identity form (rdr-make-map kvs)) form))
-             (let-values (((kvs changed)
-                           (hc-walk-items
-                             visit clean (pmap-fold form (lambda (k v a) (cons k (cons v a))) '()))))
-               (if changed (hc-keep-identity form (apply jolt-hash-map kvs)) form)))))
+             (let ((r (pmap-root form)))
+               (if (not (hnode? r))
+                   (let ((len (vector-length r)))
+                     (let loop ((i 0))
+                       (if (fx>=? i len)
+                           form
+                           (let* ((e (vector-ref r i))
+                                  (y (hc-walk-form visit clean e)))
+                             (if (eq? y e)
+                                 (loop (fx+ i 1))
+                                 (let ((out (make-vector len)))
+                                   (let copy ((k 0))
+                                     (when (fx<? k i)
+                                       (vector-set! out k (vector-ref r k))
+                                       (copy (fx+ k 1))))
+                                   (vector-set! out i y)
+                                   (let rest ((k (fx+ i 1)))
+                                     (when (fx<? k len)
+                                       (vector-set! out k (hc-walk-form visit clean (vector-ref r k)))
+                                       (rest (fx+ k 1))))
+                                   (hc-keep-identity form (apply jolt-hash-map (vector->list out)))))))))
+                   (let-values (((kvs changed)
+                                 (hc-walk-list-items
+                                   visit clean (pmap-fold form (lambda (k v a) (cons k (cons v a))) '()))))
+                     (if changed (hc-keep-identity form (apply jolt-hash-map kvs)) form)))))))
       (else form))))
 
 ;; A symbol's metadata map is walked too: a def evaluates its name's metadata, so
@@ -511,11 +543,19 @@
 
 ;; Metadata worth walking holds a collection or a reader form somewhere. A list's
 ;; position map (:line/:column/:file) and a ^:flag never do, so the common case
-;; costs one fold over a two- or three-entry map and allocates nothing.
+;; scans the flat array-map slots with zero allocation.
 (define (hc-form-shape? x) (or (pmap? x) (pvec? x) (pset? x) (cseq? x)))
 (define (hc-deep-meta? m)
   (and (pmap? m)
-       (pmap-fold m (lambda (k v acc) (or acc (hc-form-shape? k) (hc-form-shape? v))) #f)))
+       (let ((r (pmap-root m)))
+         (if (not (hnode? r))
+             (let ((len (vector-length r)))
+               (let loop ((i 0))
+                 (and (fx<? i len)
+                      (or (hc-form-shape? (vector-ref r i))
+                          (hc-form-shape? (vector-ref r (fx+ i 1)))
+                          (loop (fx+ i 2))))))
+             (pmap-fold m (lambda (k v acc) (or acc (hc-form-shape? k) (hc-form-shape? v))) #f)))))
 ;; res is form or its rebuild (which already carries form's metadata as read).
 (define (hc-walk-coll-meta visit clean form res)
   (let ((m (jolt-meta form)))
@@ -530,11 +570,84 @@
                 (when (and (cseq? res) (rdr-ctor-call? res)) (rdr-mark-ctor-form c))
                 c))))))
 
+(define (hc-walk-cseq visit clean form)
+  (let loop ((s form) (idx 0))
+    (cond
+      ((or (jolt-nil? s) (null? s)) form)
+      (else
+       (let* ((e (if (cseq? s) (cseq-first s) (seq-first s)))
+              (y (hc-walk-form visit clean e))
+              (next (if (cseq? s)
+                        (let ((t (cseq-tail s)))
+                          (if (or (cseq? t) (jolt-nil? t) (null? t)) t (jolt-seq (seq-more s))))
+                        (jolt-seq (seq-more s)))))
+         (if (eq? y e)
+             (loop next (fx+ idx 1))
+             (let ((rev-pre (let take ((p form) (k idx) (acc '()))
+                              (if (fx=? k 0)
+                                  acc
+                                  (let ((pe (if (cseq? p) (cseq-first p) (seq-first p)))
+                                        (pn (if (cseq? p)
+                                                (let ((pt (cseq-tail p)))
+                                                  (if (or (cseq? pt) (jolt-nil? pt) (null? pt))
+                                                      pt
+                                                      (jolt-seq (seq-more p))))
+                                                (jolt-seq (seq-more p)))))
+                                    (take pn (fx- k 1) (cons pe acc)))))))
+               (let rest ((rs next) (acc (cons y rev-pre)))
+                 (if (or (jolt-nil? rs) (null? rs))
+                     (let ((new (hc-keep-identity form (apply jolt-list (reverse acc)))))
+                       (when (rdr-ctor-call? form) (rdr-mark-ctor-form new))
+                       new)
+                     (let ((re (if (cseq? rs) (cseq-first rs) (seq-first rs)))
+                           (rn (if (cseq? rs)
+                                   (let ((rt (cseq-tail rs)))
+                                     (if (or (cseq? rt) (jolt-nil? rt) (null? rt))
+                                         rt
+                                         (jolt-seq (seq-more rs))))
+                                   (jolt-seq (seq-more rs)))))
+                       (rest rn (cons (hc-walk-form visit clean re) acc))))))))))))
+
+(define (hc-walk-pvec visit clean form)
+  (let ((n (pvec-count form)))
+    (let loop ((i 0))
+      (if (fx>=? i n)
+          form
+          (let-values (((leaf off) (pv-leaf-for form i)))
+            (let ((run (fxmin (fx- (vector-length leaf) off) (fx- n i))))
+              (let cloop ((j 0))
+                (if (fx>=? j run)
+                    (loop (fx+ i run))
+                    (let* ((e (vector-ref leaf (fx+ off j)))
+                           (y (hc-walk-form visit clean e)))
+                      (if (eq? y e)
+                          (cloop (fx+ j 1))
+                          (let ((idx (fx+ i j))
+                                (out (make-vector n)))
+                            (let copy ((k 0))
+                              (when (fx<? k idx)
+                                (vector-set! out k (pvec-nth-d form k jolt-nil))
+                                (copy (fx+ k 1))))
+                            (vector-set! out idx y)
+                            (let rest ((k (fx+ idx 1)))
+                              (when (fx<? k n)
+                                (vector-set! out k (hc-walk-form visit clean (pvec-nth-d form k jolt-nil)))
+                                (rest (fx+ k 1))))
+                            (hc-keep-identity form (apply jolt-vector (vector->list out))))))))))))))
+
 (define (hc-walk-form visit clean form)
   (cond
+    ((symbol-t? form)
+     (let ((m (symbol-t-meta form)))
+       (if (pmap? m)
+           (let ((nm (hc-walk-map visit clean m)))
+             (if (eq? nm m) form (jolt-with-meta form nm)))
+           form)))
+    ((or (keyword? form) (fixnum? form) (string? form)
+         (jolt-nil? form) (boolean? form) (char? form) (empty-list-t? form))
+     form)
     ((visit form))
-    ((symbol-t? form) (hc-walk-sym-meta visit clean form))
-    ((or (hc-literal? form) (empty-list-t? form)) form)
+    ((hc-literal? form) form)
     ;; a collection this top-level form's walk already found unchanged: a
     ;; macro's expansion hands its arguments on, so each level of a defn would
     ;; otherwise walk the same body again (CLEAN, per analysis ctx)
@@ -546,18 +659,10 @@
 
 (define (hc-walk-coll visit clean form)
   (cond
-    ((cseq? form)
-     (let-values (((items changed) (hc-walk-items visit clean (seq->list form))))
-       (if (not changed)
-           form
-           (let ((new (hc-keep-identity form (apply jolt-list items))))
-             (when (rdr-ctor-call? form) (rdr-mark-ctor-form new))
-             new))))
-    ((pvec? form)
-     (let-values (((items changed) (hc-walk-items visit clean (vector->list (pvec-v form)))))
-       (if changed (hc-keep-identity form (apply jolt-vector items)) form)))
+    ((cseq? form) (hc-walk-cseq visit clean form))
+    ((pvec? form) (hc-walk-pvec visit clean form))
     ((pset? form)
-     (let-values (((items changed) (hc-walk-items visit clean (pset-fold form cons '()))))
+     (let-values (((items changed) (hc-walk-list-items visit clean (pset-fold form cons '()))))
        (if changed (hc-keep-identity form (apply jolt-hash-set items)) form)))
     ((pmap? form) (hc-walk-map visit clean form))
     (else form)))
@@ -598,15 +703,23 @@
                   (and (eq? tag hc-kw-bigdec) jolt-host-bigdec?)
                   (and (eq? tag hc-kw-inst) jolt-host-inst?))
               (jolt-read-tagged tag f)))))
-(define (hc-macro-visit x) (or (hc-set-form->set x) (hc-literal-form->value x)))
+(define (hc-macro-visit x)
+  (and (pmap? x)
+       (let ((ty (jolt-get x hc-kw-jolt-type)))
+         (cond
+           ((eq? ty hc-kw-jolt-set) (hc-set-form->set x))
+           ((eq? ty hc-kw-jolt-tagged) (hc-literal-form->value x))
+           (else #f)))))
 (define (hc-macro-arg x) (hc-walk-form hc-macro-visit #f x))
 ;; The same, remembering the collections found unchanged in CTX's table, which
 ;; lives as long as the top-level form's analysis.
 (define (hc-macro-arg/ctx ctx x)
-  (hc-walk-form hc-macro-visit
-                (or (chez-actx-clean ctx)
-                    (let ((h (make-eq-hashtable))) (chez-actx-clean-set! ctx h) h))
-                x))
+  (let ((cl (chez-actx-clean ctx)))
+    (hc-walk-form hc-macro-visit
+                  (if (eq? cl 'skip)
+                      #f
+                      (or cl (let ((h (make-eq-hashtable))) (chez-actx-clean-set! ctx h) h)))
+                  x)))
 ;; &form and &env are the expander fn's first two PARAMETERS, as on the JVM —
 ;; the lowering that adds them is analyzer.clj's macro-fn-arities (and its build
 ;; path twin, ce-macro-arities). They used to be dynamic vars bound around the
