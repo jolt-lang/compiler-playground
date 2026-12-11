@@ -708,5 +708,25 @@ else
   bad "(x) out='$x_out' tmps=$x_tmps"
 fi
 
+# (y) Legacy v3-format .jirc on disk is rejected cleanly and rewritten as v4
+y_jirc="$(find "$c_cc" -name '*cc.core*.jirc' | head -1)"
+"$jolt" -e "(require (quote jolt.scheme)) (jolt.scheme/eval-string \"(let* ((p \\\"$y_jirc\\\") (bv (call-with-port (open-file-input-port p) get-bytevector-all))) (bytevector-u32-set! bv 8 3 (endianness little)) (call-with-port (open-file-output-port p (file-options no-fail)) (lambda (o) (put-bytevector o bv))))\")" >/dev/null 2>"$tmp/log" || true
+y1="$(cd "$tmp/p_cc" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_cc" JOLT_DEBUG=1 JOLT_QUIET=1 \
+      "$jolt" -e "$cc_expr" 2>"$tmp/log" || true)"
+y1_c="$(grep -c '\[jolt.aot\] cached-ir cc\.core' "$tmp/log" || true)"
+y1_h="$(grep -c '\[jolt.aot\] hit-ir cc\.core' "$tmp/log" || true)"
+y1_cor="$(grep -c 'corrupt ir-cache' "$tmp/log" || true)"
+y_ver="$("$jolt" -e "(require (quote jolt.scheme)) (println (jolt.scheme/eval-string \"(let ((bv (call-with-port (open-file-input-port \\\"$y_jirc\\\") get-bytevector-all))) (bytevector-u32-ref bv 8 (endianness little)))\"))" 2>"$tmp/log" || true)"
+y2="$(cd "$tmp/p_cc" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_cc" JOLT_DEBUG=1 JOLT_QUIET=1 \
+      "$jolt" -e "$cc_expr" 2>"$tmp/log" || true)"
+y2_h="$(grep -c '\[jolt.aot\] hit-ir cc\.' "$tmp/log" || true)"
+y2_m="$(grep -c '\[jolt.aot\] miss-ir cc\.' "$tmp/log" || true)"
+if [ "$y1" = 42 ] && [ "$y1_c" = 1 ] && [ "$y1_h" = 0 ] && [ "$y1_cor" = 0 ] \
+   && [ "$y_ver" = 4 ] && [ "$y2" = 42 ] && [ "$y2_h" = 3 ] && [ "$y2_m" = 0 ]; then
+  ok "(y) v3-format .jirc on disk rejected cleanly, rewritten as v4, and warm-hit on next run"
+else
+  bad "(y) y1='$y1'(c=$y1_c,h=$y1_h,cor=$y1_cor) ver='$y_ver' y2='$y2'(h=$y2_h,m=$y2_m)"
+fi
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]
