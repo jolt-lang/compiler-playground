@@ -18,6 +18,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-11 | `com-e9680260-22` `.jirc` v3 pre-packed Tier-0 fns & lazy decode | `78f3c4c4e` | 4.24 *(med. of 3)* | 5.24 *(511 `.jirc`)* | 5.24 / 5.24 *(Run 1, 0 workers)* | 0.63 *(Run 2, med. of 3)* | 513 / 522 *(304 warm)* | 512 / 29 MB | Warm Run 2 **1.70 → 0.63 s** (-62.8% vs audit; -58.6% vs 1.53 s; -56.7% vs 1.46 s `.so`); warm alloc **1,120 → 605 MB** (-46.0%), GC **404 → 113 ms** (-72.1%); 511/511 `hit-ir`; oracle `965603` exact match |
 | 2026-12-11 | `com-e9680260-23` `.jirc` v4 4-lane u32 checksum & single-open | `559fca0bc` | 3.93 *(med. of 3)* | 4.75 *(511 `.jirc`)* | 4.75 / 4.75 *(Run 1, 0 workers)* | 0.49 *(Run 2, med. of 3)* | 513 / 517 *(384 warm)* | 512 / 29 MB | `jirc-bv-hash2` **117.7/119.0 → 4.38/4.34 ms** (-96.3% / -96.4% vs `a1b326c84`; -97.2% vs audit); warm Run 2 **0.61 → 0.49 s** (-19.4%); 0 `jirc-read-file`, 511 `jirc-decode-manifest` (down from 1,022); warm alloc **569 MB** (-36 MB); 511/511 `hit-ir`; oracle `965603` exact match |
 | 2026-12-11 | `com-e9680260-28` Stop pinning `.jirc` bytevectors for unloaded/already-loaded deps | `94bdb28e7` | 3.93 *(med. of 3)* | 4.77 *(511 `.jirc`)* | 4.77 / 4.77 *(Run 1, 0 workers)* | 0.47 *(Run 2, med. of 3)* | 513 / 551 *(384 warm)* | 512 / 29 MB | `:reload` + dependent (`NARROW=0`): **511 pinned / 29.76 MB → 0 pinned / 0 B** (511 header-only reads, 1 full); warm Run 2 **0.47 s** (no regression vs 0.49 s); 511/511 `hit-ir`; oracle `965603` exact match |
+| 2026-12-11 | `com-e9680260-30` Fix Gambit unbound fixnum ops (`reader.ss`) | `7bfed69c5` | 4.60 *(med. of 3, under load)* | 5.47 *(511 `.jirc`)* | 5.47 / 5.47 *(Run 1, 0 workers)* | 0.53 *(Run 2, med. of 3)* | 513 / 553 *(485 warm incl. oracle)* | 512 / 29 MB | Head-to-head standalone `jolt-read-stable` **110.49 → 108.52 ms** (-1.8%, 83.65 MB identical; in-require excl-GC **200.10 → 193.76 ms**, -3.2%); all 7 `gambit*` gates PASS; oracle `965603` exact match |
 
 ## Summary Log — `portable200k` Head-to-Head vs `light-cljs` (`.cljc`, 199,135 lines, 562 namespaces)
 
@@ -36,6 +37,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-11 | Jolt `com-e9680260-22` (`.jirc` v3 pre-packed Tier-0) | `78f3c4c4e` | 4.34 *(med. of 3)* | 5.22 / 5.22 *(Run 1, +0.88 s vs uncached)* | 0.65 *(Run 2, med. of 3)* | 533 / 529 *(320 warm)* | 563 / 32 MB | Warm Run 2 **1.79 → 0.65 s** (-63.9% vs audit; -58.0% vs 1.54 s; -57.4% vs 1.52 s `.so`); warm alloc **1,224 → 661 MB** (-46.0%), GC **390 → 118 ms** (-69.7%); 562/562 `hit-ir`; oracle `172778` exact match |
 | 2026-12-11 | Jolt `com-e9680260-23` (`.jirc` v4 checksum & single-open) | `559fca0bc` | 4.34 *(med. of 3)* | 5.23 / 5.23 *(Run 1, +0.88 s vs uncached)* | 0.51 *(Run 2, med. of 3)* | 527 / 533 *(379 warm)* | 563 / 32 MB | `jirc-bv-hash2` **126.7/125.1 → 4.74/5.01 ms** (-96.3% / -96.0% vs `a1b326c84`; -97.0% vs audit); warm Run 2 **0.64 → 0.51 s** (-20.6%, **faster than `light-cljs` `0.55 s`**); 0 `jirc-read-file`, 562 `jirc-decode-manifest` (down from 1,124); warm alloc **622 MB** (-39 MB); 562/562 `hit-ir`; oracle `172778` exact match |
 | 2026-12-11 | Jolt `com-e9680260-28` (stop pinning `.jirc` bytevectors) | `94bdb28e7` | 4.32 *(med. of 3)* | 5.23 / 5.23 *(Run 1, +0.91 s vs uncached)* | 0.51 *(Run 2, med. of 3)* | 533 / 551 *(381 warm)* | 563 / 32 MB | Warm Run 2 **0.51 s** (no regression vs 0.51 s, faster than `light-cljs` `0.55 s`); 562/562 `hit-ir`; oracle `172778` exact match |
+| 2026-12-11 | Jolt `com-e9680260-30` (portable fixnum ops in `reader.ss`) | `7bfed69c5` | 5.19 *(med. of 3, under load)* | 6.21 / 6.21 *(Run 1, under load)* | 0.64 *(Run 2, med. of 3)* | 533 / 552 *(480 warm incl. oracle)* | 563 / 32 MB | Head-to-head standalone `jolt-read-stable` **127.24 → 126.34 ms** (-0.7%, 91.35 MB identical; in-require wall **241.32 → 224.86 ms**, -6.8%); all 7 `gambit*` gates PASS; oracle `172778` exact match |
 
 ## Exclusive Phase Breakdown (`clj200k`)
 
@@ -325,6 +327,23 @@ Every pellet appends one summary row per table (and a short dated note below wit
   - Run 2 (warm `.jirc`, median of 3): **0.51 s** (`533.4 / 504.8 / 507.9 ms`, real `0.61 s`, RSS **381 MB**; vs `0.51 s` at `559fca0bc`).
   - Oracle `(workload.main/run 1 1)`: `172778` exact match (cold == warm); **562/562** `hit-ir` (0 miss, 0 corrupt).
 - Verified at rebased head `94bdb28e7` with `make -C jolt -j1 aotircachesmoke portcheck lockcheck tier0seam unit attributioncheck`: `aotircachesmoke` 26/26, `portcheck` PASS, `lockcheck` PASS (0 allowlisted), `tier0seam` 100/100 (+ CLI 11/11), `unit` 3151/3151, `attributioncheck` PASS.
+
+### `com-e9680260-30`: Fix Gambit unbound fixnum ops (`fxlogior`, `fxlogtest`, `fxdiv`) in `host/chez/reader.ss` (2026-12-11, commit `7bfed69c5`)
+- Replaced the three Chez-only fixnum primitives introduced by `d98dc6b05` in `jolt/host/chez/reader.ss` (no scheme-adapter edits required) with portable R6RS/Gambit equivalents already bound in both Chez and `jolt/host/gambit/prelude-shims.ss`:
+  - `fxlogior` → `fxior` (5 boot-time sites in `rdr-char-flags`).
+  - `fxdiv` → `fxquotient` (2 boot-time sites in `rdr-max-fx-digits`; both operands non-negative fixnums).
+  - `(fxlogtest a b)` → `(not (fxzero? (fxand a b)))` (and `(fxzero? (fxand fl 128))` for negated checks; 10 sites). Chez type inference keeps `(bytevector-u8-ref ...)` as a proven fixnum at `(optimize-level 2)`, emitting zero extra type checks.
+- **Head-to-head `jolt-read-stable` (Chez 10.4.1 release binaries, interleaved 3× vs unmodified `ef9584493`)**:
+  - **`clj200k`**:
+    - Standalone `jolt-read-stable` over all 537 files (13,796 forms, 3 interleaved procs × median of 3 passes after 1 warmup): **110.49 ms** (`134.33 / 108.22 / 110.49`) → **108.52 ms** (`109.06 / 108.36 / 108.52`, **-1.8%**, well within ±2%), alloc **83.65 MB** identical.
+    - In-`require` `jolt-read-stable` (`JOLT_AOT_CACHE=0`, 14,157 calls, excl-GC median of 3): **200.10 ms** (`200.10 / 208.55 / 188.54`) → **193.76 ms** (`226.40 / 190.27 / 193.76`, **-3.2%**).
+    - End-to-end (`CACHE=0` / Run 1 / Run 2 warm, under background load): **4.60 s** (`4600.6 / 4626.0 / 4603.5 ms`, RSS **513 MB**) / **5.47 s** (RSS **553 MB**, 512 files / 29 MB) / **0.53 s** (`527.7 / 533.3 / 513.4 ms`, RSS **485 MB** incl. oracle); oracle `965603` exact match.
+  - **`portable200k`**:
+    - Standalone `jolt-read-stable` over all 590 files (15,455 forms, 3 interleaved procs × median of 3 passes after 1 warmup): **127.24 ms** (`128.76 / 127.24 / 125.67`) → **126.34 ms** (`126.34 / 126.78 / 123.81`, **-0.7%**, well within ±2%), alloc **91.35 MB** identical.
+    - In-`require` `jolt-read-stable` (`JOLT_AOT_CACHE=0`, 15,854 calls, wall median of 3): **241.32 ms** (`241.32 / 228.16 / 249.51`) → **224.86 ms** (`224.86 / 238.72 / 224.43`, **-6.8%**).
+    - End-to-end (`CACHE=0` / Run 1 / Run 2 warm, under background load): **5.19 s** (`4856.8 / 5198.6 / 5189.7 ms`, RSS **533 MB**) / **6.21 s** (RSS **552 MB**, 563 files / 32 MB) / **0.64 s** (`632.2 / 653.2 / 637.0 ms`, RSS **480 MB** incl. oracle); oracle `172778` exact match.
+- Verified after final rebase onto `perf/compiler-analysis` (`6298e592b`) with all seven `gambit*` gates (`gambitkernel`, `gambitvars`, `gambitstatics`, `gambitboot`, `gambiteval`, `gambitprofile`, `gambitunbound`), `gambitcheck`, `gambitseedcheck`, `portcheck`, `readscaling`, `utf8decode`, `unit`, `tier0`, `smoke`, and `attributioncheck` (all PASS).
+
 
 
 
