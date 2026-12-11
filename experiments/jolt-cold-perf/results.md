@@ -10,6 +10,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-10 | Baseline (`jolt/main` `d380ee7c9`) | `d380ee7c9` | 7.79 *(6.89 `CHECK=0`)* | 8.37 *(0 `.so`)* | 19.74 / 33.70 *(51.61 sync)* | 1.46 *(Run 3)* | 701 / 766 | 2,556 / 211 MB | 2 misses before warm under default `TWO_STAGE=1` |
 | 2026-12-10 | `com-e9680260-10` Single-file binary IR cache (`.jirc`) | `79cdd7541` | 7.84 | 9.55 *(511 `.jirc`)* | 9.55 / 9.55 *(Run 1, 0 workers)* | 2.65 *(Run 2, med. of 3)* | 659 / 766 *(583 warm)* | 512 / 37 MB | 511/511 `hit-ir`, 0 corrupt, 0 fallback; `(workload.main/run 1 1)` = `965603` exact match |
 | 2026-12-10 | `com-e9680260-8` Optimize Chez reader (`reader.ss`) | `d98dc6b05` | 7.17 *(med. of 3)* | 8.31 *(511 `.jirc`)* | 8.31 / 8.31 *(Run 1, 0 workers)* | 2.38 *(Run 2, med. of 3)* | 648 / 643 *(574 warm)* | 512 / 37 MB | `jolt-read-stable` 369.7 → 195.2 ms (-47.2% head-to-head; -53.3% vs 418 ms baseline); reader alloc 251.4 → 86.3 MB (-66%); oracle `965603` exact match |
+| 2026-12-10 | `com-e9680260-7` Optimize success-type check (`types*.clj`) | `a949e3163` | 6.87 *(med. of 3)* | 8.26 *(511 `.jirc`)* | 8.26 / 8.26 *(Run 1, 0 workers)* | 2.64 *(Run 2, med. of 3)* | 593 / 600 *(575 warm)* | 512 / 37 MB | `jolt-check-node!` 865.1 → 165.3 ms (-80.9% head-to-head; -81.2% vs 881 ms baseline); checker alloc 712.8 → 36.4 MB (-94.9%); 0 A/B diffs across 34,928 forms; oracle `965603` exact match |
 
 ## Summary Log — `portable200k` Head-to-Head vs `light-cljs` (`.cljc`, 199,135 lines, 562 namespaces)
 
@@ -20,6 +21,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | 2026-12-10 | Jolt Baseline (`jolt/main` `d380ee7c9`) | `d380ee7c9` | 8.85 *(7.64 `CHECK=0`)* | 9.32 Run 1 / 21.50 fg / 37.04 warm *(56.51 sync)* | 1.52 *(Run 3)* | 682 / 794 | 2,811–3,373 / 229 MB | `TWO_STAGE=0 ASYNC=1` fg/warm; default `TWO_STAGE=1` Run 2 is 21.66 fg / 36.96 warm |
 | 2026-12-10 | Jolt `com-e9680260-10` (`.jirc`) | `79cdd7541` | 9.10 | 9.85 / 9.85 *(Run 1, +0.75 s vs uncached)* | 2.81 *(Run 2, med. of 3)* | 688 / 801 *(611 warm)* | 563 / 40 MB | 562/562 `hit-ir`, 0 corrupt, 0 fallback; `(workload.main/run 1 1)` = `172778` exact match |
 | 2026-12-10 | Jolt `com-e9680260-8` (`reader.ss`) | `d98dc6b05` | 8.04 *(med. of 3)* | 9.27 / 9.27 *(Run 1)* | 2.63 *(Run 2, med. of 3)* | 640 / 608 *(584 warm)* | 563 / 40 MB | `jolt-read-stable` 444.2 → 214.6 ms (-51.7% head-to-head; -58.0% vs 511 ms baseline); reader alloc 274.4 → 94.2 MB (-66%); oracle `172778` exact match |
+| 2026-12-10 | Jolt `com-e9680260-7` (`types*.clj`) | `a949e3163` | 7.99 *(med. of 3)* | 9.69 / 9.69 *(Run 1)* | 3.04 *(Run 2, med. of 3)* | 606 / 610 *(585 warm)* | 563 / 40 MB | `jolt-check-node!` 1,041.2 → 176.4 ms (-83.1% head-to-head; -80.5% vs 906 ms baseline); checker alloc 783.9 → 39.7 MB (-94.9%); 0 A/B diffs across 38,176 forms; oracle `172778` exact match |
 
 ## Exclusive Phase Breakdown (`clj200k`)
 
@@ -28,6 +30,7 @@ Every pellet appends one summary row per table (and a short dated note below wit
 | Baseline (`d380ee7c9`) | `CACHE=0` | 418 | 797 | 3,496 | 881 | 1,629 | 313 | — | — | — | 5.07 / 1.03 |
 | Baseline (`d380ee7c9`) | `TWO_STAGE=0 ASYNC=1` | 467 | 771 | 4,155 | 1,003 | 1,871 | 355 | 963 | 9,090 | 840 | 19.17 / 2.13 |
 | `com-e9680260-8` (`d98dc6b05`) | `CACHE=0` (read phase) | 195 *(215 `portable200k`)* | — | — | — | — | — | — | — | — | *(reader -66% alloc)* |
+| `com-e9680260-7` (`a949e3163`) | `CACHE=0` (type-check phase) | — | — | — | 165 *(176 `portable200k`)* | — | — | — | — | — | *(checker -94.9% alloc: 713 → 36 MB)* |
 
 ## Detailed Per-Pellet Entries
 
@@ -72,4 +75,25 @@ Every pellet appends one summary row per table (and a short dated note below wit
   - Oracle check `(workload.main/run 1 1)`: `172778` exact match (cold == warm).
 - Verified with deep AST + `:line`/`:column`/`:file` metadata + symbol-pooling + map-order parity check across 120 corpus files (3,165 top-level forms, 0 mismatches), plus `make -C jolt readscaling utf8decode unit corpus smoke errorreport portcheck attributioncheck`.
 - **Follow-up safety fix (commit `a40d6318c`)**: replaced shared `(elem-buf, sp)` stack with atomic single-slot checkout/return on `st[10]` (eliminating `st[11]`) and re-checked `(eq? (vector-ref st 3) s)` after the scan loop in `rdr-line-col-at*`, isolating `elem-buf` and line/col cursors across re-entrant callbacks (`#_`, `*reader-resolver*`, `#=`, dispatch macros, `#:ns{}`, record ctors), mid-read throws, and preemptive fiber switches on one carrier thread (+4 unit tests in `jolt/test/chez/unit.edn`). Re-measured head-to-head (median of 3): standalone `clj200k` **266.7 → 106.5 ms** (-60.1%, alloc **235.3 → 80.0 MB**, -66.0%), `portable200k` **279.1 → 121.2 ms** (-56.6%, alloc **255.6 → 87.0 MB**, -66.0%); `jolt-read-stable` `clj200k` **215.7 ms** (-48.4% vs 418 ms baseline; **577.8 → 224.8 ms** head-to-head), `portable200k` **248.8 ms** (-51.3% vs 511 ms baseline; **732.7 → 301.9 ms** head-to-head). All gates re-verified: `readscaling`, `utf8decode` (42/42), `unit` (3132/3132), `corpus` (8473/8483, 0 new), `smoke` (346/346), `errorreport` (57/57), `portcheck`, `attributioncheck`.
+
+### `com-e9680260-7`: Optimize RFC 0006 success-type checking (`jolt.passes.types/check-form`) (2026-12-10, commit `a949e3163`)
+- Added a dedicated non-rebuilding type-check walk (`check-walk`) for `jolt.passes.types/check-form` (`jolt/jolt-core/jolt/passes/types.clj`, `types/{check,lattice,narrow}.clj`) plus a trivial leaf/leaf-def short-circuit in `jolt-check-run!` (`jolt/host/chez/compile-eval.ss`):
+  - Eliminated `[type node']` tuple allocations, `assoc-ir`/`ann-ir`/`keep-mapped`/`keep-bindings` IR rebuilding, `call-shape` map allocations, and per-call `ares`/`ats` vector allocations on the check-only path.
+  - Replaced ~10 per-call `clojure.core` set lookups with a single load-time `core-op-info` dispatch table derived from the same authoritative sets, and unrolled 1–3 arg numeric op checks (preserving exact inner-before-outer diagnostic order).
+  - Omitted `:any` entries from `tenv` (`bind-t`), keeping `tenv` empty (`{}`) across most top-level `defn`s; skipped `(binding [*field-type-box* ...])` when `record-shapes` is empty and replaced dead-branch scratch atoms with a `:dead?` flag.
+  - Added scalar/any fast-paths in `types/lattice.clj` (`join-t`, `cap`, `truthy-type?`, `erase-decl`, `field-type`, pre-allocated `vec-any`/`vec-num`/`set-any`/`decl-str`/`decl-kw`), `types/check.clj` (`not-number?`, `not-seqable?`, `not-callable?`, `check-num-arg!`, `check-seq-arg!`), and `types/narrow.clj` (`if-narrow-or-nil`, `pred-on`).
+  - Ordered `check-walk`'s `case` arms by observed 200k-line AST frequency (`:const` 29%, `:invoke` 25%, `:local` 21%, `:let` 5%, `:if` 4%, `:fn` 3%).
+- **`clj200k`** (Chez 10.4.1 release binary, median of 3):
+  - Exclusive `jolt-check-node!` phase (34,775 calls): **865.1 ms** (head-to-head base) / **881 ms** (baseline) → **165.3 ms** (`165.0 / 165.3 / 172.5 ms`, **-80.9%** head-to-head, **-81.2%** vs baseline; well below 450 ms target). Checker allocation (`sstats-bytes`): **712.8 → 36.4 MB** (**-94.9%**).
+  - Uncached (`JOLT_AOT_CACHE=0`, median of 3): **6.87 s** (`6869.8 / 7048.1 / 6788.5 ms`, real `6.99 s`, RSS **593 MB**; `CHECK=0` median `6.83 s`).
+  - Run 1 (cold `.jirc`): **8.26 s** (`8264.1 ms`, real `8.41 s`, RSS **600 MB**), **512 files / 37 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **2.64 s** (`2639.6 / 2569.4 / 2762.4 ms`, RSS **575 MB**).
+  - Oracle check `(workload.main/run 1 1)`: `965603` exact match (cold == warm). A/B parity of `check-form` vs `infer` across all **34,928** analyzed forms: **0 diffs**.
+- **`portable200k`** (Chez 10.4.1 release binary, median of 3):
+  - Exclusive `jolt-check-node!` phase (38,175 calls): **1,041.2 ms** (head-to-head base) / **906 ms** (baseline) → **176.4 ms** (`176.4 / 176.4 / 182.4 ms`, **-83.1%** head-to-head, **-80.5%** vs baseline; well below 450 ms target). Checker allocation (`sstats-bytes`): **783.9 → 39.7 MB** (**-94.9%**).
+  - Uncached (`JOLT_AOT_CACHE=0`, median of 3): **7.99 s** (`7780.1 / 8076.8 / 7985.5 ms`, real `8.10 s`, RSS **606 MB**; `CHECK=0` median `7.89 s`).
+  - Run 1 (cold `.jirc`): **9.69 s** (`9691.7 ms`, real `9.85 s`, RSS **610 MB**), **563 files / 40 MB**.
+  - Run 2 (warm `.jirc`, median of 3): **3.04 s** (`3040.0 / 2997.7 / 3052.9 ms`, RSS **585 MB**).
+  - Oracle check `(workload.main/run 1 1)`: `172778` exact match (cold == warm). A/B parity of `check-form` vs `infer` across all **38,176** analyzed forms: **0 diffs**.
+- Verified with `make -C jolt selfhost rettype infer inferscaling wp narrow unit corpus smoke gambitcheck iridentity attributioncheck` (+19 new regression tests in `jolt/host/chez/run-infer.ss`).
 
