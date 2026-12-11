@@ -213,5 +213,38 @@ else
   bad "(k) nf1='$nf1' m1=$m1 nf2='$nf2' h2=$h2"
 fi
 
+# (l) Failed .jirc replay after runtime eval undoes defs AND bumps resolve epoch
+mkdir -p "$tmp/p5/src/undo"
+cat > "$tmp/p5/src/undo/core.clj" <<'EOF'
+(in-ns 'undo.core)
+(clojure.core/swap! user/log clojure.core/conj (update {:a 1} :a inc))
+(clojure.core/defn update [x] [:shadow x])
+(clojure.core/eval (clojure.core/read-string "(update 1)"))
+(clojure.core/when-let [t (clojure.core/find-var 'user/trip)]
+  (clojure.core/when @@t
+    (clojure.core/reset! @t false)
+    (throw (clojure.core/ex-info "boom" {}))))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p5/deps.edn"
+c5="$(mktemp -d)"
+u1="$(cd "$tmp/p5" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c5" JOLT_DEBUG=1 JOLT_QUIET=1 \
+      "$jolt" -e '(def log (atom [])) (in-ns (quote undo.core)) (clojure.core/require (quote undo.core)) (clojure.core/println @user/log)' 2>"$tmp/log" || true)"
+u2="$(cd "$tmp/p5" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c5" JOLT_DEBUG=1 JOLT_QUIET=1 \
+      "$jolt" -e '(def log (atom [])) (def trip (atom true)) (in-ns (quote undo.core)) (clojure.core/require (quote undo.core)) (clojure.core/println @user/log)' 2>"$tmp/log.u2" || true)"
+u2_hit="$(grep -c '\[jolt.aot\] hit-ir undo\.core' "$tmp/log.u2" || true)"
+u2_rec="$(grep -c '\[jolt.aot\] corrupt ir-cache for undo\.core, recompiling' "$tmp/log.u2" || true)"
+u3="$(cd "$tmp/p5" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c5" JOLT_DEBUG=1 JOLT_QUIET=1 \
+      "$jolt" -e '(def log (atom [])) (in-ns (quote undo.core)) (clojure.core/require (quote undo.core)) (clojure.core/println @user/log)' 2>"$tmp/log" || true)"
+u3_hit="$(grep -c '\[jolt.aot\] hit-ir undo\.core' "$tmp/log" || true)"
+rm -rf "$c5"
+if [ "$u1" = "[{:a 2}]" ] && [ "$u2" = "[{:a 2} {:a 2}]" ] \
+   && [ "$u2_hit" = 1 ] && [ "$u2_rec" = 1 ] \
+   && [ "$u3" = "[{:a 2}]" ] && [ "$u3_hit" = 1 ]; then
+  ok "(l) failed .jirc replay after runtime eval invalidates resolve cache on undo"
+else
+  [ "$u2" != "[{:a 2} {:a 2}]" ] && cp "$tmp/log.u2" "$tmp/log"
+  bad "(l) u1='$u1' u2='$u2' u2_hit=$u2_hit u2_rec=$u2_rec u3='$u3' u3_hit=$u3_hit"
+fi
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]

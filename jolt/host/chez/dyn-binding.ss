@@ -441,7 +441,9 @@
              (new (apply jolt-invoke f old args)))
         (iref-validate v new)
         (var-root-set! v new)
-        (var-cell-defined?-set! v #t)
+        (unless (var-cell-defined? v)
+          (var-cell-defined?-set! v #t)
+          (jolt-ns-resolve-bump! (var-cell-ns v)))
         (iref-notify v old new)
         new))))
 

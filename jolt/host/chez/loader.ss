@@ -2688,9 +2688,12 @@
         (unless was-defined?
           (let ((c (jolt-with-mutex var-table-mu (hashtable-ref var-table k #f))))
             (when c
-              (var-cell-defined?-set! c #f)
-              (var-cell-macro?-set! c #f)
-              (var-cell-dynamic?-set! c #f)))))
+              (let ((was-def? (var-cell-defined? c)))
+                (var-cell-defined?-set! c #f)
+                (var-cell-macro?-set! c #f)
+                (var-cell-dynamic?-set! c #f)
+                (when was-def?
+                  (jolt-ns-resolve-bump! (var-cell-ns c))))))))
       ks was)))
 ;; A namespace load from source is RT.load, which is Compiler.load: what a
 ;; top-level form's run throws leaves it as a CompilerException naming the file
