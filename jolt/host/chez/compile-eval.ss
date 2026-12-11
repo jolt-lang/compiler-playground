@@ -1286,8 +1286,10 @@
                 (else
                  ;; Check whether the head is a macro before allocating a name
                  ;; frame, hashing the form, or allocating a per-form clean
-                 ;; walk table (symbol resolution uses the per-thread resolve
-                 ;; cache in host-contract.ss, not ctx).
+                 ;; walk table. This head probe calls hc-resolve-cell* directly
+                 ;; (uncached, bypassing the per-thread resolve cache in
+                 ;; host-contract.ss; hc-resolve-cell uses that cache in the
+                 ;; later expansion steps).
                  (let ((ctx (make-chez-actx ns 'skip)))
                    (if (not (macro-var? (hc-resolve-cell* ctx h)))
                        '()
