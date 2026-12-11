@@ -788,5 +788,34 @@ else
   bad "(z) z_pop='$z_pop' z_out='$z_out'"
 fi
 
+# (aa) Scope exit clears pre-read .jirc bytevector for a dep keyed during root lookup that never loads
+mkdir -p "$tmp/p_scope/src/sc" "$tmp/c_scope"
+echo '{:paths ["src"]}' > "$tmp/p_scope/deps.edn"
+cat > "$tmp/p_scope/src/sc/dep.clj" <<'EOF'
+(ns sc.dep)
+(defn val [] 10)
+EOF
+cat > "$tmp/p_scope/src/sc/root.clj" <<'EOF'
+(ns sc.root)
+(def loaded-dep?
+  (if (find-ns 'sc.skip)
+    false
+    (do (require 'sc.dep) true)))
+(defn val [] (if loaded-dep? ((resolve 'sc.dep/val)) 42))
+EOF
+c_scope="$tmp/c_scope"
+aa_pop="$(cd "$tmp/p_scope" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_scope" JOLT_QUIET=1 \
+          "$jolt" -e "(require (quote sc.root)) (println (sc.root/val))" 2>"$tmp/log" || true)"
+aa_expr="(require (quote jolt.scheme)) (jolt.scheme/eval-string \"(load \\\"$tmp/z_inst.ss\\\")\") (create-ns (quote sc.skip)) (require (quote sc.root)) (println (sc.root/val) (nil? (find-ns (quote sc.dep))) (jolt.scheme/eval-string \"(z-summary)\"))"
+aa_out="$(cd "$tmp/p_scope" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c_scope" JOLT_DEBUG=1 JOLT_QUIET=1 \
+          "$jolt" -e "$aa_expr" 2>"$tmp/log" || true)"
+aa_hit="$(grep -c '\[jolt.aot\] hit-ir sc\.root' "$tmp/log" || true)"
+if [ "$aa_pop" = 10 ] && [ "$aa_hit" = 1 ] \
+   && [ "$aa_out" = "42 true memo=2 pinned=0 full=2 only=0 file=0" ]; then
+  ok "(aa) scope exit clears pre-read .jirc bytevector of dep that never loads"
+else
+  bad "(aa) aa_pop='$aa_pop' aa_hit=$aa_hit aa_out='$aa_out'"
+fi
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]
