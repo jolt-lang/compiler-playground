@@ -1425,7 +1425,8 @@ priv fn bd_div_integral_and_rem(
     ua: bbp.vm.integer.BigInt,
     sa: i32,
     ub: bbp.vm.integer.BigInt,
-    sb: i32
+    sb: i32,
+    mc_opt: Option<jolt.rt.jvm_nio_util.MathContextData>
 ) -> Result<(bbp.vm.integer.BigInt, i32, bbp.vm.integer.BigInt, i32), str> {
     if ub.d.is_empty() {
         return .Err("ArithmeticException: Division by zero")
@@ -1433,18 +1434,34 @@ priv fn bd_div_integral_and_rem(
     let (xa, xb, common_sc) = jolt.vm.ops.bigdec_align_bigints(ua, sa, ub, sb)
     let (q_int, r_unscaled) = jolt.vm.ops.bigint_div_rem(xa, xb)
     let pref_scale = sa.to_i64() - sb.to_i64()
-    // Adjust integral quotient scale toward pref_scale (Java BigDecimal.divideToIntegralValue):
+    if q_int.d.is_empty() {
+        return .Ok((bbp.vm.integer.BigInt.zero(), check_scale_i32(pref_scale)?, move r_unscaled, common_sc))
+    }
     let q_out = move q_int
     let q_sc: i64 = 0
-    if pref_scale > 0 {
-        q_out = jolt.vm.ops.bigint_mul(q_out, jolt.vm.ops.bigint_pow10(pref_scale.to_u64()))
-        q_sc = pref_scale
-    } else if pref_scale < 0 {
-        // Strip trailing zeros from q_out down to pref_scale
-        while q_sc > pref_scale && !q_out.d.is_empty() && bbp.vm.integer.rem_small_u64(q_out, 10u64) == 0u64 {
+    if pref_scale < 0 {
+        while q_sc > pref_scale && bbp.vm.integer.rem_small_u64(q_out, 10u64) == 0u64 {
             let _ = bbp.vm.integer.divide_small_u64(mut q_out, 10u64)
             q_sc -= 1
         }
+    }
+    if mc_opt is .Some(mc) && mc.precision > 0i32 {
+        let q_prec = bigint_decimal_precision(q_out)
+        if q_prec > mc.precision.to_i64() {
+            return .Err("ArithmeticException: Division impossible")
+        }
+        if pref_scale > q_sc {
+            let max_add = mc.precision.to_i64() - q_prec
+            let want_add = pref_scale - q_sc
+            let raise = if max_add < want_add { max_add } else { want_add }
+            if raise > 0 {
+                q_out = jolt.vm.ops.bigint_mul(q_out, jolt.vm.ops.bigint_pow10(raise.to_u64()))
+                q_sc += raise
+            }
+        }
+    } else if pref_scale > 0 {
+        q_out = jolt.vm.ops.bigint_mul(q_out, jolt.vm.ops.bigint_pow10(pref_scale.to_u64()))
+        q_sc = pref_scale
     }
     .Ok((move q_out, check_scale_i32(q_sc)?, move r_unscaled, common_sc))
 }
@@ -1480,26 +1497,31 @@ priv fn bd_pow_mc(
     n: i64,
     mc: jolt.rt.jvm_nio_util.MathContextData
 ) -> Result<(bbp.vm.integer.BigInt, i32), str> {
-    if n < -999999999 || n > 999999999 {
-        return .Err("ArithmeticException: Invalid operation")
-    }
     if mc.precision == 0i32 {
-        if n < 0 {
+        if n < 0 || n > 999999999 {
             return .Err("ArithmeticException: Invalid operation")
         }
         let u = bbp.vm.integer.pow(ua, n)
         let sc = check_scale_i32(sa.to_i64() * n)?
         return .Ok((move u, sc))
     }
+    if n < -999999999 || n > 999999999 {
+        return .Err("ArithmeticException: Invalid operation")
+    }
     if n == 0 {
         return .Ok((jolt.vm.ops.bigint_from_i64(1), 0i32))
     }
-    // Use working MathContext with extra guard digits (per Java BigDecimal.pow(int, MathContext))
     let abs_n = if n < 0 { 0 - n } else { n }
-    let extra = bigint_decimal_precision(jolt.vm.ops.bigint_from_i64(abs_n)) + 2
-    let work_prec = mc.precision.to_i64() + extra
+    let elength = bigint_decimal_precision(jolt.vm.ops.bigint_from_i64(abs_n))
+    if elength > mc.precision.to_i64() {
+        return .Err("ArithmeticException: Invalid operation")
+    }
+    let work_prec = mc.precision.to_i64() + elength + 1
+    if work_prec > 2147483647 {
+        return .Err("ArithmeticException: Overflow")
+    }
     let work_mc = jolt.rt.jvm_nio_util.MathContextData {
-        precision: if work_prec > 2147483647 { 2147483647i32 } else { work_prec.to_i32() }
+        precision: work_prec.to_i32()
         rounding_mode: mc.rounding_mode
     }
     let acc_u = jolt.vm.ops.bigint_from_i64(1)
@@ -1525,7 +1547,8 @@ priv fn bd_pow_mc(
         }
     }
     if n < 0 {
-        return bd_divide_mc(jolt.vm.ops.bigint_from_i64(1), 0i32, acc_u, acc_sc, mc)
+        let (qu, qsc) = bd_divide_mc(jolt.vm.ops.bigint_from_i64(1), 0i32, acc_u, acc_sc, work_mc)?
+        return round_bd_to_mc(move qu, qsc.to_i64(), mc)
     }
     round_bd_to_mc(move acc_u, acc_sc.to_i64(), mc)
 }
@@ -1700,41 +1723,32 @@ pub fn dispatch_bigdec_method_ext(
     }
     if method == "divideToIntegralValue" && (args.len() == 1 || args.len() == 2) {
         let (ub, sb) = arg_bigdec(heap, args[0])?
-        let (qu, qsc, _, _) = bd_div_integral_and_rem(ua, sa, ub, sb)?
-        if args.len() == 2 {
-            let mc = extract_math_context(heap, store, args[1])?
-            if mc.precision > 0i32 && bigint_decimal_precision(qu) > mc.precision.to_i64() {
-                return .Err("ArithmeticException: Division impossible")
-            }
+        let mc_opt: Option<jolt.rt.jvm_nio_util.MathContextData> = if args.len() == 2 {
+            .Some(extract_math_context(heap, store, args[1])?)
+        } else {
+            .None
         }
+        let (qu, qsc, _, _) = bd_div_integral_and_rem(ua, sa, ub, sb, mc_opt)?
         return .Ok(make_bd_from_bigint(mut heap, move qu, qsc))
     }
     if method == "remainder" && (args.len() == 1 || args.len() == 2) {
         let (ub, sb) = arg_bigdec(heap, args[0])?
-        let (qu, _, ru, rsc) = bd_div_integral_and_rem(ua, sa, ub, sb)?
-        if args.len() == 2 {
-            let mc = extract_math_context(heap, store, args[1])?
-            if mc.precision > 0i32 && bigint_decimal_precision(qu) > mc.precision.to_i64() {
-                return .Err("ArithmeticException: Division impossible")
-            }
-            let (r2u, r2sc) = round_bd_to_mc(move ru, rsc.to_i64(), mc)?
-            return .Ok(make_bd_from_bigint(mut heap, move r2u, r2sc))
+        let mc_opt: Option<jolt.rt.jvm_nio_util.MathContextData> = if args.len() == 2 {
+            .Some(extract_math_context(heap, store, args[1])?)
+        } else {
+            .None
         }
+        let (_, _, ru, rsc) = bd_div_integral_and_rem(ua, sa, ub, sb, mc_opt)?
         return .Ok(make_bd_from_bigint(mut heap, move ru, rsc))
     }
     if method == "divideAndRemainder" && (args.len() == 1 || args.len() == 2) {
         let (ub, sb) = arg_bigdec(heap, args[0])?
-        let (qu, qsc, ru, rsc) = bd_div_integral_and_rem(ua, sa, ub, sb)?
-        if args.len() == 2 {
-            let mc = extract_math_context(heap, store, args[1])?
-            if mc.precision > 0i32 && bigint_decimal_precision(qu) > mc.precision.to_i64() {
-                return .Err("ArithmeticException: Division impossible")
-            }
-            let (r2u, r2sc) = round_bd_to_mc(move ru, rsc.to_i64(), mc)?
-            let qv = make_bd_from_bigint(mut heap, move qu, qsc)
-            let rv = make_bd_from_bigint(mut heap, move r2u, r2sc)
-            return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, [qv, rv], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
+        let mc_opt: Option<jolt.rt.jvm_nio_util.MathContextData> = if args.len() == 2 {
+            .Some(extract_math_context(heap, store, args[1])?)
+        } else {
+            .None
         }
+        let (qu, qsc, ru, rsc) = bd_div_integral_and_rem(ua, sa, ub, sb, mc_opt)?
         let qv = make_bd_from_bigint(mut heap, move qu, qsc)
         let rv = make_bd_from_bigint(mut heap, move ru, rsc)
         return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, [qv, rv], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
@@ -2637,7 +2651,7 @@ priv fn u64_to_unit_f64(r: u64) -> f64 {
     (r >> 11u64).to_f64() / 9007199254740992.0
 }
 
-pub fn math_random_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
+priv fn math_random_pure(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore) -> jolt.vm.value.JVal {
     let r = splitmix64_step(mut store.rng_state)
     jolt.vm.ops.make_double(mut heap, u64_to_unit_f64(r))
 }
