@@ -186,6 +186,59 @@ All 14 Epic #11 workstreams (`A1–A5` and `#13–#21`) have been implemented, i
 
 ---
 
+## 4.2 Counted array loops and scalar power (base `980ea44e4`)
+
+Both runs of `bb benchmarks/opt-spike/bench.bb` on macOS ARM64 agreed on all
+seven checksums, including `206052459` for gamma. To check timing variability,
+we also ran 11 rounds with fresh processes, rotating and reversing the order
+of the two Blood binaries, Chez modes and C reference. Each cell is the
+median of the per-process medians in milliseconds.
+
+| Kernel | Blood run before | Blood run after | Blood compile before | Blood compile after | Chez opt+cw |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| sum-squares 500k | 1.787 | 1.788 | 1.788 | 1.787 | 3.084 |
+| fib 32 | 12.646 | 12.813 | 12.586 | 12.384 | 16.446 |
+| tak 24 16 8 | 4.468 | 4.576 | 4.721 | 4.900 | 5.908 |
+| protocol dispatch 500k | 0.348 | 0.348 | 0.348 | 0.348 | 2.265 |
+| record field 500k | 0.348 | 0.349 | 0.348 | 0.348 | 3.105 |
+| double-array gamma 64k | 0.946 | 0.578 | 0.947 | 0.580 | 0.708 |
+| float-array rgb-pow 32k | 1.367 | 0.859 | 1.365 | 0.860 | 3.618 |
+
+Gamma also took 0.702 ms in Chez `run`, 0.703 ms in Chez `build` and
+0.434 ms in C. In 41 additional Blood-only rounds, gamma improved in
+every pair for both modes. The smaller changes in `tak` varied across runs.
+Its `compile` median went from 4.505 to 4.497 ms and `run` from 4.461 to 4.521 ms.
+
+### What changed in the generated code
+
+- In the original SSA, representation selection created the unboxed limit
+  and two FP literals after loop-invariant code motion. A second pass moves
+  them out of the loop. A snapshot at the first header instruction allows
+  both bounds checks to run once if the loop executes. A failed check
+  resumes before the first iteration so earlier stores and exceptions keep
+  their order. The checked increment, backedge poll and return NaN-box
+  check remain in place.
+- ARM64 gamma shrank from 37 to 22 instructions in the header and body
+  combined. The allocator keeps the array pointers in `x25/x26`, limit and
+  index in `x27/x28`, and constants and sum in `d8–d10`. The prologue saves
+  those registers once. All three per-iteration stack loads disappeared.
+  The call still takes `d0/d1` and returns in `d0`, followed by `fsqrt`.
+- On System V x86-64, `r14/r15` hold the index and limit. The call uses
+  `xmm0/xmm1`, returns in `xmm0` and feeds `sqrtsd`. All XMM registers are
+  caller-saved. The frame grew from 10 to 18 spill slots, but the loop now
+  reloads five values instead of six. Debian 13 native gamma took 0.806
+  and 0.857 ms in two runs, down from 0.961 ms. All seven checksums matched
+  `run --no-tier2`.
+- The original Blood `pow` wrapper saved thread state and used split
+  products. The [new math-table entry](native/pow.c) uses hardware FMA
+  for exact residuals and falls back to Blood when the final reduction
+  could round differently. The [bitwise test](src/opt/abi_proof_tests.blood)
+  compares the selected entry directly with `std.f64.pow`.
+- Chez ARM64 uses `flexpt` and `fsqrt` but still checks both flvectors,
+  reloads the constants and boxes the accumulator each iteration. Clang
+  `-O2 -fno-fast-math` unrolls the C loop four ways and eliminates the
+  destination stores because the reference never reads the output array.
+
 ## 5. Reproduction Commands
 
 ### 5.1 Build Blood Jolt Release Binary
