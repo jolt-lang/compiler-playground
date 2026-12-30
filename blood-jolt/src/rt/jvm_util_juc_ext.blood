@@ -20,11 +20,13 @@ pub const RT_CONT_EXT_BASE: u32 = 400u32
 pub const RT_CONT_EXT_COMPARE: u32 = 400u32
 pub const RT_CONT_EXT_BINSEARCH: u32 = 401u32
 pub const RT_CONT_EXT_ATOMIC: u32 = 402u32
-pub const RT_CONT_EXT_CHM_COMPUTE: u32 = 403u32
+pub const RT_CONT_EXT_CHM_ENTRY_SET_VALUE: u32 = 403u32
 pub const RT_CONT_EXT_CHM_FOREACH: u32 = 404u32
 pub const RT_CONT_EXT_CF_ASYNC: u32 = 405u32
 pub const RT_CONT_EXT_CF_DRAIN: u32 = 406u32
 pub const RT_CONT_EXT_PBQ_CMP: u32 = 407u32
+pub const RT_CONT_EXT_PBQ_WAIT: u32 = 408u32
+pub const RT_CONT_EXT_PBQ_DRAIN: u32 = 409u32
 pub const RT_CONT_EXT_END: u32 = 420u32
 
 // ============================================================================
@@ -36,11 +38,13 @@ pub struct LocaleData {
     pub country: str
     pub variant: str
     pub script: str
+    pub extensions: str
 }
 
 pub struct BitSetData {
     pub words: Vec<u64>
-    pub min_words: u64
+    pub capacity_words: u64
+    pub size_is_sticky: bool
 }
 
 @derive(Copy)
@@ -61,6 +65,8 @@ pub struct SyncQueueData {
 }
 
 pub struct PriorityBlockingQueueData {
+    pub mutation_owner: u32
+    pub mutation_waiters: Vec<jolt.vm.stack.FiberWaiter>
     pub items: Vec<jolt.vm.value.JVal>
     pub comparator: jolt.vm.value.JVal
     pub take_waiters: Vec<jolt.vm.stack.FiberWaiter>
@@ -138,7 +144,7 @@ pub fn ExtStore.new() -> ExtStore {
     ExtStore {
         locales: []
         free_locales: []
-        default_locale: LocaleData { language: "en", country: "US", variant: "", script: "" }
+        default_locale: LocaleData { language: "en", country: "US", variant: "", script: "", extensions: "" }
         bit_sets: []
         free_bit_sets: []
         heap_typed_bufs: []
@@ -367,14 +373,19 @@ pub fn gc_visit_ext_obj_with_waiters(
             ext.sync_queues[idx].put_waiters = move kept
         }
     } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_PRIORITY_BLOCKING_QUEUE && idx < ext.pb_queues.len() {
+        let owner = ext.pb_queues[idx].mutation_owner
+        if owner != jolt.vm.value.NO_ID { out_fibers.push(owner) }
+        if !ext.pb_queues[idx].mutation_waiters.is_empty() {
+            ext.pb_queues[idx].mutation_waiters = prune_waiters(fibers, ext.pb_queues[idx].mutation_waiters, mut out_fibers)
+        }
         if !ext.pb_queues[idx].take_waiters.is_empty() {
             ext.pb_queues[idx].take_waiters = prune_waiters(fibers, ext.pb_queues[idx].take_waiters, mut out_fibers)
         }
     }
 }
 
-pub fn gc_visit_ext_roots(ext: ExtStore, mut out_roots: Vec<jolt.vm.value.JVal>) {
-    ext.cf_dependents.for_each { _, deps =>
+pub fn gc_visit_cf_dependents(ext: ExtStore, src_pidx: u32, mut out_roots: Vec<jolt.vm.value.JVal>) {
+    if ext.cf_dependents.get_view(src_pidx) is .Some(deps) {
         for d in deps {
             out_roots.push(d.fn_val)
             out_roots.push(d.dst_cf)
@@ -406,12 +417,13 @@ pub fn reclaim_ext_obj(mut ext: ExtStore, kind: u32, payload_idx: u32) {
         ext.locales[u].country = ""
         ext.locales[u].variant = ""
         ext.locales[u].script = ""
+        ext.locales[u].extensions = ""
         ext.free_locales.push(payload_idx)
         return
     }
     if kind == jolt.rt.jvm_nio_util.JVM_KIND_BIT_SET && u < ext.bit_sets.len() {
         let _ = std.mem.replace(mut ext.bit_sets[u].words, [])
-        ext.bit_sets[u].min_words = 0u64
+        ext.bit_sets[u].capacity_words = 0u64
         ext.free_bit_sets.push(payload_idx)
         return
     }
@@ -425,6 +437,8 @@ pub fn reclaim_ext_obj(mut ext: ExtStore, kind: u32, payload_idx: u32) {
         let _ = std.mem.replace(mut ext.pb_queues[u].items, [])
         ext.pb_queues[u].comparator = nil_v
         let _ = std.mem.replace(mut ext.pb_queues[u].take_waiters, [])
+        let _ = std.mem.replace(mut ext.pb_queues[u].mutation_waiters, [])
+        ext.pb_queues[u].mutation_owner = jolt.vm.value.NO_ID
         ext.free_pb_queues.push(payload_idx)
         return
     }
@@ -548,7 +562,7 @@ priv fn is_direct_callable(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bo
     }
 }
 
-priv fn resolve_callable(
+pub fn resolve_callable(
     vm: jolt.vm.eval.Vm,
     fn_obj: jolt.vm.value.JVal,
     method_names: [str],
@@ -579,10 +593,11 @@ priv fn resolve_callable(
 // ============================================================================
 
 @overflow(wrap)
-priv fn str_java_hash(s: str) -> i32 {
-    let h: u32 = 0u32
+priv fn locale_hash_append(s: str, initial: u32, fold_ascii: bool) -> u32 {
+    let h = initial
     for cp in s.chars() {
-        let u: u32 = cp
+        let raw: u32 = cp
+        let u = if fold_ascii && raw >= 65u32 && raw <= 90u32 { raw + 32u32 } else { raw }
         if u <= 0xFFFFu32 {
             h = h * 31u32 + u
         } else {
@@ -593,20 +608,19 @@ priv fn str_java_hash(s: str) -> i32 {
             h = h * 31u32 + lo
         }
     }
-    h.to_i32()
+    h
 }
 
-@overflow(wrap)
 pub fn locale_hash_code(loc: LocaleData) -> i32 {
-    let h = str_java_hash(loc.language).to_u32()
-    h = h * 31u32 + str_java_hash(loc.script).to_u32()
-    h = h * 31u32 + str_java_hash(loc.country).to_u32()
-    h = h * 31u32 + str_java_hash(loc.variant).to_u32()
-    h.to_i32()
+    let h = locale_hash_append(loc.language, 0u32, true)
+    h = locale_hash_append(loc.script, h, true)
+    h = locale_hash_append(loc.country, h, true)
+    h = locale_hash_append(loc.variant, h, false)
+    (h ^ jolt.vm.intern.hash_utf8_as_utf16_java(loc.extensions).to_u32()).to_i32()
 }
 
 pub fn locale_equals(a: LocaleData, b: LocaleData) -> bool {
-    a.language == b.language && a.country == b.country && a.variant == b.variant && a.script == b.script
+    a.language == b.language && a.country == b.country && a.variant == b.variant && a.script == b.script && a.extensions == b.extensions
 }
 
 pub fn locale_to_string(loc: LocaleData) -> str {
@@ -616,7 +630,7 @@ pub fn locale_to_string(loc: LocaleData) -> str {
     let has_scr = !loc.script.is_empty()
     if !has_lang && !has_ctry && !has_var && !has_scr { return "" }
     let out = loc.language.clone()
-    if has_ctry || (has_lang && (has_var || has_scr)) {
+    if has_ctry || (has_lang && (has_var || has_scr || !loc.extensions.is_empty())) {
         out.push("_")
         out.push(loc.country)
     }
@@ -624,17 +638,21 @@ pub fn locale_to_string(loc: LocaleData) -> str {
         out.push("_")
         out.push(loc.variant)
     }
-    if has_scr && (has_lang || has_ctry) {
-        if !has_var { out.push("_") }
+    if (has_scr || !loc.extensions.is_empty()) && (has_lang || has_ctry) {
         out.push("_#")
-        out.push(loc.script)
+        if has_scr {
+            out.push(loc.script)
+            if !loc.extensions.is_empty() { out.push("_") }
+        }
+        out.push(loc.extensions)
     }
     move out
 }
 
 priv fn locale_to_language_tag(loc: LocaleData) -> str {
     if loc.language.is_empty() && loc.script.is_empty() && loc.country.is_empty() && loc.variant.is_empty() {
-        return "und"
+        if loc.extensions.starts_with("x-") { return loc.extensions.clone() }
+        if loc.extensions.is_empty() { return "und" }
     }
     let out = if loc.language.is_empty() { "und" } else { loc.language.clone() }
     if !loc.script.is_empty() {
@@ -649,11 +667,15 @@ priv fn locale_to_language_tag(loc: LocaleData) -> str {
         out.push("-")
         out.push(loc.variant.replace("_", "-"))
     }
+    if !loc.extensions.is_empty() {
+        out.push("-")
+        out.push(loc.extensions)
+    }
     move out
 }
 
 priv fn alloc_locale_obj(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, move d: LocaleData) -> jolt.vm.value.JVal {
-    let id_key = "${d.language}|${d.script}|${d.country}|${d.variant}"
+    let id_key = "${d.language}|${d.script}|${d.country}|${d.variant}|${d.extensions}"
     let h = locale_hash_code(d)
     let p = alloc_locale_slot(mut store.ext, move d)
     let v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_LOCALE, jolt.rt.jvm_nio_util.JVM_KIND_LOCALE, p)
@@ -692,10 +714,55 @@ priv fn title_case_ascii(s: str) -> str {
     move out
 }
 
+priv fn is_ascii_alnum_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+priv fn parse_locale_extensions(parts: [str], start: u64) -> str {
+    if start >= parts.len() { return "" }
+    let idx = start
+    let extensions: Map<u8, str> = Map.new()
+    while idx < parts.len() {
+        let key_str = parts[idx].lower()
+        if key_str.len() != 1u64 || !is_ascii_alnum_str(key_str) { break }
+        let key = std.bytes.of_str(key_str)[0]
+        if extensions.contains(key) { break }
+        idx += 1u64
+        let ext = key_str.clone()
+        let start_idx = idx
+        let min_len = if key == 'x' { 1u64 } else { 2u64 }
+        while idx < parts.len() && parts[idx].len() >= min_len && parts[idx].len() <= 8u64 && is_ascii_alnum_str(parts[idx]) {
+            ext.push("-")
+            ext.push(parts[idx].lower())
+            idx += 1u64
+        }
+        if idx == start_idx { break }
+        extensions.insert(key, move ext)
+        if key == 'x' { break }
+    }
+    let out = ""
+    for key in 0u64..128u64 {
+        if key.to_u8() == 'x' { continue }
+        if extensions.get_view(key.to_u8()) is .Some(ext) {
+            if !out.is_empty() { out.push("-") }
+            out.push(ext)
+        }
+    }
+    if extensions.get_view('x') is .Some(ext) {
+        if !out.is_empty() { out.push("-") }
+        out.push(ext)
+    }
+    move out
+}
+
 priv fn parse_language_tag(tag: str) -> LocaleData {
     let trimmed = tag.trim()
     if trimmed.is_empty() || trimmed.lower() == "und" {
-        return LocaleData { language: "", country: "", variant: "", script: "" }
+        return LocaleData { language: "", country: "", variant: "", script: "", extensions: "" }
     }
     let parts = trimmed.split("-")
     let lang = ""
@@ -707,11 +774,13 @@ priv fn parse_language_tag(tag: str) -> LocaleData {
         let p0 = parts[idx].lower()
         if p0 == "und" {
             idx += 1
-        } else if (p0.len() >= 2 && p0.len() <= 3) && is_ascii_alpha_str(p0) {
+        } else if p0 == "x" {
+            return LocaleData { language: "", country: "", variant: "", script: "", extensions: parse_locale_extensions(parts, 0u64) }
+        } else if p0.len() >= 2 && p0.len() <= 8 && is_ascii_alpha_str(p0) {
             lang = move p0
             idx += 1
         } else {
-            return LocaleData { language: "", country: "", variant: "", script: "" }
+            return LocaleData { language: "", country: "", variant: "", script: "", extensions: "" }
         }
     }
     if idx < parts.len() && parts[idx].len() == 4 && is_ascii_alpha_str(parts[idx]) {
@@ -728,13 +797,13 @@ priv fn parse_language_tag(tag: str) -> LocaleData {
     while idx < parts.len() {
         let pv = parts[idx]
         if pv.len() == 1 { break }
-        if pv.len() >= 4 {
-            if !variant.is_empty() { variant.push("_") }
-            variant.push(pv)
-        }
+        let valid_len = (pv.len() >= 5u64 && pv.len() <= 8u64) || (pv.len() == 4u64 && std.bytes.of_str(pv)[0] >= '0' && std.bytes.of_str(pv)[0] <= '9')
+        if !valid_len || !is_ascii_alnum_str(pv) { break }
+        if !variant.is_empty() { variant.push("_") }
+        variant.push(pv)
         idx += 1
     }
-    LocaleData { language: move lang, country: move country, variant: move variant, script: move script }
+    LocaleData { language: move lang, country: move country, variant: move variant, script: move script, extensions: parse_locale_extensions(parts, idx) }
 }
 
 pub fn locale_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
@@ -744,7 +813,7 @@ pub fn locale_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.J
     let lang = arg_str(heap, args[0])?.lower()
     let country = if args.len() >= 2 { arg_str(heap, args[1])?.upper() } else { "" }
     let variant = if args.len() == 3 { arg_str(heap, args[2])? } else { "" }
-    .Ok(alloc_locale_obj(mut heap, mut store, LocaleData { language: move lang, country: move country, variant: move variant, script: "" }))
+    .Ok(alloc_locale_obj(mut heap, mut store, LocaleData { language: move lang, country: move country, variant: move variant, script: "", extensions: "" }))
 }
 
 pub fn dispatch_locale_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
@@ -755,6 +824,7 @@ pub fn dispatch_locale_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
                 country: store.ext.default_locale.country.clone()
                 variant: store.ext.default_locale.variant.clone()
                 script: store.ext.default_locale.script.clone()
+                extensions: store.ext.default_locale.extensions.clone()
             }
             return .Ok(alloc_locale_obj(mut heap, mut store, move d))
         }
@@ -782,7 +852,7 @@ pub fn dispatch_locale_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         }
         if preset is .Some((l, c)) {
             return .Ok(alloc_locale_obj(mut heap, mut store, LocaleData {
-                language: l.clone(), country: c.clone(), variant: "", script: ""
+                language: l.clone(), country: c.clone(), variant: "", script: "", extensions: ""
             }))
         }
     }
@@ -807,6 +877,7 @@ pub fn dispatch_locale_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             country: store.ext.locales[u].country.clone()
             variant: store.ext.locales[u].variant.clone()
             script: store.ext.locales[u].script.clone()
+            extensions: store.ext.locales[u].extensions.clone()
         }
         return .Ok(jolt.vm.value.JVal.nil())
     }
@@ -938,14 +1009,14 @@ pub fn bitset_to_string(bs: BitSetData) -> str {
 
 pub fn bitset_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if args.len() > 1 { return .Err("ArityException: BitSet expects 0 or 1 args") }
-    let min_words: u64 = if args.is_empty() {
+    let capacity_words: u64 = if args.is_empty() {
         1u64
     } else {
         let nbits = arg_i64(heap, args[0])?
         if nbits < 0 { return .Err("NegativeArraySizeException: nbits < 0: $nbits") }
         if nbits == 0 { 0u64 } else { ((nbits - 1) / 64 + 1).to_u64() }
     }
-    let p = alloc_bitset_slot(mut store.ext, BitSetData { words: [], min_words })
+    let p = alloc_bitset_slot(mut store.ext, BitSetData { words: [], capacity_words, size_is_sticky: !args.is_empty() })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BIT_SET, jolt.rt.jvm_nio_util.JVM_KIND_BIT_SET, p))
 }
 
@@ -967,7 +1038,7 @@ priv fn bitset_from_bytes(bytes: [u8]) -> BitSetData {
     }
     bs_trim(mut words)
     let mw = if words.len() > 0 { words.len() } else { 0u64 }
-    BitSetData { words: move words, min_words: mw }
+    BitSetData { words: move words, capacity_words: mw, size_is_sticky: false }
 }
 
 pub fn dispatch_bitset_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
@@ -985,7 +1056,7 @@ pub fn dispatch_bitset_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             }
             bs_trim(mut words)
             let mw = words.len()
-            let slot = alloc_bitset_slot(mut store.ext, BitSetData { words: move words, min_words: mw })
+            let slot = alloc_bitset_slot(mut store.ext, BitSetData { words: move words, capacity_words: mw, size_is_sticky: false })
             return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BIT_SET, jolt.rt.jvm_nio_util.JVM_KIND_BIT_SET, slot))
         }
         if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY || (k == jolt.rt.jvm_nio_util.JVM_KIND_SHARED_ARRAY && jolt.rt.jvm_classes.class_of_val(heap, args[0]) == jolt.rt.jvm_classes.CLS_BYTE_ARRAY) {
@@ -1007,7 +1078,7 @@ pub fn dispatch_bitset_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             }
             bs_trim(mut words)
             let mw = words.len()
-            let slot = alloc_bitset_slot(mut store.ext, BitSetData { words: move words, min_words: mw })
+            let slot = alloc_bitset_slot(mut store.ext, BitSetData { words: move words, capacity_words: mw, size_is_sticky: false })
             return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BIT_SET, jolt.rt.jvm_nio_util.JVM_KIND_BIT_SET, slot))
         }
         if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_BUFFER && p.to_u64() < store.byte_buffers.len() {
@@ -1072,6 +1143,14 @@ priv fn bs_other_words(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmS
     .Ok(p.to_u64())
 }
 
+priv fn bs_grow_capacity(mut bs: BitSetData, words_needed: u64) {
+    if words_needed > bs.capacity_words {
+        let doubled = bs.capacity_words * 2u64
+        bs.capacity_words = if doubled > words_needed { doubled } else { words_needed }
+        bs.size_is_sticky = false
+    }
+}
+
 pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     let u = pidx.to_u64()
     if u >= store.ext.bit_sets.len() { return .Err("IllegalStateException: invalid BitSet") }
@@ -1081,6 +1160,7 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         if args.len() == 1 {
             let idx = arg_i64(heap, args[0])?
             if idx < 0 { return .Err("IndexOutOfBoundsException: bitIndex < 0: $idx") }
+            bs_grow_capacity(mut store.ext.bit_sets[u], idx.to_u64() / 64u64 + 1u64)
             bs_set_bit(mut store.ext.bit_sets[u].words, idx.to_u64())
             return .Ok(nil_v)
         }
@@ -1089,6 +1169,7 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             if args[1].is_bool() {
                 if a0 < 0 { return .Err("IndexOutOfBoundsException: bitIndex < 0: $a0") }
                 if args[1].as_bool() {
+                    bs_grow_capacity(mut store.ext.bit_sets[u], a0.to_u64() / 64u64 + 1u64)
                     bs_set_bit(mut store.ext.bit_sets[u].words, a0.to_u64())
                 } else {
                     bs_clear_bit(mut store.ext.bit_sets[u].words, a0.to_u64())
@@ -1097,6 +1178,7 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             }
             let a1 = arg_i64(heap, args[1])?
             bs_check_range(a0, a1)?
+            if a1 > a0 { bs_grow_capacity(mut store.ext.bit_sets[u], (a1.to_u64() + 63u64) / 64u64) }
             for i in a0.to_u64()..a1.to_u64() { bs_set_bit(mut store.ext.bit_sets[u].words, i) }
             return .Ok(nil_v)
         }
@@ -1105,6 +1187,7 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             let a1 = arg_i64(heap, args[1])?
             bs_check_range(a0, a1)?
             let val = jolt.vm.value.is_truthy(args[2])
+            if val && a1 > a0 { bs_grow_capacity(mut store.ext.bit_sets[u], (a1.to_u64() + 63u64) / 64u64) }
             for i in a0.to_u64()..a1.to_u64() {
                 if val { bs_set_bit(mut store.ext.bit_sets[u].words, i) }
                 else { bs_clear_bit(mut store.ext.bit_sets[u].words, i) }
@@ -1135,6 +1218,7 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         if args.len() == 1 {
             let idx = arg_i64(heap, args[0])?
             if idx < 0 { return .Err("IndexOutOfBoundsException: bitIndex < 0: $idx") }
+            bs_grow_capacity(mut store.ext.bit_sets[u], idx.to_u64() / 64u64 + 1u64)
             bs_flip_bit(mut store.ext.bit_sets[u].words, idx.to_u64())
             return .Ok(nil_v)
         }
@@ -1142,6 +1226,7 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             let a0 = arg_i64(heap, args[0])?
             let a1 = arg_i64(heap, args[1])?
             bs_check_range(a0, a1)?
+            if a1 > a0 { bs_grow_capacity(mut store.ext.bit_sets[u], (a1.to_u64() + 63u64) / 64u64) }
             for i in a0.to_u64()..a1.to_u64() { bs_flip_bit(mut store.ext.bit_sets[u].words, i) }
             return .Ok(nil_v)
         }
@@ -1169,7 +1254,7 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
                     bs_set_bit(mut out_w, i - from_u)
                 }
             }
-            let slot = alloc_bitset_slot(mut store.ext, BitSetData { words: move out_w, min_words: 1u64 })
+            let slot = alloc_bitset_slot(mut store.ext, BitSetData { words: move out_w, capacity_words: if lim > from_u { (lim - from_u + 63u64) / 64u64 } else { 0u64 }, size_is_sticky: true })
             return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BIT_SET, jolt.rt.jvm_nio_util.JVM_KIND_BIT_SET, slot))
         }
     }
@@ -1185,10 +1270,8 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         return .Ok(jolt.vm.value.JVal.fixnum(len.to_i64()))
     }
     if method == "size" && args.is_empty() {
-        let wlen = store.ext.bit_sets[u].words.len()
-        let mw = store.ext.bit_sets[u].min_words
-        let eff = if wlen > mw { wlen } else { mw }
-        return .Ok(jolt.vm.value.JVal.fixnum((eff * 64).to_i64()))
+        let mw = store.ext.bit_sets[u].capacity_words
+        return .Ok(jolt.vm.value.JVal.fixnum((mw * 64).to_i64()))
     }
     if method == "isEmpty" && args.is_empty() {
         return .Ok(jolt.vm.value.JVal.bool_val(store.ext.bit_sets[u].words.is_empty()))
@@ -1296,6 +1379,7 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             let ocopy: Vec<u64> = []
             for w in store.ext.bit_sets[ou].words { ocopy.push(w) }
             if !ocopy.is_empty() {
+                bs_grow_capacity(mut store.ext.bit_sets[u], ocopy.len())
                 bs_ensure_word(mut store.ext.bit_sets[u].words, ocopy.len() - 1)
                 for i in 0..ocopy.len() {
                     store.ext.bit_sets[u].words[i] |= ocopy[i]
@@ -1312,6 +1396,7 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             let ocopy: Vec<u64> = []
             for w in store.ext.bit_sets[ou].words { ocopy.push(w) }
             if !ocopy.is_empty() {
+                bs_grow_capacity(mut store.ext.bit_sets[u], ocopy.len())
                 bs_ensure_word(mut store.ext.bit_sets[u].words, ocopy.len() - 1)
                 for i in 0..ocopy.len() {
                     store.ext.bit_sets[u].words[i] ^= ocopy[i]
@@ -1356,8 +1441,11 @@ pub fn dispatch_bitset_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
     if method == "clone" && args.is_empty() {
         let wcopy: Vec<u64> = []
         for w in store.ext.bit_sets[u].words { wcopy.push(w) }
-        let mw = store.ext.bit_sets[u].min_words
-        let slot = alloc_bitset_slot(mut store.ext, BitSetData { words: move wcopy, min_words: mw })
+        let mw = store.ext.bit_sets[u].capacity_words
+        let sticky = store.ext.bit_sets[u].size_is_sticky
+        let capacity = if sticky { mw } else { wcopy.len() }
+        store.ext.bit_sets[u].capacity_words = capacity
+        let slot = alloc_bitset_slot(mut store.ext, BitSetData { words: move wcopy, capacity_words: capacity, size_is_sticky: sticky })
         return .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BIT_SET, jolt.rt.jvm_nio_util.JVM_KIND_BIT_SET, slot))
     }
     if method == "toLongArray" && args.is_empty() {
@@ -2052,8 +2140,8 @@ pub fn try_dispatch_typed_buf_ext(
         || method == "hashCode"
         || method == "compareTo"
         || method == "toString"
-        || (method == "get" && (args.len() == 3 || (args.len() == 1 && is_matching_typed_array(heap, kind, args[0]))))
-        || (method == "put" && (args.len() == 3 || (args.len() == 1 && (is_matching_typed_array(heap, kind, args[0]) || (jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, sk, _)) && sk == kind)))))
+        || (method == "get" && (args.len() >= 2 || (args.len() == 1 && is_matching_typed_array(heap, kind, args[0]))))
+        || (method == "put" && (args.len() >= 3 || (args.len() == 2 && is_matching_typed_array(heap, kind, args[1])) || (args.len() == 1 && (is_matching_typed_array(heap, kind, args[0]) || (jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, sk, _)) && sk == kind)))))
     if is_ext_m {
         return .Some(dispatch_typed_buf_method_ext(mut heap, mut store, kind, recv, method, args))
     }
@@ -2216,19 +2304,23 @@ pub fn dispatch_typed_buf_method_ext(
             let raw = tb_read_u64(heap, store, kind, pidx, ai.to_u64())
             return .Ok(tb_raw_to_jval(mut heap, kind, raw))
         }
-        if args.len() == 3 {
-            if args[0].is_nil() { return .Err("NullPointerException") }
-            if !is_matching_typed_array(heap, kind, args[0]) { return .Err("ClassCastException: unexpected array type") }
-            let off = arg_i64(heap, args[1])?
-            let len = arg_i64(heap, args[2])?
-            let arr_len = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
+        if args.len() == 3 || args.len() == 4 || args.len() == 2 {
+            let absolute = args.len() != 3
+            let arr = args[if absolute { 1u64 } else { 0u64 }]
+            if arr.is_nil() { return .Err("NullPointerException") }
+            if !is_matching_typed_array(heap, kind, arr) { return .Err("ClassCastException: unexpected array type") }
+            let arr_len = jolt.rt.jvm_nio_util.array_length(heap, store, arr)?
+            let off = if args.len() == 2 { 0i64 } else { arg_i64(heap, args[args.len() - 2u64])? }
+            let len = if args.len() == 2 { arr_len } else { arg_i64(heap, args[args.len() - 1u64])? }
             if off < 0 || len < 0 || off > arr_len - len { return .Err("IndexOutOfBoundsException") }
-            let rem = if lim > pos { (lim - pos).to_i64() } else { 0i64 }
-            if len > rem { return .Err("BufferUnderflowException") }
+            let idx = if absolute { arg_i64(heap, args[0])? } else { pos.to_i64() }
+            if idx < 0 || idx > lim.to_i64() - len {
+                return .Err(if absolute { "IndexOutOfBoundsException" } else { "BufferUnderflowException" })
+            }
             let tmp: Vec<u64> = Vec.with_capacity(len.to_u64())
-            for i in 0..len.to_u64() { tmp.push(tb_read_u64(heap, store, kind, pidx, pos.to_u64() + i)) }
-            for i in 0..len.to_u64() { tb_arr_write_u64(heap, mut store, kind, args[0], off.to_u64() + i, tmp[i]) }
-            tb_set_pos(mut store, pidx, pos + len.to_u32())
+            for i in 0..len.to_u64() { tmp.push(tb_read_u64(heap, store, kind, pidx, idx.to_u64() + i)) }
+            for i in 0..len.to_u64() { tb_arr_write_u64(heap, mut store, kind, arr, off.to_u64() + i, tmp[i]) }
+            if !absolute { tb_set_pos(mut store, pidx, pos + len.to_u32()) }
             return .Ok(recv)
         }
     }
@@ -2265,26 +2357,30 @@ pub fn dispatch_typed_buf_method_ext(
             tb_set_pos(mut store, pidx, pos + 1u32)
             return .Ok(recv)
         }
-        if args.len() == 2 {
+        if args.len() == 2 && !is_matching_typed_array(heap, kind, args[1]) {
             let ai = arg_i64(heap, args[0])?
             if ai < 0 || ai >= lim.to_i64() { return .Err("IndexOutOfBoundsException") }
             let raw = tb_jval_to_raw(heap, kind, args[1])?
             tb_write_u64(heap, mut store, kind, pidx, ai.to_u64(), raw)
             return .Ok(recv)
         }
-        if args.len() == 3 {
-            if args[0].is_nil() { return .Err("NullPointerException") }
-            if !is_matching_typed_array(heap, kind, args[0]) { return .Err("ClassCastException: unexpected array type") }
-            let off = arg_i64(heap, args[1])?
-            let len = arg_i64(heap, args[2])?
-            let arr_len = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
+        if args.len() == 3 || args.len() == 4 || (args.len() == 2 && is_matching_typed_array(heap, kind, args[1])) {
+            let absolute = args.len() != 3
+            let arr = args[if absolute { 1u64 } else { 0u64 }]
+            if arr.is_nil() { return .Err("NullPointerException") }
+            if !is_matching_typed_array(heap, kind, arr) { return .Err("ClassCastException: unexpected array type") }
+            let arr_len = jolt.rt.jvm_nio_util.array_length(heap, store, arr)?
+            let off = if args.len() == 2 { 0i64 } else { arg_i64(heap, args[args.len() - 2u64])? }
+            let len = if args.len() == 2 { arr_len } else { arg_i64(heap, args[args.len() - 1u64])? }
             if off < 0 || len < 0 || off > arr_len - len { return .Err("IndexOutOfBoundsException") }
-            let rem = if lim > pos { (lim - pos).to_i64() } else { 0i64 }
-            if len > rem { return .Err("BufferOverflowException") }
+            let idx = if absolute { arg_i64(heap, args[0])? } else { pos.to_i64() }
+            if idx < 0 || idx > lim.to_i64() - len {
+                return .Err(if absolute { "IndexOutOfBoundsException" } else { "BufferOverflowException" })
+            }
             let tmp: Vec<u64> = Vec.with_capacity(len.to_u64())
-            for i in 0..len.to_u64() { tmp.push(tb_arr_read_u64(heap, store, kind, args[0], off.to_u64() + i)) }
-            for i in 0..len.to_u64() { tb_write_u64(heap, mut store, kind, pidx, pos.to_u64() + i, tmp[i]) }
-            tb_set_pos(mut store, pidx, pos + len.to_u32())
+            for i in 0..len.to_u64() { tmp.push(tb_arr_read_u64(heap, store, kind, arr, off.to_u64() + i)) }
+            for i in 0..len.to_u64() { tb_write_u64(heap, mut store, kind, pidx, idx.to_u64() + i, tmp[i]) }
+            if !absolute { tb_set_pos(mut store, pidx, pos + len.to_u32()) }
             return .Ok(recv)
         }
     }
@@ -2318,6 +2414,11 @@ pub fn dispatch_typed_buf_method_ext(
 priv fn natural_compare(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<i32, str> {
     if a.is_nil() || b.is_nil() { return .Err("NullPointerException") }
     if a.word == b.word { return .Ok(0i32) }
+    if a.is_string() && b.is_string() {
+        let av = jolt.vm.intern.get_str_view(heap.intern.strings, a.as_string_id())
+        let bv = jolt.vm.intern.get_str_view(heap.intern.strings, b.as_string_id())
+        return .Ok(jolt.vm.intern.compare_utf8_as_utf16_java(av, bv))
+    }
     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) is .Some((_, ka, pa)) {
         if jolt.rt.jvm_nio_util.get_jvm_obj(heap, b) is .Some((_, kb, pb)) {
             if ka != kb { return .Err("ClassCastException: values not comparable") }
@@ -2554,7 +2655,7 @@ priv fn cmp_step_drive(
                         for x in tail { st.push(x) }
                         return .Step(.CallAndResume {
                             cont_kind, step: 1u32, meta0, meta1, state_regs: move st
-                            catch_throw: false, has_cleanup: false, replay_safe: false
+                            catch_throw: false, has_cleanup: cont_kind == RT_CONT_EXT_PBQ_CMP, replay_safe: false
                             callee, args: move cargs
                         })
                     }
@@ -2577,7 +2678,7 @@ priv fn cmp_step_drive(
             for x in tail { st.push(x) }
             return .Step(.CallAndResume {
                 cont_kind, step: 0u32, meta0, meta1, state_regs: move st
-                catch_throw: false, has_cleanup: false, replay_safe: false
+                catch_throw: false, has_cleanup: cont_kind == RT_CONT_EXT_PBQ_CMP, replay_safe: false
                 callee, args: move cargs
             })
         }
@@ -2636,7 +2737,7 @@ priv fn cmp_resume_unpack(
         for x in tail { st.push(x) }
         return .Step(.CallAndResume {
             cont_kind, step: 2u32, meta0: ri.meta0, meta1: ri.meta1, state_regs: move st
-            catch_throw: false, has_cleanup: false, replay_safe: false
+            catch_throw: false, has_cleanup: cont_kind == RT_CONT_EXT_PBQ_CMP, replay_safe: false
             callee, args: move cargs
         })
     }
@@ -2737,14 +2838,6 @@ pub fn dispatch_blocking_queue_ext(mut heap: jolt.vm.heap.Heap, mut store: jolt.
         if store.blocking_queues[u].items.is_empty() { return .Err("NoSuchElementException") }
         return .Ok(store.blocking_queues[u].items[0])
     }
-    if method == "remove" && args.is_empty() {
-        if store.blocking_queues[u].items.is_empty() { return .Err("NoSuchElementException") }
-        let v = store.blocking_queues[u].items[0]
-        let rest: Vec<jolt.vm.value.JVal> = []
-        for i in 1..store.blocking_queues[u].items.len() { rest.push(store.blocking_queues[u].items[i]) }
-        store.blocking_queues[u].items = move rest
-        return .Ok(v)
-    }
     if method == "iterator" && args.is_empty() {
         let items: Vec<jolt.vm.value.JVal> = []
         for x in store.blocking_queues[u].items { items.push(x) }
@@ -2838,7 +2931,8 @@ priv fn dispatch_sync_queue_resumable(
         rt.jvm.ext.sync_queues[u].put_waiters.push((w, rest[0]))
         return .Some(.Parked)
     }
-    if (mname == "take" && rest.is_empty()) || (mname == "poll" && (rest.is_empty() || rest.len() == 2)) {
+    let is_remove = mname == "remove" && rest.is_empty()
+    if is_remove || (mname == "take" && rest.is_empty()) || (mname == "poll" && (rest.is_empty() || rest.len() == 2)) {
         let is_take = mname == "take"
         let is_timed = mname == "poll" && rest.len() == 2
         if (is_take || is_timed) && cur_interrupted(mut vm, mut rt) {
@@ -2847,6 +2941,7 @@ priv fn dispatch_sync_queue_resumable(
         if sq_try_take_from_putter(mut vm, mut rt.jvm.ext, u) is .Some(v) {
             return .Some(.Return(v))
         }
+        if is_remove { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NO_SUCH_ELEMENT, "NoSuchElementException"))) }
         if mname == "poll" && rest.is_empty() { return .Some(.Return(nil_v)) }
         if slot == jolt.vm.value.NO_ID { return .Some(.Return(nil_v)) }
         if is_timed {
@@ -2907,49 +3002,25 @@ priv fn push_to_target_coll(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_
     }
 }
 
-priv fn pbq_sift_up_sync(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64, idx_init: u64) -> Result<(), str> {
-    let idx = idx_init
-    let comp = store.ext.pb_queues[u].comparator
-    while idx > 0 {
-        let parent = (idx - 1) / 2
-        let a = store.ext.pb_queues[u].items[idx]
-        let b = store.ext.pb_queues[u].items[parent]
-        let .Some(cr) = try_sync_compare(heap, store, comp, a, b) else {
+priv fn pbq_insert_sync(
+    heap: jolt.vm.heap.Heap,
+    store: jolt.rt.jvm_nio_util.JvmStore,
+    mut items: Vec<jolt.vm.value.JVal>,
+    comp: jolt.vm.value.JVal,
+    item: jolt.vm.value.JVal
+) -> Result<(), str> {
+    let hole = items.len()
+    items.push(item)
+    while hole > 0 {
+        let parent = (hole - 1) / 2
+        let .Some(cr) = try_sync_compare(heap, store, comp, item, items[parent]) else {
             return .Err("IllegalStateException: async comparator required")
         }
-        let c = cr?
-        if c >= 0i32 { break }
-        store.ext.pb_queues[u].items[idx] = b
-        store.ext.pb_queues[u].items[parent] = a
-        idx = parent
+        if cr? >= 0i32 { break }
+        items[hole] = items[parent]
+        hole = parent
     }
-    .Ok(())
-}
-
-priv fn pbq_sift_down_sync(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64, idx_init: u64) -> Result<(), str> {
-    let idx = idx_init
-    let comp = store.ext.pb_queues[u].comparator
-    let n = store.ext.pb_queues[u].items.len()
-    while true {
-        let left = idx * 2 + 1
-        if left >= n { break }
-        let right = left + 1
-        let child = left
-        if right < n {
-            let .Some(cr) = try_sync_compare(heap, store, comp, store.ext.pb_queues[u].items[right], store.ext.pb_queues[u].items[left]) else {
-                return .Err("IllegalStateException: async comparator required")
-            }
-            if cr? < 0i32 { child = right }
-        }
-        let .Some(cr2) = try_sync_compare(heap, store, comp, store.ext.pb_queues[u].items[child], store.ext.pb_queues[u].items[idx]) else {
-            return .Err("IllegalStateException: async comparator required")
-        }
-        if cr2? >= 0i32 { break }
-        let tmp = store.ext.pb_queues[u].items[idx]
-        store.ext.pb_queues[u].items[idx] = store.ext.pb_queues[u].items[child]
-        store.ext.pb_queues[u].items[child] = tmp
-        idx = child
-    }
+    items[hole] = item
     .Ok(())
 }
 
@@ -2969,13 +3040,19 @@ pub fn pbq_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmS
         if cap < 1 { return .Err("IllegalArgumentException: initialCapacity < 1") }
         comp = args[1]
     }
-    let p = alloc_pbq_slot(mut store.ext, PriorityBlockingQueueData { items: [], comparator: comp, take_waiters: [] })
-    let u = p.to_u64()
-    for x in init_items {
-        let idx = store.ext.pb_queues[u].items.len()
-        store.ext.pb_queues[u].items.push(x)
-        pbq_sift_up_sync(heap, mut store, u, idx)?
+    let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(init_items.len())
+    let copy_heap = args.len() == 1 && (jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, _)) && k == jolt.rt.jvm_nio_util.JVM_KIND_PRIORITY_BLOCKING_QUEUE)
+    if copy_heap {
+        let .Some((_, _, src)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("IllegalStateException: invalid queue") }
+        comp = store.ext.pb_queues[src.to_u64()].comparator
+        for x in init_items { items.push(x) }
+    } else {
+        for x in init_items { pbq_insert_sync(heap, store, mut items, comp, x)? }
     }
+    let p = alloc_pbq_slot(mut store.ext, PriorityBlockingQueueData {
+        items: move items, comparator: comp, take_waiters: [],
+        mutation_owner: jolt.vm.value.NO_ID, mutation_waiters: []
+    })
     .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_PRIORITY_BLOCKING_QUEUE, jolt.rt.jvm_nio_util.JVM_KIND_PRIORITY_BLOCKING_QUEUE, p))
 }
 
@@ -2992,140 +3069,289 @@ priv fn pbq_try_deliver_to_taker(mut vm: jolt.vm.eval.Vm, mut ext: ExtStore, u: 
     false
 }
 
-// Resumable PBQ heap maintenance (meta0 = pbq_pidx, meta1 = phase | (idx << 8) | (child << 32))
-// phase 1: sift_up (tail = [ret_val])
-// phase 2: sift_down comparing right vs left (tail = [ret_val])
-// phase 3: sift_down comparing child vs idx (tail = [ret_val])
-priv fn pbq_sift_up_drive(
-    mut vm: jolt.vm.eval.Vm,
-    mut rt: jolt.rt.core_natives.RuntimeHost,
-    pidx: u32,
-    idx_init: u64,
-    ret_val: jolt.vm.value.JVal
-) -> jolt.vm.eval.HostStepResult {
-    let idx = idx_init
-    let u = pidx.to_u64()
-    let comp = rt.jvm.ext.pb_queues[u].comparator
-    while idx > 0 {
-        let parent = (idx - 1) / 2
-        let a = rt.jvm.ext.pb_queues[u].items[idx]
-        let b = rt.jvm.ext.pb_queues[u].items[parent]
-        let meta1 = 1u64 | (idx << 8u64)
-        let r = cmp_step_drive(mut vm, rt, RT_CONT_EXT_PBQ_CMP, pidx.to_u64(), meta1, [], [ret_val], comp, a, b, false, 0i32)
-        match move r {
-            .Done(c, _) => {
-                if c >= 0i32 { break }
-                rt.jvm.ext.pb_queues[u].items[idx] = b
-                rt.jvm.ext.pb_queues[u].items[parent] = a
-                idx = parent
-            }
-            .Step(hs) => return move hs
-        }
+// Plan a path through the committed heap, then shift the entries in one
+// step. Comparator callbacks may throw or park and must see the old heap.
+// The continuation tail is [queue, result, moving item, drain target,
+// drain max, drain count, ...heap path]. A nil drain target means no drain.
+priv fn pbq_commit(mut q: PriorityBlockingQueueData, plan: [jolt.vm.value.JVal]) {
+    let start = plan[6].as_fixnum().to_u64()
+    let last = q.items.len()
+    if start == last {
+        q.items.push(plan[2])
+    } else {
+        q.items.truncate(last - 1)
+        if start == last - 1 { return }
     }
-    .Return(ret_val)
+    let hole = start
+    for i in 7..plan.len() {
+        let next = plan[i].as_fixnum().to_u64()
+        q.items[hole] = q.items[next]
+        hole = next
+    }
+    q.items[hole] = plan[2]
 }
 
-priv fn pbq_sift_down_drive(
+priv fn pbq_release(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, u: u64) {
+    if rt.jvm.ext.pb_queues[u].mutation_owner != vm.cur_fiber_slot { return }
+    rt.jvm.ext.pb_queues[u].mutation_owner = jolt.vm.value.NO_ID
+    let waiters = std.mem.replace(mut rt.jvm.ext.pb_queues[u].mutation_waiters, [])
+    for w in waiters {
+        let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, jolt.vm.value.JVal.nil(), w.result_reg)
+    }
+}
+
+priv fn pbq_finish(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
-    pidx: u32,
-    idx_init: u64,
-    ret_val: jolt.vm.value.JVal
+    u: u64,
+    move step: jolt.vm.eval.HostStepResult
 ) -> jolt.vm.eval.HostStepResult {
-    let idx = idx_init
-    let u = pidx.to_u64()
+    if step is .Return(_) || step is .Throw(_) { pbq_release(mut vm, mut rt, u) }
+    move step
+}
+
+priv fn pbq_commit_or_add(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    u: u64,
+    move plan: Vec<jolt.vm.value.JVal>
+) -> jolt.vm.eval.HostStepResult {
+    if plan[3].is_nil() {
+        pbq_commit(mut rt.jvm.ext.pb_queues[u], plan)
+        return .Return(plan[1])
+    }
+    let method = jolt.vm.heap.alloc_string(mut vm.heap, "add")
+    let hid = jolt.vm.eval.register_host_fn(mut vm, "clojure.core/__jvm_method")
+    let dst = plan[3]
+    let top = plan[1]
+    .CallAndResume {
+        cont_kind: RT_CONT_EXT_PBQ_DRAIN
+        step: 0u32
+        meta0: u
+        meta1: 0u64
+        state_regs: move plan
+        catch_throw: false
+        has_cleanup: true
+        replay_safe: false
+        callee: jolt.vm.value.JVal.host_fn_id(hid)
+        args: [dst, method, top]
+    }
+}
+
+// Phase 1 compares the moving element to its parent. Phase 2 chooses the
+// smaller child. Phase 3 compares that child to the moving element.
+priv fn pbq_heap_drive(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    u: u64,
+    move plan_in: Vec<jolt.vm.value.JVal>,
+    phase_in: u64,
+    child_in: u64,
+    compared_in: bool,
+    result_in: i32
+) -> jolt.vm.eval.HostStepResult {
+    let plan = move plan_in
+    let phase = phase_in
+    let child = child_in
+    let compared = compared_in
+    let result = result_in
+    let n = rt.jvm.ext.pb_queues[u].items.len()
+    let start = plan[6].as_fixnum().to_u64()
+    let moving = plan[2]
     let comp = rt.jvm.ext.pb_queues[u].comparator
     while true {
-        let n = rt.jvm.ext.pb_queues[u].items.len()
-        let left = idx * 2 + 1
-        if left >= n { break }
-        let right = left + 1
-        let child = left
-        if right < n {
-            let meta1 = 2u64 | (idx << 8u64) | (left << 32u64)
-            let r1 = cmp_step_drive(mut vm, rt, RT_CONT_EXT_PBQ_CMP, pidx.to_u64(), meta1, [], [ret_val], comp, rt.jvm.ext.pb_queues[u].items[right], rt.jvm.ext.pb_queues[u].items[left], false, 0i32)
-            match move r1 {
-                .Done(c, _) => { if c < 0i32 { child = right } }
-                .Step(hs) => return move hs
+        let hole = plan[plan.len() - 1].as_fixnum().to_u64()
+        if compared {
+            compared = false
+            if phase == 1u64 {
+                if result >= 0i32 { break }
+                plan.push(jolt.vm.value.JVal.fixnum(((hole - 1) / 2).to_i64()))
+                continue
+            }
+            if phase == 2u64 {
+                if result < 0i32 { child += 1u64 }
+                phase = 3u64
+            } else {
+                if result >= 0i32 {
+                    if hole == start && start > 0u64 {
+                        phase = 1u64
+                    } else { break }
+                } else {
+                    plan.push(jolt.vm.value.JVal.fixnum(child.to_i64()))
+                    phase = 2u64
+                    continue
+                }
             }
         }
-        let meta1 = 3u64 | (idx << 8u64) | (child << 32u64)
-        let r2 = cmp_step_drive(mut vm, rt, RT_CONT_EXT_PBQ_CMP, pidx.to_u64(), meta1, [], [ret_val], comp, rt.jvm.ext.pb_queues[u].items[child], rt.jvm.ext.pb_queues[u].items[idx], false, 0i32)
-        match move r2 {
-            .Done(c, _) => {
-                if c >= 0i32 { break }
-                let tmp = rt.jvm.ext.pb_queues[u].items[idx]
-                rt.jvm.ext.pb_queues[u].items[idx] = rt.jvm.ext.pb_queues[u].items[child]
-                rt.jvm.ext.pb_queues[u].items[child] = tmp
-                idx = child
+        if phase == 2u64 {
+            child = hole * 2u64 + 1u64
+            if child >= n - 1u64 {
+                if hole == start && start > 0u64 { phase = 1u64 } else { break }
+            } else if child + 1u64 >= n - 1u64 {
+                phase = 3u64
             }
-            .Step(hs) => return move hs
+        }
+        if phase == 1u64 && hole == 0u64 { break }
+        let (a, b) = if phase == 1u64 {
+            (moving, rt.jvm.ext.pb_queues[u].items[(hole - 1u64) / 2u64])
+        } else if phase == 2u64 {
+            (rt.jvm.ext.pb_queues[u].items[child + 1u64], rt.jvm.ext.pb_queues[u].items[child])
+        } else {
+            (rt.jvm.ext.pb_queues[u].items[child], moving)
+        }
+        let meta = phase | (child << 2u64)
+        let r = cmp_step_drive(mut vm, rt, RT_CONT_EXT_PBQ_CMP, u, meta, [], move plan, comp, a, b, false, 0i32)
+        match move r {
+            .Done(c, saved) => { plan = move saved; result = c; compared = true }
+            .Step(step) => return move step
         }
     }
-    .Return(ret_val)
+    pbq_commit_or_add(mut vm, mut rt, u, move plan)
+}
+
+priv fn pbq_remove_at(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    u: u64,
+    idx: u64,
+    recv: jolt.vm.value.JVal,
+    ret: jolt.vm.value.JVal,
+    dst: jolt.vm.value.JVal,
+    max_n: i64,
+    count: i64
+) -> jolt.vm.eval.HostStepResult {
+    let last = rt.jvm.ext.pb_queues[u].items.len() - 1u64
+    let plan: Vec<jolt.vm.value.JVal> = [
+        recv, ret, rt.jvm.ext.pb_queues[u].items[last], dst,
+        jolt.vm.value.JVal.fixnum(max_n), jolt.vm.value.JVal.fixnum(count), jolt.vm.value.JVal.fixnum(idx.to_i64())
+    ]
+    if idx == last { return pbq_commit_or_add(mut vm, mut rt, u, move plan) }
+    pbq_heap_drive(mut vm, mut rt, u, move plan, 2u64, 0u64, false, 0i32)
 }
 
 priv fn dispatch_pbq_resumable(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
+    recv: jolt.vm.value.JVal,
     pidx: u32,
     mname: str,
     rest: [jolt.vm.value.JVal]
 ) -> Option<jolt.vm.eval.HostStepResult> {
     let u = pidx.to_u64()
     if u >= rt.jvm.ext.pb_queues.len() { return .None }
-    let nil_v = jolt.vm.value.JVal.nil()
     let slot = vm.cur_fiber_slot
-
-    if (mname == "put" && rest.len() == 1) || (mname == "offer" && (rest.len() == 1 || rest.len() == 3)) || (mname == "add" && rest.len() == 1) {
-        if rest[0].is_nil() {
-            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
-        }
-        let ret_v = if mname == "put" { nil_v } else { jolt.vm.value.JVal.true_val() }
-        if rt.jvm.ext.pb_queues[u].items.is_empty() && pbq_try_deliver_to_taker(mut vm, mut rt.jvm.ext, u, rest[0]) {
-            return .Some(.Return(ret_v))
-        }
-        let idx = rt.jvm.ext.pb_queues[u].items.len()
-        rt.jvm.ext.pb_queues[u].items.push(rest[0])
-        return .Some(pbq_sift_up_drive(mut vm, mut rt, pidx, idx, ret_v))
+    let nil_v = jolt.vm.value.JVal.nil()
+    let insert = (mname == "put" || mname == "add") && rest.len() == 1 || mname == "offer" && (rest.len() == 1 || rest.len() == 3)
+    let take = mname == "take" && rest.is_empty()
+    let timed = mname == "poll" && rest.len() == 2
+    let poll = mname == "poll" && rest.is_empty()
+    let remove = mname == "remove" && rest.len() <= 1
+    let drain = mname == "drainTo" && (rest.len() == 1 || rest.len() == 2)
+    let clear = mname == "clear" && rest.is_empty()
+    if !(insert || take || timed || poll || remove || drain || clear) { return .None }
+    if (take || timed) && cur_interrupted(mut vm, mut rt) {
+        return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "PriorityBlockingQueue take interrupted")))
     }
-    if (mname == "take" && rest.is_empty()) || (mname == "poll" && (rest.is_empty() || rest.len() == 2)) || (mname == "remove" && rest.is_empty()) {
-        let is_take = mname == "take"
-        let is_timed = mname == "poll" && rest.len() == 2
-        if (is_take || is_timed) && cur_interrupted(mut vm, mut rt) {
-            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "PriorityBlockingQueue take interrupted")))
+    let owner = rt.jvm.ext.pb_queues[u].mutation_owner
+    if owner != jolt.vm.value.NO_ID {
+        if owner == slot {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Recursive queue mutation")))
         }
-        if !rt.jvm.ext.pb_queues[u].items.is_empty() {
-            let top = rt.jvm.ext.pb_queues[u].items[0]
-            let last_idx = rt.jvm.ext.pb_queues[u].items.len() - 1
-            if last_idx == 0 {
-                rt.jvm.ext.pb_queues[u].items.clear()
-                return .Some(.Return(top))
-            }
-            let last_v = rt.jvm.ext.pb_queues[u].items[last_idx]
-            rt.jvm.ext.pb_queues[u].items.truncate(last_idx)
-            rt.jvm.ext.pb_queues[u].items[0] = last_v
-            return .Some(pbq_sift_down_drive(mut vm, mut rt, pidx, 0u64, top))
-        }
-        if mname == "remove" {
-            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NO_SUCH_ELEMENT, "NoSuchElementException")))
-        }
-        if mname == "poll" && rest.is_empty() { return .Some(.Return(nil_v)) }
-        if slot == jolt.vm.value.NO_ID { return .Some(.Return(nil_v)) }
-        if is_timed {
+        let state: Vec<jolt.vm.value.JVal> = [recv, jolt.vm.heap.alloc_string(mut vm.heap, mname)]
+        for x in rest { state.push(x) }
+        let w = jolt.vm.eval.push_host_cont_frame_for_park(mut vm, slot, RT_CONT_EXT_PBQ_WAIT, 0u32, 0u64, 0u64, state, .Propagate)
+        vm.fibers[slot.to_u64()].uninterruptible_park = !(take || timed)
+        rt.jvm.ext.pb_queues[u].mutation_waiters.push(w)
+        return .Some(.Parked)
+    }
+    let n = rt.jvm.ext.pb_queues[u].items.len()
+    if (take || timed || poll || (remove && rest.is_empty())) && n == 0u64 {
+        if remove { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NO_SUCH_ELEMENT, "NoSuchElementException"))) }
+        if poll || slot == jolt.vm.value.NO_ID { return .Some(.Return(nil_v)) }
+        let ms = if timed {
             let n = jolt.vm.ops.as_i64_exact(vm.heap, rest[0]) ?? 0i64
-            let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, rest[1], n)
-            if ms <= 0i64 { return .Some(.Return(nil_v)) }
-            let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
-            jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), nil_v)
-            rt.jvm.ext.pb_queues[u].take_waiters.push(w)
-            return .Some(.Parked)
-        }
+            jolt.rt.juc_blocking.unit_to_ms(vm.heap, rest[1], n)
+        } else { 0i64 }
+        if timed && ms <= 0i64 { return .Some(.Return(nil_v)) }
         let w = jolt.vm.fiber.begin_host_park(mut vm, slot)
+        if timed { jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), nil_v) }
         rt.jvm.ext.pb_queues[u].take_waiters.push(w)
         return .Some(.Parked)
     }
-    .None
+    rt.jvm.ext.pb_queues[u].mutation_owner = slot
+    let step: jolt.vm.eval.HostStepResult = if insert {
+        pbq_insert(mut vm, mut rt, u, recv, rest[0], if mname == "put" { nil_v } else { jolt.vm.value.JVal.true_val() })
+    } else if drain {
+        pbq_drain_start(mut vm, mut rt, u, recv, rest)
+    } else if clear {
+        rt.jvm.ext.pb_queues[u].items.clear()
+        .Return(nil_v)
+    } else if remove && rest.len() == 1 {
+        pbq_remove_value(mut vm, mut rt, u, recv, rest[0])
+    } else {
+        let top = rt.jvm.ext.pb_queues[u].items[0]
+        pbq_remove_at(mut vm, mut rt, u, 0u64, recv, top, nil_v, 0i64, 0i64)
+    }
+    .Some(pbq_finish(mut vm, mut rt, u, move step))
+}
+
+priv fn pbq_insert(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    u: u64,
+    recv: jolt.vm.value.JVal,
+    val: jolt.vm.value.JVal,
+    ret: jolt.vm.value.JVal
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if val.is_nil() { return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")) }
+    if rt.jvm.ext.pb_queues[u].comparator.is_nil()
+        && !jolt.rt.jvm_classes.is_instance(vm.heap, rt.classes, val, jolt.rt.jvm_classes.CLS_COMPARABLE)
+    {
+        return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "PriorityBlockingQueue element is not Comparable"))
+    }
+    let n = rt.jvm.ext.pb_queues[u].items.len()
+    if n == 0u64 && pbq_try_deliver_to_taker(mut vm, mut rt.jvm.ext, u, val) { return .Return(ret) }
+    pbq_heap_drive(mut vm, mut rt, u, [recv, ret, val, nil_v, nil_v, nil_v, jolt.vm.value.JVal.fixnum(n.to_i64())], 1u64, 0u64, false, 0i32)
+}
+
+priv fn pbq_remove_value(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    u: u64,
+    recv: jolt.vm.value.JVal,
+    val: jolt.vm.value.JVal
+) -> jolt.vm.eval.HostStepResult {
+    if !val.is_nil() {
+        for i in 0..rt.jvm.ext.pb_queues[u].items.len() {
+            if jolt.rt.jvm_nio_util.jvm_obj_equals(vm.heap, rt.jvm, val, rt.jvm.ext.pb_queues[u].items[i]) {
+                return pbq_remove_at(mut vm, mut rt, u, i, recv, jolt.vm.value.JVal.true_val(), jolt.vm.value.JVal.nil(), 0i64, 0i64)
+            }
+        }
+    }
+    .Return(jolt.vm.value.JVal.false_val())
+}
+
+priv fn pbq_drain_start(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    u: u64,
+    recv: jolt.vm.value.JVal,
+    rest: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let dst = rest[0]
+    if dst.is_nil() { return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")) }
+    if dst.word == recv.word { return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "Cannot drain queue to itself")) }
+    let size = rt.jvm.ext.pb_queues[u].items.len().to_i64()
+    let max_n = if rest.len() == 2 {
+        match arg_i64(vm.heap, rest[1]) {
+            .Ok(n) => if n < size { n } else { size }
+            .Err(m) => return .Throw(jolt.rt.core_natives.err_from_str(mut vm, m))
+        }
+    } else { size }
+    if max_n <= 0i64 { return .Return(jolt.vm.value.JVal.fixnum(0i64)) }
+    let top = rt.jvm.ext.pb_queues[u].items[0]
+    pbq_remove_at(mut vm, mut rt, u, 0u64, recv, top, dst, max_n, 0i64)
 }
 
 pub fn dispatch_pbq_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
@@ -3152,48 +3378,6 @@ pub fn dispatch_pbq_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_n
             if jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, x, args[0]) { return .Ok(jolt.vm.value.JVal.true_val()) }
         }
         return .Ok(jolt.vm.value.JVal.false_val())
-    }
-    if method == "remove" && args.len() == 1 {
-        if args[0].is_nil() { return .Ok(jolt.vm.value.JVal.false_val()) }
-        let found: i64 = -1
-        for i in 0..store.ext.pb_queues[u].items.len() {
-            if jolt.rt.jvm_nio_util.jvm_obj_equals(heap, store, store.ext.pb_queues[u].items[i], args[0]) {
-                found = i.to_i64()
-                break
-            }
-        }
-        if found < 0 { return .Ok(jolt.vm.value.JVal.false_val()) }
-        let last = store.ext.pb_queues[u].items.len() - 1
-        if found.to_u64() == last {
-            store.ext.pb_queues[u].items.truncate(last)
-        } else {
-            let lv = store.ext.pb_queues[u].items[last]
-            store.ext.pb_queues[u].items.truncate(last)
-            store.ext.pb_queues[u].items[found.to_u64()] = lv
-            let _ = pbq_sift_down_sync(heap, mut store, u, found.to_u64())
-        }
-        return .Ok(jolt.vm.value.JVal.true_val())
-    }
-    if method == "drainTo" && (args.len() == 1 || args.len() == 2) {
-        if args[0].is_nil() { return .Err("NullPointerException") }
-        let max_n = if args.len() == 2 { arg_i64(heap, args[1])? } else { store.ext.pb_queues[u].items.len().to_i64() }
-        if max_n <= 0 { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
-        let cnt: i64 = 0
-        while cnt < max_n && !store.ext.pb_queues[u].items.is_empty() {
-            let top = store.ext.pb_queues[u].items[0]
-            let last = store.ext.pb_queues[u].items.len() - 1
-            if last == 0 {
-                store.ext.pb_queues[u].items.clear()
-            } else {
-                let lv = store.ext.pb_queues[u].items[last]
-                store.ext.pb_queues[u].items.truncate(last)
-                store.ext.pb_queues[u].items[0] = lv
-                let _ = pbq_sift_down_sync(heap, mut store, u, 0u64)
-            }
-            push_to_target_coll(heap, mut store, args[0], top)
-            cnt += 1
-        }
-        return .Ok(jolt.vm.value.JVal.fixnum(cnt))
     }
     if method == "toArray" && args.is_empty() {
         let items: Vec<jolt.vm.value.JVal> = []
@@ -3567,6 +3751,8 @@ pub fn dispatch_soft_ref_method(mut store: jolt.rt.jvm_nio_util.JvmStore, pidx: 
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if method == "enqueue" && args.is_empty() {
+        store.ext.soft_refs[u].referent = jolt.vm.value.JVal.nil()
+        store.ext.soft_refs[u].cleared = true
         if store.ext.soft_refs[u].enqueued { return .Ok(jolt.vm.value.JVal.false_val()) }
         let .Some(qi) = store.ext.soft_refs[u].queue_idx else { return .Ok(jolt.vm.value.JVal.false_val()) }
         let qu = qi.to_u64()
@@ -3908,14 +4094,6 @@ priv fn dispatch_chm_resumable_ext(
     mname: str,
     rest: [jolt.vm.value.JVal]
 ) -> Option<jolt.vm.eval.HostStepResult> {
-    if mname == "remove" && rest.len() == 2 {
-        if dispatch_chm_sync_ext(mut vm.heap, mut rt.jvm, recv, "remove", rest) is .Some(r) {
-            return .Some(match r {
-                .Ok(v) => .Return(v)
-                .Err(m) => .Throw(jolt.rt.core_natives.err_from_str(mut vm, m))
-            })
-        }
-    }
     if mname == "containsValue" && rest.len() == 1 {
         if dispatch_chm_sync_ext(mut vm.heap, mut rt.jvm, recv, "containsValue", rest) is .Some(r) {
             return .Some(match r {
@@ -3931,31 +4109,6 @@ priv fn dispatch_chm_resumable_ext(
                 .Err(m) => .Throw(jolt.rt.core_natives.err_from_str(mut vm, m))
             })
         }
-    }
-    if mname == "compute" && rest.len() == 2 {
-        if rest[0].is_nil() || rest[1].is_nil() {
-            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
-        }
-        let cur = match jolt.rt.jvm_nio_util.hash_map_get(vm.heap, rt.jvm, recv, rest[0]) {
-            .Ok(v) => v
-            .Err(m) => return .Some(.Throw(jolt.rt.core_natives.err_from_str(mut vm, m)))
-        }
-        let (callee, cargs) = match resolve_callable(vm, rest[1], ["apply"], [rest[0], cur]) {
-            .Ok(pair) => move pair
-            .Err(m) => return .Some(.Throw(jolt.rt.core_natives.err_from_str(mut vm, m)))
-        }
-        return .Some(.CallAndResume {
-            cont_kind: RT_CONT_EXT_CHM_COMPUTE
-            step: 0u32
-            meta0: 0u64
-            meta1: 0u64
-            state_regs: [recv, rest[0]]
-            catch_throw: false
-            has_cleanup: false
-            replay_safe: false
-            callee
-            args: move cargs
-        })
     }
     if mname == "forEach" && (rest.len() == 1 || rest.len() == 2) {
         let bi_fn = if rest.len() == 2 { rest[1] } else { rest[0] }
@@ -4003,42 +4156,51 @@ priv fn dispatch_chm_resumable_ext(
 //     exceptionally (+ thenAccept, thenRun)
 // ============================================================================
 
-priv fn wrap_completion_exc(mut vm: jolt.vm.eval.Vm, exc: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
-    if exc.is_obj() {
-        let u = exc.as_obj_id().to_u64()
-        if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
-            if vm.heap.objs[u].obj is .Throwable { class_id, .. } {
-                if class_id == jolt.vm.var_ns.CLASS_COMPLETION {
-                    return exc
-                }
-            }
-        }
-    }
-    let msg = if exc.is_obj() && (vm.heap.objs[exc.as_obj_id().to_u64()].obj is .Throwable { .. }) {
-        jolt.vm.eval.throwable_message(vm.heap, exc)
-    } else {
-        "CompletionException"
-    }
-    jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_COMPLETION, msg, exc)
+priv fn new_cf_exception(mut vm: jolt.vm.eval.Vm, class_id: u32, cause: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let msg = jolt.vm.eval.throwable_message(vm.heap, cause)
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, cause)
+    let message = jolt.vm.heap.alloc_string(mut vm.heap, msg)
+    let nil_v = jolt.vm.value.JVal.nil()
+    let result = jolt.vm.heap.alloc_obj(mut vm.heap, .Throwable {
+        class_id, message, cause, data: nil_v, stack_trace: nil_v
+    })
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    result
 }
 
-priv fn wake_cf_waiters_ext(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
-    let ws = std.mem.replace(mut store.completable_futures[u].waiters, [])
-    let cancelled = store.completable_futures[u].cancelled
-    let exc_flag = store.completable_futures[u].exceptional
-    let val = store.completable_futures[u].val
+priv fn wrap_completion_exc(mut vm: jolt.vm.eval.Vm, exc: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if jolt.vm.eval.throwable_class_id(vm.heap, exc) == jolt.vm.var_ns.CLASS_COMPLETION { return exc }
+    new_cf_exception(mut vm, jolt.vm.var_ns.CLASS_COMPLETION, exc)
+}
+
+pub fn cf_result_error(
+    mut vm: jolt.vm.eval.Vm,
+    store: jolt.rt.jvm_nio_util.JvmStore,
+    u: u64,
+    is_get: bool
+) -> jolt.vm.value.JVal {
+    if store.completable_futures[u].cancelled {
+        return mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "CancellationException")
+    }
     let exc = store.completable_futures[u].exc
+    if !is_get { return wrap_completion_exc(mut vm, exc) }
+    let cause = exc
+    if jolt.vm.eval.throwable_class_id(vm.heap, exc) == jolt.vm.var_ns.CLASS_COMPLETION {
+        if vm.heap.objs[exc.as_obj_id().to_u64()].obj is .Throwable { cause: inner, .. } && !inner.is_nil() {
+            cause = inner
+        }
+    }
+    new_cf_exception(mut vm, jolt.vm.var_ns.CLASS_EXECUTION, cause)
+}
+
+pub fn wake_cf_waiters(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64) {
+    let ws = std.mem.replace(mut store.completable_futures[u].waiters, [])
+    let val = store.completable_futures[u].val
     for w in ws {
-        if cancelled {
-            let ce = mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "CancellationException")
-            let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, ce)
-        } else if exc_flag {
-            let ee = if exc.is_obj() && (vm.heap.objs[exc.as_obj_id().to_u64()].obj is .Throwable { .. }) {
-                exc
-            } else {
-                mk_err(mut vm, jolt.vm.var_ns.CLASS_EXECUTION, "ExecutionException")
-            }
-            let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, ee)
+        if store.completable_futures[u].exceptional {
+            let err = cf_result_error(mut vm, store, u, w.flags == 1u16)
+            let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, err)
         } else {
             let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, val, w.result_reg)
         }
@@ -4056,7 +4218,7 @@ priv fn complete_cf_ok_raw(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_u
     if u >= store.completable_futures.len() || store.completable_futures[u].done { return false }
     store.completable_futures[u].done = true
     store.completable_futures[u].val = val
-    wake_cf_waiters_ext(mut vm, mut store, u)
+    wake_cf_waiters(mut vm, mut store, u)
     true
 }
 
@@ -4067,7 +4229,7 @@ priv fn complete_cf_err_raw(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_
     store.completable_futures[u].exceptional = true
     store.completable_futures[u].cancelled = cancelled
     store.completable_futures[u].exc = exc
-    wake_cf_waiters_ext(mut vm, mut store, u)
+    wake_cf_waiters(mut vm, mut store, u)
     true
 }
 
@@ -4118,8 +4280,9 @@ priv fn drive_cf_drain(
         // ForwardFrom (inner CompletableFuture from thenCompose)
         if sk == 5u8 {
             if src_is_exc {
-                if complete_cf_err_raw(mut vm, mut rt.jvm, dst_pidx, payload, false) {
-                    push_cf_deps_to_work(mut rt.jvm.ext, dst_pidx, nil_v, payload, true, mut work)
+                let exc = wrap_completion_exc(mut vm, payload)
+                if complete_cf_err_raw(mut vm, mut rt.jvm, dst_pidx, exc, false) {
+                    push_cf_deps_to_work(mut rt.jvm.ext, dst_pidx, nil_v, exc, true, mut work)
                 }
             } else {
                 if complete_cf_ok_raw(mut vm, mut rt.jvm, dst_pidx, payload) {
@@ -4139,8 +4302,9 @@ priv fn drive_cf_drain(
         }
         if sk != 2u8 && src_is_exc {
             // thenApply / thenCompose / thenAccept / thenRun on exception -> propagate exception
-            if complete_cf_err_raw(mut vm, mut rt.jvm, dst_pidx, payload, false) {
-                push_cf_deps_to_work(mut rt.jvm.ext, dst_pidx, nil_v, payload, true, mut work)
+            let exc = wrap_completion_exc(mut vm, payload)
+            if complete_cf_err_raw(mut vm, mut rt.jvm, dst_pidx, exc, false) {
+                push_cf_deps_to_work(mut rt.jvm.ext, dst_pidx, nil_v, exc, true, mut work)
             }
             continue
         }
@@ -4401,6 +4565,7 @@ pub fn is_ext_resumable_kind(kind: u32) -> bool {
         || kind == jolt.rt.jvm_nio_util.JVM_KIND_PRIORITY_BLOCKING_QUEUE
         || kind == jolt.rt.jvm_nio_util.JVM_KIND_EXT_COMPARATOR
         || kind == jolt.rt.jvm_nio_util.JVM_KIND_SOFT_REF
+        || kind == jolt.rt.jvm_nio_util.JVM_KIND_CHM_ENTRY
 }
 
 pub fn dispatch_ext_static_pure(
@@ -4557,6 +4722,23 @@ pub fn dispatch_ext_method_resumable(
     {
         return start_atomic_functional(mut vm, rt, recv, kind, pidx, mname, rest)
     }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHM_ENTRY && mname == "setValue" && rest.len() == 1 {
+        let entry = rt.jvm.ext.chm_entries[pidx.to_u64()]
+        let put = jolt.vm.heap.alloc_string(mut vm.heap, "put")
+        let hid = jolt.vm.eval.register_host_fn(mut vm, "clojure.core/__jvm_method")
+        return .Some(.CallAndResume {
+            cont_kind: RT_CONT_EXT_CHM_ENTRY_SET_VALUE
+            step: 0u32
+            meta0: pidx.to_u64()
+            meta1: 0u64
+            state_regs: [recv, rest[0]]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: false
+            callee: jolt.vm.value.JVal.host_fn_id(hid)
+            args: [entry.map_val, put, entry.key, rest[0]]
+        })
+    }
     if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP {
         return dispatch_chm_resumable_ext(mut vm, mut rt, recv, mname, rest)
     }
@@ -4567,7 +4749,7 @@ pub fn dispatch_ext_method_resumable(
         return dispatch_sync_queue_resumable(mut vm, mut rt, pidx, mname, rest)
     }
     if kind == jolt.rt.jvm_nio_util.JVM_KIND_PRIORITY_BLOCKING_QUEUE {
-        return dispatch_pbq_resumable(mut vm, mut rt, pidx, mname, rest)
+        return dispatch_pbq_resumable(mut vm, mut rt, recv, pidx, mname, rest)
     }
     if kind == jolt.rt.jvm_nio_util.JVM_KIND_EXT_COMPARATOR && mname == "compare" && rest.len() == 2 {
         let r = cmp_step_drive(mut vm, rt, RT_CONT_EXT_COMPARE, 0u64, 0u64, [], [], recv, rest[0], rest[1], false, 0i32)
@@ -4625,17 +4807,10 @@ pub fn resume_ext_cont(
             binsearch_drive(mut vm, rt, comp, key, items, nlo, nhi)
         }
         RT_CONT_EXT_ATOMIC => resume_atomic_cont(mut vm, mut rt, ri, state)
-        RT_CONT_EXT_CHM_COMPUTE => {
-            let recv = state[0]
-            let key = state[1]
-            if ri.val.is_nil() {
-                let _ = jolt.rt.jvm_nio_util.hash_map_remove(vm.heap, mut rt.jvm, recv, key)
-                return .Return(nil_v)
-            }
-            match jolt.rt.jvm_nio_util.hash_map_put(vm.heap, mut rt.jvm, recv, key, ri.val) {
-                .Ok(_) => .Return(ri.val)
-                .Err(m) => .Throw(jolt.rt.core_natives.err_from_str(mut vm, m))
-            }
+        RT_CONT_EXT_CHM_ENTRY_SET_VALUE => {
+            let old = rt.jvm.ext.chm_entries[ri.meta0].val
+            rt.jvm.ext.chm_entries[ri.meta0].val = state[1]
+            .Return(old)
         }
         RT_CONT_EXT_CHM_FOREACH => {
             let bi_fn = state[0]
@@ -4728,52 +4903,43 @@ pub fn resume_ext_cont(
             finish_cf_stage_result(mut vm, mut rt, dst_pidx, dst_cf, sk, is_throw, ri.val, mut work)
             drive_cf_drain(mut vm, mut rt, move work, final_ret)
         }
+        RT_CONT_EXT_PBQ_WAIT => {
+            let args: Vec<jolt.vm.value.JVal> = []
+            for x in state { args.push(x) }
+            let hid = jolt.vm.eval.register_host_fn(mut vm, "clojure.core/__jvm_method")
+            .TailCall { callee: jolt.vm.value.JVal.host_fn_id(hid), args: move args }
+        }
+        RT_CONT_EXT_PBQ_DRAIN => {
+            let u = ri.meta0
+            if ri.mode is .UnwindCleanup {
+                pbq_release(mut vm, mut rt, u)
+                return .CleanupDone
+            }
+            // A false add (e.g. a duplicate in a Set) is a successful call.
+            // Java removes that item as well, and leaves it queued if add throws.
+            pbq_commit(mut rt.jvm.ext.pb_queues[u], state)
+            let count = state[5].as_fixnum() + 1i64
+            let max_n = state[4].as_fixnum()
+            let step: jolt.vm.eval.HostStepResult = if count == max_n {
+                .Return(jolt.vm.value.JVal.fixnum(count))
+            } else {
+                let top = rt.jvm.ext.pb_queues[u].items[0]
+                pbq_remove_at(mut vm, mut rt, u, 0u64, state[0], top, state[3], max_n, count)
+            }
+            pbq_finish(mut vm, mut rt, u, move step)
+        }
         RT_CONT_EXT_PBQ_CMP => {
+            let u = ri.meta0
+            if ri.mode is .UnwindCleanup {
+                pbq_release(mut vm, mut rt, u)
+                return .CleanupDone
+            }
             let ru = cmp_resume_unpack(mut vm, rt, ri, state, RT_CONT_EXT_PBQ_CMP)
-            let (c, tail) = match move ru {
-                .Done(c0, t0) => (c0, move t0)
-                .Step(hs) => return move hs
+            let step = match move ru {
+                .Done(c, plan) => pbq_heap_drive(mut vm, mut rt, u, move plan, ri.meta1 & 3u64, ri.meta1 >> 2u64, true, c)
+                .Step(hs) => move hs
             }
-            let pidx = ri.meta0.to_u32()
-            let u = pidx.to_u64()
-            let phase = ri.meta1 & 0xFFu64
-            let idx = (ri.meta1 >> 8u64) & 0xFF_FFFFu64
-            let child_saved = ri.meta1 >> 32u64
-            let ret_val = tail[0]
-            if phase == 1u64 {
-                if c >= 0i32 { return .Return(ret_val) }
-                let parent = (idx - 1) / 2
-                let tmp = rt.jvm.ext.pb_queues[u].items[idx]
-                rt.jvm.ext.pb_queues[u].items[idx] = rt.jvm.ext.pb_queues[u].items[parent]
-                rt.jvm.ext.pb_queues[u].items[parent] = tmp
-                return pbq_sift_up_drive(mut vm, mut rt, pidx, parent, ret_val)
-            }
-            if phase == 2u64 {
-                let left = child_saved
-                let child = if c < 0i32 { left + 1 } else { left }
-                let comp = rt.jvm.ext.pb_queues[u].comparator
-                let meta1 = 3u64 | (idx << 8u64) | (child << 32u64)
-                let rc = cmp_step_drive(mut vm, rt, RT_CONT_EXT_PBQ_CMP, pidx.to_u64(), meta1, [], [ret_val], comp, rt.jvm.ext.pb_queues[u].items[child], rt.jvm.ext.pb_queues[u].items[idx], false, 0i32)
-                return match move rc {
-                    .Done(c2, _) => {
-                        if c2 >= 0i32 { .Return(ret_val) }
-                        else {
-                            let tmp = rt.jvm.ext.pb_queues[u].items[idx]
-                            rt.jvm.ext.pb_queues[u].items[idx] = rt.jvm.ext.pb_queues[u].items[child]
-                            rt.jvm.ext.pb_queues[u].items[child] = tmp
-                            pbq_sift_down_drive(mut vm, mut rt, pidx, child, ret_val)
-                        }
-                    }
-                    .Step(hs) => move hs
-                }
-            }
-            // phase == 3
-            if c >= 0i32 { return .Return(ret_val) }
-            let child = child_saved
-            let tmp = rt.jvm.ext.pb_queues[u].items[idx]
-            rt.jvm.ext.pb_queues[u].items[idx] = rt.jvm.ext.pb_queues[u].items[child]
-            rt.jvm.ext.pb_queues[u].items[child] = tmp
-            pbq_sift_down_drive(mut vm, mut rt, pidx, child, ret_val)
+            pbq_finish(mut vm, mut rt, u, move step)
         }
         _ => .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled ext continuation ${ri.cont_kind}"))
     }

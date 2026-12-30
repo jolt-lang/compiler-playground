@@ -41,6 +41,7 @@ test "jvm_compat_ext_locale" {
         (let [us Locale/US
               root Locale/ROOT
               tag (Locale/forLanguageTag "en-US")
+              extended (Locale/forLanguageTag "en-US-u-ca-japanese")
               zh (Locale/forLanguageTag "zh-Hans-CN")
               custom (Locale. "EN" "us" "var")
               orig (Locale/getDefault)]
@@ -54,9 +55,10 @@ test "jvm_compat_ext_locale" {
              (str custom) (.getVariant custom)
              (str (Locale/of "fr" "CA"))
              (str changed)
+             [(.toLanguageTag extended) (.equals us extended) (.hashCode extended)]
              (try (Locale/forLanguageTag nil) :ok (catch NullPointerException _ :npe))]))
     """)
-    assert got == "[\"en\" \"US\" \"en-US\" \"en_US\" \"\" \"und\" \"\" true true true true \"zh\" \"Hans\" \"CN\" \"zh-Hans-CN\" \"en_US_var\" \"var\" \"fr_CA\" \"fr_FR\" :npe]"
+    assert got == "[\"en\" \"US\" \"en-US\" \"en_US\" \"\" \"und\" \"\" true true true true \"zh\" \"Hans\" \"CN\" \"zh-Hans-CN\" \"en_US_var\" \"var\" \"fr_CA\" \"fr_FR\" [\"en-US-u-ca-japanese\" false 1671782383] :npe]"
 }
 
 test "jvm_compat_ext_bitset" {
@@ -332,3 +334,103 @@ test "jvm_compat_ext_async_blocking_and_edge_cases" {
     assert got == "[:first :second [\"a\" \"bb\" \"ccc\"] \"later\" 77 \"java.lang.RuntimeException\" :ok :via-exec :rej -1698898161 964 964 true :inv-mark [[\"x\" 9]] \"x=9\" \"x\" 9]"
 }
 
+
+test "jvm_compat_ext_future_dependent_lifetime" {
+    let got = eval_clj_str("""
+        (import '[java.util.concurrent CompletableFuture]
+                '[java.util.function Function Supplier])
+        (def detached
+          (let [source (CompletableFuture.)]
+            (.thenApply source (reify Function (apply [_ n] (* 2 n))))))
+        (System/gc)
+        (.complete (CompletableFuture.) 21)
+        (let [source (CompletableFuture.)
+              dependent (.thenApply source (reify Function (apply [_ n] (* 2 n))))
+              failure (CompletableFuture/supplyAsync
+                        (reify Supplier (get [_] (throw (RuntimeException. "boom")))))]
+          (System/gc)
+          (.complete source 21)
+          [(.isDone detached) (.getNow detached nil) (.get dependent)
+           (try (.get failure)
+                (catch java.util.concurrent.ExecutionException ex
+                  (.getMessage (.getCause ex))))])
+    """)
+    assert got == "[false nil 42 \"boom\"]"
+}
+
+test "jvm_compat_ext_queue_removal_and_priority_mutations" {
+    let got = eval_clj_str("""
+        (import '[java.util ArrayList Collections HashSet]
+                '[java.util.concurrent ArrayBlockingQueue CompletableFuture LinkedBlockingQueue
+                  PriorityBlockingQueue SynchronousQueue TimeUnit])
+        (let [cmp (reify java.util.Comparator
+                    (compare [_ a b]
+                      (if (= a :bad) (throw (IllegalStateException. "bad")) (compare b a))))
+              custom (PriorityBlockingQueue. 8 cmp)
+              dst (ArrayList.)
+              natural (PriorityBlockingQueue. [1 4 2 5 6 7 3])
+              drain (PriorityBlockingQueue. [1 2 3])
+              set-dst (doto (HashSet.) (.add 1))]
+          (doseq [x [3 7 5 11 2 4]] (.offer custom x))
+          [(try (.offer natural "bad") :ok (catch ClassCastException _ :cast))
+           (.size natural) (.remove natural 5) (mapv (fn [_] (.poll natural)) (range 6))
+           (try (.offer custom :bad) :ok (catch IllegalStateException _ :bad))
+           (.size custom) (.remove custom 5) (.drainTo custom dst) (vec dst)
+           (try (.drainTo drain (Collections/emptyList)) :ok (catch UnsupportedOperationException _ :reject))
+           (.size drain) (.drainTo drain set-dst 2) (.contains set-dst 2) (.poll drain)
+           (mapv (fn [q]
+                   (when-not (instance? SynchronousQueue q) (.put q :first))
+                   (let [ready (promise)
+                         result (promise)
+                         producer (CompletableFuture/runAsync
+                                    (fn []
+                                      (deliver ready true)
+                                      (deliver result (.offer q :second 1 TimeUnit/SECONDS))))]
+                     (assert (true? (deref ready 1000 :timeout)))
+                     (Thread/sleep 20)
+                     (let [removed (.remove q)]
+                       (.get producer 2 TimeUnit/SECONDS)
+                       [removed (deref result 100 :timeout) (.poll q)])))
+                 [(ArrayBlockingQueue. 1) (LinkedBlockingQueue. 1) (SynchronousQueue.)])])
+    """)
+    assert got == "[:cast 7 true [1 2 3 4 6 7] :bad 6 true 5 [11 7 4 3 2] :reject 3 2 true 3 [[:first true :second] [:first true :second] [:second true nil]]]"
+}
+
+test "jvm_compat_ext_chm_compute_serializes_same_key" {
+    let got = eval_clj_str("""
+        (import '[java.util.concurrent CompletableFuture ConcurrentHashMap TimeUnit]
+                '[java.util.function BiFunction])
+        (let [m (doto (ConcurrentHashMap.) (.put "x" 0))
+              entered (promise)
+              release (promise)
+              trying (promise)
+              incrementer (reify BiFunction (apply [_ key v] (inc v)))
+              first-writer
+              (CompletableFuture/runAsync
+                (fn []
+                  (.compute m "x"
+                    (reify BiFunction
+                      (apply [_ key v]
+                        (deliver entered true)
+                        (assert (true? (deref release 1000 :timeout)))
+                        (inc v))))))]
+          (assert (true? (deref entered 1000 :timeout)))
+          (let [result (promise)
+                second-writer (CompletableFuture/runAsync
+                                (fn []
+                                  (deliver trying true)
+                                  (deliver result (.compute m "x" incrementer))))]
+            (assert (true? (deref trying 1000 :timeout)))
+            (Thread/sleep 20)
+            (let [before (.get m "x")]
+              (deliver release true)
+              (.get first-writer 2 TimeUnit/SECONDS)
+              (.get second-writer 2 TimeUnit/SECONDS)
+              [before (deref result 100 :timeout) (.get m "x")
+               (try (.compute m "x"
+                      (reify BiFunction (apply [_ key v] (throw (IllegalStateException. "bad")))))
+                    (catch IllegalStateException _ :threw))
+               (.compute m "x" incrementer)])))
+    """)
+    assert got == "[0 2 2 :threw 3]"
+}
