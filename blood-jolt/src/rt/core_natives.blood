@@ -164,6 +164,7 @@ pub struct RuntimeHost {
     pub stm_abort_hid: u32
     pub stm_prepare_hid: u32
     pub sync_validator_hid: u32
+    pub java_bigint_keys: Set<u64>
 }
 
 pub fn RuntimeHost.new() -> RuntimeHost {
@@ -241,6 +242,7 @@ pub fn RuntimeHost.with_classes(move classes: jolt.rt.jvm_classes.ClassRegistry)
         stm_abort_hid: jolt.vm.value.NO_ID
         stm_prepare_hid: jolt.vm.value.NO_ID
         sync_validator_hid: jolt.vm.value.NO_ID
+        java_bigint_keys: Set.new()
     }
 }
 
@@ -1095,6 +1097,283 @@ priv fn read_line_from_reader(mut vm: jolt.vm.eval.Vm, rdr: jolt.vm.value.JVal) 
     .Some(move line)
 }
 
+priv fn mark_java_bigint(heap: jolt.vm.heap.Heap, mut rt: RuntimeHost, v: jolt.vm.value.JVal) {
+    if !v.is_obj() { return }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive && heap.objs[u].obj is .BigInt(_) {
+        let _ = rt.java_bigint_keys.insert(jolt.rt.jvm_nio_util.obj_gen_key(oid, heap.objs[u].gen))
+    }
+}
+
+priv fn is_java_bigint(heap: jolt.vm.heap.Heap, rt: RuntimeHost, v: jolt.vm.value.JVal) -> bool {
+    if rt.java_bigint_keys.is_empty() || !v.is_obj() { return false }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive && heap.objs[u].obj is .BigInt(_) {
+        return rt.java_bigint_keys.contains(jolt.rt.jvm_nio_util.obj_gen_key(oid, heap.objs[u].gen))
+    }
+    false
+}
+
+priv fn is_bigdec_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && heap.objs[u].obj is .BigDecimal { .. }
+}
+
+priv fn class_of_val_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, v: jolt.vm.value.JVal) -> u32 {
+    if v.is_nil() { return jolt.vm.value.NO_ID }
+    if is_java_bigint(vm.heap, rt, v) { return jolt.rt.jvm_classes.CLS_BIG_INTEGER }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+            if vm.heap.objs[u].obj is .DeftypeInstance { type_id, .. } {
+                if type_id == rt.ns_type_id { return jolt.rt.jvm_classes.CLS_NAMESPACE }
+                if type_id == rt.ref_type_id { return jolt.rt.jvm_classes.CLS_REF }
+                if type_id == rt.agent_type_id { return jolt.rt.jvm_classes.CLS_AGENT }
+                if type_id == rt.future_type_id { return jolt.rt.jvm_classes.CLS_CLJ_FUTURE }
+            }
+        }
+    }
+    jolt.rt.jvm_classes.class_of_val(vm.heap, v)
+}
+
+priv fn push_unique_cid(mut xs: Vec<u32>, cid: u32) {
+    for x in xs {
+        if x == cid { return }
+    }
+    xs.push(cid)
+}
+
+priv fn user_type_direct_interfaces(vm: jolt.vm.eval.Vm, rt: RuntimeHost, tid: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let tu = tid.to_u64()
+    if tu >= vm.env.types.len() { return move out }
+    if vm.env.types[tu].is_record {
+        push_unique_cid(mut out, jolt.rt.jvm_classes.CLS_IRECORD)
+        push_unique_cid(mut out, jolt.rt.jvm_classes.CLS_IHASHEQ)
+        push_unique_cid(mut out, jolt.rt.jvm_classes.CLS_IOBJ)
+        push_unique_cid(mut out, jolt.rt.jvm_classes.CLS_ILOOKUP)
+        push_unique_cid(mut out, jolt.rt.jvm_classes.CLS_IPERSISTENT_MAP)
+        push_unique_cid(mut out, jolt.rt.jvm_classes.CLS_MAP)
+        push_unique_cid(mut out, jolt.rt.jvm_classes.CLS_SERIALIZABLE)
+    } else {
+        push_unique_cid(mut out, jolt.rt.jvm_classes.CLS_ITYPE)
+    }
+    if jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*type-interfaces*") is .Some(vid) {
+        let root = vm.env.vars[vid.to_u64()].root
+        if !root.is_nil() {
+            let s = jolt.vm.ops.map_get(vm.heap, root, jolt.vm.value.JVal.fixnum(tid.to_i64()), jolt.vm.value.JVal.nil())
+            if !s.is_nil() && jolt.vm.ops.is_set_val(vm.heap, s) {
+                for it in jolt.vm.ops.set_items_raw(vm.heap, s) {
+                    if it.is_string() {
+                        let inm = jolt.vm.intern.get_str(vm.heap.intern.strings, it.as_string_id())
+                        if jolt.rt.jvm_classes.resolve_class_name(rt.classes, inm) is .Some(icid) {
+                            let iu = icid.to_u64()
+                            if iu < rt.classes.classes.len() && rt.classes.classes[iu].is_interface {
+                                push_unique_cid(mut out, icid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn class_direct_bases_vm(vm: jolt.vm.eval.Vm, rt: RuntimeHost, cid: u32) -> Vec<u32> {
+    if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+        let tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
+        if tid.to_u64() >= vm.env.types.len() { return [] }
+        let out: Vec<u32> = [jolt.rt.jvm_classes.CLS_OBJECT]
+        for icid in user_type_direct_interfaces(vm, rt, tid) {
+            push_unique_cid(mut out, icid)
+        }
+        return move out
+    }
+    let u = cid.to_u64()
+    if u < rt.classes.classes.len() {
+        let out: Vec<u32> = []
+        for p in rt.classes.classes[u].parents {
+            push_unique_cid(mut out, p)
+        }
+        return move out
+    }
+    []
+}
+
+priv fn class_all_supers_vm(vm: jolt.vm.eval.Vm, rt: RuntimeHost, cid: u32) -> Vec<u32> {
+    if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+        let tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
+        if tid.to_u64() >= vm.env.types.len() { return [] }
+        let out: Vec<u32> = [jolt.rt.jvm_classes.CLS_OBJECT]
+        for icid in user_type_direct_interfaces(vm, rt, tid) {
+            push_unique_cid(mut out, icid)
+            let iu = icid.to_u64()
+            if iu < rt.classes.classes.len() {
+                for anc in rt.classes.classes[iu].ancestors {
+                    push_unique_cid(mut out, anc)
+                }
+            }
+        }
+        return move out
+    }
+    let u = cid.to_u64()
+    if u < rt.classes.classes.len() {
+        let out: Vec<u32> = []
+        for a in rt.classes.classes[u].ancestors {
+            if a != cid {
+                push_unique_cid(mut out, a)
+            }
+        }
+        return move out
+    }
+    []
+}
+
+priv fn class_is_assignable_from_vm(vm: jolt.vm.eval.Vm, rt: RuntimeHost, sub: u32, super_id: u32) -> bool {
+    if sub == jolt.vm.value.NO_ID || super_id == jolt.vm.value.NO_ID { return false }
+    if sub == super_id { return true }
+    if super_id == jolt.rt.jvm_classes.CLS_OBJECT {
+        return !jolt.rt.jvm_classes.is_primitive_class(sub)
+    }
+    if sub >= jolt.vm.var_ns.CLASS_USER_BASE && sub < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+        for sup in class_all_supers_vm(vm, rt, sub) {
+            if sup == super_id { return true }
+        }
+        return false
+    }
+    if jolt.rt.jvm_classes.is_assignable_from(rt.classes, sub, super_id) {
+        return true
+    }
+    // Covariant array assignability when component type is a user defrecord/deftype
+    let su = sub.to_u64()
+    let tu = super_id.to_u64()
+    if su < rt.classes.classes.len() && tu < rt.classes.classes.len() {
+        if rt.classes.classes[su].component_type is .Some(sc) {
+            if rt.classes.classes[tu].component_type is .Some(tc) {
+                if !jolt.rt.jvm_classes.is_primitive_class(sc) && !jolt.rt.jvm_classes.is_primitive_class(tc) {
+                    return class_is_assignable_from_vm(vm, rt, sc, tc)
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_instance_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, v: jolt.vm.value.JVal, cid: u32) -> bool {
+    if v.is_nil() { return false }
+    let sub = class_of_val_rt(vm, rt, v)
+    class_is_assignable_from_vm(vm, rt, sub, cid)
+}
+
+priv fn array_class_for_component_rt(vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, comp_cid: u32) -> u32 {
+    let comp_name = if comp_cid >= jolt.vm.var_ns.CLASS_USER_BASE && comp_cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+        let tid = (comp_cid - jolt.vm.var_ns.CLASS_USER_BASE).to_u64()
+        if tid < vm.env.types.len() { user_type_jvm_name(vm.env.types[tid]) } else { "java.lang.Object" }
+    } else {
+        jolt.rt.jvm_classes.class_name_by_id(rt.classes, comp_cid) ?? "java.lang.Object"
+    }
+    jolt.rt.jvm_classes.get_or_register_array_class(mut rt.classes, comp_cid, comp_name)
+}
+
+priv fn push_unique_str(mut out: Vec<str>, s: str) {
+    for item in out {
+        if item == s { return }
+    }
+    out.push(s.clone())
+}
+
+priv fn push_class_proto_tags(reg: jolt.rt.jvm_classes.ClassRegistry, cid: u32, mut out: Vec<str>) {
+    // Walk concrete superclass chain first (most specific to least specific), then interfaces.
+    let chain: Vec<u32> = []
+    let cur = cid
+    let guard: u64 = 0
+    while guard < 64 {
+        guard += 1
+        let cu = cur.to_u64()
+        if cu >= reg.classes.len() { break }
+        if cur == jolt.rt.jvm_classes.CLS_OBJECT { break }
+        push_unique_cid(mut chain, cur)
+        let nm = reg.classes[cu].name.clone()
+        push_unique_str(mut out, normalize_proto_tag(nm))
+        let next_super: Option<u32> = .None
+        for pid in reg.classes[cu].parents {
+            let pu = pid.to_u64()
+            if pu < reg.classes.len() && !reg.classes[pu].is_interface && pid != jolt.rt.jvm_classes.CLS_OBJECT {
+                next_super = .Some(pid)
+                break
+            }
+        }
+        match next_super {
+            .Some(ns_id) => cur = ns_id
+            .None => break
+        }
+    }
+    // Then interfaces in ancestor order of each class in the chain
+    for cls in chain {
+        let cu = cls.to_u64()
+        if cu < reg.classes.len() {
+            for anc in reg.classes[cu].ancestors {
+                let au = anc.to_u64()
+                if au < reg.classes.len() && reg.classes[au].is_interface {
+                    push_unique_str(mut out, normalize_proto_tag(reg.classes[au].name.clone()))
+                }
+            }
+        }
+    }
+}
+
+priv fn proto_tag_to_class_val(vm: jolt.vm.eval.Vm, rt: RuntimeHost, tag: str) -> Option<jolt.vm.value.JVal> {
+    if tag == "nil" { return .Some(jolt.vm.value.JVal.nil()) }
+    let cid_opt: Option<u32> = match tag {
+        "Vector" => .Some(jolt.rt.jvm_classes.CLS_PERSISTENT_VECTOR)
+        "PersistentList" => .Some(jolt.rt.jvm_classes.CLS_PERSISTENT_LIST)
+        "ArrayMap" => .Some(jolt.rt.jvm_classes.CLS_PERSISTENT_ARRAY_MAP)
+        "HashMap" => .Some(jolt.rt.jvm_classes.CLS_PERSISTENT_MAP)
+        "SortedMap" => .Some(jolt.rt.jvm_classes.CLS_PERSISTENT_TREE_MAP)
+        "HashSet" => .Some(jolt.rt.jvm_classes.CLS_PERSISTENT_SET)
+        "SortedSet" => .Some(jolt.rt.jvm_classes.CLS_PERSISTENT_TREE_SET)
+        "Map" => .Some(jolt.rt.jvm_classes.CLS_MAP)
+        "List" => .Some(jolt.rt.jvm_classes.CLS_LIST)
+        "Set" => .Some(jolt.rt.jvm_classes.CLS_SET)
+        "Range" => .Some(jolt.rt.jvm_classes.CLS_LONG_RANGE)
+        _ => jolt.rt.jvm_classes.resolve_class_name(rt.classes, tag)
+    }
+    if cid_opt is .Some(cid) {
+        return .Some(jolt.vm.value.JVal.class_id(cid))
+    }
+    if resolve_user_type_by_name(vm, active_ns_name(vm, rt), tag) is .Some(tid) {
+        return .Some(jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_USER_BASE + tid))
+    }
+    .None
+}
+
+priv fn resolve_class_for_name_rt(vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, nm: str) -> Option<u32> {
+    if jolt.rt.jvm_classes.find_class(rt.classes, nm) is .Some(cid) {
+        if jolt.rt.jvm_classes.is_primitive_class(cid) {
+            return .None
+        }
+        return .Some(cid)
+    }
+    // Dynamic array descriptor e.g. "[Ljava.lang.Long;" or "[Luser.RecA;"
+    if nm.starts_with("[L") && nm.ends_with(";") && nm.len() > 3 {
+        let inner: view str = nm[2..(nm.len() - 1)]
+        if resolve_class_for_name_rt(vm, mut rt, inner.to_owned()) is .Some(comp_cid) {
+            return .Some(array_class_for_component_rt(vm, mut rt, comp_cid))
+        }
+    }
+    // User deftype/defrecord by exact JVM FQCN (e.g. "user.RecA")
+    for i in 0..vm.env.types.len() {
+        if user_type_jvm_name(vm.env.types[i]) == nm {
+            return .Some(jolt.vm.var_ns.CLASS_USER_BASE + i.to_u32())
+        }
+    }
+    .None
+}
+
 priv fn normalize_proto_tag(raw: str) -> str {
     if raw.is_empty() || raw == "nil" { return "nil" }
     let s = raw.clone()
@@ -1116,7 +1395,7 @@ priv fn normalize_proto_tag(raw: str) -> str {
     }
     match s {
         "PersistentVector" => "Vector"
-        "PersistentList" => "List"
+        "PersistentList" => "PersistentList"
         "PersistentArrayMap" => "ArrayMap"
         "PersistentHashMap" => "HashMap"
         "PersistentTreeMap" => "SortedMap"
@@ -1129,6 +1408,9 @@ priv fn normalize_proto_tag(raw: str) -> str {
 // Dynamic protocol tags that require host class information.
 priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.value.JVal) -> Vec<str> {
     let out: Vec<str> = []
+    if is_java_bigint(vm.heap, rt, target) {
+        return ["BigInteger", "Number", "Comparable", "Object"]
+    }
     if target.is_obj() {
         let u = target.as_obj_id().to_u64()
         if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
@@ -1138,9 +1420,10 @@ priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.
                     if tu < vm.env.types.len() { out.push(vm.env.types[tu].name.clone()) }
                     if type_id == rt.tagged_lit_type_id { out.push("TaggedLiteral") }
                     else if type_id == rt.reader_cond_type_id { out.push("ReaderConditional") }
-                    else if type_id == rt.ref_type_id { out.push("Ref"); out.push("IDeref"); out.push("IMeta") }
-                    else if type_id == rt.agent_type_id { out.push("Agent"); out.push("IDeref"); out.push("IMeta") }
-                    else if type_id == rt.future_type_id { out.push("Future"); out.push("IDeref") }
+                    else if type_id == rt.ns_type_id { out.push("Namespace"); out.push("IReference"); out.push("IMeta") }
+                    else if type_id == rt.ref_type_id { out.push("Ref"); out.push("IDeref"); out.push("IReference"); out.push("IMeta") }
+                    else if type_id == rt.agent_type_id { out.push("Agent"); out.push("IDeref"); out.push("IReference"); out.push("IMeta") }
+                    else if type_id == rt.future_type_id { out.push("Future"); out.push("IDeref"); out.push("IBlockingDeref"); out.push("IPending") }
                     else if type_id == rt.io_reader_type_id { out.push("Reader") }
                     else if type_id == rt.io_writer_type_id { out.push("Writer") }
                     else if type_id == rt.bean_map_type_id {
@@ -1154,7 +1437,7 @@ priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.
                                 for iv in jolt.vm.ops.set_items_raw(vm.heap, iset) {
                                     if iv.is_string() {
                                         let inm = jolt.vm.intern.get_str(vm.heap.intern.strings, iv.as_string_id())
-                                        out.push(normalize_proto_tag(inm))
+                                        push_unique_str(mut out, normalize_proto_tag(inm))
                                     }
                                 }
                             }
@@ -1162,17 +1445,22 @@ priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.
                     }
                 }
                 .Throwable { class_id, .. } => {
-                    out.push(jolt.vm.var_ns.class_name(class_id))
-                    out.push("Exception"); out.push("Throwable")
+                    let cls_id = jolt.rt.jvm_classes.from_var_ns_throwable_id(class_id)
+                    push_class_proto_tags(rt.classes, cls_id, mut out)
                 }
                 .JvmObj { class_id, .. } => {
-                    out.push(jolt.rt.jvm_classes.class_name_by_id(rt.classes, class_id) ?? "Object")
+                    push_class_proto_tags(rt.classes, class_id, mut out)
+                }
+                .BigInt(_) => {
+                    push_unique_str(mut out, "BigInt")
+                    push_unique_str(mut out, "Number")
+                    push_unique_str(mut out, "Comparable")
                 }
                 _ => ()
             }
         }
     }
-    out.push("Object")
+    push_unique_str(mut out, "Object")
     move out
 }
 
@@ -1308,6 +1596,9 @@ priv fn lookup_builtin(
     vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.value.JVal,
     table: jolt.vm.value.JVal, name: str, presence_only: bool
 ) -> Option<jolt.vm.value.JVal> {
+    if is_java_bigint(vm.heap, rt, target) {
+        return jolt.vm.protocol.lookup_tags(vm.heap, table, name, presence_only, ["BigInteger", "Number", "Comparable", "Object"])
+    }
     match jolt.vm.protocol.lookup_builtin(vm, target, table, name, presence_only) {
         .Ok(result) => result
         .Err(_) => jolt.vm.protocol.lookup_tags(vm.heap, table, name, presence_only, target_proto_tags(vm, rt, target))
@@ -3316,7 +3607,7 @@ priv fn try_repeat_array(mut vm: jolt.vm.eval.Vm, args: [jolt.vm.value.JVal]) ->
     let .Some(vec) = jolt.vm.var_ns.guarded_root(vm.env, vid) else { return miss }
     if jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid) != vec { return miss }
     let len = if n > 0 { n.to_u64() } else { 0u64 }
-    jolt.rt.jvm_nio_util.make_filled_object_array(mut vm.heap, len, args[3], jolt.rt.jvm_classes.CLS_OBJECT)
+    jolt.rt.jvm_nio_util.make_filled_object_array(mut vm.heap, len, args[3], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
 }
 
 priv fn construct_array(
@@ -3327,8 +3618,43 @@ priv fn construct_array(
     source: Option<jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let items = if source is .Some(xs) { realize_seq_items(mut vm, mut rt, xs)? } else { [] }
-    if name == "to-array" || name == "into-array" {
-        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT))
+    if name == "to-array" {
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
+    }
+    if name == "into-array" {
+        let comp_cid: u32 = if args.len() == 2 {
+            if args[0].is_class() {
+                args[0].as_class_id()
+            } else if get_name_str(vm.heap, args[0]) is .Ok(nm) {
+                jolt.rt.jvm_classes.resolve_class_name(rt.classes, nm) ?? jolt.rt.jvm_classes.CLS_OBJECT
+            } else {
+                jolt.rt.jvm_classes.CLS_OBJECT
+            }
+        } else if !items.is_empty() && !items[0].is_nil() {
+            class_of_val_rt(vm, rt, items[0])
+        } else {
+            jolt.rt.jvm_classes.CLS_OBJECT
+        }
+        if jolt.rt.jvm_classes.is_primitive_class(comp_cid) {
+            let n = items.len().to_i64()
+            let arr = map_str_err(mut vm, match comp_cid {
+                jolt.rt.jvm_classes.CLS_PRIM_LONG => jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, n)
+                jolt.rt.jvm_classes.CLS_PRIM_INT => jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, n)
+                jolt.rt.jvm_classes.CLS_PRIM_SHORT => jolt.rt.jvm_nio_util.make_short_array(mut vm.heap, mut rt.jvm, n)
+                jolt.rt.jvm_classes.CLS_PRIM_BYTE => jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, n)
+                jolt.rt.jvm_classes.CLS_PRIM_DOUBLE => jolt.rt.jvm_nio_util.make_double_array(mut vm.heap, mut rt.jvm, n)
+                jolt.rt.jvm_classes.CLS_PRIM_FLOAT => jolt.rt.jvm_nio_util.make_float_array(mut vm.heap, mut rt.jvm, n)
+                jolt.rt.jvm_classes.CLS_PRIM_CHAR => jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, n)
+                jolt.rt.jvm_classes.CLS_PRIM_BOOLEAN => jolt.rt.jvm_nio_util.make_bool_array(mut vm.heap, mut rt.jvm, n)
+                _ => jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
+            })?
+            for i in 0..items.len() {
+                let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.array_set(mut vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]))?
+            }
+            return .Ok(arr)
+        }
+        let arr_cid = array_class_for_component_rt(vm, mut rt, comp_cid)
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, arr_cid))
     }
     let n = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? items.len().to_i64()
     let fill = source.is_none() && args.len() == 2 && !args[1].is_nil()
@@ -3341,7 +3667,7 @@ priv fn construct_array(
         "float-array" => jolt.rt.jvm_nio_util.make_float_array(mut vm.heap, mut rt.jvm, n)
         "char-array" => jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, n)
         "boolean-array" => jolt.rt.jvm_nio_util.make_bool_array(mut vm.heap, mut rt.jvm, n)
-        _ => jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, jolt.rt.jvm_classes.CLS_OBJECT)
+        _ => jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
     })?
     let count = if fill || n.to_u64() < items.len() { n.to_u64() } else { items.len() }
     for i in 0..count {
@@ -4890,8 +5216,13 @@ priv fn hier_set_add(mut vm: jolt.vm.eval.Vm, m: jolt.vm.value.JVal, k: jolt.vm.
     jolt.vm.ops.map_assoc(mut vm.heap, m, k, ns).ok() ?? m
 }
 
-priv fn hier_isa(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, child: jolt.vm.value.JVal, parent: jolt.vm.value.JVal) -> bool {
+priv fn hier_isa(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, h: jolt.vm.value.JVal, child: jolt.vm.value.JVal, parent: jolt.vm.value.JVal) -> bool {
     if jolt.vm.ops.equiv(vm.heap, child, parent) { return true }
+    if child.is_class() && parent.is_class() {
+        if class_is_assignable_from_vm(vm, rt, child.as_class_id(), parent.as_class_id()) {
+            return true
+        }
+    }
     // Vector pairwise isa?
     if jolt.rt.seq_transduce.is_vector_val(vm.heap, child) && jolt.rt.seq_transduce.is_vector_val(vm.heap, parent) {
         let nc = jolt.vm.ops.vec_count(vm.heap, child)
@@ -4900,12 +5231,18 @@ priv fn hier_isa(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, child: jolt.vm.
         for i in 0..nc {
             let ci = jolt.vm.ops.vec_nth(vm.heap, child, i).ok() ?? jolt.vm.value.JVal.nil()
             let pi = jolt.vm.ops.vec_nth(vm.heap, parent, i).ok() ?? jolt.vm.value.JVal.nil()
-            if !hier_isa(mut vm, h, ci, pi) { return false }
+            if !hier_isa(mut vm, rt, h, ci, pi) { return false }
         }
         return true
     }
     let ancs = hier_get_rel(mut vm, h, "ancestors", child)
     if jolt.vm.ops.set_contains(vm.heap, ancs, parent) { return true }
+    if child.is_class() {
+        for sup in class_all_supers_vm(vm, rt, child.as_class_id()) {
+            let sup_ancs = hier_get_rel(mut vm, h, "ancestors", jolt.vm.value.JVal.class_id(sup))
+            if jolt.vm.ops.set_contains(vm.heap, sup_ancs, parent) { return true }
+        }
+    }
     false
 }
 
@@ -4956,11 +5293,11 @@ priv fn hier_extend_index(
     out
 }
 
-priv fn hier_derive(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, tag: jolt.vm.value.JVal, parent: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+priv fn hier_derive(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, h: jolt.vm.value.JVal, tag: jolt.vm.value.JVal, parent: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     if jolt.vm.ops.equiv(vm.heap, tag, parent) {
         return .Ok(h)
     }
-    if hier_isa(mut vm, h, parent, tag) {
+    if hier_isa(mut vm, rt, h, parent, tag) {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "Cyclic derivation"))
     }
     let kp = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "parents")
@@ -5031,16 +5368,22 @@ priv fn get_mm_obj_id(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<
     }
 }
 
-priv fn mm_prefers(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, prefer_table: jolt.vm.value.JVal, x: jolt.vm.value.JVal, y: jolt.vm.value.JVal) -> bool {
+priv fn mm_prefers(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, h: jolt.vm.value.JVal, prefer_table: jolt.vm.value.JVal, x: jolt.vm.value.JVal, y: jolt.vm.value.JVal) -> bool {
     let x_prefs = jolt.vm.ops.map_get(vm.heap, prefer_table, x, vm.heap.empty_set_val)
     if jolt.vm.ops.set_contains(vm.heap, x_prefs, y) { return true }
     for p in jolt.rt.seq_transduce.seq_items_pure(vm.heap, x_prefs) {
-        if hier_isa(mut vm, h, y, p) { return true }
+        if hier_isa(mut vm, rt, h, y, p) { return true }
     }
     let x_ancs = hier_get_rel(mut vm, h, "ancestors", x)
     for anc in jolt.rt.seq_transduce.seq_items_pure(vm.heap, x_ancs) {
         let ap = jolt.vm.ops.map_get(vm.heap, prefer_table, anc, vm.heap.empty_set_val)
         if jolt.vm.ops.set_contains(vm.heap, ap, y) { return true }
+    }
+    if x.is_class() {
+        for sup in class_all_supers_vm(vm, rt, x.as_class_id()) {
+            let ap = jolt.vm.ops.map_get(vm.heap, prefer_table, jolt.vm.value.JVal.class_id(sup), vm.heap.empty_set_val)
+            if jolt.vm.ops.set_contains(vm.heap, ap, y) { return true }
+        }
     }
     false
 }
@@ -5129,21 +5472,18 @@ priv fn mm_resolve_method(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, mm_oid: u32,
     let entries = jolt.vm.ops.map_entries_raw(vm.heap, method_table)
     for p in entries {
         if jolt.vm.ops.equiv(vm.heap, p.0, default_val) { continue }
-        let matches = hier_isa(mut vm, h, dval, p.0)
-            || (dval.is_class() && p.0.is_class() && jolt.rt.jvm_classes.is_assignable_from(rt.classes, dval.as_class_id(), p.0.as_class_id()))
+        let matches = hier_isa(mut vm, rt, h, dval, p.0)
         if matches {
             if best_k.word == sentinel.word {
                 best_k = p.0
                 best_v = p.1
             } else {
-                let p_isa_b = hier_isa(mut vm, h, p.0, best_k)
-                    || (p.0.is_class() && best_k.is_class() && jolt.rt.jvm_classes.is_assignable_from(rt.classes, p.0.as_class_id(), best_k.as_class_id()))
-                let b_isa_p = hier_isa(mut vm, h, best_k, p.0)
-                    || (best_k.is_class() && p.0.is_class() && jolt.rt.jvm_classes.is_assignable_from(rt.classes, best_k.as_class_id(), p.0.as_class_id()))
-                if mm_prefers(mut vm, h, prefer_table, p.0, best_k) || p_isa_b {
+                let p_isa_b = hier_isa(mut vm, rt, h, p.0, best_k)
+                let b_isa_p = hier_isa(mut vm, rt, h, best_k, p.0)
+                if mm_prefers(mut vm, rt, h, prefer_table, p.0, best_k) || p_isa_b {
                     best_k = p.0
                     best_v = p.1
-                } else if !mm_prefers(mut vm, h, prefer_table, best_k, p.0) && !b_isa_p {
+                } else if !mm_prefers(mut vm, rt, h, prefer_table, best_k, p.0) && !b_isa_p {
                     let name = match vm.heap.objs[mu].obj { .Multimethod(mb) => mb.view().name.clone(), _ => "" }
                     return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "Multiple methods in multimethod '$name' match dispatch value"))
                 }
@@ -6550,7 +6890,12 @@ pub fn dispatch_host(
                 return move res
             }
             match jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, cname, rest) {
-                .Ok(v) => return .Ok(v)
+                .Ok(v) => {
+                    if cname == "BigInteger" || cname == "java.math.BigInteger" {
+                        mark_java_bigint(vm.heap, mut rt, v)
+                    }
+                    return .Ok(v)
+                }
                 .Err(m) => {
                     if m.starts_with("ClassNotFoundException") || (m.starts_with("Unsupported") && !m.starts_with("UnsupportedOperationException")) || m.starts_with("NoSuchMethodError") {
                         return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
@@ -6573,7 +6918,7 @@ pub fn dispatch_host(
             if args.len() < 2 {
                 return .Ok(jolt.vm.value.JVal.nil())
             }
-            let nh = hier_derive(mut vm, rt.hierarchy, args[0], args[1])?
+            let nh = hier_derive(mut vm, rt, rt.hierarchy, args[0], args[1])?
             if vm.heap.arena_depth > 0u32 {
                 jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nh)
             }
@@ -6585,7 +6930,7 @@ pub fn dispatch_host(
             if args.len() < 2 {
                 return .Ok(jolt.vm.value.JVal.false_val())
             }
-            return .Ok(jolt.vm.value.JVal.bool_val(hier_isa(mut vm, rt.hierarchy, args[0], args[1])))
+            return .Ok(jolt.vm.value.JVal.bool_val(hier_isa(mut vm, rt, rt.hierarchy, args[0], args[1])))
         }
         return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
     }
@@ -6821,15 +7166,25 @@ pub fn dispatch_host_io(
                 .Ok(v) => .Ok(v)
                 .Err(m) => {
                     if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
-                        if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
-                            return move res
-                        }
                         .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err("clojure.lang.Var", member, rest.len())))
                     } else {
                         .Err(err_from_str_rt(mut vm, mut rt, m))
                     }
                 }
             }
+        }
+        if (cname == "Class" || cname == "java.lang.Class") && member == "forName" && (rest.len() == 1 || rest.len() == 3) {
+            if !rest[0].is_string() {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "Class/forName expects String"))
+            }
+            let nm = jolt.vm.intern.get_str(vm.heap.intern.strings, rest[0].as_string_id())
+            return match resolve_class_for_name_rt(vm, mut rt, nm) {
+                .Some(cid) => .Ok(jolt.vm.value.JVal.class_id(cid))
+                .None => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_NOT_FOUND, "ClassNotFoundException: $nm"))
+            }
+        }
+        if (cname == "String" || cname == "java.lang.String") && member == "format" && !rest.is_empty() {
+            return dispatch_string_format_rt(mut vm, rt, rest)
         }
         if jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname) == .Some(jolt.rt.jvm_classes.CLS_FILES) && member == "copy" && rest.len() >= 2 {
             if is_copy_stream_endpoint(vm.heap, rest[0]) || is_copy_stream_endpoint(vm.heap, rest[1]) {
@@ -6850,16 +7205,18 @@ pub fn dispatch_host_io(
         }
         if jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname).is_none() {
             if resolve_user_type_by_name(vm, active_ns_name(vm, rt), cname) is .Some(tid) {
-                return dispatch_user_class_method(mut vm, rt, jolt.vm.var_ns.CLASS_USER_BASE + tid, member, rest)
+                return dispatch_user_class_static(mut vm, tid, member, rest)
             }
         }
         return match jolt.rt.jvm_time_io.dispatch_jvm_static_io(mut vm.heap, mut rt.jvm, rt.classes, cname, member, rest) {
-            .Ok(v) => .Ok(v)
+            .Ok(v) => {
+                if cname == "BigInteger" || cname == "java.math.BigInteger" {
+                    mark_java_bigint(vm.heap, mut rt, v)
+                }
+                .Ok(v)
+            }
             .Err(m) => {
                 if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
-                    if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
-                        return move res
-                    }
                     let fc = jolt.rt.jvm_classes.std_class_fqcn_by_name(cname) ?? cname
                     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(fc, member, rest.len())))
                 } else {
@@ -6877,7 +7234,11 @@ pub fn dispatch_host_io(
             return move res
         }
         let nr = jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, cname, rest)
-        return map_str_err_rt(mut vm, mut rt, nr)
+        let res = map_str_err_rt(mut vm, mut rt, nr)?
+        if cname == "BigInteger" || cname == "java.math.BigInteger" {
+            mark_java_bigint(vm.heap, mut rt, res)
+        }
+        return .Ok(res)
     }
     if full == "jolt.png/write" { return map_str_err(mut vm, jolt.rt.png.write(vm.heap, rt.jvm, args)) }
     if full == "jolt.host/delete-file!" {
@@ -6949,6 +7310,8 @@ pub fn dispatch_host_io(
             || cid_opt == .Some(jolt.rt.jvm_classes.CLS_FILES)
             || cid_opt == .Some(jolt.rt.jvm_classes.CLS_FILE_SYSTEMS)
             || cid_opt == .Some(jolt.rt.jvm_classes.CLS_SYSTEM)
+            || (cid_opt == .Some(jolt.rt.jvm_classes.CLS_MATH) && member == "random")
+            || (cid_opt == .Some(jolt.rt.jvm_classes.CLS_STRICT_MATH) && member == "random")
             || (cid_opt == .Some(jolt.rt.jvm_classes.CLS_INSTANT) && member == "now")
             || (cid_opt == .Some(jolt.rt.jvm_classes.CLS_UUID) && member == "randomUUID")
         if needs_static_io {
@@ -6956,9 +7319,6 @@ pub fn dispatch_host_io(
                 .Ok(v) => .Ok(v)
                 .Err(m) => {
                     if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
-                        if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
-                            return move res
-                        }
                         let fc = jolt.rt.jvm_classes.std_class_fqcn_by_name(cname) ?? cname
                         .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(fc, member, rest.len())))
                     } else {
@@ -6978,7 +7338,12 @@ pub fn dispatch_host_io(
             return move res
         }
         match jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, cname, rest) {
-            .Ok(v) => return .Ok(v)
+            .Ok(v) => {
+                if cname == "BigInteger" || cname == "java.math.BigInteger" {
+                    mark_java_bigint(vm.heap, mut rt, v)
+                }
+                return .Ok(v)
+            }
             .Err(m) => {
                 if m.starts_with("ClassNotFoundException") || (m.starts_with("Unsupported") && !m.starts_with("UnsupportedOperationException")) || m.starts_with("NoSuchMethodError") {
                     return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
@@ -7431,9 +7796,89 @@ priv fn lookup_user_type_method_any(vm: jolt.vm.eval.Vm, type_id: u32, mname: st
     .None
 }
 
-priv fn dispatch_user_class_method(
+priv fn dispatch_string_format_rt(
     mut vm: jolt.vm.eval.Vm,
     rt: RuntimeHost,
+    rest: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if rest.is_empty() || !rest[0].is_string() {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "String/format expects format string"))
+    }
+    let fmt = jolt.vm.intern.get_str(vm.heap.intern.strings, rest[0].as_string_id())
+    let fargs: Vec<jolt.vm.value.JVal> = []
+    if rest.len() == 2 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, rest[1]) is .Some((_, ak, ap)) {
+            if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && ap.to_u64() < vm.heap.obj_arrays.slots.len() {
+                for el in vm.heap.obj_arrays.slots[ap.to_u64()] {
+                    fargs.push(el)
+                }
+            } else {
+                fargs.push(rest[1])
+            }
+        } else {
+            fargs.push(rest[1])
+        }
+    } else {
+        for i in 1..rest.len() { fargs.push(rest[i]) }
+    }
+    let _ = rt
+    match jolt.rt.print_read.format_str_detailed(vm.heap, fmt, fargs) {
+        .Ok(s) => .Ok(jolt.vm.heap.alloc_string(mut vm.heap, s))
+        .Err((exc_cls, m)) => {
+            let cid = match exc_cls {
+                "UnknownFormatConversionException" => jolt.vm.var_ns.CLASS_UNKNOWN_FORMAT_CONVERSION
+                "FormatFlagsConversionMismatchException" => jolt.vm.var_ns.CLASS_FORMAT_FLAGS_CONVERSION_MISMATCH
+                "IllegalFormatConversionException" => jolt.vm.var_ns.CLASS_ILLEGAL_FORMAT_CONVERSION
+                _ => jolt.vm.var_ns.CLASS_ILLEGAL_FORMAT
+            }
+            .Err(err_val(mut vm, cid, m))
+        }
+    }
+}
+
+priv fn dispatch_user_class_static(
+    mut vm: jolt.vm.eval.Vm,
+    tid: u32,
+    member: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let tu = tid.to_u64()
+    if tu >= vm.env.types.len() {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err("java.lang.Object", member, args.len())))
+    }
+    let td = vm.env.types[tu]
+    if member == "getBasis" && args.is_empty() && td.is_record {
+        let fsyms: Vec<jolt.vm.value.JVal> = []
+        for f in td.fields {
+            fsyms.push(jolt.vm.heap.alloc_symbol(mut vm.heap, .None, f.clone()))
+        }
+        return .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, fsyms))
+    }
+    if member == "create" && args.len() == 1 && td.is_record {
+        let mv = args[0]
+        let fvals: Vec<jolt.vm.value.JVal> = []
+        let ext = vm.heap.empty_map_val
+        let used: Set<u32> = Set.new()
+        for fi in 0..td.fields.len() {
+            let kw = jolt.vm.value.JVal.keyword_id(td.field_kw_ids[fi])
+            let _ = used.insert(td.field_kw_ids[fi])
+            fvals.push(jolt.vm.ops.map_get(vm.heap, mv, kw, jolt.vm.value.JVal.nil()))
+        }
+        for pair in jolt.vm.ops.map_entries_raw(vm.heap, mv) {
+            if pair.0.is_keyword() && used.contains(pair.0.as_keyword_id()) { continue }
+            ext = jolt.vm.ops.map_assoc(mut vm.heap, ext, pair.0, pair.1).ok() ?? ext
+        }
+        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
+            type_id: tid, fields: move fvals, ext_map: ext, meta: jolt.vm.value.JVal.nil()
+        }))
+    }
+    let jn = user_type_jvm_name(td)
+    .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(jn, member, args.len())))
+}
+
+priv fn dispatch_user_class_method(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
     cid: u32,
     method: str,
     args: [jolt.vm.value.JVal]
@@ -7454,15 +7899,45 @@ priv fn dispatch_user_class_method(
         let jn = user_type_jvm_name(td)
         return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, "class $jn"))
     }
+    if method == "hashCode" && args.is_empty() {
+        let h = jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, jolt.vm.value.JVal.class_id(cid))
+        return .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
+    }
+    if method == "getSuperclass" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_OBJECT))
+    }
+    if method == "getInterfaces" && args.is_empty() {
+        let ifaces: Vec<jolt.vm.value.JVal> = []
+        for icid in user_type_direct_interfaces(vm, rt, tid) {
+            ifaces.push(jolt.vm.value.JVal.class_id(icid))
+        }
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, ifaces, jolt.rt.jvm_classes.CLS_CLASS_ARRAY))
+    }
+    if method == "getComponentType" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
     if method == "isInstance" && args.len() == 1 {
-        let ok = jolt.vm.var_ns.type_id_of_val(vm.heap, args[0]) == tid
+        let ok = is_instance_rt(vm, rt, args[0], cid)
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
+    }
+    if method == "cast" && args.len() == 1 {
+        if args[0].is_nil() || is_instance_rt(vm, rt, args[0], cid) {
+            return .Ok(args[0])
+        }
+        let jn = user_type_jvm_name(td)
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ClassCastException: cannot cast to $jn"))
     }
     if method == "isAssignableFrom" && args.len() == 1 {
-        let ok = args[0].is_class() && args[0].as_class_id() == cid
+        if args[0].is_nil() {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+        }
+        if !args[0].is_class() {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ClassCastException: expected Class"))
+        }
+        let ok = class_is_assignable_from_vm(vm, rt, args[0].as_class_id(), cid)
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
     }
-    if method == "isInterface" || method == "isArray" || method == "isPrimitive" {
+    if (method == "isInterface" || method == "isArray" || method == "isPrimitive") && args.is_empty() {
         return .Ok(jolt.vm.value.JVal.false_val())
     }
     if method == "equals" && args.len() == 1 {
@@ -7471,62 +7946,7 @@ priv fn dispatch_user_class_method(
     if method == "getClass" && args.is_empty() {
         return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_CLASS))
     }
-    if method == "getBasis" && args.is_empty() && td.is_record {
-        let fsyms: Vec<jolt.vm.value.JVal> = []
-        for f in td.fields {
-            fsyms.push(jolt.vm.heap.alloc_symbol(mut vm.heap, .None, f.clone()))
-        }
-        return .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, fsyms))
-    }
-    if method == "create" && args.len() == 1 && td.is_record {
-        let mv = args[0]
-        let fvals: Vec<jolt.vm.value.JVal> = []
-        let ext = vm.heap.empty_map_val
-        let used: Set<u32> = Set.new()
-        for fi in 0..td.fields.len() {
-            let kw = jolt.vm.value.JVal.keyword_id(td.field_kw_ids[fi])
-            let _ = used.insert(td.field_kw_ids[fi])
-            fvals.push(jolt.vm.ops.map_get(vm.heap, mv, kw, jolt.vm.value.JVal.nil()))
-        }
-        for pair in jolt.vm.ops.map_entries_raw(vm.heap, mv) {
-            if pair.0.is_keyword() && used.contains(pair.0.as_keyword_id()) { continue }
-            ext = jolt.vm.ops.map_assoc(mut vm.heap, ext, pair.0, pair.1).ok() ?? ext
-        }
-        return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
-            type_id: tid, fields: move fvals, ext_map: ext, meta: jolt.vm.value.JVal.nil()
-        }))
-    }
-    let _ = rt
     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err("java.lang.Class", method, args.len())))
-}
-
-priv fn try_dispatch_std_class_method_for_static(
-    mut vm: jolt.vm.eval.Vm,
-    mut rt: RuntimeHost,
-    cname: str,
-    member: str,
-    rest: [jolt.vm.value.JVal]
-) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
-    let .Some(cid) = jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname) else {
-        return .None
-    }
-    match jolt.rt.jvm_lang_math.dispatch_class_method(
-        mut vm.heap,
-        mut rt.jvm,
-        rt.classes,
-        jolt.vm.value.JVal.class_id(cid),
-        member,
-        rest
-    ) {
-        .Ok(v) => .Some(.Ok(v))
-        .Err(cm) => {
-            if cm.starts_with("NoSuchMethodError") || cm.starts_with("NoSuchFieldError") {
-                .None
-            } else {
-                .Some(.Err(err_from_str_rt(mut vm, mut rt, cm)))
-            }
-        }
-    }
 }
 
 priv fn invoke_static_rt(
@@ -7578,15 +7998,25 @@ priv fn invoke_static_rt(
             .Ok(v) => .Ok(v)
             .Err(m) => {
                 if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
-                    if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
-                        return move res
-                    }
                     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err("clojure.lang.Var", member, rest.len())))
                 } else {
                     .Err(err_from_str(mut vm, m))
                 }
             }
         }
+    }
+    if (cname == "Class" || cname == "java.lang.Class") && member == "forName" && (rest.len() == 1 || rest.len() == 3) {
+        if !rest[0].is_string() {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "Class/forName expects String"))
+        }
+        let nm = jolt.vm.intern.get_str(vm.heap.intern.strings, rest[0].as_string_id())
+        return match resolve_class_for_name_rt(vm, mut rt, nm) {
+            .Some(cid) => .Ok(jolt.vm.value.JVal.class_id(cid))
+            .None => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_NOT_FOUND, "ClassNotFoundException: $nm"))
+        }
+    }
+    if (cname == "String" || cname == "java.lang.String") && member == "format" && !rest.is_empty() {
+        return dispatch_string_format_rt(mut vm, rt, rest)
     }
     if cname == "Objects" || cname == "java.util.Objects" {
         if member == "equals" && rest.len() == 2 {
@@ -7601,16 +8031,18 @@ priv fn invoke_static_rt(
     }
     if jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname).is_none() {
         if resolve_user_type_by_name(vm, active_ns_name(vm, rt), cname) is .Some(tid) {
-            return dispatch_user_class_method(mut vm, rt, jolt.vm.var_ns.CLASS_USER_BASE + tid, member, rest)
+            return dispatch_user_class_static(mut vm, tid, member, rest)
         }
     }
     match jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut vm.heap, mut rt.jvm, rt.classes, cname, member, rest) {
-        .Ok(v) => .Ok(v)
+        .Ok(v) => {
+            if cname == "BigInteger" || cname == "java.math.BigInteger" {
+                mark_java_bigint(vm.heap, mut rt, v)
+            }
+            .Ok(v)
+        }
         .Err(m) => {
             if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
-                if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
-                    return move res
-                }
                 let fc = jolt.rt.jvm_classes.std_class_fqcn_by_name(cname) ?? cname
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(fc, member, rest.len())))
             }
@@ -7804,8 +8236,33 @@ priv fn invoke_method_rt(
             }
         }
     }
-    if recv.is_class() && recv.as_class_id() >= jolt.vm.var_ns.CLASS_USER_BASE && recv.as_class_id() < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
-        return dispatch_user_class_method(mut vm, rt, recv.as_class_id(), mname, rest)
+    if mname == "getClass" && rest.is_empty() && !recv.is_nil() {
+        return .Ok(jolt.vm.value.JVal.class_id(class_of_val_rt(vm, rt, recv)))
+    }
+    if recv.is_class() {
+        let cid = recv.as_class_id()
+        if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+            return dispatch_user_class_method(mut vm, mut rt, cid, mname, rest)
+        }
+        if mname == "isAssignableFrom" && rest.len() == 1 {
+            if rest[0].is_nil() {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+            }
+            if !rest[0].is_class() {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ClassCastException: expected Class"))
+            }
+            return .Ok(jolt.vm.value.JVal.bool_val(class_is_assignable_from_vm(vm, rt, rest[0].as_class_id(), cid)))
+        }
+        if mname == "isInstance" && rest.len() == 1 {
+            return .Ok(jolt.vm.value.JVal.bool_val(is_instance_rt(vm, rt, rest[0], cid)))
+        }
+        if mname == "cast" && rest.len() == 1 {
+            if rest[0].is_nil() || is_instance_rt(vm, rt, rest[0], cid) {
+                return .Ok(rest[0])
+            }
+            let nm = jolt.rt.jvm_classes.class_name_by_id(rt.classes, cid) ?? "Object"
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ClassCastException: cannot cast to $nm"))
+        }
     }
     if jolt.rt.jvm_nio_util.jvm_method_receiver(mut vm.heap, recv) is .Some((_, kind, pidx)) {
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD && mname == "start" && rest.is_empty() {
@@ -8725,7 +9182,14 @@ priv fn invoke_method_rt(
         }
     }
     match jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, rt.classes, recv, mname, rest) {
-        .Ok(v) => .Ok(v)
+        .Ok(v) => {
+            if (is_bigdec_val(vm.heap, recv) && (mname == "unscaledValue" || mname == "toBigInteger"))
+                || is_java_bigint(vm.heap, rt, recv)
+            {
+                mark_java_bigint(vm.heap, mut rt, v)
+            }
+            .Ok(v)
+        }
         .Err(m) => {
             if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
                 let cls_nm = val_class_name_for_err(vm, rt, recv)
@@ -9388,18 +9852,7 @@ priv fn dispatch_clojure_core(
     if name == "class?" { return .Ok(jolt.vm.value.JVal.bool_val(!args.is_empty() && args[0].is_class())) }
     if name == "instance?" {
         if args.len() != 2 || !args[0].is_class() || args[1].is_nil() { return .Ok(b_f) }
-        let cid = args[0].as_class_id()
-        if cid == jolt.rt.jvm_classes.CLS_OBJECT { return .Ok(b_t) }
-        if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
-            let target_tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
-            return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.var_ns.type_id_of_val(vm.heap, args[1]) == target_tid))
-        }
-        if jolt.vm.var_ns.type_id_of_val(vm.heap, args[1]) != jolt.vm.value.NO_ID {
-            if jolt.rt.jvm_classes.class_name_by_id(rt.classes, cid) is .Some(cn) {
-                if val_implements_iface(vm, args[1], cn) { return .Ok(b_t) }
-            }
-        }
-        return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_classes.is_instance(vm.heap, rt.classes, args[1], cid)))
+        return .Ok(jolt.vm.value.JVal.bool_val(is_instance_rt(vm, rt, args[1], args[0].as_class_id())))
     }
     if name == "zero?" { return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.num_equiv(vm.heap, args[0], jolt.vm.value.JVal.fixnum(0)))) }
     if name == "pos?" { return .Ok(jolt.vm.value.JVal.bool_val((jolt.vm.ops.compare_vals(vm.heap, args[0], jolt.vm.value.JVal.fixnum(0)).ok() ?? 0) > 0)) }
@@ -10289,7 +10742,7 @@ priv fn dispatch_clojure_core(
     if name == "make-hierarchy" { return .Ok(make_empty_hierarchy(mut vm)) }
     if name == "derive" {
         if args.len() == 2 {
-            let nh = hier_derive(mut vm, rt.hierarchy, args[0], args[1])?
+            let nh = hier_derive(mut vm, rt, rt.hierarchy, args[0], args[1])?
             if vm.heap.arena_depth > 0u32 {
                 jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nh)
             }
@@ -10297,7 +10750,7 @@ priv fn dispatch_clojure_core(
             jolt.vm.var_ns.set_var_root(mut vm.env, rt.hierarchy_var_id, nh)
             return .Ok(nil_v)
         }
-        if args.len() == 3 { return hier_derive(mut vm, args[0], args[1], args[2]) }
+        if args.len() == 3 { return hier_derive(mut vm, rt, args[0], args[1], args[2]) }
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "derive expects 2 or 3 args"))
     }
     if name == "underive" {
@@ -10314,29 +10767,35 @@ priv fn dispatch_clojure_core(
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "underive expects 2 or 3 args"))
     }
     if name == "isa?" {
-        if args.len() == 2 { return .Ok(jolt.vm.value.JVal.bool_val(hier_isa(mut vm, rt.hierarchy, args[0], args[1]))) }
-        if args.len() == 3 { return .Ok(jolt.vm.value.JVal.bool_val(hier_isa(mut vm, args[0], args[1], args[2]))) }
+        if args.len() == 2 { return .Ok(jolt.vm.value.JVal.bool_val(hier_isa(mut vm, rt, rt.hierarchy, args[0], args[1]))) }
+        if args.len() == 3 { return .Ok(jolt.vm.value.JVal.bool_val(hier_isa(mut vm, rt, args[0], args[1], args[2]))) }
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "isa? expects 2 or 3 args"))
     }
     if name == "parents" {
         let (h, tag) = if args.len() == 1 { (rt.hierarchy, args[0]) } else { (args[0], args[1]) }
-        let s = hier_get_rel(mut vm, h, "parents", tag)
-        return .Ok(if jolt.vm.ops.set_count(vm.heap, s) == 0u32 { nil_v } else { s })
+        let out = hier_get_rel(mut vm, h, "parents", tag)
+        if tag.is_class() {
+            for b in class_direct_bases_vm(vm, rt, tag.as_class_id()) {
+                out = jolt.vm.ops.set_conj(mut vm.heap, out, jolt.vm.value.JVal.class_id(b)).ok() ?? out
+            }
+        }
+        return .Ok(if jolt.vm.ops.set_count(vm.heap, out) == 0u32 { nil_v } else { out })
     }
     if name == "ancestors" {
-        if args.len() == 1 && args[0].is_class() {
-            let cid = args[0].as_class_id().to_u64()
-            let out = vm.heap.empty_set_val
-            if cid < rt.classes.classes.len() {
-                for a in rt.classes.classes[cid].ancestors {
-                    if a != cid.to_u32() { out = jolt.vm.ops.set_conj(mut vm.heap, out, jolt.vm.value.JVal.class_id(a)).ok() ?? out }
+        let (h, tag) = if args.len() == 1 { (rt.hierarchy, args[0]) } else { (args[0], args[1]) }
+        let out = hier_get_rel(mut vm, h, "ancestors", tag)
+        if tag.is_class() {
+            let sups = class_all_supers_vm(vm, rt, tag.as_class_id())
+            for a in sups {
+                let av = jolt.vm.value.JVal.class_id(a)
+                out = jolt.vm.ops.set_conj(mut vm.heap, out, av).ok() ?? out
+                let sa = hier_get_rel(mut vm, h, "ancestors", av)
+                for item in jolt.vm.ops.set_items_raw(vm.heap, sa) {
+                    out = jolt.vm.ops.set_conj(mut vm.heap, out, item).ok() ?? out
                 }
             }
-            return .Ok(if jolt.vm.ops.set_count(vm.heap, out) == 0u32 { nil_v } else { out })
         }
-        let (h, tag) = if args.len() == 1 { (rt.hierarchy, args[0]) } else { (args[0], args[1]) }
-        let s = hier_get_rel(mut vm, h, "ancestors", tag)
-        return .Ok(if jolt.vm.ops.set_count(vm.heap, s) == 0u32 { nil_v } else { s })
+        return .Ok(if jolt.vm.ops.set_count(vm.heap, out) == 0u32 { nil_v } else { out })
     }
     if name == "descendants" {
         let (h, tag) = if args.len() == 1 { (rt.hierarchy, args[0]) } else { (args[0], args[1]) }
@@ -10405,10 +10864,22 @@ priv fn dispatch_clojure_core(
             let bi_atom_v = jolt.vm.protocol.field(vm.heap, args[0], "builtin-impls")
             if bi_atom_v.is_obj() {
                 if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
+                    let super_tags: Vec<str> = [target_tag.clone()]
+                    if args[1].is_class() {
+                        for sup in class_all_supers_vm(vm, rt, args[1].as_class_id()) {
+                            if jolt.rt.jvm_classes.class_name_by_id(rt.classes, sup) is .Some(snm) {
+                                push_unique_str(mut super_tags, normalize_proto_tag(snm))
+                            }
+                        }
+                    }
                     for p in jolt.vm.ops.map_entries_raw(vm.heap, bmap) {
                         if p.0.is_string() {
                             let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id())
-                            if ks != "__jolt_meta" && ks == target_tag { return .Ok(b_t) }
+                            if ks != "__jolt_meta" {
+                                for st in super_tags {
+                                    if ks == st { return .Ok(b_t) }
+                                }
+                            }
                         }
                     }
                 }
@@ -10423,14 +10894,16 @@ priv fn dispatch_clojure_core(
         let out: Vec<jolt.vm.value.JVal> = []
         if vm.heap.objs[pu].obj is .Protocol(pb) {
             for tid in pb.view().impls.keys_view() {
-                out.push(jolt.vm.value.JVal.fixnum(tid.to_i64()))
+                out.push(jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_USER_BASE + tid))
             }
         } else if vm.heap.objs[pu].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } {
             let pid_v = jolt.vm.protocol.field(vm.heap, args[0], "proto-id")
             if jolt.vm.ops.as_i64_exact(vm.heap, pid_v) is .Some(pid_i) {
                 let p_u = pid_i.to_u32()
                 for t in vm.env.types {
-                    if t.proto_impls.contains(p_u) { out.push(jolt.vm.heap.alloc_string(mut vm.heap, t.name)) }
+                    if t.proto_impls.contains(p_u) {
+                        out.push(jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_USER_BASE + t.id))
+                    }
                 }
             }
             let bi_atom_v = jolt.vm.protocol.field(vm.heap, args[0], "builtin-impls")
@@ -10439,7 +10912,9 @@ priv fn dispatch_clojure_core(
                     for p in jolt.vm.ops.map_entries_raw(vm.heap, bmap) {
                         if p.0.is_string() {
                             let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id())
-                            if ks != "__jolt_meta" { out.push(p.0) }
+                            if ks != "__jolt_meta" {
+                                out.push(proto_tag_to_class_val(vm, rt, ks) ?? p.0)
+                            }
                         }
                     }
                 }
@@ -10614,7 +11089,7 @@ priv fn dispatch_clojure_core(
     // --- JVM & arrays ---
     if name == "class" {
         if args.is_empty() || args[0].is_nil() { return .Ok(nil_v) }
-        return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.class_of_val(vm.heap, args[0])))
+        return .Ok(jolt.vm.value.JVal.class_id(class_of_val_rt(vm, rt, args[0])))
     }
     if name == "type" {
         if args.is_empty() || args[0].is_nil() { return .Ok(nil_v) }
@@ -10624,25 +11099,21 @@ priv fn dispatch_clojure_core(
             let tv = jolt.vm.ops.map_get(vm.heap, m, tk, nil_v)
             if !tv.is_nil() { return .Ok(tv) }
         }
-        return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.class_of_val(vm.heap, args[0])))
+        return .Ok(jolt.vm.value.JVal.class_id(class_of_val_rt(vm, rt, args[0])))
     }
     if name == "bases" {
         if args.is_empty() || !args[0].is_class() { return .Ok(nil_v) }
-        let cid = args[0].as_class_id().to_u64()
         let out: Vec<jolt.vm.value.JVal> = []
-        if cid < rt.classes.classes.len() {
-            for p in rt.classes.classes[cid].parents { out.push(jolt.vm.value.JVal.class_id(p)) }
+        for p in class_direct_bases_vm(vm, rt, args[0].as_class_id()) {
+            out.push(jolt.vm.value.JVal.class_id(p))
         }
         return .Ok(if out.is_empty() { nil_v } else { jolt.vm.ops.list_from_slice(mut vm.heap, out) })
     }
     if name == "supers" {
         if args.is_empty() || !args[0].is_class() { return .Ok(nil_v) }
-        let cid = args[0].as_class_id().to_u64()
         let out = vm.heap.empty_set_val
-        if cid < rt.classes.classes.len() {
-            for a in rt.classes.classes[cid].ancestors {
-                if a != cid.to_u32() { out = jolt.vm.ops.set_conj(mut vm.heap, out, jolt.vm.value.JVal.class_id(a)).ok() ?? out }
-            }
+        for a in class_all_supers_vm(vm, rt, args[0].as_class_id()) {
+            out = jolt.vm.ops.set_conj(mut vm.heap, out, jolt.vm.value.JVal.class_id(a)).ok() ?? out
         }
         return .Ok(if jolt.vm.ops.set_count(vm.heap, out) == 0u32 { nil_v } else { out })
     }
@@ -10656,7 +11127,11 @@ priv fn dispatch_clojure_core(
         let rest: Vec<jolt.vm.value.JVal> = []
         for i in 1..args.len() { rest.push(args[i]) }
         let nr = jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, rt.classes, cname, rest)
-        return map_str_err_rt(mut vm, mut rt, nr)
+        let res = map_str_err_rt(mut vm, mut rt, nr)?
+        if cname == "BigInteger" || cname == "java.math.BigInteger" {
+            mark_java_bigint(vm.heap, mut rt, res)
+        }
+        return .Ok(res)
     }
     if name == "__jvm_method" {
         if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "__jvm_method expects target, method [, args...]")) }
@@ -10675,31 +11150,44 @@ priv fn dispatch_clojure_core(
             } else { .None }
         }
         let .Some(cid) = cid_opt else { return .Ok(b_f) }
-        if cid == jolt.rt.jvm_classes.CLS_OBJECT { return .Ok(b_t) }
-        if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
-            let target_tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
-            return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.var_ns.type_id_of_val(vm.heap, args[1]) == target_tid))
-        }
-        if jolt.vm.var_ns.type_id_of_val(vm.heap, args[1]) != jolt.vm.value.NO_ID {
-            if jolt.rt.jvm_classes.class_name_by_id(rt.classes, cid) is .Some(cn) {
-                if val_implements_iface(vm, args[1], cn) { return .Ok(b_t) }
-            }
-        }
-        return .Ok(jolt.vm.value.JVal.bool_val(jolt.rt.jvm_classes.is_instance(vm.heap, rt.classes, args[1], cid)))
+        return .Ok(jolt.vm.value.JVal.bool_val(is_instance_rt(vm, rt, args[1], cid)))
     }
     if name == "make-array" {
-        if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "make-array expects type and len")) }
-        let cid = if args[0].is_class() { args[0].as_class_id() } else { jolt.rt.jvm_classes.CLS_OBJECT }
+        if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "make-array expects type and len")) }
+        let cid: u32 = if args[0].is_class() {
+            args[0].as_class_id()
+        } else if get_name_str(vm.heap, args[0]) is .Ok(nm) {
+            jolt.rt.jvm_classes.resolve_class_name(rt.classes, nm) ?? jolt.rt.jvm_classes.CLS_OBJECT
+        } else {
+            jolt.rt.jvm_classes.CLS_OBJECT
+        }
         let n = jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0
-        if cid == jolt.rt.jvm_classes.CLS_LONG { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, n)) }
-        if cid == jolt.rt.jvm_classes.CLS_INTEGER { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, n)) }
-        if cid == jolt.rt.jvm_classes.CLS_SHORT { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_short_array(mut vm.heap, mut rt.jvm, n)) }
-        if cid == jolt.rt.jvm_classes.CLS_BYTE { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, n)) }
-        if cid == jolt.rt.jvm_classes.CLS_DOUBLE { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_double_array(mut vm.heap, mut rt.jvm, n)) }
-        if cid == jolt.rt.jvm_classes.CLS_FLOAT { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_float_array(mut vm.heap, mut rt.jvm, n)) }
-        if cid == jolt.rt.jvm_classes.CLS_CHARACTER { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, n)) }
-        if cid == jolt.rt.jvm_classes.CLS_BOOLEAN { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_bool_array(mut vm.heap, mut rt.jvm, n)) }
-        return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, cid))
+        if args.len() == 2 {
+            if cid == jolt.rt.jvm_classes.CLS_PRIM_LONG { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, n)) }
+            if cid == jolt.rt.jvm_classes.CLS_PRIM_INT { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, n)) }
+            if cid == jolt.rt.jvm_classes.CLS_PRIM_SHORT { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_short_array(mut vm.heap, mut rt.jvm, n)) }
+            if cid == jolt.rt.jvm_classes.CLS_PRIM_BYTE { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, n)) }
+            if cid == jolt.rt.jvm_classes.CLS_PRIM_DOUBLE { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_double_array(mut vm.heap, mut rt.jvm, n)) }
+            if cid == jolt.rt.jvm_classes.CLS_PRIM_FLOAT { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_float_array(mut vm.heap, mut rt.jvm, n)) }
+            if cid == jolt.rt.jvm_classes.CLS_PRIM_CHAR { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, n)) }
+            if cid == jolt.rt.jvm_classes.CLS_PRIM_BOOLEAN { return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_bool_array(mut vm.heap, mut rt.jvm, n)) }
+            let arr_cid = array_class_for_component_rt(vm, mut rt, cid)
+            return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, arr_cid))
+        }
+        // Multi-dimensional make-array: compute outer array class and recursively allocate sub-arrays.
+        let sub_cid = cid
+        for _ in 2..args.len() {
+            sub_cid = array_class_for_component_rt(vm, mut rt, sub_cid)
+        }
+        let outer_cid = array_class_for_component_rt(vm, mut rt, sub_cid)
+        if n < 0 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NEGATIVE_ARRAY_SIZE, "NegativeArraySizeException")) }
+        let sub_args: Vec<jolt.vm.value.JVal> = [args[0]]
+        for i in 2..args.len() { sub_args.push(args[i]) }
+        let rows: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            rows.push(dispatch_clojure_core(mut vm, mut rt, "make-array", sub_args)?)
+        }
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, rows, outer_cid))
     }
     if name == "aget" {
         if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "aget expects array and index")) }
