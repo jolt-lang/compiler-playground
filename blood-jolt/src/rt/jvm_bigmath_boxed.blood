@@ -1421,49 +1421,97 @@ priv fn bd_divide_mc(
     .Ok((move q, check_scale_i32(cur_scale)?))
 }
 
-priv fn bd_div_integral_and_rem(
-    ua: bbp.vm.integer.BigInt,
-    sa: i32,
-    ub: bbp.vm.integer.BigInt,
-    sb: i32,
+priv fn saturate_scale(sc: i64) -> i32 {
+    std.num.clamp(sc, -2147483648, 2147483647).to_i32()
+}
+
+// At equal decimal magnitudes, aligning the scales costs at most the
+// difference in the operands' digit counts.
+priv fn bd_compare_magnitude(
+    ua: bbp.vm.integer.BigInt, sa: i64, ub: bbp.vm.integer.BigInt, sb: i64
+) -> i64 {
+    if ua.d.is_empty() { return if ub.d.is_empty() { 0 } else { -1 } }
+    if ub.d.is_empty() { return 1 }
+    let delta = (bigint_decimal_precision(ua) - sa) - (bigint_decimal_precision(ub) - sb)
+    if delta != 0 { return delta }
+    let a = jolt.vm.ops.bigint_abs(ua)
+    let b = jolt.vm.ops.bigint_abs(ub)
+    if sa < sb {
+        a = jolt.vm.ops.bigint_mul(a, jolt.vm.ops.bigint_pow10((sb - sa).to_u64()))
+    } else if sb < sa {
+        b = jolt.vm.ops.bigint_mul(b, jolt.vm.ops.bigint_pow10((sa - sb).to_u64()))
+    }
+    bbp.vm.integer.compare(a, b)
+}
+
+priv fn bd_integral_remainder(
+    ua: bbp.vm.integer.BigInt, sa: i32, ub: bbp.vm.integer.BigInt, sb: i32,
+    q: bbp.vm.integer.BigInt, q_sc: i32
+) -> Result<(bbp.vm.integer.BigInt, i32), str> {
+    let product_scale = q_sc.to_i64() + sb.to_i64()
+    if q.d.is_empty() {
+        let sc = std.num.max(sa, saturate_scale(product_scale))
+        return bd_set_scale_raw(ua, sa, sc, RM_UNNECESSARY)
+    }
+    let product = jolt.vm.ops.bigint_mul(q, ub)
+    let (a, p, sc) = jolt.vm.ops.bigdec_align_bigints(ua, sa, product, check_scale_i32(product_scale)?)
+    .Ok((jolt.vm.ops.bigint_sub(a, p), sc))
+}
+
+priv fn bd_divide_to_integral(
+    ua: bbp.vm.integer.BigInt, sa: i32, ub: bbp.vm.integer.BigInt, sb: i32,
     mc_opt: Option<jolt.rt.jvm_nio_util.MathContextData>
-) -> Result<(bbp.vm.integer.BigInt, i32, bbp.vm.integer.BigInt, i32), str> {
+) -> Result<(bbp.vm.integer.BigInt, i32), str> {
     if ub.d.is_empty() {
         return .Err("ArithmeticException: Division by zero")
     }
-    let (xa, xb, common_sc) = jolt.vm.ops.bigdec_align_bigints(ua, sa, ub, sb)
-    let (q_int, r_unscaled) = jolt.vm.ops.bigint_div_rem(xa, xb)
-    let pref_scale = sa.to_i64() - sb.to_i64()
-    if q_int.d.is_empty() {
-        return .Ok((bbp.vm.integer.BigInt.zero(), check_scale_i32(pref_scale)?, move r_unscaled, common_sc))
+    let scale_delta = sa.to_i64() - sb.to_i64()
+    let preferred_scale = saturate_scale(scale_delta)
+    if bd_compare_magnitude(ua, sa.to_i64(), ub, sb.to_i64()) < 0 {
+        return .Ok((bbp.vm.integer.BigInt.zero(), preferred_scale))
     }
-    let q_out = move q_int
-    let q_sc: i64 = 0
-    if pref_scale < 0 {
-        while q_sc > pref_scale && bbp.vm.integer.rem_small_u64(q_out, 10u64) == 0u64 {
-            let _ = bbp.vm.integer.divide_small_u64(mut q_out, 10u64)
-            q_sc -= 1
+
+    let precision = if mc_opt is .Some(mc) { mc.precision.to_i64() } else { 0 }
+    let q_scale: i64 = 0
+    if precision > 0 {
+        let pa = bigint_decimal_precision(ua)
+        let pb = bigint_decimal_precision(ub)
+        let digits_upper_bound = pa - pb - scale_delta + 1
+        if digits_upper_bound > precision {
+            let adjustment = if bd_compare_magnitude(ua, pa, ub, pb) < 0 { 1 } else { 0 }
+            q_scale = precision - digits_upper_bound + adjustment
         }
     }
-    if mc_opt is .Some(mc) && mc.precision > 0i32 {
-        let q_prec = bigint_decimal_precision(q_out)
-        if q_prec > mc.precision.to_i64() {
+
+    let scale = check_scale_i32(q_scale)?
+    let (q, _) = bd_divide_with_scale(ua, sa, ub, sb, scale, RM_DOWN)?
+    if q_scale < 0 {
+        // A truncated quotient fits only if the discarded digits leave
+        // a remainder smaller in magnitude than the divisor.
+        let (r, r_sc) = bd_integral_remainder(ua, sa, ub, sb, q, scale)?
+        if bd_compare_magnitude(r, r_sc.to_i64(), ub, sb.to_i64()) >= 0 {
             return .Err("ArithmeticException: Division impossible")
         }
-        if pref_scale > q_sc {
-            let max_add = mc.precision.to_i64() - q_prec
-            let want_add = pref_scale - q_sc
-            let raise = if max_add < want_add { max_add } else { want_add }
-            if raise > 0 {
-                q_out = jolt.vm.ops.bigint_mul(q_out, jolt.vm.ops.bigint_pow10(raise.to_u64()))
-                q_sc += raise
-            }
-        }
-    } else if pref_scale > 0 {
-        q_out = jolt.vm.ops.bigint_mul(q_out, jolt.vm.ops.bigint_pow10(pref_scale.to_u64()))
-        q_sc = pref_scale
     }
-    .Ok((move q_out, check_scale_i32(q_sc)?, move r_unscaled, common_sc))
+
+    let preferred = preferred_scale.to_i64()
+    while q_scale > preferred && bbp.vm.integer.rem_small_u64(q, 10u64) == 0u64 {
+        let _ = bbp.vm.integer.divide_small_u64(mut q, 10u64)
+        q_scale -= 1
+    }
+    if q_scale < preferred {
+        let scale_gap = preferred - q_scale
+        let extra = if precision > 0 {
+            std.num.min(scale_gap, precision - bigint_decimal_precision(q))
+        } else {
+            scale_gap
+        }
+        if extra > 0 {
+            q = jolt.vm.ops.bigint_mul(q, jolt.vm.ops.bigint_pow10(extra.to_u64()))
+            q_scale += extra
+        }
+    }
+    .Ok((move q, q_scale.to_i32()))
 }
 
 priv fn bd_to_bigint_trunc(u: bbp.vm.integer.BigInt, sc: i32) -> bbp.vm.integer.BigInt {
@@ -1489,6 +1537,16 @@ priv fn bd_to_bigint_exact(u: bbp.vm.integer.BigInt, sc: i32) -> Result<bbp.vm.i
         return .Err("ArithmeticException: Rounding necessary")
     }
     .Ok(move q)
+}
+
+priv fn bd_multiply_mc(
+    ua: bbp.vm.integer.BigInt, sa: i32, ub: bbp.vm.integer.BigInt, sb: i32,
+    mc: jolt.rt.jvm_nio_util.MathContextData
+) -> Result<(bbp.vm.integer.BigInt, i32), str> {
+    let sum = sa.to_i64() + sb.to_i64()
+    let scale = if ua.d.is_empty() { saturate_scale(sum) } else { check_scale_i32(sum)? }
+    let product = jolt.vm.ops.bigint_mul(ua, ub)
+    round_bd_to_mc(move product, scale.to_i64(), mc)
 }
 
 priv fn bd_pow_mc(
@@ -1524,27 +1582,22 @@ priv fn bd_pow_mc(
         precision: work_prec.to_i32()
         rounding_mode: mc.rounding_mode
     }
-    let acc_u = jolt.vm.ops.bigint_from_i64(1)
-    let acc_sc: i32 = 0i32
-    let base_u = jolt.vm.ops.bigint_clone(ua)
-    let base_sc = sa
-    let e = abs_n
-    while e > 0 {
-        if (e & 1) != 0 {
-            let pu = jolt.vm.ops.bigint_mul(acc_u, base_u)
-            let psc = acc_sc.to_i64() + base_sc.to_i64()
-            let (ru, rsc) = round_bd_to_mc(move pu, psc, work_mc)?
-            acc_u = move ru
-            acc_sc = rsc
+    // Round the accumulator at each multiplication, walking the exponent
+    // from its most significant bit.
+    let (acc_u, acc_sc) = round_bd_to_mc(jolt.vm.ops.bigint_clone(ua), sa.to_i64(), work_mc)?
+    let bit: i64 = 1
+    while bit <= (abs_n >> 1) { bit <<= 1 }
+    bit >>= 1
+    while bit != 0 {
+        let (su, ss) = bd_multiply_mc(acc_u, acc_sc, acc_u, acc_sc, work_mc)?
+        acc_u = move su
+        acc_sc = ss
+        if (abs_n & bit) != 0 {
+            let (pu, ps) = bd_multiply_mc(acc_u, acc_sc, ua, sa, work_mc)?
+            acc_u = move pu
+            acc_sc = ps
         }
-        e >>= 1
-        if e > 0 {
-            let su = jolt.vm.ops.bigint_mul(base_u, base_u)
-            let ssc = base_sc.to_i64() + base_sc.to_i64()
-            let (ru, rsc) = round_bd_to_mc(move su, ssc, work_mc)?
-            base_u = move ru
-            base_sc = rsc
-        }
+        bit >>= 1
     }
     if n < 0 {
         let (qu, qsc) = bd_divide_mc(jolt.vm.ops.bigint_from_i64(1), 0i32, acc_u, acc_sc, work_mc)?
@@ -1728,7 +1781,7 @@ pub fn dispatch_bigdec_method_ext(
         } else {
             .None
         }
-        let (qu, qsc, _, _) = bd_div_integral_and_rem(ua, sa, ub, sb, mc_opt)?
+        let (qu, qsc) = bd_divide_to_integral(ua, sa, ub, sb, mc_opt)?
         return .Ok(make_bd_from_bigint(mut heap, move qu, qsc))
     }
     if method == "remainder" && (args.len() == 1 || args.len() == 2) {
@@ -1738,7 +1791,8 @@ pub fn dispatch_bigdec_method_ext(
         } else {
             .None
         }
-        let (_, _, ru, rsc) = bd_div_integral_and_rem(ua, sa, ub, sb, mc_opt)?
+        let (qu, qsc) = bd_divide_to_integral(ua, sa, ub, sb, mc_opt)?
+        let (ru, rsc) = bd_integral_remainder(ua, sa, ub, sb, qu, qsc)?
         return .Ok(make_bd_from_bigint(mut heap, move ru, rsc))
     }
     if method == "divideAndRemainder" && (args.len() == 1 || args.len() == 2) {
@@ -1748,7 +1802,8 @@ pub fn dispatch_bigdec_method_ext(
         } else {
             .None
         }
-        let (qu, qsc, ru, rsc) = bd_div_integral_and_rem(ua, sa, ub, sb, mc_opt)?
+        let (qu, qsc) = bd_divide_to_integral(ua, sa, ub, sb, mc_opt)?
+        let (ru, rsc) = bd_integral_remainder(ua, sa, ub, sb, qu, qsc)?
         let qv = make_bd_from_bigint(mut heap, move qu, qsc)
         let rv = make_bd_from_bigint(mut heap, move ru, rsc)
         return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, [qv, rv], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
@@ -1834,33 +1889,6 @@ priv fn parse_signed_range(s: str, min_val: i64, max_val: i64) -> Result<i64, st
     .Ok(if neg { result } else { 0 - result })
 }
 
-priv fn parse_f64_str(s: str) -> Result<u64, str> {
-    let t = trim_ascii_ctrl(s)
-    if t.is_empty() { return .Err("NumberFormatException: empty String") }
-    if t == "NaN" || t == "+NaN" || t == "-NaN" { return .Ok(jolt.vm.value.CANONICAL_F64_NAN_BITS) }
-    if t == "Infinity" || t == "+Infinity" { return .Ok(0x7ff0_0000_0000_0000u64) }
-    if t == "-Infinity" { return .Ok(0xfff0_0000_0000_0000u64) }
-    let clean = if t.starts_with("+") && t.len() > 1 {
-        let v: view str = t[1..t.len()]
-        v.to_owned()
-    } else {
-        move t
-    }
-    // Strip optional trailing Java float/double type suffix f/F/d/D
-    let cbs = std.bytes.of_str(clean)
-    if !cbs.is_empty() {
-        let last = cbs[cbs.len() - 1]
-        if last == 'f' || last == 'F' || last == 'd' || last == 'D' {
-            let v: view str = clean[0..(clean.len() - 1)]
-            clean = v.to_owned()
-        }
-    }
-    match try std.num.parse_f64(clean) {
-        .Ok(f) => .Ok(f.to_bits())
-        .Err(_) => .Err("NumberFormatException: For input string: \"$s\"")
-    }
-}
-
 pub fn boxed_new(
     mut heap: jolt.vm.heap.Heap,
     cid: u32,
@@ -1900,8 +1928,7 @@ pub fn boxed_new(
     if cid == jolt.rt.jvm_classes.CLS_FLOAT {
         if args[0].is_string() {
             let s = arg_str_strict(heap, args[0])?
-            let dbits = parse_f64_str(s)?
-            return .Ok(jolt.vm.value.JVal.float32_bits(jolt.vm.value.f64_bits_to_f32_bits(dbits)))
+            return .Ok(jolt.vm.value.JVal.float32_bits(jolt.rt.jvm_lang_math.parse_java_f32_bits(s)?))
         }
         let fbits = arg_float_bits(heap, args[0])?
         return .Ok(jolt.vm.value.JVal.float32_bits(fbits))
