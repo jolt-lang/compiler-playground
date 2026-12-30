@@ -12,6 +12,7 @@ const FLAG_I: u8 = 1
 const FLAG_M: u8 = 2
 const FLAG_S: u8 = 4
 const FLAG_X: u8 = 8
+const FLAG_U: u8 = 16
 
 // ============================================================================
 // Compiled pattern cache & match result structures
@@ -30,7 +31,12 @@ pub struct CompiledRegex {
     pub ops: Vec<katamari.regex.PatternOp>
     pub anchored_pat: katamari.regex.Pattern
     pub anchored_ops: Vec<katamari.regex.PatternOp>
+    pub looking_at_pat: katamari.regex.Pattern
+    pub looking_at_ops: Vec<katamari.regex.PatternOp>
     pub plan: FastRegexPlan
+    pub group_count: u64
+    pub named_groups: Map<str, u64>
+    pub has_end_anchor: bool
 }
 
 pub struct RegexCache {
@@ -51,7 +57,62 @@ pub struct RegexMatch {
     pub end_cp: u64
     pub start_byte: u64
     pub end_byte: u64
+    pub start_u16: u64
+    pub end_u16: u64
     pub groups: Vec<Option<str>>
+    pub group_starts_u16: Vec<i64>
+    pub group_ends_u16: Vec<i64>
+}
+
+pub fn pattern_quote(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let has_e = false
+    let i: u64 = 0
+    while i + 1 < n {
+        if bs[i] == '\\' && bs[i + 1] == 'E' {
+            has_e = true
+            break
+        }
+        i += 1
+    }
+    if !has_e {
+        return "\\Q$s\\E"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("\\Q")
+    let pos: u64 = 0
+    while pos < n {
+        if bs[pos] == '\\' && pos + 1 < n && bs[pos + 1] == 'E' {
+            out.push_str("\\E\\\\E\\Q")
+            pos += 2
+        } else {
+            out.push_byte(bs[pos])
+            pos += 1
+        }
+    }
+    out.push_str("\\E")
+    out.to_str() ?? "\\Q$s\\E"
+}
+
+pub fn apply_compile_flags(raw_pat: str, flags: i64) -> str {
+    if flags == 0 {
+        return raw_pat.clone()
+    }
+    let is_literal = (flags & 16) != 0
+    let pfx = ""
+    if (flags & 2) != 0 { pfx.push("i") }
+    if (flags & 8) != 0 { pfx.push("m") }
+    if (flags & 32) != 0 { pfx.push("s") }
+    if (flags & 64) != 0 || (flags & 256) != 0 { pfx.push("u") }
+    if (flags & 4) != 0 && !is_literal { pfx.push("x") }
+    if (flags & 1) != 0 { pfx.push("d") }
+    let body = if is_literal { pattern_quote(raw_pat) } else { raw_pat.clone() }
+    if pfx.is_empty() {
+        move body
+    } else {
+        "(?$pfx)$body"
+    }
 }
 
 // ============================================================================
@@ -202,10 +263,26 @@ priv struct GroupModState {
     mod_open: bool
 }
 
+priv fn js_mod_bits(flags: u8) -> u8 {
+    let m: u8 = flags & (FLAG_M | FLAG_S)
+    if (flags & FLAG_I) != 0u8 && (flags & FLAG_U) != 0u8 {
+        m | FLAG_I
+    } else {
+        m
+    }
+}
+
+priv fn is_ascii_ci(flags: u8) -> bool {
+    (flags & FLAG_I) != 0u8 && (flags & FLAG_U) == 0u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 priv fn push_mod_open(mut out: std.bytes.Bytes, base_flags: u8, cur_flags: u8) -> bool {
-    let mask: u8 = FLAG_I | FLAG_M | FLAG_S
-    let bf = base_flags & mask
-    let cf = cur_flags & mask
+    let bf = js_mod_bits(base_flags)
+    let cf = js_mod_bits(cur_flags)
     let to_enable = cf & (0xffu8 ^ bf)
     let to_disable = bf & (0xffu8 ^ cf)
     if to_enable == 0u8 && to_disable == 0u8 {
@@ -244,6 +321,45 @@ priv fn push_quoted_literal(mut out: std.bytes.Bytes, b: u8, in_class: bool) {
     }
 }
 
+priv fn push_quoted_literal_ci(mut out: std.bytes.Bytes, b: u8, in_class: bool, ascii_ci: bool) {
+    if ascii_ci && is_ascii_alpha(b) {
+        let other = b ^ 0x20u8
+        if in_class {
+            out.push_byte(b)
+            out.push_byte(other)
+        } else {
+            out.push_byte('[')
+            out.push_byte(b)
+            out.push_byte(other)
+            out.push_byte(']')
+        }
+        return
+    }
+    push_quoted_literal(mut out, b, in_class)
+}
+
+priv fn push_ascii_ci_range_counterparts(mut out: std.bytes.Bytes, lo: u8, hi: u8) {
+    if lo > hi { return }
+    let lo_l = if lo > 'a' { lo } else { 'a' }
+    let hi_l = if hi < 'z' { hi } else { 'z' }
+    if lo_l <= hi_l {
+        out.push_byte(lo_l ^ 0x20u8)
+        if hi_l > lo_l {
+            out.push_byte('-')
+            out.push_byte(hi_l ^ 0x20u8)
+        }
+    }
+    let lo_u = if lo > 'A' { lo } else { 'A' }
+    let hi_u = if hi < 'Z' { hi } else { 'Z' }
+    if lo_u <= hi_u {
+        out.push_byte(lo_u ^ 0x20u8)
+        if hi_u > lo_u {
+            out.push_byte('-')
+            out.push_byte(hi_u ^ 0x20u8)
+        }
+    }
+}
+
 priv fn is_java_flag_char(b: u8) -> bool {
     b == 'i' || b == 'm' || b == 's' || b == 'u' || b == 'd' || b == 'x' || b == 'U' || b == '-'
 }
@@ -274,8 +390,9 @@ priv fn parse_java_flag_bits(
             'm' => FLAG_M
             's' => FLAG_S
             'x' => FLAG_X
-            'u' | 'U' | 'd' => 0u8
-            _ => return .Err("Invalid inline regex flag")
+            'u' | 'U' => FLAG_U
+            'd' => 0u8
+            _ => return .Err("PatternSyntaxException: Invalid inline regex flag")
         }
         if bit != 0u8 {
             if removing {
@@ -724,7 +841,11 @@ priv fn translate_unicode_property(
     .Err("PatternSyntaxException: Unknown Unicode property: $name")
 }
 
-priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
+priv fn translate_java_pattern_ext(
+    pattern: str,
+    anchor_start: bool,
+    anchor_end: bool
+) -> Result<(str, u64, Map<str, u64>, bool), str> {
     let bs: [u8] = pattern
     let n = bs.len()
     let out = std.bytes.Bytes.new()
@@ -734,9 +855,14 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
     let in_class = false
     let class_start_pos: u64 = 0
     let after_class_shorthand = false
+    let group_count: u64 = 0
+    let named_groups: Map<str, u64> = Map.new()
+    let has_end_anchor = false
     let i: u64 = 0
     while i < n {
         let b = bs[i]
+        let cur_fl_now = stack[stack.len() - 1].cur_flags
+        let ascii_ci_now = is_ascii_ci(cur_fl_now)
         // Handle escape sequences both inside and outside [...]
         if b == '\\' {
             if i + 1 >= n {
@@ -752,7 +878,7 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
                         i += 2
                         break
                     }
-                    push_quoted_literal(mut out, bs[i], in_class)
+                    push_quoted_literal_ci(mut out, bs[i], in_class, ascii_ci_now)
                     i += 1
                 }
                 continue
@@ -767,17 +893,31 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
             if !in_class {
                 // Java anchors \A, \z, \Z and linebreak \R
                 if next == 'A' {
-                    out.push_str("(?-m:^)")
+                    if anchor_start {
+                        out.push_str("(?-m:^)")
+                    } else {
+                        out.push_str("(?!)")
+                    }
                     i += 2
                     continue
                 }
                 if next == 'z' {
-                    out.push_str("(?-m:$$)")
+                    has_end_anchor = true
+                    if anchor_end {
+                        out.push_str("(?-m:$$)")
+                    } else {
+                        out.push_str("(?!)")
+                    }
                     i += 2
                     continue
                 }
                 if next == 'Z' {
-                    out.push_str("(?-m:(?=(?:\\r\\n|[\\n\\r])?$$))")
+                    has_end_anchor = true
+                    if anchor_end {
+                        out.push_str("(?-m:(?=(?:\\r\\n|[\\n\\r])?$$))")
+                    } else {
+                        out.push_str("(?!)")
+                    }
                     i += 2
                     continue
                 }
@@ -818,8 +958,7 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
                 continue
             }
             if next == 'p' || next == 'P' {
-                let top_p = stack.len() - 1
-                let x_mode = (stack[top_p].cur_flags & FLAG_X) != 0u8
+                let x_mode = (cur_fl_now & FLAG_X) != 0u8
                 i = translate_unicode_property(bs, i, in_class, x_mode, mut out)?
                 after_class_shorthand = in_class
                 continue
@@ -869,13 +1008,17 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
                 i += 2
                 continue
             }
-            // Non-syntax identity escape in Java (e.g., \_, \', \", \:, \-, etc.):
+            // Non-syntax identity escape in Java (e.g., \_, \', \", \:, \-, \ , etc.):
             // emit literal character so JS unicode-mode parser accepts it cleanly.
             if next < 0x80u8 {
-                if in_class && (next == '-' || next == ']' || next == '^') {
-                    out.push_byte('\\')
+                if ascii_ci_now && is_ascii_alpha(next) {
+                    push_quoted_literal_ci(mut out, next, in_class, true)
+                } else {
+                    if in_class && (next == '-' || next == ']' || next == '^') {
+                        out.push_byte('\\')
+                    }
+                    out.push_byte(next)
                 }
-                out.push_byte(next)
                 i += 2
             } else {
                 let (cp, next_i) = utf8_decode_next(bs, i + 1)
@@ -885,6 +1028,19 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
             continue
         }
         if in_class {
+            // In Java Pattern.COMMENTS (?x), unquoted whitespace and #...\n comments are ignored inside [...] too.
+            if (cur_fl_now & FLAG_X) != 0u8 {
+                if is_x_ws(b) {
+                    i += 1
+                    continue
+                }
+                if b == '#' {
+                    while i < n && bs[i] != '\n' {
+                        i += 1
+                    }
+                    continue
+                }
+            }
             if b == ']' {
                 // In Java, a `]` immediately at class start (`[]a]` or `[^]a]`) is literal.
                 if i == class_start_pos {
@@ -906,12 +1062,29 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
                 continue
             }
             after_class_shorthand = false
+            if ascii_ci_now && b < 0x80u8 {
+                // Check for ASCII range lo-hi inside character class
+                if i + 2 < n && bs[i + 1] == '-' && bs[i + 2] != ']' && bs[i + 2] != '\\' && bs[i + 2] < 0x80u8 {
+                    let hi = bs[i + 2]
+                    out.push_byte(b)
+                    out.push_byte('-')
+                    out.push_byte(hi)
+                    push_ascii_ci_range_counterparts(mut out, b, hi)
+                    i += 3
+                    continue
+                }
+                if is_ascii_alpha(b) {
+                    out.push_byte(b)
+                    out.push_byte(b ^ 0x20u8)
+                    i += 1
+                    continue
+                }
+            }
             out.push_byte(b)
             i += 1
             continue
         }
-        let top_x = stack.len() - 1
-        if (stack[top_x].cur_flags & FLAG_X) != 0u8 {
+        if (cur_fl_now & FLAG_X) != 0u8 {
             if is_x_ws(b) {
                 i += 1
                 continue
@@ -922,6 +1095,30 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
                 }
                 continue
             }
+        }
+        if b == '^' && !anchor_start {
+            if (cur_fl_now & FLAG_M) != 0u8 {
+                out.push_str("(?<=[\\n\\r\\x85\\u2028\\u2029])")
+            } else {
+                out.push_str("(?!)")
+            }
+            i += 1
+            continue
+        }
+        if b == '$' {
+            has_end_anchor = true
+            if !anchor_end {
+                if (cur_fl_now & FLAG_M) != 0u8 {
+                    out.push_str("(?=[\\n\\r\\x85\\u2028\\u2029])")
+                } else {
+                    out.push_str("(?!)")
+                }
+                i += 1
+                continue
+            }
+            out.push_byte('$')
+            i += 1
+            continue
         }
         if b == '[' {
             in_class = true
@@ -980,6 +1177,22 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
                         continue
                     }
                 }
+                // Named capturing group `(?<name>...)` (not lookbehind `(?<=` / `(?<!`)
+                if i + 3 < n && bs[i + 2] == '<' && bs[i + 3] != '=' && bs[i + 3] != '!' {
+                    group_count += 1
+                    let ns_start = i + 3
+                    let ns_end = ns_start
+                    while ns_end < n && bs[ns_end] != '>' {
+                        ns_end += 1
+                    }
+                    if ns_end < n {
+                        let gn_v: view str = pattern[ns_start..ns_end]
+                        named_groups.insert(gn_v.to_owned(), group_count)
+                    }
+                }
+            } else {
+                // Plain capturing group `(...)`
+                group_count += 1
             }
             // Normal group `(`, `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!`, `(?<name>`
             let top = stack.len() - 1
@@ -1060,6 +1273,11 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
             i += 1
             continue
         }
+        if ascii_ci_now && is_ascii_alpha(b) {
+            push_quoted_literal_ci(mut out, b, false, true)
+            i += 1
+            continue
+        }
         out.push_byte(b)
         i += 1
     }
@@ -1071,7 +1289,12 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
     if stack[top0].mod_open {
         out.push_byte(')')
     }
-    .Ok(out.to_str() ?? "")
+    .Ok((out.to_str() ?? "", group_count, move named_groups, has_end_anchor))
+}
+
+priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
+    let (js, _, _, _) = translate_java_pattern_ext(pattern, true, true)?
+    .Ok(move js)
 }
 
 // ============================================================================
@@ -1089,7 +1312,8 @@ priv fn compile_bbp_pattern(
         katamari.regex.parser.max_compile_steps()
     )
     if program.pattern.failure != 0 {
-        return .Err(katamari.text.utf16_to_utf8_lossy(program.units.view_of()))
+        let msg = katamari.text.utf16_to_utf8_lossy(program.units.view_of())
+        return .Err("PatternSyntaxException: $msg")
     }
     .Ok((program.pattern, std.mem.take(mut program.ops)))
 }
@@ -1418,15 +1642,21 @@ priv fn re_find_from_fast(plan: FastRegexPlan, text: str, start_cp: u64) -> Opti
             end_cp: eb
             start_byte: sb
             end_byte: eb
+            start_u16: sb
+            end_u16: eb
             groups: [.Some(sub.to_owned())]
+            group_starts_u16: [sb.to_i64()]
+            group_ends_u16: [eb.to_i64()]
         })
     }
     let from_byte: u64 = 0
     let cp_seen: u64 = 0
+    let u16_seen: u64 = 0
     while cp_seen < start_cp && from_byte < n {
-        let (_, next_i) = utf8_decode_next(bs, from_byte)
+        let (cp, next_i) = utf8_decode_next(bs, from_byte)
         from_byte = next_i
         cp_seen += 1
+        u16_seen += if cp >= 0x1_0000u32 { 2 } else { 1 }
     }
     if cp_seen < start_cp {
         return .None
@@ -1435,17 +1665,21 @@ priv fn re_find_from_fast(plan: FastRegexPlan, text: str, start_cp: u64) -> Opti
         return .None
     }
     let s_cp = start_cp
+    let s_u16 = u16_seen
     let k = from_byte
     while k < sb {
-        let (_, next_k) = utf8_decode_next(bs, k)
+        let (cp, next_k) = utf8_decode_next(bs, k)
         k = next_k
         s_cp += 1
+        s_u16 += if cp >= 0x1_0000u32 { 2 } else { 1 }
     }
     let e_cp = s_cp
+    let e_u16 = s_u16
     while k < eb {
-        let (_, next_k) = utf8_decode_next(bs, k)
+        let (cp, next_k) = utf8_decode_next(bs, k)
         k = next_k
         e_cp += 1
+        e_u16 += if cp >= 0x1_0000u32 { 2 } else { 1 }
     }
     let sub: view str = text[sb..eb]
     .Some(RegexMatch {
@@ -1453,7 +1687,11 @@ priv fn re_find_from_fast(plan: FastRegexPlan, text: str, start_cp: u64) -> Opti
         end_cp: e_cp
         start_byte: sb
         end_byte: eb
+        start_u16: s_u16
+        end_u16: e_u16
         groups: [.Some(sub.to_owned())]
+        group_starts_u16: [s_u16.to_i64()]
+        group_ends_u16: [e_u16.to_i64()]
     })
 }
 
@@ -1906,6 +2144,21 @@ priv fn expand_replacement_no_groups(
             if i >= n {
                 return .Err("IllegalArgumentException: Illegal group reference: group index is missing")
             }
+            if bs[i] == '{' {
+                i += 1
+                let gstart = i
+                if i >= n || !is_ascii_alpha(bs[i]) {
+                    return .Err("IllegalArgumentException: named capturing group is missing trailing '}'")
+                }
+                while i < n && (is_ascii_alpha(bs[i]) || is_ascii_digit(bs[i])) {
+                    i += 1
+                }
+                if i >= n || bs[i] != '}' {
+                    return .Err("IllegalArgumentException: named capturing group is missing trailing '}'")
+                }
+                let gname: view str = replacement[gstart..i]
+                return .Err("IllegalArgumentException: No group with name {$gname}")
+            }
             if !is_ascii_digit(bs[i]) {
                 return .Err("IllegalArgumentException: Illegal group reference")
             }
@@ -1967,10 +2220,12 @@ pub fn re_compile(mut cache: RegexCache, pattern: str) -> Result<u32, str> {
     if cache.by_pattern.get_view(pattern) is .Some(id) {
         return .Ok(id)
     }
-    let js_pat = translate_java_pattern(pattern)?
+    let (js_pat, group_count, named_groups, has_end_anchor) = translate_java_pattern_ext(pattern, true, true)?
     let (pat, ops) = compile_bbp_pattern(js_pat)?
     let anchored_js = "(?-m:^)(?:$js_pat)(?-m:$$)"
     let (anchored_pat, anchored_ops) = compile_bbp_pattern(anchored_js)?
+    let looking_js = "(?-m:^)(?:$js_pat)"
+    let (looking_at_pat, looking_at_ops) = compile_bbp_pattern(looking_js)?
     let plan = analyze_fast_plan(pattern)
     let id = cache.compiled.len().to_u32()
     cache.compiled.push(CompiledRegex {
@@ -1979,30 +2234,53 @@ pub fn re_compile(mut cache: RegexCache, pattern: str) -> Result<u32, str> {
         ops: move ops
         anchored_pat
         anchored_ops: move anchored_ops
+        looking_at_pat
+        looking_at_ops: move looking_at_ops
         plan: move plan
+        group_count
+        named_groups: move named_groups
+        has_end_anchor
     })
     cache.by_pattern.insert(pattern.clone(), id)
     .Ok(id)
+}
+
+pub fn re_group_count(mut cache: RegexCache, pattern: str) -> Result<u64, str> {
+    let cid = re_compile(mut cache, pattern)?
+    .Ok(cache.compiled[cid.to_u64()].group_count)
+}
+
+pub fn re_has_end_anchor(mut cache: RegexCache, pattern: str) -> Result<bool, str> {
+    let cid = re_compile(mut cache, pattern)?
+    .Ok(cache.compiled[cid.to_u64()].has_end_anchor)
+}
+
+pub fn re_named_group_index(mut cache: RegexCache, pattern: str, name: str) -> Result<Option<u64>, str> {
+    let cid = re_compile(mut cache, pattern)?
+    let cu = cid.to_u64()
+    if cache.compiled[cu].named_groups.get_view(name) is .Some(idx) {
+        return .Ok(.Some(idx))
+    }
+    .Ok(.None)
 }
 
 // ============================================================================
 // Low-level match execution
 // ============================================================================
 
-priv fn run_match_u16_with_matcher(
+priv fn run_match_u16_at_u16(
     mut m: katamari.regex.matcher.Matcher,
     pat: katamari.regex.Pattern,
     ops: [katamari.regex.PatternOp],
     text: str,
     u16_text: Utf16Text,
-    start_cp: u64
+    from_u16: u64
 ) -> Result<Option<RegexMatch>, str> {
-    if start_cp > u16_text.num_cps {
+    if from_u16 > u16_text.units.len() {
         return .Ok(.None)
     }
-    let from_u16 = u16_cp_to_u16(u16_text, start_cp).to_i64()
     katamari.regex.matcher.Matcher.reset(mut m, katamari.regex.matcher.max_match_steps())
-    let status = katamari.regex.matcher.search_u16(mut m, ops, pat, u16_text.units.view_of(), from_u16)
+    let status = katamari.regex.matcher.search_u16(mut m, ops, pat, u16_text.units.view_of(), from_u16.to_i64())
     if status == katamari.regex.matcher.MATCH_LIMIT {
         return .Err("Regex match step limit exceeded")
     }
@@ -2017,16 +2295,22 @@ priv fn run_match_u16_with_matcher(
     let end_byte = u16_to_byte_idx(u16_text, e_u16)
     let n_groups = m.caps.len() / 2
     let groups: Vec<Option<str>> = Vec.with_capacity(n_groups)
+    let group_starts_u16: Vec<i64> = Vec.with_capacity(n_groups)
+    let group_ends_u16: Vec<i64> = Vec.with_capacity(n_groups)
     for g in 0..n_groups {
         let gs = m.caps[g * 2]
         let ge = m.caps[g * 2 + 1]
         if gs < 0 || ge < 0 {
             groups.push(.None)
+            group_starts_u16.push(-1)
+            group_ends_u16.push(-1)
         } else {
             let bs_idx = u16_to_byte_idx(u16_text, gs.to_u64())
             let be_idx = u16_to_byte_idx(u16_text, ge.to_u64())
             let sub: view str = text[bs_idx..be_idx]
             groups.push(.Some(sub.to_owned()))
+            group_starts_u16.push(gs)
+            group_ends_u16.push(ge)
         }
     }
     .Ok(.Some(RegexMatch {
@@ -2034,8 +2318,96 @@ priv fn run_match_u16_with_matcher(
         end_cp: end_cp_out
         start_byte
         end_byte
+        start_u16: s_u16
+        end_u16: e_u16
         groups: move groups
+        group_starts_u16: move group_starts_u16
+        group_ends_u16: move group_ends_u16
     }))
+}
+
+priv fn run_match_u16_with_matcher(
+    mut m: katamari.regex.matcher.Matcher,
+    pat: katamari.regex.Pattern,
+    ops: [katamari.regex.PatternOp],
+    text: str,
+    u16_text: Utf16Text,
+    start_cp: u64
+) -> Result<Option<RegexMatch>, str> {
+    if start_cp > u16_text.num_cps {
+        return .Ok(.None)
+    }
+    let from_u16 = u16_cp_to_u16(u16_text, start_cp)
+    run_match_u16_at_u16(mut m, pat, ops, text, u16_text, from_u16)
+}
+
+@derive(Copy, Eq)
+pub struct AnchorBounds {
+    pub start: bool
+    pub end: bool
+}
+
+pub fn re_find_from_u16(
+    mut cache: RegexCache,
+    pattern: str,
+    text: str,
+    start_u16: u64,
+    bounds: AnchorBounds
+) -> Result<Option<RegexMatch>, str> {
+    let u16_text = encode_utf16_text(text)
+    if start_u16 > u16_text.units.len() {
+        return .Ok(.None)
+    }
+    if bounds.start && bounds.end {
+        let cid = re_compile(mut cache, pattern)?
+        let cu = cid.to_u64()
+        let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
+        return run_match_u16_at_u16(mut m, cache.compiled[cu].pat, cache.compiled[cu].ops.view_of(), text, u16_text, start_u16)
+    }
+    let (js_pat, _, _, _) = translate_java_pattern_ext(pattern, bounds.start, bounds.end)?
+    let (pat, ops) = compile_bbp_pattern(js_pat)?
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
+    run_match_u16_at_u16(mut m, pat, ops.view_of(), text, u16_text, start_u16)
+}
+
+pub fn re_matches_match(
+    mut cache: RegexCache,
+    pattern: str,
+    text: str,
+    bounds: AnchorBounds
+) -> Result<Option<RegexMatch>, str> {
+    let u16_text = encode_utf16_text(text)
+    if bounds.start && bounds.end {
+        let cid = re_compile(mut cache, pattern)?
+        let cu = cid.to_u64()
+        let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
+        return run_match_u16_at_u16(mut m, cache.compiled[cu].anchored_pat, cache.compiled[cu].anchored_ops.view_of(), text, u16_text, 0)
+    }
+    let (js_pat, _, _, _) = translate_java_pattern_ext(pattern, bounds.start, bounds.end)?
+    let anchored_js = "(?-m:^)(?:$js_pat)(?-m:$$)"
+    let (pat, ops) = compile_bbp_pattern(anchored_js)?
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
+    run_match_u16_at_u16(mut m, pat, ops.view_of(), text, u16_text, 0)
+}
+
+pub fn re_looking_at_match(
+    mut cache: RegexCache,
+    pattern: str,
+    text: str,
+    bounds: AnchorBounds
+) -> Result<Option<RegexMatch>, str> {
+    let u16_text = encode_utf16_text(text)
+    if bounds.start && bounds.end {
+        let cid = re_compile(mut cache, pattern)?
+        let cu = cid.to_u64()
+        let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
+        return run_match_u16_at_u16(mut m, cache.compiled[cu].looking_at_pat, cache.compiled[cu].looking_at_ops.view_of(), text, u16_text, 0)
+    }
+    let (js_pat, _, _, _) = translate_java_pattern_ext(pattern, bounds.start, bounds.end)?
+    let looking_js = "(?-m:^)(?:$js_pat)"
+    let (pat, ops) = compile_bbp_pattern(looking_js)?
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
+    run_match_u16_at_u16(mut m, pat, ops.view_of(), text, u16_text, 0)
 }
 
 priv fn run_match_u16(
@@ -2197,14 +2569,15 @@ pub fn re_quote_replacement(s: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn expand_replacement(
+pub fn expand_replacement_groups(
     mut out: std.bytes.Bytes,
     replacement: str,
-    rm: RegexMatch
+    groups: [Option<str>],
+    named_groups: Map<str, u64>
 ) -> Result<(), str> {
     let bs: [u8] = replacement
     let n = bs.len()
-    let max_group = if rm.groups.len() > 0 { rm.groups.len() - 1 } else { 0 }
+    let max_group = if groups.len() > 0 { groups.len() - 1 } else { 0 }
     let i: u64 = 0
     while i < n {
         let b = bs[i]
@@ -2223,6 +2596,31 @@ priv fn expand_replacement(
             if i >= n {
                 return .Err("IllegalArgumentException: Illegal group reference: group index is missing")
             }
+            if bs[i] == '{' {
+                i += 1
+                let gstart = i
+                if i >= n || !is_ascii_alpha(bs[i]) {
+                    return .Err("IllegalArgumentException: named capturing group is missing trailing '}'")
+                }
+                while i < n && (is_ascii_alpha(bs[i]) || is_ascii_digit(bs[i])) {
+                    i += 1
+                }
+                if i >= n || bs[i] != '}' {
+                    return .Err("IllegalArgumentException: named capturing group is missing trailing '}'")
+                }
+                let gname_v: view str = replacement[gstart..i]
+                let gname = gname_v.to_owned()
+                i += 1
+                let .Some(gidx) = named_groups.get_view(gname) else {
+                    return .Err("IllegalArgumentException: No group with name {$gname}")
+                }
+                if gidx < groups.len() {
+                    if groups[gidx] is .Some(gtext) {
+                        out.push_str(gtext)
+                    }
+                }
+                continue
+            }
             if !is_ascii_digit(bs[i]) {
                 return .Err("IllegalArgumentException: Illegal group reference")
             }
@@ -2240,7 +2638,7 @@ priv fn expand_replacement(
                 ref_num = candidate
                 i += 1
             }
-            if rm.groups[ref_num] is .Some(gtext) {
+            if groups[ref_num] is .Some(gtext) {
                 out.push_str(gtext)
             }
             continue
@@ -2251,18 +2649,32 @@ priv fn expand_replacement(
     .Ok(())
 }
 
+pub fn expand_replacement_for_pattern(
+    mut cache: RegexCache,
+    pattern: str,
+    mut out: std.bytes.Bytes,
+    replacement: str,
+    groups: [Option<str>]
+) -> Result<(), str> {
+    let cid = re_compile(mut cache, pattern)?
+    let cu = cid.to_u64()
+    expand_replacement_groups(mut out, replacement, groups, cache.compiled[cu].named_groups)
+}
+
 pub fn re_replace_first(
     mut cache: RegexCache,
     pattern: str,
     text: str,
     replacement: str
 ) -> Result<str, str> {
+    let cid = re_compile(mut cache, pattern)?
+    let cu = cid.to_u64()
     let m_opt = re_find_from(mut cache, pattern, text, 0)?
     let .Some(rm) = m_opt else { return .Ok(text.clone()) }
     let out = std.bytes.Bytes.new()
     let head: view str = text[0..rm.start_byte]
     out.push_str(head)
-    expand_replacement(mut out, replacement, rm)?
+    expand_replacement_groups(mut out, replacement, rm.groups.view_of(), cache.compiled[cu].named_groups)?
     let tail: view str = text[rm.end_byte..text.len()]
     out.push_str(tail)
     .Ok(out.to_str() ?? "")
@@ -2296,7 +2708,7 @@ pub fn re_replace_all(
         let .Some(rm) = m_opt else { break }
         let between: view str = text[last_copy_byte..rm.start_byte]
         out.push_str(between)
-        expand_replacement(mut out, replacement, rm)?
+        expand_replacement_groups(mut out, replacement, rm.groups.view_of(), cache.compiled[cu].named_groups)?
         last_copy_byte = rm.end_byte
         search_cp = if rm.end_cp == rm.start_cp {
             rm.end_cp + 1
