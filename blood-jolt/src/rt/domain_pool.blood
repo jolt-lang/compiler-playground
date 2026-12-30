@@ -22,7 +22,7 @@ namespace jolt.rt.domain_pool
 
 pub enum DomainTaskKind {
     FutureTask { cell_id: u64 }
-    ThreadTask { done_cell_id: u64, thread_name: str }
+    ThreadTask { done_cell_id: u64, thread_name: str, thread_id: i64, is_virtual: bool }
     ExecSubmitTask { cell_id: u64, has_fixed_res: bool, fixed_res: jolt.vm.shared_world.SharedVal, exec_id: u64, max_conc: u32 }
     ExecRunTask { done_cell_id: u64, exec_id: u64, max_conc: u32 }
 }
@@ -543,7 +543,10 @@ pub fn submit_shared_thread(
     }
     // Java Thread.start / startVirtualThread does NOT inherit dynamic bindings or *txn*.
     let task = DomainTask {
-        kind: .ThreadTask { done_cell_id: cell_id, thread_name: move tname }
+        kind: .ThreadTask {
+            done_cell_id: cell_id, thread_name: move tname
+            thread_id: rt.jvm.threads[tu].id, is_virtual: rt.jvm.threads[tu].is_virtual
+        }
         thunk: thunk_sv
         conveyed_bindings: []
         ns_id
@@ -806,7 +809,7 @@ priv fn wait_shared_future(
     }
     loop {
         reap_dead_fiber_shared_monitors(mut vm, h)
-        poll_promises(mut vm, h, mut synced_epoch)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
         if jolt.vm.shared_world.shared_future_poll(h.world, cell_id) is .Some((cancelled, is_err, val_sv, err_sv)) {
             if cancelled {
                 return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "future was cancelled"))
@@ -932,7 +935,7 @@ priv fn wait_shared_promise(
     }
     loop {
         reap_dead_fiber_shared_monitors(mut vm, h)
-        poll_promises(mut vm, h, mut synced_epoch)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
         if jolt.vm.shared_world.shared_promise_poll(h.world, cell_id) is .Some(val_sv) {
             sync_worker_if_needed(mut vm, h, mut synced_epoch)
             let v = import_published(mut vm, h, val_sv)
@@ -1049,7 +1052,33 @@ pub fn collect_shared_if_idle(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
     }
 }
 
-pub fn poll_promises(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_epoch: u64) {
+priv fn poll_promoted_juc(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+    if vm.heap.promoted_juc_waits.is_empty() { return }
+    let pending = std.mem.take(mut vm.heap.promoted_juc_waits)
+    for p in pending {
+        let w = p.waiter
+        if !jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, w) { continue }
+        let ready = h.world.imm.with_mutex { mut st =>
+            if p.permits is .Some(n) {
+                let (cur, fair) = st.semaphores.lookup(p.cell_id) ?? (0i64, false)
+                if cur < n.to_i64() { return false }
+                st.semaphores.insert(p.cell_id, (cur - n.to_i64(), fair))
+                true
+            } else {
+                (st.latches.lookup(p.cell_id) ?? 0i64) == 0i64
+            }
+        }
+        if ready {
+            let value = if w.flags == 1u16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+            let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, value, w.result_reg)
+        } else {
+            vm.heap.promoted_juc_waits.push(p)
+        }
+    }
+}
+
+priv fn poll_shared_waits(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_epoch: u64) {
+    poll_promoted_juc(mut vm, h)
     if vm.heap.parked_promises.is_empty() { return }
     let parked = std.mem.take(mut vm.heap.parked_promises)
     for p in parked {
@@ -1067,16 +1096,33 @@ pub fn poll_promises(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_ep
 
 pub fn wait_events(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_epoch: u64) -> jolt.vm.eval.HostStepResult {
     reap_dead_fiber_shared_monitors(mut vm, h)
-    poll_promises(mut vm, h, mut synced_epoch)
+    poll_shared_waits(mut vm, h, mut synced_epoch)
     if vm.ready_head < vm.ready_queue.len() { return .Yielded }
+    if !vm.heap.promoted_juc_waits.is_empty() {
+        let completed = h.tasks_completed.with { a => a.load(.Acquire) }
+        if completed < (h.tasks_submitted.with { a => a.load(.Acquire) }) {
+            // Avoid jumping the manual clock to a timeout while a domain can release the wait.
+            let before = std.perf.now_ns()
+            let _ = h.world.wait_notify.with { wf => wf.wait_timeout(1_000_000u64) }
+            poll_shared_waits(mut vm, h, mut synced_epoch)
+            let elapsed = (std.perf.now_ns() - before) / 1_000_000u64
+            if vm.auto_advance_manual_clock && elapsed > 0u64 {
+                jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, elapsed)
+            }
+            return .Yielded
+        }
+        // The last worker may have published the release before the acquire load above.
+        poll_promoted_juc(mut vm, h)
+        if vm.ready_head < vm.ready_queue.len() { return .Yielded }
+    }
     let result = jolt.rt.core_natives.handle_manual_wait_events(mut vm)
     if !vm.heap.parked_promises.is_empty() && (h.tasks_completed.with { a => a.load(.Acquire) }) < (h.tasks_submitted.with { a => a.load(.Acquire) }) {
         let _ = h.world.wait_notify.with { wf => wf.wait_timeout(1_000_000u64) }
-        poll_promises(mut vm, h, mut synced_epoch)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
         return .Yielded
     }
     // The last worker may have delivered between the first poll and the acquire.
-    poll_promises(mut vm, h, mut synced_epoch)
+    poll_shared_waits(mut vm, h, mut synced_epoch)
     if vm.ready_head < vm.ready_queue.len() { return .Yielded }
     move result
 }
@@ -2534,25 +2580,43 @@ priv fn wait_shared_latch(
     timeout_ms: i64
 ) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let start_ns = std.sys.Clock.now()
+    let last_tick_ns = start_ns
     let deadline_ns: u64 = if has_timeout && timeout_ms > 0i64 {
-        start_ns + timeout_ms.to_u64() * 1_000_000u64
+        start_ns + std.num.min(timeout_ms.to_u64(), (std.u64.MAX - start_ns) / 1_000_000u64) * 1_000_000u64
     } else {
         start_ns
     }
+    let slot = vm.cur_fiber_slot.to_u64()
+    if has_timeout && slot < vm.fibers.len() && vm.fibers[slot].shared_wait_deadline != 0u64 {
+        deadline_ns = vm.fibers[slot].shared_wait_deadline
+        vm.fibers[slot].shared_wait_deadline = 0u64
+    }
     loop {
+        if jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "CountDownLatch.await interrupted"))
+        }
         reap_dead_fiber_shared_monitors(mut vm, h)
-        poll_promises(mut vm, h, mut synced_epoch)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
         let cnt = h.world.imm.with_mutex { st => st.latches.lookup(cell_id) ?? 0i64 }
         if cnt <= 0i64 {
             return .Return(if has_timeout { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() })
         }
-        if has_timeout && (timeout_ms <= 0i64 || std.sys.Clock.now() >= deadline_ns) {
+        let now = std.sys.Clock.now()
+        if has_timeout && (timeout_ms <= 0i64 || now >= deadline_ns) {
             return .Return(jolt.vm.value.JVal.false_val())
         }
         if stepping_sibling {
+            if has_timeout { vm.fibers[slot].shared_wait_deadline = deadline_ns }
             rewind_wait_pc(mut vm, vm.cur_fiber_slot)
             jolt.vm.fiber.enqueue_ready(mut vm, vm.cur_fiber_slot)
             return .Yielded
+        }
+        if vm.auto_advance_manual_clock && now > last_tick_ns {
+            let elapsed = (now - last_tick_ns) / 1_000_000u64
+            if elapsed > 0u64 {
+                last_tick_ns += elapsed * 1_000_000u64
+                jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, elapsed)
+            }
         }
         if vm.ready_head < vm.ready_queue.len() {
             let _ = step_one_ready_sibling_fiber(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch)
@@ -2563,13 +2627,9 @@ priv fn wait_shared_latch(
                 execute_helped_domain_task(mut vm, mut rt, mut h, task_ch, mut synced_epoch, help_depth + 1u32, sub_task)
             }
         }
-        let cnt2 = h.world.imm.with_mutex { st => st.latches.lookup(cell_id) ?? 0i64 }
-        if cnt2 <= 0i64 {
-            return .Return(if has_timeout { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() })
-        }
         let wait_ns: u64 = if has_timeout {
             let now = std.sys.Clock.now()
-            if now >= deadline_ns { return .Return(jolt.vm.value.JVal.false_val()) }
+            if now >= deadline_ns { continue }
             let rem = deadline_ns - now
             if rem < 2_000_000u64 { rem } else { 2_000_000u64 }
         } else { 2_000_000u64 }
@@ -2588,18 +2648,28 @@ priv fn wait_shared_semaphore(
     stepping_sibling: bool,
     cell_id: u64,
     permits: i64,
+    interruptible: bool,
     has_timeout: bool,
     timeout_ms: i64
 ) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let start_ns = std.sys.Clock.now()
+    let last_tick_ns = start_ns
     let deadline_ns: u64 = if has_timeout && timeout_ms > 0i64 {
-        start_ns + timeout_ms.to_u64() * 1_000_000u64
+        start_ns + std.num.min(timeout_ms.to_u64(), (std.u64.MAX - start_ns) / 1_000_000u64) * 1_000_000u64
     } else {
         start_ns
     }
+    let slot = vm.cur_fiber_slot.to_u64()
+    if has_timeout && slot < vm.fibers.len() && vm.fibers[slot].shared_wait_deadline != 0u64 {
+        deadline_ns = vm.fibers[slot].shared_wait_deadline
+        vm.fibers[slot].shared_wait_deadline = 0u64
+    }
     loop {
+        if interruptible && jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "Semaphore acquire interrupted"))
+        }
         reap_dead_fiber_shared_monitors(mut vm, h)
-        poll_promises(mut vm, h, mut synced_epoch)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
         let acquired = h.world.imm.with_mutex { mut st =>
             let (cur, fair) = st.semaphores.lookup(cell_id) ?? (0i64, false)
             if cur >= permits {
@@ -2612,13 +2682,22 @@ priv fn wait_shared_semaphore(
         if acquired {
             return .Return(if has_timeout { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() })
         }
-        if has_timeout && (timeout_ms <= 0i64 || std.sys.Clock.now() >= deadline_ns) {
+        let now = std.sys.Clock.now()
+        if has_timeout && (timeout_ms <= 0i64 || now >= deadline_ns) {
             return .Return(jolt.vm.value.JVal.false_val())
         }
         if stepping_sibling {
+            if has_timeout { vm.fibers[slot].shared_wait_deadline = deadline_ns }
             rewind_wait_pc(mut vm, vm.cur_fiber_slot)
             jolt.vm.fiber.enqueue_ready(mut vm, vm.cur_fiber_slot)
             return .Yielded
+        }
+        if vm.auto_advance_manual_clock && now > last_tick_ns {
+            let elapsed = (now - last_tick_ns) / 1_000_000u64
+            if elapsed > 0u64 {
+                last_tick_ns += elapsed * 1_000_000u64
+                jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, elapsed)
+            }
         }
         if vm.ready_head < vm.ready_queue.len() {
             let _ = step_one_ready_sibling_fiber(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch)
@@ -2631,7 +2710,7 @@ priv fn wait_shared_semaphore(
         }
         let wait_ns: u64 = if has_timeout {
             let now = std.sys.Clock.now()
-            if now >= deadline_ns { return .Return(jolt.vm.value.JVal.false_val()) }
+            if now >= deadline_ns { continue }
             let rem = deadline_ns - now
             if rem < 2_000_000u64 { rem } else { 2_000_000u64 }
         } else { 2_000_000u64 }
@@ -2756,7 +2835,10 @@ priv fn try_dispatch_shared_juc_method(
                     nxt == 0i64
                 } else { false }
             }
-            if hit_zero { h.world.wait_notify.with { wf => wf.notify_all() } }
+            if hit_zero {
+                poll_promoted_juc(mut vm, h)
+                h.world.wait_notify.with { wf => wf.notify_all() }
+            }
             return .Some(.Return(nil_v))
         }
         if mname == "await" && (argc == 0 || argc == 2) {
@@ -2773,6 +2855,18 @@ priv fn try_dispatch_shared_juc_method(
         if mname == "availablePermits" && argc == 0 {
             let (cur, _) = h.world.imm.with_mutex { st => st.semaphores.lookup(cell_id) ?? (0i64, false) }
             return .Some(.Return(jolt.vm.value.JVal.fixnum(cur)))
+        }
+        if (mname == "hasQueuedThreads" || mname == "getQueueLength") && argc == 0 {
+            let count: i64 = 0i64
+            for p in vm.heap.promoted_juc_waits {
+                if p.cell_id == cell_id && jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, p.waiter) { count += 1i64 }
+            }
+            let value = if mname == "hasQueuedThreads" {
+                jolt.vm.value.JVal.bool_val(count > 0i64)
+            } else {
+                jolt.vm.value.JVal.fixnum(count)
+            }
+            return .Some(.Return(value))
         }
         if mname == "isFair" && argc == 0 {
             let (_, fair) = h.world.imm.with_mutex { st => st.semaphores.lookup(cell_id) ?? (0i64, false) }
@@ -2792,6 +2886,7 @@ priv fn try_dispatch_shared_juc_method(
                 let (cur, fair) = st.semaphores.lookup(cell_id) ?? (0i64, false)
                 st.semaphores.insert(cell_id, (cur + n, fair))
             }
+            poll_promoted_juc(mut vm, h)
             h.world.wait_notify.with { wf => wf.notify_all() }
             return .Some(.Return(nil_v))
         }
@@ -2812,12 +2907,12 @@ priv fn try_dispatch_shared_juc_method(
             }
             if n < 0i64 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "permits < 0"))) }
             let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, to_u, to_n)
-            return .Some(wait_shared_semaphore(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, n, true, ms))
+            return .Some(wait_shared_semaphore(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, n, true, true, ms))
         }
         if (mname == "acquire" || mname == "acquireUninterruptibly") && (argc == 0 || argc == 1) {
             let n: i64 = if argc == 1 { jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 1i64 } else { 1i64 }
             if n < 0i64 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "permits < 0"))) }
-            return .Some(wait_shared_semaphore(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, n, false, 0i64))
+            return .Some(wait_shared_semaphore(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, n, mname == "acquire", false, 0i64))
         }
         return .None
     }
@@ -2837,15 +2932,22 @@ priv fn task_thread_name(kind: DomainTaskKind, domain_id: u32) -> str {
     }
 }
 
-priv fn alloc_worker_thread_obj(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, name: str) -> jolt.vm.value.JVal {
-    let tv = jolt.rt.jvm_util_conc.alloc_thread(mut vm.heap, mut rt.jvm, name, jolt.vm.value.JVal.nil(), false)
+priv fn alloc_worker_thread_obj(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, kind: DomainTaskKind, domain_id: u32, slot: u32, fiber_id: u64) -> jolt.vm.value.JVal {
+    let name = task_thread_name(kind, domain_id)
+    let (is_virtual, thread_id): (bool, Option<i64>) = if kind is .ThreadTask { thread_id, is_virtual, .. } {
+        (is_virtual, .Some(thread_id))
+    } else {
+        (false, .None)
+    }
+    let tv = jolt.rt.jvm_util_conc.alloc_thread(mut vm.heap, mut rt.jvm, name, jolt.vm.value.JVal.nil(), is_virtual)
     if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, tv) is .Some((_, _, tp)) {
         let tu = tp.to_u64()
-        if tu < rt.jvm.threads.len() {
-            rt.jvm.threads[tu].started = true
-            rt.jvm.threads[tu].alive = true
-            rt.jvm.threads[tu].state = 1u8
-        }
+        if thread_id is .Some(id) { rt.jvm.threads[tu].id = id }
+        rt.jvm.threads[tu].started = true
+        rt.jvm.threads[tu].alive = true
+        rt.jvm.threads[tu].state = 1u8
+        rt.jvm.threads[tu].fiber_slot = slot
+        rt.jvm.threads[tu].fiber_id = fiber_id
     }
     tv
 }
@@ -2999,11 +3101,10 @@ priv fn execute_helped_domain_task(
     jolt.vm.heap.push_root(mut vm.heap, thunk_v)
 
     let ns_id = if task.ns_id.to_u64() < vm.env.namespaces.len() { task.ns_id } else { vm.env.user_ns_id }
-    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let (slot, fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
     jolt.vm.heap.push_root(mut vm.heap, hval)
     let su = slot.to_u64()
-    let tname = task_thread_name(task.kind, h.domain_id)
-    let worker_tv = alloc_worker_thread_obj(mut vm, mut rt, tname)
+    let worker_tv = alloc_worker_thread_obj(mut vm, mut rt, task.kind, h.domain_id, slot, fid)
     jolt.vm.heap.push_root(mut vm.heap, worker_tv)
     vm.fibers[su].thread_obj = worker_tv
 
@@ -3115,11 +3216,10 @@ priv fn execute_one_domain_task(
     jolt.vm.heap.push_root(mut vm.heap, thunk_v)
 
     let ns_id = if task.ns_id.to_u64() < vm.env.namespaces.len() { task.ns_id } else { vm.env.user_ns_id }
-    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let (slot, fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
     jolt.vm.heap.push_root(mut vm.heap, hval)
     let su = slot.to_u64()
-    let tname = task_thread_name(task.kind, h.domain_id)
-    let worker_tv = alloc_worker_thread_obj(mut vm, mut rt, tname)
+    let worker_tv = alloc_worker_thread_obj(mut vm, mut rt, task.kind, h.domain_id, slot, fid)
     jolt.vm.heap.push_root(mut vm.heap, worker_tv)
     vm.fibers[su].thread_obj = worker_tv
 
