@@ -287,6 +287,9 @@ pub struct JitEngine {
     opt_state_gen: u64
     opt_has_live: bool
     pub tier2_promote_enabled: bool
+    // Zero leaves all eligibility decisions to the promotion driver.
+    pub tier2_min_scalar_cost: u64 = 0
+    pub tier2_screen_summaries: bool = false
     pub tier2_threshold: u64
     pub tier2_first_user_proto_id: u32
     tier2_settled_protos: Vec<u8>
@@ -844,6 +847,8 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.opt_state_gen = 0u64
     engine.opt_has_live = false
     engine.tier2_promote_enabled = false
+    engine.tier2_min_scalar_cost = 0
+    engine.tier2_screen_summaries = false
     engine.tier2_settled_protos.clear()
     engine.tier2_retry_counts.clear()
     engine.tier2_settled_keys.clear()
@@ -7303,9 +7308,7 @@ priv fn compile_sparkplug(
     let has_opt_headers = !plan.opt_loop_headers.is_empty()
     if !has_opt_headers { plan.scalar_leaf = move leaf }
     let local_pc = if has_opt_headers { jolt.vm.value.NO_ID } else { jolt.jit.local_state.candidate(plan) }
-    if engine.immutable_protos && !protos.is_empty() && plan.may_allocate {
-        jolt.jit.cells.plan_closures(mut plan, protos, local_pc)
-    }
+    let immutable_end = if engine.immutable_protos { protos.len() } else { 0 }
     let plan_max_regs = plan.max_regs
     let plan_proto_wrapper = plan.proto_wrapper
     plan.comp_mm_resolve_hid = engine.comp_mm_resolve_hid
@@ -7323,7 +7326,9 @@ priv fn compile_sparkplug(
             get_var_ics,
             known_vars_len,
             engine.comp_deftype_get_field_hid,
-            engine.next_sp_field_ic_seq
+            engine.next_sp_field_ic_seq,
+            protos[0..immutable_end],
+            local_pc
         ) {
             .Ok(c) => {
                 numeric_leaf_offset = c.numeric_leaf_offset
@@ -7336,12 +7341,14 @@ priv fn compile_sparkplug(
             }
         }
     } else if engine.target.arch is .X86_64 {
-        match jolt.jit.compiler_x64.compile_sparkplug_x64_full(
+        match jolt.jit.compiler_x64.compile_sparkplug_with_protos(
             plan,
             get_var_ics,
             known_vars_len,
             engine.comp_deftype_get_field_hid,
-            engine.next_sp_field_ic_seq
+            engine.next_sp_field_ic_seq,
+            protos[0..immutable_end],
+            local_pc
         ) {
             .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
             .Err(_) => {
@@ -7365,8 +7372,8 @@ priv fn compile_sparkplug(
         return sp_reject_status(mut engine, proto.id)
     }
     let pid = proto.id
-    let integer_chains = if has_opt_headers { [] } else { jolt.jit.wide_int.collect(plan, resume_rel) }
-    let projections = if has_opt_headers { [] } else { jolt.jit.projection.collect(plan, resume_rel) }
+    let integer_chains = if has_opt_headers || !plan.may_chain { [] } else { jolt.jit.wide_int.collect(plan, resume_rel) }
+    let projections = if has_opt_headers || !plan.may_project { [] } else { jolt.jit.projection.collect(plan, resume_rel) }
     let sp = SparkplugProto {
         numeric_leaf_addr: if numeric_leaf_offset == 0 { 0 } else { base_addr + numeric_leaf_offset.to_u64() }
         proto_id: pid
@@ -15135,6 +15142,22 @@ priv fn engine_has_opt_loop_header(engine: JitEngine, pid: u32, pc: u32) -> bool
     false
 }
 
+// Structural screening covers both the function and every possible
+// loop. For small scalar code use the optimizer's bounded walk against
+// current Var roots. Reconsider either decision at the next epoch change.
+priv fn tier2_skip_promotion(mut engine: JitEngine, vm: jolt.vm.eval.Vm, pid: u32) -> bool {
+    if engine.tier2_min_scalar_cost == 0 && !engine.tier2_screen_summaries { return false }
+    let proto = vm.protos[pid.to_u64()]
+    if proto.arities.len() != 1 { return false }
+    if !engine.tier2_screen_summaries || !vm.load_state.rejects_all_regions(vm.protos, pid) {
+        if engine.tier2_min_scalar_cost == 0 { return false }
+        let .Some(cost) = jolt.vm.chunk_math.scalar_cost(vm, proto, 0) else { return false }
+        if cost >= engine.tier2_min_scalar_cost { return false }
+    }
+    tier2_mark_settled(mut engine, vm, pid, proto.arities[0].entry_pc, true)
+    true
+}
+
 priv fn tier2_scan_unsettled_sp_bits(
     mut engine: JitEngine,
     vm: jolt.vm.eval.Vm
@@ -15178,7 +15201,7 @@ priv fn tier2_scan_unsettled_sp_bits(
                         && backedges >= previous.1 && backedges - previous.1 < sample { continue }
                 }
                 let epc = if !vm.protos[pu].arities.is_empty() { vm.protos[pu].arities[0u64].entry_pc } else { 0u32 }
-                if !tier2_is_settled(mut engine, vm, pid, epc) {
+                if !tier2_is_settled(mut engine, vm, pid, epc) && !tier2_skip_promotion(mut engine, vm, pid) {
                     let flags = (if backedges >= th { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
                         | (if calls >= th { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
                     return .Some((pid, epc, jolt.vm.value.NO_ID, flags))
@@ -15227,7 +15250,7 @@ priv fn fiber_find_hot_tier2_candidate(
             && !tier2_is_settled(mut engine, vm, pid, pc)
         {
             let (calls, backedges) = aggregated_proto_hotness(engine, vm, pu)
-            if calls >= th || backedges >= th {
+            if (calls >= th || backedges >= th) && !tier2_skip_promotion(mut engine, vm, pid) {
                 let flags = (if backedges >= th { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
                     | (if calls >= th { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
                 return .Some((pid, pc, fr.argc.to_u32(), flags))
@@ -15269,7 +15292,7 @@ priv fn sp_find_hot_tier2_candidate(
             && !tier2_is_settled(mut engine, vm, pid, pc)
         {
             let (calls, backedges) = aggregated_proto_hotness(engine, vm, pu)
-            if calls >= th || backedges >= th {
+            if (calls >= th || backedges >= th) && !tier2_skip_promotion(mut engine, vm, pid) {
                 let flags = (if backedges >= th { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
                     | (if calls >= th { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
                 return .Some((pid, pc, argc, flags))
