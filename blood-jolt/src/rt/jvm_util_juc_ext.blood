@@ -27,7 +27,14 @@ pub const RT_CONT_EXT_CF_DRAIN: u32 = 406u32
 pub const RT_CONT_EXT_PBQ_CMP: u32 = 407u32
 pub const RT_CONT_EXT_PBQ_WAIT: u32 = 408u32
 pub const RT_CONT_EXT_PBQ_DRAIN: u32 = 409u32
+pub const RT_CONT_EXT_CF_SUBMIT: u32 = 410u32
+pub const CF_TASK_RUN_HOST: str = "__rt/cf-task-run"
 pub const RT_CONT_EXT_END: u32 = 420u32
+
+pub const CF_TASK_TYPE_NAME: str = "CompletableFutureTask"
+pub const CF_TASK_TYPE_KEY: str = "__jolt.rt/CompletableFutureTask"
+priv const CF_SUPPLY_ASYNC: u8 = 100
+priv const CF_RUN_ASYNC: u8 = 101
 
 // ============================================================================
 // Data Structures & ExtStore
@@ -4225,8 +4232,24 @@ priv fn complete_cf_err_raw(mut vm: jolt.vm.eval.Vm, mut store: jolt.rt.jvm_nio_
     true
 }
 
-// Each queued work item in drain list: 6 JVals
-// [stage_kind_fix, is_async_bool, fn_val, dst_cf, src_val_or_exc, src_is_exc_bool]
+// Work items are kept in continuation registers across dispatch and callback calls.
+priv const CF_WORK_WIDTH: u64 = 7
+
+priv fn push_cf_work(
+    mut work: Vec<jolt.vm.value.JVal>,
+    dep: CfDependent,
+    payload: jolt.vm.value.JVal,
+    src_is_exc: bool
+) {
+    work.push(jolt.vm.value.JVal.fixnum(dep.stage_kind.to_i64()))
+    work.push(jolt.vm.value.JVal.bool_val(dep.is_async))
+    work.push(dep.fn_val)
+    work.push(dep.dst_cf)
+    work.push(payload)
+    work.push(jolt.vm.value.JVal.bool_val(src_is_exc))
+    work.push(dep.exec_val)
+}
+
 priv fn push_cf_deps_to_work(
     mut ext: ExtStore,
     src_pidx: u32,
@@ -4238,12 +4261,7 @@ priv fn push_cf_deps_to_work(
     if ext.cf_dependents.remove(src_pidx) is .Some(deps) {
         let payload = if src_is_exc { src_exc } else { src_val }
         for d in deps {
-            work.push(jolt.vm.value.JVal.fixnum(d.stage_kind.to_i64()))
-            work.push(jolt.vm.value.JVal.bool_val(d.is_async))
-            work.push(d.fn_val)
-            work.push(d.dst_cf)
-            work.push(payload)
-            work.push(jolt.vm.value.JVal.bool_val(src_is_exc))
+            push_cf_work(mut work, d, payload, src_is_exc)
         }
     }
 }
@@ -4275,18 +4293,20 @@ priv fn drive_cf_drain(
     final_ret: jolt.vm.value.JVal
 ) -> jolt.vm.eval.HostStepResult {
     let work = move work_in
-    while work.len() >= 6 {
+    while work.len() >= CF_WORK_WIDTH {
         let sk = work[0].as_fixnum().to_u8()
         let is_async = work[1].as_bool()
         let fn_val = work[2]
         let dst_cf = work[3]
         let payload = work[4]
         let src_is_exc = work[5].as_bool()
-        let rem: Vec<jolt.vm.value.JVal> = Vec.with_capacity(work.len() - 6)
-        for i in 6..work.len() { rem.push(work[i]) }
+        let exec_val = work[6]
+        let rem: Vec<jolt.vm.value.JVal> = Vec.with_capacity(work.len() - CF_WORK_WIDTH)
+        for i in CF_WORK_WIDTH..work.len() { rem.push(work[i]) }
         work = move rem
 
         let .Some((_, _, dst_pidx)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, dst_cf) else { continue }
+        if rt.jvm.completable_futures[dst_pidx.to_u64()].done { continue }
 
         // ForwardFrom (inner CompletableFuture from thenCompose)
         if sk == 5u8 {
@@ -4320,17 +4340,11 @@ priv fn drive_cf_drain(
             continue
         }
 
-        // Async stage: spawn virtual fiber so current caller doesn't block on it
         if is_async {
-            let _ = jolt.vm.eval.spawn_host_cont_fiber(
-                mut vm,
-                .Virtual { inherit_bindings: false },
-                RT_CONT_EXT_CF_ASYNC,
-                dst_pidx.to_u64(),
-                sk.to_u64(),
-                [dst_cf, fn_val, payload],
-                .CatchAndCleanup
-            )
+            if !exec_val.is_nil() {
+                return submit_cf_task(mut vm, exec_val, sk, [dst_cf, fn_val, payload], final_ret, work)
+            }
+            spawn_cf_task(mut vm, dst_pidx, sk, [dst_cf, fn_val, payload])
             continue
         }
 
@@ -4430,9 +4444,137 @@ priv fn finish_cf_stage_result(
         }
         return
     }
-    let out_v = if sk == 3u8 || sk == 4u8 { nil_v } else { val }
+    let out_v = if sk == 3u8 || sk == 4u8 || sk == CF_RUN_ASYNC { nil_v } else { val }
     if complete_cf_ok_raw(mut vm, mut rt.jvm, dst_pidx, out_v) {
         queue_cf_completion(mut vm, mut rt.jvm, dst_pidx, mut work)
+    }
+}
+
+priv fn spawn_cf_task(
+    mut vm: jolt.vm.eval.Vm,
+    dst_pidx: u32,
+    stage_kind: u8,
+    task_args: [jolt.vm.value.JVal]
+) {
+    let _ = jolt.vm.eval.spawn_host_cont_fiber(
+        mut vm,
+        .Virtual { inherit_bindings: false },
+        RT_CONT_EXT_CF_ASYNC,
+        dst_pidx.to_u64(),
+        stage_kind.to_u64(),
+        task_args,
+        .CatchAndCleanup
+    )
+}
+
+priv fn cf_executor_arg(
+    mut vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    rest: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if rest[0].is_nil() || (rest.len() == 2 && rest[1].is_nil()) {
+        return .Err(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
+    }
+    if rest.len() == 1 { return .Ok(jolt.vm.value.JVal.nil()) }
+    if !jolt.rt.core_natives.is_instance_rt(vm, rt, rest[1], jolt.rt.jvm_classes.CLS_EXECUTOR) {
+        return .Err(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Executor"))
+    }
+    .Ok(rest[1])
+}
+
+priv fn submit_cf_task(
+    mut vm: jolt.vm.eval.Vm,
+    exec_val: jolt.vm.value.JVal,
+    stage_kind: u8,
+    task_args: [jolt.vm.value.JVal],
+    final_ret: jolt.vm.value.JVal,
+    work: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let type_id = vm.env.type_by_name.get(CF_TASK_TYPE_KEY) ?? jolt.vm.value.NO_ID
+    assert type_id != jolt.vm.value.NO_ID
+    let task = jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+        type_id
+        fields: [task_args[0], task_args[1], task_args[2], jolt.vm.value.JVal.fixnum(stage_kind.to_i64())]
+    })
+    let method = jolt.vm.heap.alloc_string(mut vm.heap, "execute")
+    let host_id = jolt.vm.eval.register_host_fn(mut vm, "clojure.core/__jvm_method")
+    let state: Vec<jolt.vm.value.JVal> = [final_ret, task_args[0]]
+    for item in work { state.push(item) }
+    .CallAndResume {
+        cont_kind: RT_CONT_EXT_CF_SUBMIT
+        step: 0u32
+        meta0: stage_kind.to_u64()
+        meta1: 0u64
+        state_regs: move state
+        catch_throw: true
+        has_cleanup: false
+        replay_safe: false
+        callee: jolt.vm.value.JVal.host_fn_id(host_id)
+        args: [exec_val, method, task]
+    }
+}
+
+pub fn run_cf_task(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let type_id = vm.env.type_by_name.get(CF_TASK_TYPE_KEY) ?? jolt.vm.value.NO_ID
+    if args.len() != 1 || !jolt.rt.core_natives.is_deftype_of(vm.heap, args[0], type_id) {
+        return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "expected CompletableFuture task"))
+    }
+    let obj_id = args[0].as_obj_id()
+    let u = obj_id.to_u64()
+    let .DeftypeInstance { fields, .. } = vm.heap.objs[u].obj else { return .Return(nil_v) }
+    if fields[0].is_nil() { return .Return(nil_v) }
+    let dst_cf = fields[0]
+    let fn_val = fields[1]
+    let payload = fields[2]
+    let stage_kind = fields[3].as_fixnum().to_u8()
+    // Release references held by the submitted Runnable after it starts.
+    vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: [nil_v, nil_v, nil_v, nil_v] }
+    jolt.vm.heap.mark_obj_dirty(mut vm.heap, obj_id)
+    let .Some((_, _, dst_pidx)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, dst_cf) else { return .Return(nil_v) }
+    start_cf_task(mut vm, mut rt, dst_pidx, stage_kind, dst_cf, fn_val, payload)
+}
+
+priv fn start_cf_task(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    dst_pidx: u32,
+    stage_kind: u8,
+    dst_cf: jolt.vm.value.JVal,
+    fn_val: jolt.vm.value.JVal,
+    payload: jolt.vm.value.JVal
+) -> jolt.vm.eval.HostStepResult {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if rt.jvm.completable_futures[dst_pidx.to_u64()].done { return .Return(nil_v) }
+    let mnames: [str] = if stage_kind == CF_SUPPLY_ASYNC { ["get"] }
+        else if stage_kind == CF_RUN_ASYNC || stage_kind == 4u8 { ["run"] }
+        else if stage_kind == 3u8 { ["accept", "apply"] }
+        else { ["apply"] }
+    let raw_args: Vec<jolt.vm.value.JVal> = if stage_kind >= CF_SUPPLY_ASYNC || stage_kind == 4u8 { [] } else { [payload] }
+    let (callee, cargs) = match resolve_callable(vm, fn_val, mnames, raw_args) {
+        .Ok(pair) => move pair
+        .Err(m) => {
+            let error = jolt.rt.core_natives.err_from_str(mut vm, m)
+            let work: Vec<jolt.vm.value.JVal> = []
+            finish_cf_stage_result(mut vm, mut rt, dst_pidx, dst_cf, stage_kind, true, error, mut work)
+            return drive_cf_drain(mut vm, mut rt, move work, nil_v)
+        }
+    }
+    .CallAndResume {
+        cont_kind: RT_CONT_EXT_CF_ASYNC
+        step: 1u32
+        meta0: dst_pidx.to_u64()
+        meta1: stage_kind.to_u64()
+        state_regs: [dst_cf]
+        catch_throw: true
+        has_cleanup: true
+        replay_safe: false
+        callee
+        args: move cargs
     }
 }
 
@@ -4442,33 +4584,19 @@ priv fn start_cf_async_static(
     is_run: bool,
     rest: [jolt.vm.value.JVal]
 ) -> jolt.vm.eval.HostStepResult {
-    if rest[0].is_nil() {
-        return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
-    }
-    if rest.len() == 2 {
-        if rest[1].is_nil() {
-            return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
-        }
-        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, rest[1]) is .Some((_, ek, ep)) {
-            if ek == jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR && ep.to_u64() < rt.jvm.executors.len() && rt.jvm.executors[ep.to_u64()].shutdown {
-                return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "RejectedExecutionException"))
-            }
-        }
+    let exec_val = match cf_executor_arg(mut vm, rt, rest) {
+        .Ok(v) => v
+        .Err(e) => return .Throw(e)
     }
     let cf = jolt.rt.jvm_util_conc.completable_future_new(mut vm.heap, mut rt.jvm)
-    let .Some((_, _, pidx)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, cf) else {
-        return .Return(cf)
+    let stage_kind: u8 = if is_run { CF_RUN_ASYNC } else { CF_SUPPLY_ASYNC }
+    let task_args = [cf, rest[0], jolt.vm.value.JVal.nil()]
+    if !exec_val.is_nil() {
+        return submit_cf_task(mut vm, exec_val, stage_kind, task_args, cf, [])
     }
-    let sk: u64 = if is_run { 101u64 } else { 100u64 }
-    let _ = jolt.vm.eval.spawn_host_cont_fiber(
-        mut vm,
-        .Virtual { inherit_bindings: false },
-        RT_CONT_EXT_CF_ASYNC,
-        pidx.to_u64(),
-        sk,
-        [cf, rest[0], jolt.vm.value.JVal.nil()],
-        .CatchAndCleanup
-    )
+    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, cf) is .Some((_, _, pidx)) {
+        spawn_cf_task(mut vm, pidx, stage_kind, task_args)
+    }
     .Return(cf)
 }
 
@@ -4481,7 +4609,6 @@ priv fn dispatch_cf_ext_resumable(
 ) -> Option<jolt.vm.eval.HostStepResult> {
     let u = pidx.to_u64()
     if u >= rt.jvm.completable_futures.len() { return .None }
-    let nil_v = jolt.vm.value.JVal.nil()
 
     // Intercept complete/completeExceptionally/cancel when dependents are registered!
     if (mname == "complete" || mname == "completeExceptionally" || mname == "cancel") && rest.len() == 1 {
@@ -4519,23 +4646,19 @@ priv fn dispatch_cf_ext_resumable(
         else { .None }
     let .Some((sk, is_async)) = stage_opt else { return .None }
 
-    if rest[0].is_nil() {
-        return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+    let exec_val = match cf_executor_arg(mut vm, rt, rest) {
+        .Ok(v) => v
+        .Err(e) => return .Some(.Throw(e))
     }
-    let exec_val = if rest.len() == 2 {
-        if rest[1].is_nil() { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))) }
-        rest[1]
-    } else { nil_v }
 
     let dst_cf = jolt.rt.jvm_util_conc.completable_future_new(mut vm.heap, mut rt.jvm)
     let .Some((_, _, dst_pidx)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, dst_cf) else {
         return .Some(.Return(dst_cf))
     }
+    let dep = CfDependent { stage_kind: sk, is_async, fn_val: rest[0], dst_cf, dst_pidx, exec_val }
 
     if !rt.jvm.completable_futures[u].done {
-        add_cf_dependent(mut rt.jvm.juc_ext, pidx, CfDependent {
-            stage_kind: sk, is_async, fn_val: rest[0], dst_cf, dst_pidx, exec_val
-        })
+        add_cf_dependent(mut rt.jvm.juc_ext, pidx, dep)
         return .Some(.Return(dst_cf))
     }
 
@@ -4550,14 +4673,8 @@ priv fn dispatch_cf_ext_resumable(
     } else {
         rt.jvm.completable_futures[u].val
     }
-    let work: Vec<jolt.vm.value.JVal> = [
-        jolt.vm.value.JVal.fixnum(sk.to_i64()),
-        jolt.vm.value.JVal.bool_val(is_async),
-        rest[0],
-        dst_cf,
-        payload,
-        jolt.vm.value.JVal.bool_val(src_is_exc)
-    ]
+    let work: Vec<jolt.vm.value.JVal> = []
+    push_cf_work(mut work, dep, payload, src_is_exc)
     .Some(drive_cf_drain(mut vm, mut rt, move work, dst_cf))
 }
 
@@ -4848,56 +4965,37 @@ pub fn resume_ext_cont(
                 args: move cargs
             }
         }
+        RT_CONT_EXT_CF_SUBMIT => {
+            let is_throw = ri.mode is .CatchThrow
+            if ri.meta0 >= CF_SUPPLY_ASYNC.to_u64() {
+                // A rejected static submission throws directly to its caller.
+                return if is_throw { .Throw(ri.val) } else { .Return(state[0]) }
+            }
+            let final_ret = state[0]
+            let dst_cf = state[1]
+            let work: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len() - 2)
+            for i in 2..state.len() { work.push(state[i]) }
+            if is_throw && jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, dst_cf) is .Some((_, _, dst_pidx)) {
+                // A rejected dependent stage completes exceptionally.
+                finish_cf_stage_result(mut vm, mut rt, dst_pidx, dst_cf, ri.meta0.to_u8(), true, ri.val, mut work)
+            }
+            drive_cf_drain(mut vm, mut rt, move work, final_ret)
+        }
         RT_CONT_EXT_CF_ASYNC => {
             let dst_pidx = ri.meta0.to_u32()
-            let sk = ri.meta1
-            let dst_cf = state[0]
-            if ri.step == 0u32 {
-                if ri.mode is .UnwindCleanup {
-                    let ce = mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "CancellationException")
-                    let _ = complete_cf_err_raw(mut vm, mut rt.jvm, dst_pidx, ce, true)
-                    return .CleanupDone
-                }
-                let fn_val = state[1]
-                let payload = state[2]
-                let mnames: [str] = if sk == 100u64 { ["get"] }
-                    else if sk == 101u64 || sk == 4u64 { ["run"] }
-                    else if sk == 3u64 { ["accept", "apply"] }
-                    else { ["apply"] }
-                let raw_args: Vec<jolt.vm.value.JVal> = if sk == 100u64 || sk == 101u64 || sk == 4u64 { [] } else { [payload] }
-                let (callee, cargs) = match resolve_callable(vm, fn_val, mnames, raw_args) {
-                    .Ok(pair) => move pair
-                    .Err(m) => {
-                        let ce = wrap_completion_exc(mut vm, jolt.rt.core_natives.err_from_str(mut vm, m))
-                        let work: Vec<jolt.vm.value.JVal> = []
-                        if complete_cf_err_raw(mut vm, mut rt.jvm, dst_pidx, ce, false) {
-                            queue_cf_completion(mut vm, mut rt.jvm, dst_pidx, mut work)
-                        }
-                        return drive_cf_drain(mut vm, mut rt, move work, nil_v)
-                    }
-                }
-                return .CallAndResume {
-                    cont_kind: RT_CONT_EXT_CF_ASYNC
-                    step: 1u32
-                    meta0: ri.meta0
-                    meta1: ri.meta1
-                    state_regs: [dst_cf]
-                    catch_throw: true
-                    has_cleanup: true
-                    replay_safe: false
-                    callee
-                    args: move cargs
-                }
-            }
             if ri.mode is .UnwindCleanup {
                 let ce = mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "CancellationException")
                 let _ = complete_cf_err_raw(mut vm, mut rt.jvm, dst_pidx, ce, true)
                 return .CleanupDone
             }
+            let sk = ri.meta1.to_u8()
+            let dst_cf = state[0]
+            if ri.step == 0u32 {
+                return start_cf_task(mut vm, mut rt, dst_pidx, sk, dst_cf, state[1], state[2])
+            }
             let is_throw = ri.mode is .CatchThrow
-            let eff_sk: u8 = if sk == 100u64 { 0u8 } else if sk == 101u64 { 4u8 } else { sk.to_u8() }
             let work: Vec<jolt.vm.value.JVal> = []
-            finish_cf_stage_result(mut vm, mut rt, dst_pidx, dst_cf, eff_sk, is_throw, ri.val, mut work)
+            finish_cf_stage_result(mut vm, mut rt, dst_pidx, dst_cf, sk, is_throw, ri.val, mut work)
             drive_cf_drain(mut vm, mut rt, move work, nil_v)
         }
         RT_CONT_EXT_CF_DRAIN => {
