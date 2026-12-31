@@ -42,16 +42,21 @@ priv fn find_first_file_with_ext(dir: str, ext: str) -> Option<str> needs { std.
     .None
 }
 
-priv fn find_cache_file_containing(dir: str, needle: str) -> Option<str> needs { std.sys.Fs } {
+priv fn find_artifact_name(dir: str, needle: str, ext: str) -> Option<str> needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(dir) catch {
         std.sys.IoError { .. } => return .None
     }
     for e in entries {
-        if e.name.ends_with(".jbc1") && e.name.contains(needle) {
-            return .Some(pjoin(dir, e.name))
+        if e.name.ends_with(ext) && e.name.contains(needle) {
+            return .Some(e.name.clone())
         }
     }
     .None
+}
+
+priv fn find_cache_file_containing(dir: str, needle: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(name) = find_artifact_name(dir, needle, ".jbc1") else { return .None }
+    .Some(pjoin(dir, name))
 }
 
 // ============================================================================
@@ -758,7 +763,31 @@ priv fn run_claim_and_retry(base: str) -> Result<(), str> needs { std.sys.Fs, st
         }
         _ => return .Err("requiring_resolve_with failed")
     }
+    // The live VM claim takes precedence over this loader's old Loaded entry.
+    vm.load_state.set_claim("app.lazy", .Loading(loader.owner_id + 1))
+    match jolt.comp.loader.requiring_resolve_with_gc(mut loader, mut vm, "app.lazy/answer", loader_test_host_gc) {
+        .Err(d) if d.message.contains("being loaded by another context") => ()
+        _ => return .Err("requiring-resolve exposed a Var during another owner's load")
+    }
     .Ok(())
+}
+
+test "jolt_comp_loader_resolve_loaded_var_requires_completed_claim_and_live_mapping" {
+    let vm = jolt.vm.eval.Vm.new()
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, "app.lazy", "answer")
+    let sym = "app.lazy/answer"
+    assert jolt.comp.loader.resolve_loaded_var(vm, sym).is_none()
+    vm.load_state.set_claim("app.lazy", .Loading(7))
+    assert jolt.comp.loader.resolve_loaded_var(vm, sym).is_none()
+    vm.load_state.record_failed("app.lazy")
+    assert jolt.comp.loader.resolve_loaded_var(vm, sym).is_none()
+    vm.load_state.set_claim("app.lazy", .Loaded)
+    assert jolt.comp.loader.resolve_loaded_var(vm, sym) == .Some(vid)
+    for invalid in ["answer", "app.lazy/", "/answer", "app.lazy/missing"] {
+        assert jolt.comp.loader.resolve_loaded_var(vm, invalid).is_none()
+    }
+    let _ = vm.env.ns_by_name.remove("app.lazy")
+    assert jolt.comp.loader.resolve_loaded_var(vm, sym).is_none()
 }
 
 test "jolt_comp_loader_recursive_claim_cycle_and_retry_after_failure" {
@@ -2653,6 +2682,71 @@ priv fn run_reg_l04(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
         return .Err("l04 expected 1 cache_write_diagnostic, got ${loader.cache_write_diagnostics.len()}")
     }
     .Ok(())
+}
+
+test "jolt_comp_loader_drains_dependency_writes_on_failed_parent_and_retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-loader-drain")?
+        let dir = pjoin(tmp.path(), "drain")
+        mkdir_all(dir)
+        write_file(pjoin(dir, "first.clj"), "(ns drain.first)\n(def v 7)\n")
+        write_file(pjoin(dir, "second.clj"), "(ns drain.second)\n(def v 11)\n")
+        let header = "(ns drain.parent (:require [drain.first :as f] [drain.second :as s]))\n"
+        let parent = pjoin(dir, "parent.clj")
+        write_file(parent, "$header(def v (throw (ex-info \"failed init\" {})))\n")
+        let cfg = jolt.comp.cache.CacheConfig.at(pjoin(tmp.path(), "cache"))
+        let vm = make_loader_vm()
+        let loader = jolt.comp.loader.Loader.new([tmp.path().clone()], cfg)
+        loader.parallel_threshold = 2
+        assert jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "drain.parent", loader_test_host_gc).is_err()
+
+        // Both dependencies, including the last queued one, are usable by
+        // another loader immediately. The failed parent must run again.
+        write_file(parent, "$header(def v (+ f/v s/v))\n")
+        let fresh = make_loader_vm()
+        let retry = jolt.comp.loader.Loader.new([tmp.path().clone()], cfg)
+        retry.parallel_threshold = 2
+        assert jolt.comp.loader.load_ns_with_gc(mut retry, mut fresh, "drain.parent", loader_test_host_gc).is_ok()
+        assert var_i64(fresh, "drain.parent", "v") == .Some(18)
+        assert retry.stats.cache_hits == 2 && retry.stats.cache_misses == 1
+        assert fresh.load_state.ns_summary_by_name.contains("drain.first")
+        assert fresh.load_state.ns_summary_by_name.contains("drain.second")
+
+        // Fail a sidecar and the next bytecode write in the same scope.
+        // Keep the first artifact and never publish an orphan summary.
+        let mixed_dir = pjoin(tmp.path(), "mixed")
+        let first_sidecar = find_artifact_name(cfg.dir, "drain.first", ".jos1") ?? ""
+        let second_code = find_artifact_name(cfg.dir, "drain.second", ".jbc1") ?? ""
+        assert !first_sidecar.is_empty() && !second_code.is_empty()
+        mkdir_all(pjoin(mixed_dir, first_sidecar))
+        mkdir_all(pjoin(mixed_dir, second_code))
+        let mixed = jolt.comp.loader.Loader.new([tmp.path().clone()], jolt.comp.cache.CacheConfig.at(mixed_dir))
+        mixed.parallel_threshold = 2
+        mixed.verbose = true
+        let cold = make_loader_vm()
+        assert jolt.comp.loader.load_ns_with_gc(mut mixed, mut cold, "drain.parent", loader_test_host_gc).is_ok()
+        assert var_i64(cold, "drain.parent", "v") == .Some(18)
+        assert mixed.stats.cache_write_errors == 1 && mixed.cache_write_diagnostics.len() == 2
+        assert mixed.cache_write_diagnostics[0].contains("summary write failed (drain.first)")
+        assert mixed.cache_write_diagnostics[1].contains("cache write failed (drain.second)")
+        assert find_cache_file_containing(mixed_dir, "drain.first").is_some()
+        assert !find_artifact_name(mixed_dir, "drain.second", ".jos1").is_some()
+
+        // A blocked cache must never change evaluation or reorder diagnostics.
+        let blocker = pjoin(tmp.path(), "not-a-dir")
+        write_file(blocker, "not a directory")
+        let blocked = jolt.comp.loader.Loader.new([tmp.path().clone()], jolt.comp.cache.CacheConfig.at(blocker))
+        blocked.parallel_threshold = 2
+        blocked.verbose = true
+        let last = make_loader_vm()
+        assert jolt.comp.loader.load_ns_with_gc(mut blocked, mut last, "drain.parent", loader_test_host_gc).is_ok()
+        assert var_i64(last, "drain.parent", "v") == .Some(18)
+        assert blocked.stats.cache_write_errors == 3 && blocked.cache_write_diagnostics.len() == 3
+        assert blocked.cache_write_diagnostics[0].contains("drain.first")
+        assert blocked.cache_write_diagnostics[1].contains("drain.second")
+        assert blocked.cache_write_diagnostics[2].contains("drain.parent")
+        tmp.close()?
+    }
 }
 
 test "jolt_comp_loader_reg_l04_cache_write_error_tracked" {

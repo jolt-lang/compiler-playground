@@ -334,6 +334,9 @@ pub struct FnProto {
     pub backedge_count: u64
     pub jit_entry: u64
     pub jit_disabled: bool
+    // Process-local evidence only. Never read from an image or bytecode
+    // cache. Only the immutable live VM can reuse it for Sparkplug.
+    pub verified_in_vm: bool = false
 }
 
 // ============================================================================
@@ -482,6 +485,7 @@ pub fn add_invoke_method_ic(mut ic: IcTable, method_sym: u32) -> u8 {
 // Static bytecode verifier (M2)
 // ============================================================================
 
+@inline
 priv fn check_reg(r: u32, max_regs: u32, pc: u32, label: str) -> Result<(), str> {
     if r >= max_regs {
         return .Err("verify_proto pc=$pc: $label reg $r out of bounds (max_regs=$max_regs)")
@@ -489,11 +493,19 @@ priv fn check_reg(r: u32, max_regs: u32, pc: u32, label: str) -> Result<(), str>
     .Ok(())
 }
 
+@inline
 priv fn check_reg_range(base: u32, count: u32, max_regs: u32, pc: u32, label: str) -> Result<(), str> {
     if base.to_u64() + count.to_u64() > max_regs.to_u64() {
         return .Err("verify_proto pc=$pc: $label range [$base..+${count}] out of bounds (max_regs=$max_regs)")
     }
     .Ok(())
+}
+
+// Only build indexed arity, handler and switch diagnostics on failure.
+@inline(always)
+priv fn valid_target(target: u32, valid_pc: [bool], code_len: u64) -> bool {
+    let u = target.to_u64()
+    u < code_len && (valid_pc.is_empty() || valid_pc[u])
 }
 
 priv fn check_target(target: u32, valid_pc: [bool], code_len: u64, pc: u32, label: str) -> Result<(), str> {
@@ -516,6 +528,7 @@ priv fn resolve_rel_target(pc: u32, offset: i64, code_len: u64) -> Result<u32, s
     .Ok(dest.to_u32())
 }
 
+@inline(always)
 priv fn verify_inner_op(
     proto: FnProto,
     valid_pc: [bool],
@@ -710,7 +723,7 @@ pub fn verify_proto(proto: FnProto) -> Result<(), str> {
     // Pass 1: check truncation / unknown ops without allocating valid_pc unless a wide op exists.
     let pc: u64 = 0
     let last_pc: u64 = 0
-    let has_wide = false
+    let valid_pc: Vec<bool> = []
     while pc < code_len {
         let word = proto.code[pc]
         let op = dec_op(word)
@@ -722,29 +735,21 @@ pub fn verify_proto(proto: FnProto) -> Result<(), str> {
             return .Err("verify_proto pc=$pc: truncated wide instruction (need $step words, code_len=$code_len)")
         }
         if step > 1 {
-            has_wide = true
+            // Only extension words are invalid targets. Mark them during
+            // the truncation check so no second decode pass is needed.
+            if valid_pc.is_empty() { valid_pc = Vec.filled(code_len, true) }
+            for off in 1..step { valid_pc[pc + off] = false }
         }
         last_pc = pc
         pc += step
     }
 
-    let valid_pc: Vec<bool> = []
-    if has_wide {
-        valid_pc = Vec.with_capacity(code_len)
-        for _ in 0..code_len {
-            valid_pc.push(false)
-        }
-        let spc: u64 = 0
-        while spc < code_len {
-            valid_pc[spc] = true
-            spc += instr_word_len(proto.code[spc]).to_u64()
-        }
-    }
-
     // Validate arity entries.
     for i in 0..proto.arities.len() {
         let ar = proto.arities[i]
-        check_target(ar.entry_pc, valid_pc, code_len, 0u32, "arity[$i].entry_pc")?
+        if !valid_target(ar.entry_pc, valid_pc, code_len) {
+            return check_target(ar.entry_pc, valid_pc, code_len, 0u32, "arity[$i].entry_pc")
+        }
         if ar.max_regs > proto.max_regs {
             return .Err("verify_proto: arity[$i].max_regs (${ar.max_regs}) exceeds proto.max_regs (${proto.max_regs})")
         }
@@ -758,27 +763,39 @@ pub fn verify_proto(proto: FnProto) -> Result<(), str> {
     for i in 0..proto.handlers.len() {
         let h = proto.handlers[i]
         if h.has_catch {
-            check_target(h.catch_pc, valid_pc, code_len, 0u32, "handler[$i].catch_pc")?
-            check_reg(h.exc_reg.to_u32(), max_regs, 0u32, "handler[$i].exc_reg")?
+            if !valid_target(h.catch_pc, valid_pc, code_len) {
+                return check_target(h.catch_pc, valid_pc, code_len, 0u32, "handler[$i].catch_pc")
+            }
+            if h.exc_reg.to_u32() >= max_regs {
+                return check_reg(h.exc_reg.to_u32(), max_regs, 0u32, "handler[$i].exc_reg")
+            }
         }
         if h.has_finally {
-            check_target(h.finally_pc, valid_pc, code_len, 0u32, "handler[$i].finally_pc")?
+            if !valid_target(h.finally_pc, valid_pc, code_len) {
+                return check_target(h.finally_pc, valid_pc, code_len, 0u32, "handler[$i].finally_pc")
+            }
         }
     }
 
     // Validate switch table targets.
     for i in 0..proto.switches.len() {
         let sw = proto.switches[i]
-        check_target(sw.default_pc, valid_pc, code_len, 0u32, "switch[$i].default_pc")?
+        if !valid_target(sw.default_pc, valid_pc, code_len) {
+            return check_target(sw.default_pc, valid_pc, code_len, 0u32, "switch[$i].default_pc")
+        }
         if sw.keys.len() != sw.targets.len() {
             return .Err("verify_proto: switch[$i] keys/targets length mismatch")
         }
         for j in 0..sw.targets.len() {
-            check_target(sw.targets[j], valid_pc, code_len, 0u32, "switch[$i].targets[$j]")?
+            if !valid_target(sw.targets[j], valid_pc, code_len) {
+                return check_target(sw.targets[j], valid_pc, code_len, 0u32, "switch[$i].targets[$j]")
+            }
         }
         if sw.is_int_dense {
             for j in 0..sw.dense_targets.len() {
-                check_target(sw.dense_targets[j], valid_pc, code_len, 0u32, "switch[$i].dense_targets[$j]")?
+                if !valid_target(sw.dense_targets[j], valid_pc, code_len) {
+                    return check_target(sw.dense_targets[j], valid_pc, code_len, 0u32, "switch[$i].dense_targets[$j]")
+                }
             }
         }
     }

@@ -28,6 +28,23 @@ priv fn accept_key(mut tag: jolt.vm.value.ValTag, key: jolt.vm.value.JVal, id: u
     jolt.vm.sort.valid_key(mut tag, key)
 }
 
+// compare orders equal-length vectors lexicographically. Prove that
+// each column is comparable before leaving the resumable merge loop.
+priv fn comparable_tuples(heap: jolt.vm.heap.Heap, keys: [jolt.vm.value.JVal]) -> bool {
+    let tags = [jolt.vm.value.ValTag.Nil; 8]
+    if keys.is_empty() || !jolt.vm.ops.is_vector_or_subvec(heap, keys[0]) { return false }
+    let n = jolt.vm.ops.vec_count(heap, keys[0])
+    if n.to_u64() > tags.len() { return false }
+    for key in keys {
+        if !jolt.vm.ops.is_vector_or_subvec(heap, key) || jolt.vm.ops.vec_count(heap, key) != n { return false }
+        for i in 0..n {
+            let .Ok(x) = jolt.vm.ops.vec_nth(heap, key, i) else { return false }
+            if !jolt.vm.sort.valid_key(mut tags[i.to_u64()], x) { return false }
+        }
+    }
+    true
+}
+
 // After checking every input, shift away the tag and compare the signed
 // 48-bit payloads directly. Equal values have identical representations.
 @inline(always)
@@ -52,43 +69,69 @@ pub fn try_sort(
     source: jolt.vm.value.JVal, values: jolt.vm.value.JVal,
     keys: jolt.vm.value.JVal, cmp: jolt.vm.value.JVal
 ) -> jolt.vm.value.JVal {
-    let n = jolt.vm.ops.vec_count(vm.heap, values)
+    let .Some(items) = try_order(vm.heap, values, keys, cmp) else { return jolt.vm.value.JVal.nil() }
+    finish(mut vm, source, items)
+}
+
+pub fn try_order(
+    heap: jolt.vm.heap.Heap, values: jolt.vm.value.JVal,
+    keys: jolt.vm.value.JVal, cmp: jolt.vm.value.JVal
+) -> Option<Vec<jolt.vm.value.JVal>> {
+    let n = jolt.vm.ops.vec_count(heap, values)
     if n < 2 {
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, values)
-        return finish(mut vm, source, items)
+        let items = jolt.rt.seq_transduce.seq_items_pure(heap, values)
+        return .Some(move items)
     }
-    let miss = jolt.vm.value.JVal.nil()
-    if !cmp.is_host_fn() { return miss }
+    if !cmp.is_host_fn() { return .None }
     let id = cmp.as_host_fn_id()
-    if id != jolt.vm.eval.HFN_CORE_COMPARE && id != jolt.vm.eval.HFN_CORE_LT && id != jolt.vm.eval.HFN_CORE_GT { return miss }
+    if id != jolt.vm.eval.HFN_CORE_COMPARE && id != jolt.vm.eval.HFN_CORE_LT && id != jolt.vm.eval.HFN_CORE_GT { return .None }
     let desc = id == jolt.vm.eval.HFN_CORE_GT
-    let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, values)
+    let items = jolt.rt.seq_transduce.seq_items_pure(heap, values)
     let plain = values == keys
     let tag = jolt.vm.value.ValTag.Nil
     if plain {
         let all_fixnums = true
         for key in items {
             if !key.is_fixnum() { all_fixnums = false }
-            if !accept_key(mut tag, key, id) { return miss }
+            if !accept_key(mut tag, key, id) { return .None }
         }
         if all_fixnums {
             if desc { items.sort_by { a, b => order_fixnums(b, a) } }
             else { items.sort_by { a, b => order_fixnums(a, b) } }
         } else {
-            items.sort_by { a, b => order(vm.heap, a, b, desc) }
+            items.sort_by { a, b => order(heap, a, b, desc) }
         }
     } else {
-        let sort_keys = jolt.rt.seq_transduce.seq_items_pure(vm.heap, keys)
-        if sort_keys.len() != items.len() { return miss }
-        let rows: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(items.len())
-        for i in 0..items.len() {
-            if !accept_key(mut tag, sort_keys[i], id) { return miss }
-            rows.push((sort_keys[i], items[i]))
+        let sort_keys = jolt.rt.seq_transduce.seq_items_pure(heap, keys)
+        if sort_keys.len() != items.len() { return .None }
+        if id != jolt.vm.eval.HFN_CORE_COMPARE || !comparable_tuples(heap, sort_keys) {
+            for key in sort_keys {
+                if !accept_key(mut tag, key, id) { return .None }
+            }
         }
-        rows.sort_by { a, b => order(vm.heap, a.0, b.0, desc) }
+        // Both arrays are private. Insert directly after equal keys
+        // without allocating decorated rows for a short sort.
+        if items.len() <= 8 {
+            for i in 1..items.len() {
+                let k = sort_keys[i]
+                let v = items[i]
+                let j = i
+                while j > 0 && order(heap, k, sort_keys[j - 1], desc) is .Less {
+                    items[j] = items[j - 1]
+                    sort_keys[j] = sort_keys[j - 1]
+                    j -= 1
+                }
+                items[j] = v
+                sort_keys[j] = k
+            }
+            return .Some(move items)
+        }
+        let rows: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(items.len())
+        for i in 0..items.len() { rows.push((sort_keys[i], items[i])) }
+        rows.sort_by { a, b => order(heap, a.0, b.0, desc) }
         for i in 0..items.len() { items[i] = rows[i].1 }
     }
-    finish(mut vm, source, items)
+    .Some(move items)
 }
 
 pub fn from_indices(
@@ -182,16 +225,31 @@ priv fn emit_merge(mut pb: jolt.rt.seq_transduce.ProtoBuilder, range_id: u32, fi
     pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 7, 0, 0)
 }
 
-// r0=key function (if keyed), r1=comparator, r2=source. Collect all keys in
-// input order before the first comparison. Empty and singleton inputs do
-// not call either function.
-priv fn emit_sort(
-    mut pb: jolt.rt.seq_transduce.ProtoBuilder, keyed: bool, vec_vid: u32,
-    sort_id: u32, range_id: u32, finish_id: u32
-) {
+// r0=key function (if keyed), r1=comparator, r2=source, r3=values.
+priv fn emit_collect(mut pb: jolt.rt.seq_transduce.ProtoBuilder, vec_vid: u32) {
     pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3, vec_vid.to_u16())
     pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 2, 0)
     pb.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 3, 1)
+}
+
+// Both collection paths arrive with the same four registers. Try the
+// field projection before compiling the general key and merge loops.
+// The host call writes only r6, leaving its arguments ready on a miss.
+priv fn emit_keyed_values(mut pb: jolt.rt.seq_transduce.ProtoBuilder, fallback: jolt.vm.value.JVal) {
+    for i in 0u8..4u8 { pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7 + i, i, 0) }
+    pb.emit_call_host(6, jolt.vm.eval.HFN_ST_TRY_SORT_BY, 4)
+    let project = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 6)
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 6, 0, 0)
+    pb.patch_jump(project, pb.pc())
+    pb.emit_load_const(6, fallback)
+    pb.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0, 6, 4)
+}
+
+// Collect all keys in input order before the first comparison. Empty
+// and singleton inputs do not call either function.
+priv fn emit_collected_sort(
+    mut pb: jolt.rt.seq_transduce.ProtoBuilder, keyed: bool, sort_id: u32, range_id: u32, finish_id: u32
+) {
     pb.emit_abc(jolt.vm.bytecode.OP_COUNT, 4, 3, 0)
     pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 5, 3, 0)
     if keyed {
@@ -239,7 +297,8 @@ pub fn install(mut vm: jolt.vm.eval.Vm, vec_vid: u32) {
     pb.emit_load_const(1, natural)
     pb.patch_jump(one, pb.pc())
     pb.patch_jump(explicit, pb.pc())
-    emit_sort(mut pb, false, vec_vid, sort_id, range_id, finish_id)
+    emit_collect(mut pb, vec_vid)
+    emit_collected_sort(mut pb, false, sort_id, range_id, finish_id)
     let sort_vid = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "sort",
         jolt.rt.seq_transduce.make_proto_closure(mut vm, pb.finish(mut vm)))
 
@@ -259,7 +318,12 @@ pub fn install(mut vm: jolt.vm.eval.Vm, vec_vid: u32) {
     pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 2u8)
     let sb_cmp_pid = pb_sb_cmp.finish(mut vm)
 
-    let pb_sb = jolt.rt.seq_transduce.ProtoBuilder.new("sort-by", "clojure.core", 20u16)
+    let rest = jolt.rt.seq_transduce.ProtoBuilder.new("sort-collected", "__jolt.rt", 20)
+    rest.add_arity(4, false)
+    emit_collected_sort(mut rest, true, sort_id, range_id, finish_id)
+    let fallback = jolt.rt.seq_transduce.make_proto_closure(mut vm, rest.finish(mut vm))
+
+    let pb_sb = jolt.rt.seq_transduce.ProtoBuilder.new("sort-by", "clojure.core", 11)
     pb_sb.add_arity(2u16, false) // r0=keyfn, r1=coll
     pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 1u8, 0u8)
     pb_sb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, compare_vid.to_u16())
@@ -285,7 +349,8 @@ pub fn install(mut vm: jolt.vm.eval.Vm, vec_vid: u32) {
     pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 1, 0)
     pb_sb.emit_call_host(3, bad_cmp_id, 1)
     pb_sb.patch_jump(valid, pb_sb.pc())
-    emit_sort(mut pb_sb, true, vec_vid, sort_id, range_id, finish_id)
+    emit_collect(mut pb_sb, vec_vid)
+    emit_keyed_values(mut pb_sb, fallback)
     pb_sb.patch_jump(rebound, pb_sb.pc())
     pb_sb.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, sb_cmp_pid.to_u16())
     pb_sb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, sort_vid.to_u16())
@@ -293,4 +358,45 @@ pub fn install(mut vm: jolt.vm.eval.Vm, vec_vid: u32) {
     pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
     pb_sb.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 2u8)
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "sort-by", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_sb.finish(mut vm)))
+    install_for_sort(mut vm, fallback)
+}
+
+// r0..2 are the original sort call. r3..5 are the mapper, callback and
+// source of the private lazy input. Keep the ordinary call on any miss.
+priv fn install_for_sort(mut vm: jolt.vm.eval.Vm, fallback: jolt.vm.value.JVal) {
+    let pb = jolt.rt.seq_transduce.ProtoBuilder.new("sort-for", "__jolt.rt", 11)
+    pb.add_arity(6, false)
+    let misses: Vec<u32> = []
+    for name in ["sort-by", "for-map", "sort", "compare", "vec", "into", "reduce", "conj"] {
+        let ns = if name == "for-map" { "__jolt.rt" } else { "clojure.core" }
+        let .Some(id) = jolt.vm.var_ns.find_var(vm.env, ns, name) else { assert false; return }
+        let reg = if name == "sort-by" { 0u8 } else if name == "for-map" { 3u8 } else { 6u8 }
+        if reg == 6 { pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6, id.to_u16()) }
+        let original = if name == "compare" { jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_COMPARE) }
+            else { vm.env.vars[id.to_u64()].root }
+        pb.emit_load_const(7, original)
+        pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 7, reg, 7)
+        misses.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 7))
+    }
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 5, 0)
+    pb.emit_call_host(6, jolt.vm.eval.HFN_ST_LIST_Q, 1)
+    misses.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6))
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 0, 1, 0)
+    pb.emit_load_const(1, jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_COMPARE))
+    pb.emit_load_const(3, vm.heap.empty_vec_val)
+    let step = pb.pc()
+    pb.emit_abc(jolt.vm.bytecode.OP_SEQ, 5, 5, 0)
+    let done = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 5)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 4, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_FIRST, 7, 5, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 6, 6, 1)
+    pb.emit_abc(jolt.vm.bytecode.OP_CONJ, 3, 3, 6)
+    pb.emit_abc(jolt.vm.bytecode.OP_REST, 5, 5, 0)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0, step)
+    pb.patch_jump(done, pb.pc())
+    emit_keyed_values(mut pb, fallback)
+    for m in misses { pb.patch_jump(m, pb.pc()) }
+    pb.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0, 0, 2)
+    let root = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb.finish(mut vm))
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "__jolt.rt", "sort-for", root)
 }

@@ -88,10 +88,9 @@ pub struct SparkplugProto {
     pub invalidated: bool
     pub max_regs: u16
     pub code_bytes: u64
-    // (param_count, is_variadic, entry_pc, entry_addr)
-    pub fresh_arity_entries: Vec<(u16, bool, u32, u64)>
-    // (pc, resume_addr)
-    pub resume_entries: Vec<(u32, u64)>
+    // Reuse the code generator's offsets relative to base_addr.
+    pub fresh_arity_entries: Vec<(u16, bool, u32, u32)>
+    pub resume_offsets: Vec<u32>
     pub integer_chains: Vec<jolt.jit.wide_int.Chain>
     pub projections: Vec<jolt.jit.projection.Projection>
     local_pc: u32
@@ -162,6 +161,8 @@ pub struct JitEngine {
     pub call_stub_addr: u64
     pub tail_call_stub_addr: u64
     pub return_stub_addr: u64
+    pub nth_stub_addr: u64 = 0
+    pub eq_stub_addr: u64 = 0
     pub map_get_stub_addr: u64
     pub ctx_sparkplug_static_ready: bool
     pub sp_ctx: Vec<u64>
@@ -258,6 +259,8 @@ pub struct JitEngine {
     pub st_conj_bang_hid: u32
     pub st_assoc_hid: u32
     pub st_dissoc_hid: u32
+    pub st_sort_keys_hid: u32
+    pub st_chunked_seq_hid: u32
     pub st_chunk_first_hid: u32
     pub st_chunk_rest_hid: u32
     pub st_chunk_cons_hid: u32
@@ -270,6 +273,7 @@ pub struct JitEngine {
     pub synced_heap_gen: u64
     pub synced_var_gen: u64
     pub synced_proto_cache_epoch: u64
+    arm_scratch: jolt.jit.compiler_arm64.Scratch = jolt.jit.compiler_arm64.Scratch {}
     pub sparkplug_protos: Vec<SparkplugProto>
     pub sparkplug_proto_idx: Vec<u32>
     pub sparkplug_disabled: Vec<u8>
@@ -282,10 +286,16 @@ pub struct JitEngine {
     opt_state_gen: u64
     opt_has_live: bool
     pub tier2_promote_enabled: bool
+    // Zero leaves all eligibility decisions to the promotion driver.
+    pub tier2_min_scalar_cost: u64 = 0
+    pub tier2_screen_summaries: bool = false
     pub tier2_threshold: u64
     pub tier2_first_user_proto_id: u32
     tier2_settled_protos: Vec<u8>
     tier2_settled_keys: Set<u64>
+    // Off-stack retries use work observed since the previous rejection
+    // was invalidated. Active frames always use the live counters.
+    tier2_retry_counts: Map<u32, (u64, u64)>
     tier2_has_settled: bool
     tier2_settled_var_epoch: u64
     tier2_settled_protocol_epoch: u64
@@ -610,6 +620,8 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         st_conj_bang_hid: jolt.vm.value.NO_ID
         st_assoc_hid: jolt.vm.value.NO_ID
         st_dissoc_hid: jolt.vm.value.NO_ID
+        st_sort_keys_hid: jolt.vm.value.NO_ID
+        st_chunked_seq_hid: jolt.vm.value.NO_ID
         st_chunk_first_hid: jolt.vm.value.NO_ID
         st_chunk_rest_hid: jolt.vm.value.NO_ID
         st_chunk_cons_hid: jolt.vm.value.NO_ID
@@ -638,6 +650,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         tier2_first_user_proto_id: 0u32
         tier2_settled_protos: []
         tier2_settled_keys: Set.new()
+        tier2_retry_counts: Map.new()
         tier2_has_settled: false
         tier2_settled_var_epoch: 0u64
         tier2_settled_protocol_epoch: 0u64
@@ -778,6 +791,8 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         st_conj_bang_hid: jolt.vm.value.NO_ID
         st_assoc_hid: jolt.vm.value.NO_ID
         st_dissoc_hid: jolt.vm.value.NO_ID
+        st_sort_keys_hid: jolt.vm.value.NO_ID
+        st_chunked_seq_hid: jolt.vm.value.NO_ID
         st_chunk_first_hid: jolt.vm.value.NO_ID
         st_chunk_rest_hid: jolt.vm.value.NO_ID
         st_chunk_cons_hid: jolt.vm.value.NO_ID
@@ -806,6 +821,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         tier2_first_user_proto_id: 0u32
         tier2_settled_protos: []
         tier2_settled_keys: Set.new()
+        tier2_retry_counts: Map.new()
         tier2_has_settled: false
         tier2_settled_var_epoch: 0u64
         tier2_settled_protocol_epoch: 0u64
@@ -830,7 +846,10 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.opt_state_gen = 0u64
     engine.opt_has_live = false
     engine.tier2_promote_enabled = false
+    engine.tier2_min_scalar_cost = 0
+    engine.tier2_screen_summaries = false
     engine.tier2_settled_protos.clear()
+    engine.tier2_retry_counts.clear()
     engine.tier2_settled_keys.clear()
     engine.tier2_has_settled = false
     engine.tier2_settled_var_epoch = 0u64
@@ -868,6 +887,7 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.synced_pair_slab_len = 0u64
     engine.synced_pair_slab_ptr_gen = 0u64
     engine.scratch_jvals.clear()
+    engine.arm_scratch = jolt.jit.compiler_arm64.Scratch {}
     engine.map_pool.clear()
     engine.map_pool_addr = 0u64
     engine.map_pool_len = 0u64
@@ -915,6 +935,8 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.call_stub_addr = 0u64
     engine.tail_call_stub_addr = 0u64
     engine.return_stub_addr = 0u64
+    engine.nth_stub_addr = 0
+    engine.eq_stub_addr = 0
     engine.map_get_stub_addr = 0u64
     engine.ctx_sparkplug_static_ready = false
     engine.in_native_burst = false
@@ -1009,6 +1031,8 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             && engine.seq_intr_stub_addr != 0u64 && engine.host1_stub_addr != 0u64 && engine.host2_stub_addr != 0u64
             && engine.cell_stub_addr != 0u64
             && engine.call_stub_addr != 0u64 && engine.tail_call_stub_addr != 0u64 && engine.return_stub_addr != 0u64
+            && engine.nth_stub_addr != 0
+            && engine.eq_stub_addr != 0
             && engine.map_get_stub_addr != 0u64
     } else {
         engine.resume_stub_addr != 0u64 && engine.exit_stub_addr != 0u64 && engine.host2_stub_addr != 0u64
@@ -1029,13 +1053,15 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             let host1_off = a.len()
             jolt.jit.compiler_arm64.emit_sparkplug_host1_stub(mut a)
             let host2_off = a.len()
-            let cell_off = jolt.jit.compiler_arm64.emit_sparkplug_host2_stub(mut a)
+            let (cell_off, eq_off) = jolt.jit.compiler_arm64.emit_sparkplug_host2_stub(mut a)
             let call_off = a.len()
             jolt.jit.compiler_arm64.emit_sparkplug_call_stub(mut a)
             let tail_call_off = a.len()
             jolt.jit.compiler_arm64.emit_sparkplug_tail_call_stub(mut a)
             let return_off = a.len()
             jolt.jit.compiler_arm64.emit_sparkplug_return_stub(mut a)
+            let nth_off = a.len()
+            jolt.jit.compiler_arm64.emit_sparkplug_nth_stub(mut a)
             let map_get_off = a.len()
             jolt.jit.compiler_arm64.emit_sparkplug_map_get_stub(mut a)
             let .Ok(code) = a.try_finish() else {
@@ -1054,6 +1080,8 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             engine.call_stub_addr = base + call_off
             engine.tail_call_stub_addr = base + tail_call_off
             engine.return_stub_addr = base + return_off
+            engine.nth_stub_addr = base + nth_off
+            engine.eq_stub_addr = base + eq_off
             engine.map_get_stub_addr = base + map_get_off
         } else {
             let ax = jolt.jit.x64_asm.AsmBuf.new()
@@ -5639,6 +5667,7 @@ priv fn populate_obj_fields_mirror(
     engine.vec_tail_cache_len = coff + flen
     if engine.sp_ctx.len() >= jolt.jit.host.CTX_SLOT_COUNT {
         engine.sp_ctx[jolt.jit.host.CTX_VEC_CACHE_PTR] = engine.vec_tail_cache_addr
+        engine.sp_ctx[jolt.jit.host.CTX_VEC_CACHE_CAP] = engine.vec_tail_cache.len()
         engine.sp_ctx[jolt.jit.host.CTX_VEC_CACHE_LEN] = engine.vec_tail_cache_len
     }
     engine.obj_fast[moff + OF_WORD3] = (coff << 32u64) | flen
@@ -6095,6 +6124,36 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
         engine.obj_fast[off + OF_META] = 0u64
         return
     }
+    // Consuming a lazy prefix can publish a batch of cons cells, realized
+    // heads and list elements. These have no slab or field dependencies.
+    match heap.objs[oid].obj {
+        .Cons { first, more, .. } => {
+            engine.obj_fast[off + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_CONS | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+            engine.obj_fast[off + OF_WORD1] = first.word
+            engine.obj_fast[off + OF_WORD2] = more.word
+        }
+        .List { first, rest, count, meta, .. } => {
+            let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | (if meta.is_nil() { 0 } else { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META })
+            engine.obj_fast[off + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LIST | (flags << 8) | (count.to_u64() << 32)
+            engine.obj_fast[off + OF_WORD1] = first.word
+            engine.obj_fast[off + OF_WORD2] = rest.word
+        }
+        .LazySeq { thunk, seq_val, realized, .. } => {
+            let kind = if !realized { jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED }
+                else if seq_val.word == jolt.vm.value.JVal.obj_id(oid.to_u32()).word { jolt.jit.compiler_arm64.SP_OBJ_LAZY_SLOW }
+                else { jolt.jit.compiler_arm64.SP_OBJ_LAZY_REALIZED }
+            engine.obj_fast[off + OF_META] = kind | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+            engine.obj_fast[off + OF_WORD1] = if realized { seq_val.word } else { thunk.word }
+        }
+        _ => write_other_obj_entry(mut engine, heap, oid, off)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn write_other_obj_entry(
+    mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid: u64, off: u64
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let meta: u64 = jolt.jit.compiler_arm64.SP_OBJ_OTHER_NON_LAZY | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
     let w1: u64 = 0u64
     let w2: u64 = 0u64
@@ -6198,35 +6257,18 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
                 }
             }
         }
-        .List { first, rest, count, meta: lmeta, .. } => {
-            let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
-                | (if !lmeta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
-            meta = jolt.jit.compiler_arm64.SP_OBJ_LIST
-                | (flags << 8u64)
-                | (count.to_u64() << 32u64)
-            w1 = first.word
-            w2 = rest.word
-            write_w = 2u8
-        }
-        .Cons { first, more, .. } => {
-            meta = jolt.jit.compiler_arm64.SP_OBJ_CONS
-                | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
-            w1 = first.word
-            w2 = more.word
-            write_w = 2u8
-        }
         .EmptyList { meta: emeta } => {
             let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
                 | (if !emeta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
             meta = jolt.jit.compiler_arm64.SP_OBJ_EMPTY_LIST
                 | (flags << 8u64)
         }
-        .ArrayMap { off, len, meta: ameta, .. } => {
+        .ArrayMap { off: map_off, len, meta: ameta, .. } => {
             let n = len.to_u64()
             let is_flat = if n == 0u64 {
                 true
             } else if n <= 8u64 {
-                let base = off.to_u64()
+                let base = map_off.to_u64()
                 for i in 0..n {
                     if !sp_is_flat_map_key(jolt.vm.value.JVal { word: heap.pair_slab.get(base + i * 2u64) }) {
                         break false
@@ -6244,7 +6286,7 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
                 | (flags << 8u64)
                 | (n << 32u64)
             if is_flat {
-                w1 = if n == 0u64 { 0u64 } else { off.to_u64() }
+                w1 = if n == 0u64 { 0u64 } else { map_off.to_u64() }
                 write_w = 1u8
             }
         }
@@ -6365,25 +6407,6 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
                 | ((if flen > 65535u64 { 65535u64 } else { flen }) << 16u64)
                 | (type_id.to_u64() << 32u64)
         }
-        .LazySeq { thunk, seq_val, realized, .. } => {
-            if !realized {
-                meta = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED
-                    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
-                w1 = thunk.word
-                write_w = 1u8
-            } else {
-                let self_word = jolt.vm.value.JVal.obj_id(oid.to_u32()).word
-                if seq_val.word != self_word {
-                    meta = jolt.jit.compiler_arm64.SP_OBJ_LAZY_REALIZED
-                        | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
-                    w1 = seq_val.word
-                    write_w = 1u8
-                } else {
-                    meta = jolt.jit.compiler_arm64.SP_OBJ_LAZY_SLOW
-                        | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
-                }
-            }
-        }
         _ => ()
     }
     engine.obj_fast[off + OF_META] = meta
@@ -6433,6 +6456,7 @@ priv fn ensure_sparkplug_tables(mut engine: JitEngine, vm: jolt.vm.eval.Vm) -> b
 // or current Var root. A caller must still check the actual closure's tag.
 priv fn proto_intrinsic_tag(engine: JitEngine, proto: jolt.vm.bytecode.FnProto) -> u64 {
     let pid = proto.id
+    if jolt.jit.projection.is_count_wrapper(proto) { return jolt.jit.compiler_arm64.SP_INTR_COUNT }
     if !proto.arities.is_empty() && proto.arities[0].param_count == 1
         && !proto.arities[0].is_variadic && proto.handlers.is_empty()
     {
@@ -6591,6 +6615,12 @@ priv fn ensure_sparkplug_comp_hids(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
     }
     if engine.st_dissoc_hid == jolt.vm.value.NO_ID {
         engine.st_dissoc_hid = lookup_hid_opt(vm, "__st/dissoc")
+    }
+    if engine.st_sort_keys_hid == jolt.vm.value.NO_ID {
+        engine.st_sort_keys_hid = lookup_hid_opt(vm, "__st/sort-keys")
+    }
+    if engine.st_chunked_seq_hid == jolt.vm.value.NO_ID {
+        engine.st_chunked_seq_hid = lookup_hid_opt(vm, "__st/chunked-seq?")
     }
     if engine.st_chunk_first_hid == jolt.vm.value.NO_ID {
         engine.st_chunk_first_hid = lookup_hid_opt(vm, "__st/chunk-first")
@@ -6879,6 +6909,7 @@ priv fn sync_sparkplug_ctx_static(mut engine: JitEngine, vm: jolt.vm.eval.Vm) ne
     engine.sp_ctx[jolt.jit.host.CTX_GLOBAL_VARS_PTR] = engine.global_vars_addr
     engine.sp_ctx[jolt.jit.host.CTX_GLOBAL_VARS_LEN] = engine.global_vars_len
     engine.sp_ctx[jolt.jit.host.CTX_VEC_CACHE_PTR] = engine.vec_tail_cache_addr
+    engine.sp_ctx[jolt.jit.host.CTX_VEC_CACHE_CAP] = engine.vec_tail_cache.len()
     engine.sp_ctx[jolt.jit.host.CTX_VEC_CACHE_LEN] = engine.vec_tail_cache_len
     engine.sp_ctx[jolt.jit.host.CTX_EMPTY_LIST_WORD] = vm.heap.empty_list_val.word
     engine.sp_ctx[jolt.jit.host.CTX_EMPTY_VEC_WORD] = vm.heap.empty_vec_val.word
@@ -6899,6 +6930,8 @@ priv fn sync_sparkplug_ctx_static(mut engine: JitEngine, vm: jolt.vm.eval.Vm) ne
     engine.sp_ctx[jolt.jit.host.CTX_PROTO_IC_LEN] = engine.proto_ic_len
     engine.sp_ctx[jolt.jit.host.CTX_PROTO_VER_PTR] = engine.proto_ver_addr
     engine.sp_ctx[jolt.jit.host.CTX_PROTO_VER_LEN] = engine.proto_ver_len
+    engine.sp_ctx[jolt.jit.host.CTX_NTH_STUB_ADDR] = engine.nth_stub_addr
+    engine.sp_ctx[jolt.jit.host.CTX_EQ_STUB_ADDR] = engine.eq_stub_addr
     engine.sp_ctx[jolt.jit.host.CTX_MAP_GET_STUB_ADDR] = engine.map_get_stub_addr
     engine.sp_ctx[jolt.jit.host.CTX_VEC_TRIE_PTR] = engine.vec_trie_addr
     engine.sp_ctx[jolt.jit.host.CTX_VEC_TRIE_LEN] = engine.vec_trie_len
@@ -6918,6 +6951,61 @@ priv fn sync_sparkplug_ctx_static(mut engine: JitEngine, vm: jolt.vm.eval.Vm) ne
     engine.sp_ctx[jolt.jit.host.CTX_PAIR_SLAB_PTR] = engine.pair_slab_addr
     engine.sp_ctx[jolt.jit.host.CTX_PAIR_SLAB_LEN] = engine.synced_pair_slab_len
     engine.ctx_sparkplug_static_ready = true
+}
+
+// A successful partial step has already checked the VM, cell, private
+// vector and width. No callback runs until the completing step. Share
+// the 32-slot staging buffer with transient conj!, never at the same time.
+priv fn arm_sp_partition(
+    mut engine: JitEngine, heap: jolt.vm.heap.Heap, cell: jolt.vm.value.JVal, width: jolt.vm.value.JVal
+) {
+    if !(engine.target.arch is .Arm64) || engine.tvec_stage_buf_addr == 0
+        || engine.sp_ctx.len() < jolt.jit.host.CTX_SLOT_COUNT
+        || engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] != jolt.vm.value.NO_ID.to_u64() { return }
+    let .MutCell { val } = heap.objs[cell.as_obj_id().to_u64()].obj else { return }
+    let cnt = jolt.vm.ops.vec_count(heap, val).to_u64()
+    let n = width.as_fixnum().to_u64()
+    if cnt + 1 >= n || n > engine.tvec_stage_buf.len() { return }
+    engine.sp_ctx[jolt.jit.host.CTX_PARTITION_CELL] = cell.word
+    engine.sp_ctx[jolt.jit.host.CTX_PARTITION_WIDTH] = width.word
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_MAX] = n - cnt - 1
+}
+
+// An alias can invoke the completion arity between any two steps. Make
+// ordinary reads of either object leave native code and publish first.
+priv fn mask_partition(mut engine: JitEngine, heap: jolt.vm.heap.Heap, cell: u64) -> u64 {
+    let id = cell.to_u32().to_u64()
+    if id >= heap.objs.len() || id >= engine.obj_fast_len { return 0 }
+    let .MutCell { val } = heap.objs[id].obj else { return 0 }
+    if !val.is_obj() { return 0 }
+    let v = val.as_obj_id().to_u64()
+    if v >= engine.obj_fast_len { return 0 }
+    engine.obj_fast[id * OF_WORDS] = 0
+    engine.obj_fast[v * OF_WORDS] = 0
+    val.word
+}
+
+priv fn flush_partition(
+    mut engine: JitEngine, mut vm: jolt.vm.eval.Vm, cell: u64, vector: u64
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    engine.sp_ctx[jolt.jit.host.CTX_PARTITION_CELL] = 0
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_MAX] = 0
+    let n = engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN]
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] = 0
+    let v = vector.to_u32().to_u64()
+    if n > 0 {
+        let .Vector { count, shift, root, tail_off, tail_len, meta, .. } = vm.heap.objs[v].obj else { assert false; return }
+        let items = [jolt.vm.value.JVal.nil(); 32]
+        for i in 0..n { items[i] = jolt.vm.value.JVal { word: engine.tvec_stage_buf[i] } }
+        let off = jolt.vm.heap.alloc_jval_slice_copy_append_slice(mut vm.heap, tail_off, tail_len, items[0..n])
+        vm.heap.objs[v].obj = .Vector {
+            count: count + n.to_u32(), shift, root, tail_off: off, tail_len: tail_len + n.to_u8(),
+            meta, hash_cache: 0, has_hash: false
+        }
+        sync_sparkplug_slab_ptrs(mut engine, vm.heap)
+    }
+    write_obj_fast_entry(mut engine, vm.heap, v)
+    write_obj_fast_entry(mut engine, vm.heap, cell.to_u32().to_u64())
 }
 
 @overflow(wrap)
@@ -7049,7 +7137,7 @@ priv fn write_proto_tbl_entry(
         let param_cnt = ae.0
         let is_var = ae.1
         let epc = ae.2
-        let addr = ae.3
+        let addr = sp.base_addr + ae.3.to_u64()
         let pcu = param_cnt.to_u64()
         if is_var {
             flags = flags | jolt.jit.compiler_arm64.SP_PT_FLAG_HAS_MORE
@@ -7081,7 +7169,7 @@ priv fn write_proto_tbl_entry(
         flags = flags | jolt.jit.compiler_arm64.SP_PT_FLAG_PROTO_WRAPPER
         e2 = sp.proto_wrapper.ic_idx.to_u64() | (sp.proto_wrapper.expected_argc.to_u64() << 32u64)
         a2 = sp.proto_wrapper.builtin_atom_oid.to_u64()
-    } else if fixed_seen == 1 && sp.numeric_leaf_addr != 0 {
+    } else if fixed_seen <= 2 && sp.numeric_leaf_addr != 0 {
         // No third arity or protocol wrapper occupies this word.
         flags = flags | (1u64 << jolt.jit.compiler_arm64.SP_PT_NUMERIC_LEAF_BIT.to_u64())
         e2 = sp.numeric_leaf_addr
@@ -7119,7 +7207,10 @@ priv fn finish_compile(mut proto: jolt.vm.bytecode.FnProto, status: Install) -> 
 priv fn compile_vm_sparkplug(
     mut engine: JitEngine, mut vm: jolt.vm.eval.Vm, pu: u64
 ) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let status = compile_sparkplug(mut engine, vm.protos[pu], vm.ics.get_var, vm.env.vars.len(), vm.protos)
+    let leaf: Option<jolt.vm.chunk_math.ScalarLeaf> = if engine.target.arch is .Arm64 && engine.immutable_protos {
+        jolt.vm.chunk_math.scalar_leaf(vm, vm.protos[pu])
+    } else { .None }
+    let status = compile_sparkplug(mut engine, vm.protos[pu], vm.ics.get_var, vm.env.vars.len(), vm.protos, move leaf)
     finish_compile(mut vm.protos[pu], status)
 }
 
@@ -7129,7 +7220,7 @@ pub fn jit_compile_sparkplug_proto_with_ics(
     get_var_ics: [jolt.vm.bytecode.GetVarIC],
     known_vars_len: u64
 ) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let status = compile_sparkplug(mut engine, proto, get_var_ics, known_vars_len, [])
+    let status = compile_sparkplug(mut engine, proto, get_var_ics, known_vars_len, [], .None)
     finish_compile(mut proto, status)
 }
 
@@ -7162,7 +7253,8 @@ priv fn compile_sparkplug(
     proto: jolt.vm.bytecode.FnProto,
     get_var_ics: [jolt.vm.bytecode.GetVarIC],
     known_vars_len: u64,
-    protos: [jolt.vm.bytecode.FnProto]
+    protos: [jolt.vm.bytecode.FnProto],
+    move leaf: Option<jolt.vm.chunk_math.ScalarLeaf>
 ) -> Install needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if opt_blocks_sparkplug(engine.opt_owned_protos.view_of(), proto.id) {
         return .Skipped
@@ -7194,22 +7286,22 @@ priv fn compile_sparkplug(
         engine.sparkplug_proto_idx[pu0] = jolt.vm.value.NO_ID
         clear_proto_tbl_entry(mut engine, proto.id)
     }
-    let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan_with_opt_headers(proto, opt_headers.view_of()) else {
+    let .Ok(plan) = jolt.jit.plan.build_vm_sparkplug_plan(
+        proto, opt_headers.view_of(), engine.immutable_protos && !protos.is_empty()
+    ) else {
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
         return sp_reject_status(mut engine, proto.id)
     }
-    let prof = jolt.jit.plan.compute_sparkplug_profitable_entry_pcs(plan)
-    if prof.is_empty() {
+    if !jolt.jit.plan.has_sparkplug_entry(plan) {
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
         return sp_reject_status(mut engine, proto.id)
     }
     let has_opt_headers = !plan.opt_loop_headers.is_empty()
+    if !has_opt_headers { plan.scalar_leaf = move leaf }
     let local_pc = if has_opt_headers { jolt.vm.value.NO_ID } else { jolt.jit.local_state.candidate(plan) }
-    if engine.immutable_protos && !protos.is_empty() && plan.may_allocate {
-        jolt.jit.cells.plan_closures(mut plan, protos, local_pc)
-    }
+    let immutable_end = if engine.immutable_protos { protos.len() } else { 0 }
     let plan_max_regs = plan.max_regs
     let plan_proto_wrapper = plan.proto_wrapper
     plan.comp_mm_resolve_hid = engine.comp_mm_resolve_hid
@@ -7220,17 +7312,20 @@ priv fn compile_sparkplug(
     plan.find_type_method_hid = engine.comp_find_type_method_hid
     plan.try_type_field_hid = engine.comp_try_type_field_or_err_hid
     let numeric_leaf_offset = 0u32
-    let (code, fresh_rel, resume_rel, next_fic_seq): (Vec<u8>, Vec<(u16, bool, u32, u32)>, Vec<(u32, u32)>, u32) = if engine.target.arch is .Arm64 {
-        match jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(
+    let (code, fresh_rel, resume_rel, next_fic_seq): (Vec<u8>, Vec<(u16, bool, u32, u32)>, Vec<u32>, u32) = if engine.target.arch is .Arm64 {
+        match jolt.jit.compiler_arm64.compile_sparkplug_with_scratch(
+            mut engine.arm_scratch,
             plan,
             get_var_ics,
             known_vars_len,
             engine.comp_deftype_get_field_hid,
-            engine.next_sp_field_ic_seq
+            engine.next_sp_field_ic_seq,
+            protos[0..immutable_end],
+            local_pc
         ) {
             .Ok(c) => {
                 numeric_leaf_offset = c.numeric_leaf_offset
-                (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
+                (move c.code, move c.fresh_arity_entries, move c.resume_offsets, c.next_sp_field_ic_seq)
             }
             .Err(_) => {
                 engine.stats.skipped += 1
@@ -7239,14 +7334,16 @@ priv fn compile_sparkplug(
             }
         }
     } else if engine.target.arch is .X86_64 {
-        match jolt.jit.compiler_x64.compile_sparkplug_x64_full(
+        match jolt.jit.compiler_x64.compile_sparkplug_with_protos(
             plan,
             get_var_ics,
             known_vars_len,
             engine.comp_deftype_get_field_hid,
-            engine.next_sp_field_ic_seq
+            engine.next_sp_field_ic_seq,
+            protos[0..immutable_end],
+            local_pc
         ) {
-            .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
+            .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_offsets, c.next_sp_field_ic_seq)
             .Err(_) => {
                 engine.stats.skipped += 1
                 engine.stats.jit_ns += (std.perf.now_ns() - t0)
@@ -7261,34 +7358,15 @@ priv fn compile_sparkplug(
     engine.next_sp_field_ic_seq = next_fic_seq
     let code_bytes = code.len()
     let (base_addr, chunk_id) = engine.pool.publish_code_with_chunk(code)
+    if engine.target.arch is .Arm64 { engine.arm_scratch.recycle(move code) }
     if base_addr == 0u64 || chunk_id == 0u64 {
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
         return sp_reject_status(mut engine, proto.id)
     }
-    let fresh_abs: Vec<(u16, bool, u32, u64)> = Vec.with_capacity(fresh_rel.len())
-    for i in 0..fresh_rel.len() {
-        let f = fresh_rel[i]
-        fresh_abs.push((f.0, f.1, f.2, base_addr + f.3.to_u64()))
-    }
-    let resume_abs: Vec<(u32, u64)> = Vec.with_capacity(resume_rel.len())
-    for i in 0..resume_rel.len() {
-        let r = resume_rel[i]
-        resume_abs.push((r.0, base_addr + r.1.to_u64()))
-    }
-    let rlen = resume_abs.len()
-    for i in 1..rlen {
-        let key = resume_abs[i]
-        let j = i
-        while j > 0u64 && resume_abs[j - 1u64].0 > key.0 {
-            resume_abs[j] = resume_abs[j - 1u64]
-            j -= 1u64
-        }
-        resume_abs[j] = key
-    }
     let pid = proto.id
-    let integer_chains = if has_opt_headers { [] } else { jolt.jit.wide_int.collect(plan, resume_abs) }
-    let projections = if has_opt_headers { [] } else { jolt.jit.projection.collect(plan, resume_abs) }
+    let integer_chains = if has_opt_headers || !plan.may_chain { [] } else { jolt.jit.wide_int.collect(plan, resume_rel) }
+    let projections = if has_opt_headers || !plan.may_project { [] } else { jolt.jit.projection.collect(plan, resume_rel) }
     let sp = SparkplugProto {
         numeric_leaf_addr: if numeric_leaf_offset == 0 { 0 } else { base_addr + numeric_leaf_offset.to_u64() }
         proto_id: pid
@@ -7298,13 +7376,13 @@ priv fn compile_sparkplug(
         invalidated: false
         max_regs: plan_max_regs
         code_bytes
-        fresh_arity_entries: move fresh_abs
+        fresh_arity_entries: move fresh_rel
         integer_chains: move integer_chains
         projections: move projections
         local_pc
         local_trace: .None
         local_resume: 0
-        resume_entries: move resume_abs
+        resume_offsets: move resume_rel
         proto_wrapper: plan_proto_wrapper
         opt_loop_headers: move plan.opt_loop_headers
     }
@@ -7414,21 +7492,8 @@ priv fn lookup_sparkplug_resume_addr(
     if !engine.immutable_protos && sp.proto_fingerprint != fn_proto_fingerprint(vm.protos[pu]) {
         return 0u64
     }
-    let lo: u64 = 0u64
-    let hi: u64 = sp.resume_entries.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let mpc = sp.resume_entries[mid].0
-        if mpc == pc {
-            return sp.resume_entries[mid].1
-        }
-        if mpc < pc {
-            lo = mid + 1u64
-        } else {
-            hi = mid
-        }
-    }
-    0u64
+    let .Some(offset) = jolt.jit.plan.resume_at(sp.resume_offsets, pc) else { return 0u64 }
+    sp.base_addr + offset.to_u64()
 }
 
 priv fn lookup_sparkplug_fresh_addr(
@@ -7457,7 +7522,7 @@ priv fn lookup_sparkplug_fresh_addr(
     for i in 0..sp.fresh_arity_entries.len() {
         let ae = sp.fresh_arity_entries[i]
         if ae.0 == param_count && ae.1 == is_variadic && ae.2 == entry_pc {
-            return (ae.3, sp.max_regs)
+            return (sp.base_addr + ae.3.to_u64(), sp.max_regs)
         }
     }
     (0u64, 0u16)
@@ -8460,15 +8525,15 @@ priv fn sync_plain_map_edits(mut engine: JitEngine, mut heap: jolt.vm.heap.Heap)
 priv fn fast_sp_alloc_rootless_vec_chunk(
     mut engine: JitEngine,
     mut heap: jolt.vm.heap.Heap,
-    items: [jolt.vm.value.JVal]
+    items: [u64]
 ) -> (jolt.vm.value.JVal, u8) {
     let n = items.len()
     if n == 0u64 {
         return (heap.empty_vec_val, 1u8)
     }
-    let w1 = items[0].word
-    let w2 = if n >= 2u64 { items[1].word } else { 0u64 }
-    let tail_off = jolt.vm.heap.alloc_jval_slice_from_slice(mut heap, items)
+    let w1 = items[0]
+    let w2 = if n >= 2u64 { items[1] } else { 0u64 }
+    let tail_off = jolt.vm.heap.alloc_jval_slice_from_words(mut heap, items, 0, n)
     let w3: u64 = if n >= 3u64 && n <= 32u64 { (tail_off.to_u64() << 32u64) | n } else { 0u64 }
     let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Vector {
         count: n.to_u32()
@@ -8507,10 +8572,10 @@ priv fn sp_range_leaf(
     n = std.num.min(n, 32u64)
     let last = cur + (n - 1).to_i64() * step
     if !jolt.vm.value.fits_fixnum(cur) || !jolt.vm.value.fits_fixnum(last) { return 0 }
-    let items = [jolt.vm.value.JVal.nil(); 32]
+    let items = [0u64; 32]
     let x = cur
     for i in 0..n {
-        items[i] = jolt.vm.value.JVal.fixnum(x)
+        items[i] = jolt.vm.value.JVal.fixnum(x).word
         x += step
     }
     let (v, rc) = fast_sp_alloc_rootless_vec_chunk(mut engine, mut heap, items[0..n])
@@ -8572,6 +8637,33 @@ priv fn fast_sp_user_host_leaf(
         }
         let out = buf.to_str() catch { std.Malformed { .. } => return 0u8 }
         engine.burst_regs[dst_idx] = jolt.vm.heap.alloc_string(mut vm.heap, out).word
+        return 1u8
+    }
+
+    if hid == engine.st_sort_keys_hid && hid != no_id && argc == 4 {
+        let source = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+        let values = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1] }
+        let keys = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 2] }
+        let cmp = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 3] }
+        // Array sorts also publish into the host store. Leave those and
+        // unbounded sorts on the normal runtime path.
+        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, source).is_some()
+            || !jolt.vm.ops.is_vector_or_subvec(vm.heap, values) || !jolt.vm.ops.is_vector_or_subvec(vm.heap, keys)
+            || jolt.vm.ops.vec_count(vm.heap, values) > jolt.vm.fold.BATCH
+            || jolt.vm.ops.vec_count(vm.heap, keys) > jolt.vm.fold.BATCH { return 0u8 }
+        let rv = if jolt.rt.sort.try_order(vm.heap, values, keys, cmp) is .Some(items) {
+            if items.is_empty() { vm.heap.empty_list_val } else {
+                let meta = jolt.vm.ops.coll_meta(vm.heap, source)
+                jolt.vm.ops.list_from_slice_with_meta(mut vm.heap, items, meta)
+            }
+        } else { jolt.vm.value.JVal.nil() }
+        engine.burst_regs[dst_idx] = rv.word
+        return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+    }
+
+    if hid == engine.st_chunked_seq_hid && hid != no_id && argc == 1 {
+        let arg = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+        engine.burst_regs[dst_idx] = jolt.vm.value.JVal.bool_val(jolt.rt.seq_transduce.is_chunked_seq_val(vm.heap, arg)).word
         return 1u8
     }
 
@@ -8955,10 +9047,16 @@ priv fn fast_sp_user_host_leaf(
                 return sp_range_leaf(mut engine, mut vm.heap, dst_idx, cur, end, step, false)
             .VecSeq { vec_val, idx, end, rev: false, .. } if idx < end => {
                 let n = std.num.min((end - idx).to_u64(), 32u64)
-                let items = [jolt.vm.value.JVal.nil(); 32]
-                for k in 0..n {
-                    let .Ok(v) = jolt.vm.ops.vec_nth(vm.heap, vec_val, idx + k.to_u32()) else { return 0 }
-                    items[k] = v
+                // One sequence chunk can straddle two leaves or a subvector
+                // boundary. Gather complete spans before growing the same slab.
+                let items = [0u64; 32]
+                let pos = 0u64
+                while pos < n {
+                    let .Some(words) = jolt.vm.ops.vec_chunk(vm.heap, vec_val, idx + pos.to_u32()) else { return 0 }
+                    let part = std.num.min(n - pos, words.len())
+                    if part == 0 { return 0 }
+                    for k in 0..part { items[pos + k] = words[k] }
+                    pos += part
                 }
                 let (cv, rc) = fast_sp_alloc_rootless_vec_chunk(mut engine, mut vm.heap, items[0..n])
                 engine.burst_regs[dst_idx] = cv.word
@@ -9168,6 +9266,26 @@ priv fn fast_sp_user_host_leaf(
     {
         if argc == 0u64 { return 0u8 }
         let m = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+        // An edit chain rooted at {} can be built just like a literal.
+        // The ordinary constructor retains key order and handles collisions.
+        if hid == engine.comp_assoc_when_hid && m == vm.heap.empty_map_val
+            && (argc - 1) % 3 == 0 && (argc - 1) / 3 <= 8 {
+            let nil_v = jolt.vm.value.JVal.nil()
+            let pairs = [(nil_v, nil_v); 8]
+            let n = 0u64
+            let i = arg_base + 1
+            while i < arg_base + argc {
+                if jolt.vm.value.is_truthy(jolt.vm.value.JVal { word: engine.burst_regs[i] }) {
+                    pairs[n] = (jolt.vm.value.JVal { word: engine.burst_regs[i + 1] },
+                        jolt.vm.value.JVal { word: engine.burst_regs[i + 2] })
+                    n += 1
+                }
+                i += 3
+            }
+            let rv = jolt.vm.ops.map_from_pairs(mut vm.heap, pairs[0..n])
+            engine.burst_regs[dst_idx] = rv.word
+            return fast_sp_write_map_meta(mut engine, mut vm.heap, rv)
+        }
         engine.scratch_jvals.clear()
         for ki in 1..argc {
             engine.scratch_jvals.push(jolt.vm.value.JVal { word: engine.burst_regs[arg_base + ki] })
@@ -9422,6 +9540,9 @@ priv fn sp_alloc_atom(
 // Add this flag to the usual leaf result when the helper also completes a
 // three-instruction forwarding body (move argument, allocate, return).
 const SP_LEAF_FORWARDER: u8 = 4
+
+// Binding stack operations and Var reads cannot grow either value slab.
+const SP_LEAF_NO_SLAB: u8 = 8
 
 // Keep common helpers in separate stack frames. Otherwise a simple call
 // or sequence step pays for the host and allocation paths' large temporaries.
@@ -9680,6 +9801,10 @@ priv fn fast_sp_call_host_leaf(
         }
         if engine.burst_regs[dst + 1] == vm.heap.empty_vec_val.word {
             let from = jolt.vm.value.JVal { word: engine.burst_regs[dst + 2] }
+            if jolt.vm.ops.try_vec_from_list(mut vm.heap, from) is .Some(v) {
+                engine.burst_regs[dst] = v.word
+                return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+            }
             if from.is_obj() {
                 let u = from.as_obj_id().to_u64()
                 if u < vm.heap.objs.len() && vm.heap.objs[u].alive
@@ -10020,7 +10145,8 @@ priv fn fast_sp_call_host_leaf(
         jolt.vm.eval.HFN_ST_TRY_FOLD | jolt.vm.eval.HFN_ST_TRY_REDUCE_CHUNK
         | jolt.vm.eval.HFN_ST_DISTINCT_INDICES
         | jolt.vm.eval.HFN_ST_TRY_CHUNK | jolt.vm.eval.HFN_ST_TRY_WINDOW
-        | jolt.vm.eval.HFN_ST_TRY_PARTITION_STEP
+        | jolt.vm.eval.HFN_ST_TRY_PARTITION_STEP | jolt.vm.eval.HFN_ST_TRY_RANGE_BATCH
+        | jolt.vm.eval.HFN_ST_LIST_Q
         | jolt.vm.eval.HFN_ST_TRY_SORT_BY | jolt.vm.eval.HFN_ST_TRY_FREQUENCIES
         | jolt.vm.eval.HFN_ST_TRY_GROUP_BY | jolt.vm.eval.HFN_RT_ATOM_TRY_CAS
         | jolt.vm.fiber.HFN_EX_DATA | jolt.vm.fiber.HFN_EX_MESSAGE | jolt.vm.fiber.HFN_EX_CLASS_NAME => {
@@ -10032,6 +10158,9 @@ priv fn fast_sp_call_host_leaf(
                 let a2 = if op_c >= 3 { jolt.vm.value.JVal { word: engine.burst_regs[base + 3] } } else { nil_v }
                 let a3 = if op_c >= 4 { jolt.vm.value.JVal { word: engine.burst_regs[base + 4] } } else { nil_v }
                 if try_sparkplug_host_builtin_small(mut vm, aux32, op_c, a0, a1, a2, a3) is .Some(.Ok(rv)) {
+                    if aux32 == jolt.vm.eval.HFN_ST_TRY_PARTITION_STEP && op_c == 3 && rv.word == jolt.jit.host.JVAL_FALSE {
+                        arm_sp_partition(mut engine, vm.heap, a0, a2)
+                    }
                     engine.burst_regs[cur_local_base + op_a] = rv.word
                     return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
                 }
@@ -10413,15 +10542,23 @@ priv fn fast_sp_other_leaf(
             if vu >= vm.env.vars.len() || !vm.env.vars[vu].is_dynamic || !vm.env.vars[vu].validator.is_nil() { return 0u8 }
             let val = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1] }
             let frame_idx = (base_frame_idx + cur_fp_idx / NF_WORDS).to_u32()
+            let clean = vm.heap.mirror_tracking && vm.heap.dirty_objs.is_empty()
             let _ = jolt.vm.eval.push_validated_binding_pairs(mut vm, slot, frame_idx, [(vid, val)])
             engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[slot.to_u64()].extents.len()
-            // Publish the newly allocated frame and any first-bound Var.
+            // The two new objects have opaque mirror entries. Publish
+            // them directly on repeat bindings, clearing stale slot tags.
+            if clean && vm.env.dirty_vars.is_empty() && vm.heap.dirty_objs.len() == 2 && vm.heap.objs.len() <= of_len {
+                let meta = jolt.jit.compiler_arm64.SP_OBJ_OTHER_NON_LAZY | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+                for oid in vm.heap.dirty_objs { engine.obj_fast[oid.to_u64() * OF_WORDS + OF_META] = meta }
+                vm.heap.dirty_objs.truncate(0)
+                return SP_LEAF_NO_SLAB | 1u8
+            }
             return 2u8
         }
         jolt.jit.compiler_arm64.HLP_POP_BINDINGS => {
             if jolt.vm.eval.pop_binding_extent(mut vm, slot).is_err() { return 0u8 }
             engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[slot.to_u64()].extents.len()
-            return 1u8
+            return SP_LEAF_NO_SLAB | 1u8
         }
         jolt.jit.compiler_arm64.HLP_GET_VAR => {
             let vu = aux32.to_u64()
@@ -10429,7 +10566,7 @@ priv fn fast_sp_other_leaf(
             let val = jolt.vm.eval.resolve_var_value(vm, slot, aux32)
             if val.word == jolt.vm.value.JVal.unbound().word { return 0u8 }
             engine.burst_regs[cur_local_base + op_a] = val.word
-            return 1u8
+            return SP_LEAF_NO_SLAB | 1u8
         }
         jolt.jit.compiler_arm64.HLP_GET_VAR_IC => {
             let icu = aux32.to_u64()
@@ -10439,7 +10576,21 @@ priv fn fast_sp_other_leaf(
             let val = jolt.vm.eval.resolve_var_value(vm, slot, vid)
             if val.word == jolt.vm.value.JVal.unbound().word { return 0u8 }
             engine.burst_regs[cur_local_base + op_a] = val.word
-            return 1u8
+            return SP_LEAF_NO_SLAB | 1u8
+        }
+        jolt.jit.compiler_arm64.HLP_SET_UPVAL => {
+            let closure = jolt.vm.value.JVal { word: engine.burst_frames[cur_fp_idx + NF_CLOSURE] }
+            if !closure.is_obj() { return 0u8 }
+            let id = closure.as_obj_id().to_u64()
+            if id >= vm.heap.objs.len() || !vm.heap.objs[id].alive || id >= of_len { return 0u8 }
+            if vm.multicore_active && sp_is_shared(vm.heap, id) { return 0u8 }
+            let value = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a] }
+            if vm.heap.arena_depth != 0 && value.is_obj() { return 0u8 }
+            if !jolt.vm.heap.store_capture(mut vm.heap, id, aux32.to_u64(), value) { return 0u8 }
+            // Update the same slot the next native GET_UPVAL or closure
+            // creation will see. Larger environments read the heap directly.
+            if aux32 < 3 { engine.obj_fast[id * OF_WORDS + OF_WORD1 + aux32.to_u64()] = value.word }
+            return SP_LEAF_NO_SLAB | 1u8
         }
         jolt.jit.compiler_arm64.HLP_GET_UPVAL => {
             let cur_closure = jolt.vm.value.JVal { word: engine.burst_frames[cur_fp_idx + NF_CLOSURE] }
@@ -10451,7 +10602,7 @@ priv fn fast_sp_other_leaf(
                 .Closure { upvalues, .. } => {
                     if idx_u < upvalues.len() {
                         engine.burst_regs[cur_local_base + op_a] = upvalues.get(idx_u).word
-                        return 1u8
+                        return SP_LEAF_NO_SLAB | 1u8
                     }
                     return 0u8
                 }
@@ -10550,6 +10701,9 @@ priv fn fast_sp_other_leaf(
                     engine.obj_fast[moff + OF_WORD1] = w1
                     engine.obj_fast[moff + OF_WORD2] = w2
                     engine.obj_fast[moff + OF_WORD3] = w3
+                }
+                if op_c > 3 && op_c <= 16 {
+                    let _ = populate_obj_fields_mirror(mut engine, vm.heap, vm.env, ou)
                 }
                 return 1u8
             }
@@ -11391,6 +11545,8 @@ priv fn sp_nth_direct(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
         | .StringSeq { .. } | .Queue { .. } | .BTreeSeq { .. }
 }
 
+// OP_COUNT only dispatches a user count method on a deftype.
+// Records, including extension keys, use coll_count_checked directly.
 priv fn sp_obj_is_cons_or_special_slow(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() {
         return false
@@ -11400,7 +11556,7 @@ priv fn sp_obj_is_cons_or_special_slow(heap: jolt.vm.heap.Heap, v: jolt.vm.value
         return false
     }
     match heap.objs[u].obj {
-        .DeftypeInstance { .. } | .LazySeq { .. } | .RecordInstance { .. } | .Cons { .. } => true
+        .DeftypeInstance { .. } | .LazySeq { .. } | .Cons { .. } => true
         .SortedMap { comparator, .. } => !comparator.is_nil()
         .SortedSet { smap_val, .. } => jolt.vm.ops.is_custom_sorted(heap, smap_val)
         _ => false
@@ -13697,7 +13853,8 @@ priv fn try_sp_single_fiber_continue(
 // escaping reference, or a missing resume label leaves the original loop
 // intact. As with a native block, never cross a pending GC or preemption.
 priv fn try_local_state(
-    mut engine: JitEngine, vm: jolt.vm.eval.Vm, slot: u32, fp: u64, base: u64, pc: u32, remaining: u64
+    mut engine: JitEngine, vm: jolt.vm.eval.Vm, slot: u32, fp: u64, base: u64, pc: u32, remaining: u64,
+    mut last_trace: u64
 ) -> bool {
     let pid = engine.burst_frames[fp + NF_PROTO_FLAGS].to_u32()
     if !engine.immutable_protos || pid.to_u64() >= engine.sparkplug_proto_idx.len() { return false }
@@ -13716,7 +13873,14 @@ priv fn try_local_state(
         engine.sparkplug_protos[idx].local_trace = .Some(move t)
     }
     let .Some(t) = engine.sparkplug_protos[idx].local_trace else { return false }
-    if remaining <= t.cost || !jolt.jit.local_state.run(t, vm, slot, mut engine.burst_regs, base) { return false }
+    if remaining <= t.cost { return false }
+    let ok = if last_trace == idx {
+        jolt.jit.local_state.run_with_checked_vars(t, vm, slot, mut engine.burst_regs, base)
+    } else {
+        jolt.jit.local_state.run(t, vm, slot, mut engine.burst_regs, base)
+    }
+    if !ok { return false }
+    last_trace = idx
     engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = remaining - t.cost
     engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] += 1
     engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = engine.sparkplug_protos[idx].local_resume
@@ -13742,7 +13906,7 @@ priv fn try_project(
         ) else { continue }
         engine.burst_regs[base + proj.dst.to_u64()] = word
         engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = remaining - proj.cost
-        engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = proj.resume_addr
+        engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = sp.base_addr + proj.resume_offset.to_u64()
         return true
     }
     false
@@ -13769,7 +13933,7 @@ priv fn try_wide_integer_chain(
         let .Some(word) = jolt.jit.wide_int.evaluate(chain, heap, engine.burst_regs, base) else { return false }
         engine.burst_regs[base + chain.dst.to_u64()] = word
         engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = remaining - chain.cost
-        engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = chain.resume_addr
+        engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = sp.base_addr + chain.resume_offset.to_u64()
         return true
     }
     false
@@ -13810,6 +13974,7 @@ priv fn sparkplug_run_seeded_burst(
     } else {
         engine.st_conj_bang_hid.to_u64()
     }
+    engine.sp_ctx[jolt.jit.host.CTX_PARTITION_CELL] = 0
     engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] = jolt.vm.value.NO_ID.to_u64()
     engine.sp_ctx[jolt.jit.host.CTX_TVEC_BUF_PTR] = engine.tvec_stage_buf_addr
     engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] = 0u64
@@ -13829,9 +13994,20 @@ priv fn sparkplug_run_seeded_burst(
     engine.in_native_burst = true
     let out: SparkplugBurstOutcome = .NotEntered
     let last_fc: u64 = 1u64
+    // A successful trace makes no calls into the VM. Only consecutive
+    // helper yields to the same trace can reuse those Var checks.
+    let last_trace = jolt.vm.value.NO_ID.to_u64()
+    let last_epoch = vm.env.var_epoch
     loop {
         let cell_first = jolt.jit.cells.begin(engine.obj_fast_len, vm.heap)
         engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT] = cell_first
+        let partition = engine.sp_ctx[jolt.jit.host.CTX_PARTITION_CELL]
+        let prefix = if partition != 0 { mask_partition(mut engine, vm.heap, partition) } else { 0u64 }
+        if partition != 0 && prefix == 0 { engine.sp_ctx[jolt.jit.host.CTX_PARTITION_CELL] = 0 }
+        // Clear before calling native code so every other exit path,
+        // including a callback or VM fallback, drops the previous proof.
+        let checked = last_trace
+        last_trace = jolt.vm.value.NO_ID.to_u64()
         let rc = jolt.jit.host.call_native(engine.resume_stub_addr, engine.sp_ctx_addr)
         let cell_end = engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT]
         let used_window = false
@@ -13859,7 +14035,9 @@ priv fn sparkplug_run_seeded_burst(
                 publish_pending_store(engine, mut vm.heap, id)
             }
         }
-        if engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] != jolt.vm.value.NO_ID.to_u64() || engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] != 0u64 {
+        if prefix != 0 {
+            flush_partition(mut engine, mut vm, partition, prefix)
+        } else if engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] != jolt.vm.value.NO_ID.to_u64() || engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] != 0u64 {
             flush_sp_tvec_stage(mut engine, mut vm)
         }
         let cur_fp = engine.sp_ctx[jolt.jit.host.CTX_FRAME_PTR]
@@ -13936,9 +14114,15 @@ priv fn sparkplug_run_seeded_burst(
             let cur_regs_ptr = engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR]
             let cur_local_base = (cur_regs_ptr - engine.burst_regs_addr) >> 3u64
             let cur_fp_idx = (cur_fp - frame_base_ptr) >> 3u64
-            if ((h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && h_op >> 48 == 1)
-                || h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_CLOSURE)
-                && try_local_state(mut engine, vm, slot, cur_fp_idx, cur_local_base, yield_pc, rem_steps) { continue }
+            if (h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && h_op >> 48 == 1)
+                || h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_CLOSURE {
+                if vm.env.var_epoch != last_epoch { checked = jolt.vm.value.NO_ID.to_u64() }
+                if try_local_state(mut engine, vm, slot, cur_fp_idx, cur_local_base, yield_pc, rem_steps, mut checked) {
+                    last_trace = checked
+                    last_epoch = vm.env.var_epoch
+                    continue
+                }
+            }
             let may_project = h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_MAP
             if h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && (h_op >> 48) >= 1 && (h_op >> 48) <= 3 {
                 let f = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] }
@@ -13957,7 +14141,7 @@ priv fn sparkplug_run_seeded_burst(
                         sync_sparkplug_ctx_static(mut engine, vm)
                     }
                 }
-                sync_sparkplug_slab_ptrs(mut engine, vm.heap)
+                if (fast_rc & SP_LEAF_NO_SLAB) == 0 { sync_sparkplug_slab_ptrs(mut engine, vm.heap) }
                 let cost = if (fast_rc & SP_LEAF_FORWARDER) != 0 { 4u64 } else { 1u64 }
                 let next_rem = if rem_steps > cost { rem_steps - cost } else { 0u64 }
                 let used_now = steps_used + cost
@@ -14364,7 +14548,10 @@ priv fn sparkplug_run_seeded_burst(
                     break
                 }
                 let total_now = charged_steps + steps_used
-                if cur_budget < outer_budget
+                // The next block did not fit. Only resume inside this slice
+                // if a Tier 2 poll can give it more steps. Replaying the
+                // same short remainder guarantees a zero-progress exit.
+                if charged_steps + cur_budget < outer_budget
                     && total_now < outer_budget
                     && steps_used > 0u64
                     && bail_resume != 0u64
@@ -14894,7 +15081,16 @@ priv fn tier2_sync_settled_epochs(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
     {
         return
     }
+    // Loading a namespace changes the Var and protocol epochs. Do not
+    // charge the next unrelated call for retrying every formerly hot
+    // function. Prototype replacement can reuse ids, so forget the samples.
+    let replaced = vm.proto_cache_epoch != engine.tier2_settled_proto_cache_epoch
+    if replaced { engine.tier2_retry_counts.clear() }
     for i in 0u64..engine.tier2_settled_protos.len() {
+        if !replaced && engine.tier2_settled_protos[i] == 1 {
+            let counts = aggregated_proto_hotness(engine, vm, i)
+            engine.tier2_retry_counts.insert(i.to_u32(), counts)
+        }
         engine.tier2_settled_protos[i] = 0u8
     }
     engine.tier2_settled_keys.clear()
@@ -14956,6 +15152,22 @@ priv fn engine_has_opt_loop_header(engine: JitEngine, pid: u32, pc: u32) -> bool
     false
 }
 
+// Structural screening covers both the function and every possible
+// loop. For small scalar code use the optimizer's bounded walk against
+// current Var roots. Reconsider either decision at the next epoch change.
+priv fn tier2_skip_promotion(mut engine: JitEngine, vm: jolt.vm.eval.Vm, pid: u32) -> bool {
+    if engine.tier2_min_scalar_cost == 0 && !engine.tier2_screen_summaries { return false }
+    let proto = vm.protos[pid.to_u64()]
+    if proto.arities.len() != 1 { return false }
+    if !engine.tier2_screen_summaries || !vm.load_state.rejects_all_regions(vm.protos, pid) {
+        if engine.tier2_min_scalar_cost == 0 { return false }
+        let .Some(cost) = jolt.vm.chunk_math.scalar_cost(vm, proto, 0) else { return false }
+        if cost >= engine.tier2_min_scalar_cost { return false }
+    }
+    tier2_mark_settled(mut engine, vm, pid, proto.arities[0].entry_pc, true)
+    true
+}
+
 priv fn tier2_scan_unsettled_sp_bits(
     mut engine: JitEngine,
     vm: jolt.vm.eval.Vm
@@ -14966,12 +15178,18 @@ priv fn tier2_scan_unsettled_sp_bits(
     }
     let th = engine.tier2_threshold
     let first_u = engine.tier2_first_user_proto_id.to_u64()
-    let words_to_scan = if nwords < 4u64 { nwords } else { 4u64 }
-    let start_w = engine.tier2_scan_word_cursor % nwords
-    engine.tier2_scan_word_cursor = (start_w + words_to_scan) % nwords
-    for step in 0u64..words_to_scan {
-        let wi = (start_w + step) % nwords
+    // Active frames have already been checked. Keep speculative probes
+    // bounded to eight words of the bitmap. Stop at the first nonempty
+    // word so dense modules don't touch hundreds of cold prototypes.
+    let first_word = first_u >> 6
+    if first_word >= nwords { return .None }
+    let span = nwords - first_word
+    for _ in 0..std.num.min(span, 8u64) {
+        if engine.tier2_scan_word_cursor >= span { engine.tier2_scan_word_cursor = 0 }
+        let wi = first_word + engine.tier2_scan_word_cursor
+        engine.tier2_scan_word_cursor += 1
         let bits = engine.tier2_unsettled_sp_bits[wi]
+        if bits == 0 { continue }
         while bits != 0u64 {
             let pu = wi * 64u64 + std.u64.trailing_zeros(bits)
             bits &= bits - 1u64
@@ -14984,14 +15202,23 @@ priv fn tier2_scan_unsettled_sp_bits(
             }
             let (calls, backedges) = aggregated_proto_hotness(engine, vm, pu)
             if calls >= th || backedges >= th {
+                // Only speculative scans need a fresh sample after rejection.
+                // One short batch is enough, capped by the configured threshold.
+                // The live stack checks above this scan can still retry immediately.
+                if engine.tier2_retry_counts.get_view(pid) is .Some(previous) {
+                    let sample = std.num.min(th, 32u64)
+                    if calls >= previous.0 && calls - previous.0 < sample
+                        && backedges >= previous.1 && backedges - previous.1 < sample { continue }
+                }
                 let epc = if !vm.protos[pu].arities.is_empty() { vm.protos[pu].arities[0u64].entry_pc } else { 0u32 }
-                if !tier2_is_settled(mut engine, vm, pid, epc) {
+                if !tier2_is_settled(mut engine, vm, pid, epc) && !tier2_skip_promotion(mut engine, vm, pid) {
                     let flags = (if backedges >= th { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
                         | (if calls >= th { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
                     return .Some((pid, epc, jolt.vm.value.NO_ID, flags))
                 }
             }
         }
+        break
     }
     .None
 }
@@ -15033,7 +15260,7 @@ priv fn fiber_find_hot_tier2_candidate(
             && !tier2_is_settled(mut engine, vm, pid, pc)
         {
             let (calls, backedges) = aggregated_proto_hotness(engine, vm, pu)
-            if calls >= th || backedges >= th {
+            if (calls >= th || backedges >= th) && !tier2_skip_promotion(mut engine, vm, pid) {
                 let flags = (if backedges >= th { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
                     | (if calls >= th { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
                 return .Some((pid, pc, fr.argc.to_u32(), flags))
@@ -15075,7 +15302,7 @@ priv fn sp_find_hot_tier2_candidate(
             && !tier2_is_settled(mut engine, vm, pid, pc)
         {
             let (calls, backedges) = aggregated_proto_hotness(engine, vm, pu)
-            if calls >= th || backedges >= th {
+            if (calls >= th || backedges >= th) && !tier2_skip_promotion(mut engine, vm, pid) {
                 let flags = (if backedges >= th { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
                     | (if calls >= th { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
                 return .Some((pid, pc, argc, flags))
@@ -15083,7 +15310,7 @@ priv fn sp_find_hot_tier2_candidate(
         }
     }
 
-    // 2. Bounded scan of unsettled Sparkplug user prototypes (<= 4 words per poll).
+    // 2. Bounded scan of unsettled Sparkplug user prototypes.
     tier2_scan_unsettled_sp_bits(mut engine, vm)
 }
 

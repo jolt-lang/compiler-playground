@@ -295,6 +295,14 @@ pub fn optimize_graph_for_group(
     timings.rep_ns += (std.perf.now_ns() - t_rep)
     rep_res?
 
+    // Representation selection introduces unboxed constants and conversions
+    // after the first LICM pass, and resolves dynamic loop comparisons.
+    let t_late = std.perf.now_ns()
+    ensure_cfg(mut w, mut timings)
+    let _ = pass_loop_opt(mut w, mut timings)
+    ensure_cfg(mut w, mut timings)
+    timings.loop_ns += std.perf.now_ns() - t_late
+
     let t_dce1 = std.perf.now_ns()
     pass_dce(vm, mut w, false)
     timings.gvn_dce_ns += (std.perf.now_ns() - t_dce1)
@@ -6565,13 +6573,11 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
             }
         }
         let .Some(p_idx) = param_idx_opt else { continue }
-        // Check preheader incoming init >= 0.
-        let init_val = jolt.opt.ir.NO_ID
-        for ei in 0..w.blk_edges[ph.to_u64()].len() {
-            if w.blk_edges[ph.to_u64()][ei].target == hdr && p_idx < w.blk_edges[ph.to_u64()][ei].args.len() {
-                init_val = strip_idx_wrappers(w, w.blk_edges[ph.to_u64()][ei].args[p_idx])
-            }
-        }
+        // A preheader has a single outgoing edge to the loop header.
+        let phu = ph.to_u64()
+        if p_idx >= w.blk_edges[phu][0].args.len() { continue }
+        let init = w.blk_edges[phu][0].args[p_idx]
+        let init_val = strip_idx_wrappers(w, init)
         if init_val == jolt.opt.ir.NO_ID { continue }
         let init_nonneg = if const_i64_of(w, init_val) is .Some(iv0) {
             iv0 >= 0i64
@@ -6580,7 +6586,12 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
             inf.range.known && inf.range.lo >= 0i64
         }
         if !init_nonneg { continue }
-        // Verify all backedges advance iv_cand by positive constant step.
+        // The true edge, not just the block, must dominate every removed
+        // check and every increment. A join could also run for i >= limit.
+        let body_blk = if term.op is .Branch { w.blk_edges[hu][0].target } else { w.blk_edges[hu][1].target }
+        if !in_loop[body_blk.to_u64()] || w.preds[body_blk.to_u64()].len() != 1u64 { continue }
+
+        // Verify all backedges advance iv_cand without wrapping negative.
         let iv_ok = true
         for bsi in 0..back_srcs.len() {
             let bsu = back_srcs[bsi].to_u64()
@@ -6592,7 +6603,16 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
                         iv_ok = false
                         break
                     }
-                    if is_iv_step_add(w, w.blk_edges[bsu][ei].args[p_idx], iv_cand).is_none() {
+                    let next = w.blk_edges[bsu][ei].args[p_idx]
+                    let .Some(step) = is_iv_step_add(w, next, iv_cand) else {
+                        iv_ok = false
+                        break
+                    }
+                    // i < limit proves that +1 fits. Larger strides need a
+                    // checked addition, which exits before a wrapped backedge.
+                    let op = w.nodes[strip_idx_wrappers(w, next).to_u64()].op
+                    if !dominates(w, body_blk, back_srcs[bsi])
+                        || (step != 1i64 && !(op is .I64AddChecked || op is .DynAdd)) {
                         iv_ok = false
                         break
                     }
@@ -6605,14 +6625,15 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
         }
         if !iv_ok { continue }
 
-        let body_blk = if term.op is .Branch { w.blk_edges[hu][0].target } else { w.blk_edges[hu][1].target }
-        if !in_loop[body_blk.to_u64()] { continue }
-
-        let phu = ph.to_u64()
         let ph_len = w.blk_nodes[phu].len()
         let ph_term = if ph_len > 0u64 { w.blk_nodes[phu][ph_len - 1u64] } else { jolt.opt.ir.NO_ID }
         let ph_snap = if ph_term != jolt.opt.ir.NO_ID { w.node_snapshot[ph_term.to_u64()] } else { jolt.opt.ir.NO_ID }
-        let can_hoist_guard = ph_snap != jolt.opt.ir.NO_ID && ph_snap.to_u64() < w.snapshots.len()
+        // Use the actual typed comparison operands. Stripping an unbox
+        // for identity tests must not introduce a new speculative unbox.
+        let limit = cond_n.b
+        let can_hoist_guard = ph_snap.to_u64() < w.snapshots.len()
+            && (cond_n.op is .I64Lt) && (w.nodes[init.to_u64()].rep is .I64)
+            && (w.nodes[limit.to_u64()].rep is .I64) && dominates(w, def_blk[limit.to_u64()], ph)
 
         // Eliminate ArrayBoundsCheck(iv, len) dominated by body_blk.
         let need_guard_lens: Vec<u32> = []
@@ -6629,9 +6650,10 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
                 if idx_base == iv_cand && len_blk != jolt.opt.ir.NO_ID && !in_loop[len_blk.to_u64()] {
                     if len_base == limit_raw {
                         eliminated.push(nid)
-                    } else if can_hoist_guard {
+                    } else if can_hoist_guard && (w.nodes[n.b.to_u64()].rep is .I64)
+                        && dominates(w, def_blk[n.b.to_u64()], ph) {
                         eliminated.push(nid)
-                        need_guard_lens.push(len_base)
+                        if !need_guard_lens.contains(n.b) { need_guard_lens.push(n.b) }
                     }
                 }
             }
@@ -6640,84 +6662,38 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
 
         // When limit != len, guard zero-trip safely in preheader: if init < limit { check limit - 1 < len }.
         if !need_guard_lens.is_empty() {
-            let orig_edge_opt: Option<u64> = .None
-            for ei in 0..w.blk_edges[phu].len() {
-                if w.blk_edges[phu][ei].target == hdr { orig_edge_opt = .Some(ei) }
-            }
-            if orig_edge_opt is .Some(oei) {
-                let ph_s = w.snapshots[ph_snap.to_u64()]
-                let ph_orig = ph_s.origin_idx
-                let bounds_snap = w.snapshots.len().to_u32()
-                w.snapshots.push(jolt.opt.ir.Snapshot {
-                    origin_idx: ph_s.origin_idx
-                    entry_start: ph_s.entry_start
-                    entry_count: ph_s.entry_count
-                    exit_reason: jolt.opt.abi.EXIT_BOUNDS.to_u8()
-                    flags: ph_s.flags
-                    dst_reg: ph_s.dst_reg
-                    pad: 0u16
-                })
-                let args_copy1: Vec<u32> = Vec.with_capacity(w.blk_edges[phu][oei].args.len())
-                let args_copy2: Vec<u32> = Vec.with_capacity(w.blk_edges[phu][oei].args.len())
-                for ai in 0..w.blk_edges[phu][oei].args.len() {
-                    let av = w.blk_edges[phu][oei].args[ai]
-                    args_copy1.push(av)
-                    args_copy2.push(av)
-                }
-                let init_i64 = if w.nodes[init_val.to_u64()].rep is .I64 {
-                    init_val
-                } else {
-                    let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, init_val, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), ph_orig, bounds_snap)
-                    insert_before_terminator(mut w, phu, u)
-                    u
-                }
-                let lim_i64 = if w.nodes[limit_raw.to_u64()].rep is .I64 {
-                    limit_raw
-                } else {
-                    let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, limit_raw, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), ph_orig, bounds_snap)
-                    insert_before_terminator(mut w, phu, u)
-                    u
-                }
-                let chk_blk = w.blk_nodes.len().to_u32()
-                let chk_nodes: Vec<u32> = []
-                let one_c = w_add_const(mut w, 1u64)
-                let one_n = w_new_node(mut w, jolt.opt.ir.Node { op: .ConstI64, rep: .I64, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: one_c }, jolt.opt.ir.Fact.exact_int(1i64), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
-                let max_i = w_new_node(mut w, jolt.opt.ir.Node.mk(.I64Sub, .I64, lim_i64, one_n, jolt.opt.ir.NO_ID), fact_int(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
-                chk_nodes.push(one_n)
-                chk_nodes.push(max_i)
-                for li in 0..need_guard_lens.len() {
-                    let lb = need_guard_lens[li]
-                    let len_i64 = if w.nodes[lb.to_u64()].rep is .I64 {
-                        lb
-                    } else {
-                        let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, lb, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), ph_orig, bounds_snap)
-                        chk_nodes.push(u)
-                        u
-                    }
-                    let bc = w_new_node(mut w, jolt.opt.ir.Node.mk(.ArrayBoundsCheck, .Void, max_i, len_i64, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top(), ph_orig, bounds_snap)
-                    chk_nodes.push(bc)
-                }
-                let cj = w_new_node(mut w, jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
-                chk_nodes.push(cj)
-                w.blk_nodes.push(move chk_nodes)
-                w.blk_params.push([])
-                w.blk_edges.push([WorkEdge { target: hdr, args: move args_copy1, flags: 0u16 }])
-                w.blk_flags.push(0u16)
-                w.blk_loop_depth.push(w.blk_loop_depth[phu])
-                w.blk_idom.push(ph)
-                w.blk_bc_pc.push(w.blk_bc_pc[hu])
+            let snap = w.snapshots[ph_snap.to_u64()]
+            snap.exit_reason = jolt.opt.abi.EXIT_BOUNDS.to_u8()
+            let bounds_snap = w.snapshots.len().to_u32()
+            w.snapshots.push(snap)
 
-                let trip = w_new_node(mut w, jolt.opt.ir.Node.mk(.I64Lt, .Bool, init_i64, lim_i64, jolt.opt.ir.NO_ID), fact_bool(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
-                w.nodes[ph_term.to_u64()] = jolt.opt.ir.Node.mk(.Branch, .Void, trip, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
-                insert_before_terminator(mut w, phu, trip)
-                w.blk_edges[phu] = [
-                    WorkEdge { target: chk_blk, args: [], flags: 0u16 },
-                    WorkEdge { target: hdr, args: move args_copy2, flags: 0u16 }
-                ]
-                w.cfg_dirty = true
-            } else {
-                continue
+            let chk_blk = w.blk_nodes.len().to_u32()
+            let one_c = w_add_const(mut w, 1u64)
+            let one_n = w_new_node(mut w, jolt.opt.ir.Node { op: .ConstI64, rep: .I64, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: one_c }, jolt.opt.ir.Fact.exact_int(1i64), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+            let max_i = w_new_node(mut w, jolt.opt.ir.Node.mk(.I64Sub, .I64, limit, one_n, jolt.opt.ir.NO_ID), fact_int(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+            let chk_nodes: Vec<u32> = [one_n, max_i]
+            for len in need_guard_lens {
+                let bc = w_new_node(mut w, jolt.opt.ir.Node.mk(.ArrayBoundsCheck, .Void, max_i, len, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top(), snap.origin_idx, bounds_snap)
+                chk_nodes.push(bc)
             }
+            let cj = w_new_node(mut w, jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+            chk_nodes.push(cj)
+            w.blk_nodes.push(move chk_nodes)
+            w.blk_params.push([])
+            let args = w.blk_edges[phu][0].args.clone()
+            w.blk_edges.push([WorkEdge { target: hdr, args: move args, flags: 0u16 }])
+            w.blk_flags.push(0u16)
+            w.blk_loop_depth.push(w.blk_loop_depth[phu])
+            w.blk_idom.push(ph)
+            w.blk_bc_pc.push(w.blk_bc_pc[hu])
+
+            let trip = w_new_node(mut w, jolt.opt.ir.Node.mk(.I64Lt, .Bool, init, limit, jolt.opt.ir.NO_ID), fact_bool(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+            w.nodes[ph_term.to_u64()] = jolt.opt.ir.Node.mk(.Branch, .Void, trip, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+            insert_before_terminator(mut w, phu, trip)
+            let skip = std.mem.replace(mut w.blk_edges[phu][0], WorkEdge { target: chk_blk, args: [], flags: 0u16 })
+            w.blk_edges[phu].push(move skip)
+            w.cfg_dirty = true
+            ensure_cfg(mut w, mut timings)
         }
 
         for eid in eliminated {
@@ -7624,11 +7600,10 @@ priv fn pass_rep_select(mut w: WorkIr, gctx: GroupOptContext) -> Result<(), str>
                 }
             }
 
+            // Range refinement has served its purpose. Keeping it as a
+            // copy forces two registers for one index across calls/exits.
             if n.op is .PiRefine {
-                let src = w_canon(w, n.a)
-                w.nodes[nid.to_u64()].a = src
-                w.nodes[nid.to_u64()].rep = w.nodes[src.to_u64()].rep
-                out_list.push(nid)
+                w_replace(mut w, nid, n.a)
                 continue
             }
 

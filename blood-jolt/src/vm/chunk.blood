@@ -71,7 +71,7 @@ priv struct Step {
     plan: Unary
 }
 
-priv fn append_step(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<(Step, jolt.vm.value.JVal)> {
+priv fn reducing_step(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<(Step, jolt.vm.value.JVal)> {
     if !f.is_obj() { return .None }
     let u = f.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
@@ -104,24 +104,33 @@ priv fn append_step(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<(Step,
     .Some((Step { filter, plan: move plan }, upvalues.get(1)))
 }
 
-// Only a chain ending in the built-in conj can use a private builder.
-// No calls or VM-visible writes occur before every input succeeds. Leave
-// the completion arity to transduce, including when no element survived.
-pub fn try_append_steps(
+// A pure map/filter chain can feed a checked numeric reducer or a
+// private vector builder. Nothing is published on a miss. Leave the
+// completion arity to transduce, even if no element survived.
+pub fn try_reducing_steps(
     mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal,
     coll: jolt.vm.value.JVal, first: i64, stride: i64, n: u64
 ) -> jolt.vm.value.JVal {
     let miss = jolt.vm.value.JVal.nil()
     let steps: Vec<Step> = []
     let rf = f
-    while !rf.is_host_fn() {
-        if steps.len() >= 8 { return miss }
-        let .Some((step, next)) = append_step(vm, rf) else { return miss }
+    while steps.len() < 8 && reducing_step(vm, rf) is .Some((step, next)) {
         steps.push(move step)
         rf = next
     }
-    if steps.is_empty() || rf.as_host_fn_id() != jolt.vm.eval.HFN_ST_CONJ { return miss }
-    let .Ok(out) = jolt.vm.ops.vec_transient_checked(mut vm.heap, init) else { return miss }
+    if steps.is_empty() { return miss }
+    let plan = jolt.vm.chunk_math.Program.new()
+    let numeric = init.is_fixnum()
+    let acc = 0i64
+    let out = if numeric {
+        if !jolt.vm.chunk_math.prepare(mut plan, vm, rf, 2) { return miss }
+        acc = init.as_fixnum()
+        miss
+    } else {
+        if !rf.is_host_fn() || rf.as_host_fn_id() != jolt.vm.eval.HFN_ST_CONJ { return miss }
+        let .Ok(v) = jolt.vm.ops.vec_transient_checked(mut vm.heap, init) else { return miss }
+        v
+    }
     let changed = false
     for i in 0..n {
         let item = if stride == 0 {
@@ -134,11 +143,17 @@ pub fn try_append_steps(
                 if !jolt.vm.value.is_truthy(v) { break false }
             } else { item = v }
         } else { true }
-        if keep {
+        if !keep { continue }
+        if numeric {
+            if !item.is_fixnum() { return miss }
+            acc = jolt.vm.chunk_math.run(mut plan, acc, item.as_fixnum())
+            if acc == jolt.vm.chunk_math.MISS { return miss }
+        } else {
             if jolt.vm.ops.tvec_conj(mut vm.heap, out, item).is_err() { return miss }
             changed = true
         }
     }
+    if numeric { return jolt.vm.value.JVal.fixnum(acc) }
     if !changed { return init }
     jolt.vm.ops.tvec_persistent(mut vm.heap, out).ok() ?? miss
 }
@@ -204,32 +219,37 @@ priv fn try_transform(
         }
         .ChunkedSeq { chunk_vec, offset, len, .. } => {
             if offset >= len || len - offset > 32 { return false }
-            transform_leaf(vm.heap, chunk_vec, offset, (len - offset).to_u64(), mut out, mut plan, filter)
+            transform_vector(vm.heap, chunk_vec, offset, (len - offset).to_u64(), mut out, mut plan, filter)
         }
         .Vector { count, .. } if count > 0 => {
-            transform_leaf(vm.heap, input, 0, std.num.min(count.to_u64(), 32u64), mut out, mut plan, filter)
+            transform_vector(vm.heap, input, 0, std.num.min(count.to_u64(), 32u64), mut out, mut plan, filter)
         }
         .SubVec { start, end, .. } if start < end => {
-            // A view can start partway through a leaf. transform_leaf
-            // declines if the logical chunk spans two physical leaves.
-            transform_leaf(vm.heap, input, 0, std.num.min((end - start).to_u64(), 32u64), mut out, mut plan, filter)
+            transform_vector(vm.heap, input, 0, std.num.min((end - start).to_u64(), 32u64), mut out, mut plan, filter)
         }
         .VecSeq { vec_val, idx, end, rev: false, .. } if idx < end => {
             let n = std.num.min((end - idx).to_u64(), 32u64)
-            transform_leaf(vm.heap, vec_val, idx, n, mut out, mut plan, filter)
+            transform_vector(vm.heap, vec_val, idx, n, mut out, mut plan, filter)
         }
         _ => false
     }
 }
 
-priv fn transform_leaf(
+priv fn transform_vector(
     heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, offset: u32, n: u64, mut out: Output,
     mut plan: Unary, filter: bool
 ) -> bool {
-    let .Some(xs) = jolt.vm.ops.vec_chunk(heap, v, offset) else { return false }
-    if xs.len() < n { return false }
-    for i in 0..n {
-        if !append(heap, mut out, mut plan, filter, jolt.vm.value.JVal { word: xs[i] }) { return false }
+    // A subvector or relaxed tree can span several leaves. The staged
+    // values stay private until the entire logical chunk succeeds.
+    let pos = 0u64
+    while pos < n {
+        let .Some(xs) = jolt.vm.ops.vec_chunk(heap, v, offset + pos.to_u32()) else { return false }
+        let take = std.num.min(n - pos, xs.len())
+        if take == 0 { return false }
+        for i in 0..take {
+            if !append(heap, mut out, mut plan, filter, jolt.vm.value.JVal { word: xs[i] }) { return false }
+        }
+        pos += take
     }
     true
 }

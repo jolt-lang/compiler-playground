@@ -131,7 +131,17 @@ pub fn BootTimingStats.init_ms(stats: BootTimingStats) -> u64 {
     stats.init_ns / 1_000_000u64
 }
 
+priv struct CacheWrite {
+    name: str
+    source_hash: u64
+    dep_macro_hash: u64
+    encoded: jolt.comp.cache.EncodedNsWithSummary
+}
+
 pub struct Loader {
+    defer_writes: bool = false
+    pending: Option<CacheWrite> = .None
+    pending_summary: Option<CacheWrite> = .None
     pub roots: Vec<str>
     pub cache: jolt.comp.cache.CacheConfig
     pub bundles: Vec<jolt.comp.bundle.BundleIndex>
@@ -510,14 +520,25 @@ priv fn split_fqcn(fqcn: str) -> (str, str) {
     }
 }
 
-priv fn split_qualified_sym_str(s: str) -> Option<(str, str)> {
+priv fn qualified_sym_separator(s: str) -> Option<u64> {
     let b: [u8] = s
     for i in 0..b.len() {
         if b[i] == '/' && i > 0 && i + 1 < b.len() {
-            let ns_v: view str = s[0..i]
-            let nm_v: view str = s[(i + 1)..s.len()]
-            return .Some((ns_v.to_owned(), nm_v.to_owned()))
+            return .Some(i)
         }
+    }
+    .None
+}
+
+priv fn requiring_resolve_name(heap: jolt.vm.heap.Heap, arg: jolt.vm.value.JVal) -> Option<str> {
+    let v = unwrap_quote_sym(heap, arg)
+    if jolt.comp.form.symbol_spelling_id(heap, v) is .Some(id) {
+        let spelling = heap.intern.sym_spellings.entries[id.to_u64()]
+        if spelling.ns.is_some() {
+            return .Some(spelling.full.clone())
+        }
+    } else if v.is_string() {
+        return .Some(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
     }
     .None
 }
@@ -1002,15 +1023,7 @@ priv fn dispatch_loader_host(
             if args.len() != 1 {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "requiring-resolve expects 1 qualified symbol", jolt.vm.value.JVal.nil()))
             }
-            let sym_v = unwrap_quote_sym(vm.heap, args[0])
-            let qstr: Option<str> = if jolt.comp.form.symbol_parts(vm.heap, sym_v) is .Some((.Some(sn), nm)) {
-                .Some("$sn/$nm")
-            } else if sym_v.is_string() {
-                .Some(jolt.vm.intern.get_str(vm.heap.intern.strings, sym_v.as_string_id()))
-            } else {
-                .None
-            }
-            let .Some(qsym) = qstr else {
+            let .Some(qsym) = requiring_resolve_name(vm.heap, args[0]) else {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "requiring-resolve expects a qualified symbol", jolt.vm.value.JVal.nil()))
             }
             return match requiring_resolve_with_gc(mut loader, mut vm, qsym, host_dispatch_gc) {
@@ -2846,6 +2859,9 @@ priv fn discover_transitive(
     mut vm: jolt.vm.eval.Vm,
     seeds: [str]
 ) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // A new discovery (including load-file or a reload) can read the
+    // directory and its sidecars. Publish any prior entry first.
+    flush_pending(mut loader)
     let index = jolt.comp.cache.CacheIndex.discover(loader.cache)
     let frontier: Vec<str> = []
     let queued: Set<str> = Set.new()
@@ -3039,20 +3055,13 @@ priv fn eval_requiring_resolve_args(
     if args.len() != 1 {
         return .Err(mk_diag("requiring-resolve requires 1 qualified symbol", file, 0, 0))
     }
-    let sym_v = unwrap_quote_sym(vm.heap, args[0])
-    let qstr: Option<str> = if jolt.comp.form.symbol_parts(vm.heap, sym_v) is .Some((.Some(sn), nm)) {
-        .Some("$sn/$nm")
-    } else if sym_v.is_string() {
-        .Some(jolt.vm.intern.get_str(vm.heap.intern.strings, sym_v.as_string_id()))
-    } else {
-        .None
-    }
-    let .Some(fq) = qstr else {
+    let .Some(fq) = requiring_resolve_name(vm.heap, args[0]) else {
         return .Err(mk_diag("requiring-resolve requires a namespace-qualified symbol", file, 0, 0))
     }
     let res = requiring_resolve_with_gc(mut loader, mut vm, fq, host_dispatch_gc)?
-    if split_qualified_sym_str(fq) is .Some((dep_ns, _)) {
-        push_unique(mut recorded_deps, move dep_ns)
+    if qualified_sym_separator(fq) is .Some(i) {
+        let dep_ns: view str = fq[0..i]
+        push_unique(mut recorded_deps, dep_ns.to_owned())
     }
     match res {
         .Some(vid) => .Ok(jolt.vm.value.JVal.var_id(vid))
@@ -3559,6 +3568,117 @@ priv fn eval_top_level_form(
 // Claimed namespace loading (cache hit fast-path + source compile + save)
 // ============================================================================
 
+priv enum WriteResult {
+    Done
+    CacheError(str)
+    SummaryError(str)
+}
+
+priv fn write_entry(
+    cache: jolt.comp.cache.CacheConfig, name: str, source_hash: u64, dep_hash: u64,
+    encoded: jolt.comp.cache.EncodedNsWithSummary
+) -> WriteResult needs { std.sys.Fs } {
+    if jolt.comp.cache.write_cache_entry(cache, name, source_hash, dep_hash, encoded.artifact_bytes) is .Err(msg) {
+        return .CacheError(move msg)
+    }
+    write_sidecar(cache, name, source_hash, dep_hash, encoded.summary_bytes)
+}
+
+priv fn write_sidecar(
+    cache: jolt.comp.cache.CacheConfig, name: str, source_hash: u64, dep_hash: u64, bytes: [u8]
+) -> WriteResult needs { std.sys.Fs } {
+    if !bytes.is_empty() {
+        if jolt.comp.summary.write_summary_entry(cache, name, source_hash, dep_hash, bytes) is .Err(msg) {
+            return .SummaryError(move msg)
+        }
+    }
+    .Done
+}
+
+priv fn report_write(mut loader: Loader, name: str, result: WriteResult) {
+    match result {
+        .Done => {}
+        .CacheError(msg) => {
+            loader.stats.cache_write_errors += 1
+            if loader.verbose { loader.cache_write_diagnostics.push("jolt cache write failed ($name): $msg") }
+        }
+        .SummaryError(msg) => {
+            if loader.verbose { loader.cache_write_diagnostics.push("jolt summary write failed ($name): $msg") }
+        }
+    }
+}
+
+priv fn flush_sidecar(mut loader: Loader) needs { std.sys.Fs } {
+    let .Some(w) = std.mem.replace(mut loader.pending_summary, .None) else { return }
+    let result = write_sidecar(loader.cache, w.name, w.source_hash, w.dep_macro_hash, w.encoded.summary_bytes)
+    report_write(mut loader, w.name, result)
+}
+
+priv fn flush_pending(mut loader: Loader) needs { std.sys.Fs } {
+    if !loader.pending.is_some() && !loader.pending_summary.is_some() { return }
+    let start = std.perf.now_ns()
+    flush_sidecar(mut loader)
+    if std.mem.replace(mut loader.pending, .None) is .Some(w) {
+        let result = write_entry(loader.cache, w.name, w.source_hash, w.dep_macro_hash, w.encoded)
+        report_write(mut loader, w.name, result)
+    }
+    loader.stats.write_cache_ns += std.perf.now_ns() - start
+}
+
+// Publish each summary only after its bytecode has been committed. Overlap
+// it with the next distinct namespace's write and the current encoding.
+// Join both writers before any compilation, initialization or cache read.
+priv fn encode_entry(
+    mut loader: Loader, vm: jolt.vm.eval.Vm, spec: jolt.comp.cache.CachedNsSpec,
+    entries: [u32], vars: [u32], source_hash: u64, dep_hash: u64,
+    findings: [jolt.comp.cache.CachedReflectionFinding]
+) -> Result<jolt.comp.cache.EncodedNsWithSummary, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    if !loader.write_opt_summaries {
+        let bytes = if findings.is_empty() {
+            jolt.comp.cache.encode_cached_ns(vm, spec, entries, vars, source_hash, dep_hash)?
+        } else {
+            jolt.comp.cache.encode_cached_ns_with_findings(vm, spec, entries, vars, source_hash, dep_hash, findings)?
+        }
+        return .Ok(jolt.comp.cache.EncodedNsWithSummary { artifact_bytes: move bytes, summary_bytes: [] })
+    }
+    let .Some(prev) = std.mem.replace(mut loader.pending, .None) else {
+        return if findings.is_empty() {
+            jolt.comp.cache.encode_cached_ns_with_summary(vm, spec, entries, vars, source_hash, dep_hash)
+        } else {
+            jolt.comp.cache.encode_cached_ns_with_summary_and_findings(vm, spec, entries, vars, source_hash, dep_hash, findings)
+        }
+    }
+    if loader.pending_summary is .Some(w) && w.name == prev.name { flush_sidecar(mut loader) }
+    let ready = std.mem.replace(mut loader.pending_summary, .None)
+    let cache = loader.cache
+    let (next, commit) = scope {
+        let writer = fork {
+            jolt.comp.cache.write_cache_entry(cache, prev.name, prev.source_hash, prev.dep_macro_hash, prev.encoded.artifact_bytes)
+        }
+        let sidecar = fork {
+            if ready is .Some(w) {
+                write_sidecar(cache, w.name, w.source_hash, w.dep_macro_hash, w.encoded.summary_bytes)
+            } else { WriteResult.Done }
+        }
+        let next = if findings.is_empty() {
+            jolt.comp.cache.encode_cached_ns_with_summary(vm, spec, entries, vars, source_hash, dep_hash)
+        } else {
+            jolt.comp.cache.encode_cached_ns_with_summary_and_findings(vm, spec, entries, vars, source_hash, dep_hash, findings)
+        }
+        let result = std.tasks.Task.join_ok(move sidecar)
+        let commit = std.tasks.Task.join_ok(move writer)
+        if ready is .Some(w) { report_write(mut loader, w.name, result) }
+        (move next, move commit)
+    }
+    if commit is .Err(msg) {
+        report_write(mut loader, prev.name, .CacheError(move msg))
+    } else if !prev.encoded.summary_bytes.is_empty() {
+        prev.encoded.artifact_bytes = []
+        loader.pending_summary = .Some(move prev)
+    }
+    move next
+}
+
 priv fn compile_and_exec_tree(
     mut loader: Loader,
     mut vm: jolt.vm.eval.Vm,
@@ -3684,100 +3804,22 @@ priv fn compile_and_exec_tree(
                 def_var_ids.push(vid)
             }
         }
-        if loader.write_opt_summaries {
-            let encoded_res = if st.reflection_findings.is_empty() {
-                jolt.comp.cache.encode_cached_ns_with_summary(
-                    vm,
-                    spec,
-                    st.entry_proto_ids.view_of(),
-                    def_var_ids.view_of(),
-                    source_hash,
-                    dep_macro_hash
-                )
+        let next = encode_entry(
+            mut loader, vm, spec, st.entry_proto_ids, def_var_ids, source_hash, dep_macro_hash, st.reflection_findings.view_of()
+        )
+        if next is .Ok(encoded) {
+            if want_disk_cache && loader.defer_writes && !capturing {
+                loader.pending = .Some(CacheWrite {
+                    name: ns_name.clone(), source_hash, dep_macro_hash, encoded: move encoded
+                })
             } else {
-                jolt.comp.cache.encode_cached_ns_with_summary_and_findings(
-                    vm,
-                    spec,
-                    st.entry_proto_ids.view_of(),
-                    def_var_ids.view_of(),
-                    source_hash,
-                    dep_macro_hash,
-                    st.reflection_findings.view_of()
-                )
-            }
-            if encoded_res is .Ok(encoded) {
                 if want_disk_cache {
-                    if jolt.comp.cache.write_cache_entry(
-                        loader.cache,
-                        ns_name,
-                        source_hash,
-                        dep_macro_hash,
-                        encoded.artifact_bytes.view_of()
-                    ) is .Err(msg) {
-                        loader.stats.cache_write_errors += 1
-                        if loader.verbose {
-                            let diag_msg = "jolt cache write failed ($ns_name): $msg"
-                            loader.cache_write_diagnostics.push(diag_msg)
-                        }
-                    } else if !encoded.summary_bytes.is_empty() {
-                        if jolt.comp.summary.write_summary_entry(
-                            loader.cache,
-                            ns_name,
-                            source_hash,
-                            dep_macro_hash,
-                            encoded.summary_bytes.view_of()
-                        ) is .Err(smsg) {
-                            if loader.verbose {
-                                let diag_msg = "jolt summary write failed ($ns_name): $smsg"
-                                loader.cache_write_diagnostics.push(diag_msg)
-                            }
-                        }
-                    }
+                    let result = write_entry(loader.cache, ns_name, source_hash, dep_macro_hash, encoded)
+                    report_write(mut loader, ns_name, result)
                 }
                 if capturing {
                     captured_encoded = .Some(move encoded.artifact_bytes)
                     captured_summary = move encoded.summary_bytes
-                }
-            }
-        } else {
-            let encoded_bytes_res = if st.reflection_findings.is_empty() {
-                jolt.comp.cache.encode_cached_ns(
-                    vm,
-                    spec,
-                    st.entry_proto_ids.view_of(),
-                    def_var_ids.view_of(),
-                    source_hash,
-                    dep_macro_hash
-                )
-            } else {
-                jolt.comp.cache.encode_cached_ns_with_findings(
-                    vm,
-                    spec,
-                    st.entry_proto_ids.view_of(),
-                    def_var_ids.view_of(),
-                    source_hash,
-                    dep_macro_hash,
-                    st.reflection_findings.view_of()
-                )
-            }
-            if encoded_bytes_res is .Ok(encoded_bytes) {
-                if want_disk_cache {
-                    if jolt.comp.cache.write_cache_entry(
-                        loader.cache,
-                        ns_name,
-                        source_hash,
-                        dep_macro_hash,
-                        encoded_bytes.view_of()
-                    ) is .Err(msg) {
-                        loader.stats.cache_write_errors += 1
-                        if loader.verbose {
-                            let diag_msg = "jolt cache write failed ($ns_name): $msg"
-                            loader.cache_write_diagnostics.push(diag_msg)
-                        }
-                    }
-                }
-                if capturing {
-                    captured_encoded = .Some(move encoded_bytes)
                 }
             }
         }
@@ -4228,7 +4270,17 @@ priv fn load_ns_internal(
         let _ = reloaded_set.insert(ns_name.clone())
     }
 
-    match load_ns_claimed(mut loader, mut vm, ns_name, reload, reload_all, mut reloaded_set, host_dispatch_gc) {
+    // At most one encoded namespace and one earlier sidecar are staged.
+    // Drain both before returning the outermost claim, including on error.
+    let outer = !loader.defer_writes && loader.parallel_enabled && !reload && !reload_all
+        && loader.cache.enabled && loader.write_opt_summaries && loader.parsed.len() >= loader.parallel_threshold
+    if outer { loader.defer_writes = true }
+    let res = load_ns_claimed(mut loader, mut vm, ns_name, reload, reload_all, mut reloaded_set, host_dispatch_gc)
+    if outer {
+        loader.defer_writes = false
+        flush_pending(mut loader)
+    }
+    match res {
         .Ok(()) => {
             set_claim_state(mut loader, mut vm, ns_name, .Loaded)
             let _ = loader.failed_ns.remove(ns_name)
@@ -4414,15 +4466,37 @@ pub fn load_file_with_gc(
     }
 }
 
+// Only a completed VM claim permits skipping the loader. A namespace can have
+// mappings during initialization or after a failed load. Always consult the
+// live mapping so a reload or remove-ns cannot leave a stale Var here.
+priv fn resolve_loaded_in_ns(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Option<u32> {
+    if !(vm.load_state.claim_of(ns_name) is .Some(.Loaded)) {
+        return .None
+    }
+    jolt.vm.var_ns.find_var(vm.env, ns_name, var_name)
+}
+
+pub fn resolve_loaded_var(vm: jolt.vm.eval.Vm, qualified_sym: str) -> Option<u32> {
+    let .Some(i) = qualified_sym_separator(qualified_sym) else { return .None }
+    let ns_name: view str = qualified_sym[0..i]
+    let var_name: view str = qualified_sym[(i + 1)..qualified_sym.len()]
+    resolve_loaded_in_ns(vm, ns_name, var_name)
+}
+
 pub fn requiring_resolve_with_gc(
     mut loader: Loader,
     mut vm: jolt.vm.eval.Vm,
     qualified_sym: str,
     host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<Option<u32>, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let .Some((ns_name, var_name)) = split_qualified_sym_str(qualified_sym) else {
+    let .Some(i) = qualified_sym_separator(qualified_sym) else {
         return .Err(mk_diag("requiring-resolve requires a namespace-qualified symbol: $qualified_sym", "", 0, 0))
     }
-    load_ns_with_gc(mut loader, mut vm, ns_name, host_dispatch_gc)?
+    let ns_name: view str = qualified_sym[0..i]
+    let var_name: view str = qualified_sym[(i + 1)..qualified_sym.len()]
+    if resolve_loaded_in_ns(vm, ns_name, var_name) is .Some(vid) {
+        return .Ok(.Some(vid))
+    }
+    load_ns_with_gc(mut loader, mut vm, ns_name.to_owned(), host_dispatch_gc)?
     .Ok(jolt.vm.var_ns.find_var(vm.env, ns_name, var_name))
 }
