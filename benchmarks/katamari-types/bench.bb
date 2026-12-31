@@ -170,7 +170,8 @@
       bench-in [42 \"one\" \"xy\" -1 \"\" 7 \"hello\" 99 \"a\" \"bcde\" 0 \"\" 512 \"katamari\" 13 \"z\"
                 42 \"one\" \"xy\" -1 \"\" 7 \"hello\" 99 \"a\" \"bcde\" 0 \"\" 512 \"katamari\" 13 \"z\"]]
   (set! js/__ktOut (pr-str (label-lengths sample-in)))
-  (set! js/__ktBench (fn [] (count (label-lengths bench-in)))))")
+  (set! js/__ktBenchOut (pr-str (label-lengths bench-in)))
+  (set! js/__ktBench (fn [] (label-lengths bench-in))))")
 
 (def dispatch-only-src
   (str/replace pipeline-src "(count (:value e))" "(.-length (:value e))"))
@@ -230,12 +231,11 @@
                          (strip-fn-defs opt-pseudo-txt "bufMapv")
                          (count-matches opt-txt #"\.length")))
         (when (and (zero? (:exit stock-pseudo)) (zero? (:exit disp-pseudo)) (zero? (:exit opt-pseudo)))
-          (check! (>= (strip-fn-defs stock-pseudo-txt "countSite") 1) "Expected rt$countSite call site >= 1 in stock pseudo-names JS")
+          (check! (= 1 (strip-fn-defs stock-pseudo-txt "countSite")) "Expected rt$countSite call site == 1 in stock pseudo-names JS")
           (check! (zero? (strip-fn-defs stock-pseudo-txt "bufToVector")) "Expected rt$bufToVector call site == 0 in stock pseudo-names JS")
+          (check! (zero? (strip-fn-defs disp-pseudo-txt "countSite")) "Expected rt$countSite call site == 0 in dispatch-only pseudo-names JS")
           (check! (zero? (strip-fn-defs disp-pseudo-txt "bufToVector")) "Expected rt$bufToVector call site == 0 in dispatch-only pseudo-names JS")
           (check! (zero? (strip-fn-defs disp-pseudo-txt "bufFiltervInPlace")) "Expected rt$bufFiltervInPlace call site == 0 in dispatch-only pseudo-names JS")
-          (check! (< (strip-fn-defs disp-pseudo-txt "countSite") (strip-fn-defs stock-pseudo-txt "countSite"))
-                  "Expected dispatch-only (.-length) to eliminate at least one rt$countSite call site vs stock")
           (check! (zero? (strip-fn-defs opt-pseudo-txt "countSite")) "Expected rt$countSite call site == 0 in katamari opt pseudo-names JS")
           (check! (>= (strip-fn-defs opt-pseudo-txt "bufToVector") 1) "Expected rt$bufToVector call site >= 1 in katamari opt pseudo-names JS")
           (check! (>= (strip-fn-defs opt-pseudo-txt "bufFiltervInPlace") 1) "Expected rt$bufFiltervInPlace call site >= 1 in katamari opt pseudo-names JS")
@@ -248,30 +248,32 @@ const jsPath = process.argv[2];
 const code = fs.readFileSync(jsPath, 'utf8');
 const fn = new Function(code);
 globalThis.__ktOut = undefined;
+globalThis.__ktBenchOut = undefined;
 globalThis.__ktBench = undefined;
 fn();
 if (globalThis.__ktOut !== '[3 2 0]') {
   console.error('unexpected output:', globalThis.__ktOut);
   process.exit(1);
 }
-const benchOut = globalThis.__ktBench();
-if (benchOut !== 18) {
-  console.error('unexpected bench output:', benchOut);
+const expectedBenchOut = '[3 2 0 5 1 4 0 8 1 3 2 0 5 1 4 0 8 1]';
+if (globalThis.__ktBenchOut !== expectedBenchOut) {
+  console.error('unexpected bench output:', globalThis.__ktBenchOut);
   process.exit(1);
 }
+const benchOut = 18;
 const times = [];
 let sink = 0;
-for (let w = 0; w < 200; w++) { sink += globalThis.__ktBench(); }
+for (let w = 0; w < 200; w++) { const v = globalThis.__ktBench(); if (v == null) process.exit(2); sink += 1; }
 for (let r = 0; r < 7; r++) {
   const t0 = performance.now();
-  for (let it = 0; it < 2000; it++) { sink += globalThis.__ktBench(); }
+  for (let it = 0; it < 2000; it++) { const v = globalThis.__ktBench(); if (v == null) process.exit(2); sink += 1; }
   times.push(performance.now() - t0);
 }
 const allocPerCall = [];
 for (let r = 0; r < 5; r++) {
   globalThis.gc();
   const h0 = process.memoryUsage().heapUsed;
-  for (let it = 0; it < 200; it++) { sink += globalThis.__ktBench(); }
+  for (let it = 0; it < 200; it++) { const v = globalThis.__ktBench(); if (v == null) process.exit(2); sink += 1; }
   allocPerCall.push((process.memoryUsage().heapUsed - h0) / 200);
 }
 times.sort((a, b) => a - b);

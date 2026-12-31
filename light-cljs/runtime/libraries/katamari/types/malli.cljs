@@ -338,7 +338,30 @@
               _ (when has-opts
                   (translate-opts-map (nth items 1) path #{} findings-atom ":enum"))]
           (if (< start-idx n)
-            (str "[:enum " (str/join " " (map node-raw (subvec items start-idx))) "]")
+            (let [kept (loop [i start-idx acc []]
+                         (if (>= i n)
+                           acc
+                           (let [mnode (strip-meta (nth items i))
+                                 mk (:kind mnode)
+                                 mraw (or (:raw mnode) "")
+                                 scalar? (or (= mk :nil)
+                                             (= mk :boolean)
+                                             (= mk :keyword)
+                                             (= mk :string)
+                                             (= mk :symbol)
+                                             (and (= mk :number) (not (str/includes? mraw "."))))]
+                             (if scalar?
+                               (recur (inc i) (conj acc (node-raw (nth items i))))
+                               (do
+                                 (swap! findings-atom conj (finding (push-path path (str i))
+                                                                    :lossy-conversion
+                                                                    "dropped unsupported compound :enum member"))
+                                 (recur (inc i) acc))))))]
+              (if (seq kept)
+                (str "[:enum " (str/join " " kept) "]")
+                (do
+                  (swap! findings-atom conj (finding path :parse-error "malformed :enum schema"))
+                  ":any")))
             (do
               (swap! findings-atom conj (finding path :parse-error "malformed :enum schema"))
               ":any")))

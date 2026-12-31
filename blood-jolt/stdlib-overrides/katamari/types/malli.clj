@@ -19,11 +19,11 @@
         (= t "m/decoder")
         (= t "m/encoder"))))
 
-(defn- format-opts [m path findings]
+(defn- format-opts [m allowed path findings]
   (let [opts (reduce-kv
                (fn [acc k v]
                  (cond
-                   (or (= k :min) (= k :max) (= k :closed))
+                   (contains? allowed k)
                    (conj acc (str (pr-str k) " " (pr-str v)))
                    (and (keyword? k)
                         (or (= (namespace k) "decode") (= (namespace k) "encode")))
@@ -105,7 +105,7 @@
         (cond
           (= 1 (count schema)) ":int"
           (and (= 2 (count schema)) (map? (second schema)))
-          (if-let [os (format-opts (second schema) path findings)]
+          (if-let [os (format-opts (second schema) #{:min :max} path findings)]
             (str "[:int " os "]")
             ":int")
           :else
@@ -115,7 +115,7 @@
 
         :map
         (let [has-opts? (map? (second schema))
-              mopts (when has-opts? (format-opts (second schema) path findings))
+              mopts (when has-opts? (format-opts (second schema) #{:closed} path findings))
               entries (if has-opts? (subvec schema 2) (subvec schema 1))
               parts (cond-> [":map"] mopts (conj mopts))
               parts (reduce
@@ -175,7 +175,7 @@
         (let [epath (push-path path "0")]
           (cond
             (and (= 3 (count schema)) (map? (nth schema 1)))
-            (let [vopts (format-opts (nth schema 1) path findings)
+            (let [vopts (format-opts (nth schema 1) #{:min :max} path findings)
                   es (translate-schema (nth schema 2) epath findings)]
               (if vopts (str "[:vector " vopts " " es "]") (str "[:vector " es "]")))
             (= 2 (count schema))
@@ -218,7 +218,8 @@
 
         :enum
         (let [has-opts? (and (>= (count schema) 2) (map? (second schema)))
-              vals (if has-opts? (subvec schema 2) (subvec schema 1))]
+              vals (if has-opts? (subvec schema 2) (subvec schema 1))
+              start-idx (if has-opts? 2 1)]
           (when has-opts?
             (doseq [[k _] (second schema)]
               (if (and (keyword? k) (or (= (namespace k) "decode") (= (namespace k) "encode")))
@@ -229,7 +230,24 @@
                                       :kind :lossy-conversion
                                       :message (str "dropped unsupported :enum option " k)}))))
           (if (seq vals)
-            (str "[:enum " (str/join " " (map pr-str vals)) "]")
+            (let [kept (loop [i 0 acc []]
+                         (if (>= i (count vals))
+                           acc
+                           (let [v (nth vals i)
+                                 scalar? (or (nil? v) (boolean? v) (integer? v)
+                                             (keyword? v) (string? v) (symbol? v))]
+                             (if scalar?
+                               (recur (inc i) (conj acc (pr-str v)))
+                               (do
+                                 (swap! findings conj {:path (push-path path (str (+ start-idx i)))
+                                                       :kind :lossy-conversion
+                                                       :message "dropped unsupported compound :enum member"})
+                                 (recur (inc i) acc))))))]
+              (if (seq kept)
+                (str "[:enum " (str/join " " kept) "]")
+                (do
+                  (swap! findings conj {:path path :kind :parse-error :message "malformed :enum schema"})
+                  ":any")))
             (do
               (swap! findings conj {:path path :kind :parse-error :message "malformed :enum schema"})
               ":any")))

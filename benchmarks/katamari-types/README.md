@@ -34,9 +34,9 @@ bb benchmarks/katamari-types/bench.bb
 | Reflection warnings (`*warn-on-reflection* true`) | 3 | 3 |
 | Warm JBC1 cache (`--source-paths` `require`, `files=1`, `mtime_unchanged=true`, cold / warm warnings) | n/a | 3 / 3 |
 | Ambiguous `(.append (StringBuilder.) (byte 97))` | exit 1, `More than one matching method found: append` | exit 1, `More than one matching method found: append` |
-| End-to-end probe time | 567.1 ms | 46.1 ms |
-| Cold startup (`-e 1`, median of 5) | n/a | 5.5 ms |
-| `jvm_signatures.blood` size | n/a | 69,906 bytes |
+| End-to-end probe time | 408.0 ms | 4.9 ms |
+| Cold startup (`-e 1`, median of 5) | n/a | 3.5 ms |
+| `jvm_signatures.blood` size | n/a | 70,144 bytes |
 
 ### 2. Shared Contracts & Jolt IR Visitor
 
@@ -50,21 +50,22 @@ bb benchmarks/katamari-types/bench.bb
 
 | Variant | Compile time | Emitted JS (minified) | `rt$countSite(` | `rt$bufToVector(` | `rt$bufFiltervInPlace(` | `rt$bufMapv(` | `.length` | Node 32-elem (2000x median) | Alloc / call (`--expose-gc`) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Stock (`--no-katamari-opt`) | 13.9 ms | 116,033 B | 2 | 0 | 0 | 0 | 199 | 3.213 ms | 7,743 B |
-| Dispatch-only (`.-length`, `--no-katamari-opt`) | 13.2 ms | 116,037 B | 1 | 0 | 0 | 0 | 200 | 3.082 ms | 7,710 B |
-| Katamari opt | 13.6 ms | 116,186 B | 0 | 1 | 1 | 1 | 202 | 2.608 ms | 6,612 B |
+| Stock (`--no-katamari-opt`) | 11.0 ms | 116,064 B | 1 | 0 | 0 | 0 | 199 | 3.049 ms | ~7,700 B |
+| Dispatch-only (`.-length`, `--no-katamari-opt`) | 10.7 ms | 116,013 B | 0 | 0 | 0 | 0 | 200 | 2.960 ms | ~7,727 B |
+| Katamari opt | 11.2 ms | 116,202 B | 0 | 1 | 1 | 1 | 202 | 2.557 ms | ~6,612 B |
 
-Helper counts above are call-site invocations matching `(?<!function )\brt\$<name>\(` in `--pseudo-names` output; minified `--optimize advanced` output is used for byte sizes and Node timings. On the 32-element mixed input, Katamari opt reduced median runtime from `3.213 ms` to `2.608 ms` (~18.8% faster vs stock, ~15.4% faster vs dispatch-only) and reduced per-call allocation from `7,743 B` to `6,612 B` (~14.6% less vs stock, ~14.2% less vs dispatch-only). Per-call allocation is measured after the timing loop as the median of 5 trials of `globalThis.gc()`, `heapUsed`, 200 calls, and `heapUsed` delta divided by 200.
+Helper counts above are call-site invocations matching `(?<!function )\brt\$<name>\(` in `--pseudo-names` output; minified `--optimize advanced` output is used for byte sizes and Node timings. The benchmark thunk returns `(label-lengths bench-in)` directly without calling `count`, isolating dispatch (`rt$countSite` drops from `1` in stock to `0` in dispatch-only and Katamari opt) from private-buffer storage reuse (`rt$bufToVector`, `rt$bufFiltervInPlace`, and `rt$bufMapv` appear only under Katamari opt). Deterministically, private-buffer reuse eliminates two intermediate `PersistentVector` allocations per call (3 `PersistentVector`s in stock and dispatch-only vs 1 final `PersistentVector` + 1 reused private JS array in Katamari opt). On the 32-element mixed input, Katamari opt reduced median runtime from `3.049 ms` to `2.557 ms` (~16.1% faster vs stock, ~13.6% faster vs dispatch-only) and reduced the observed `heapUsed` delta per call from `~7,700 B` to `~6,612 B` (~14.1% less vs stock, ~14.4% less vs dispatch-only). The `--expose-gc` `heapUsed` figure is measured after the timing loop as the median of 5 trials of `globalThis.gc()`, `heapUsed`, 200 calls, and `heapUsed` delta divided by 200; treat it as approximate V8 young-gen heap growth subject to intervening GC heuristics rather than exact allocator byte accounting.
 
 ### 4. `light-cljs` Jolt IR Visitor Comparison (`debug compile --optimize advanced`)
 
 | Variant | Compile time | Emitted JS (minified) | Node 24-node (2000x median) |
 | --- | --- | --- | --- |
-| Stock (`--no-katamari-opt`) | 14.9 ms | 120,912 B | 1.685 ms |
-| Katamari opt | 13.7 ms | 120,912 B | 1.657 ms |
+| Stock (`--no-katamari-opt`) | 11.6 ms | 120,912 B | 1.665 ms |
+| Katamari opt | 10.8 ms | 120,912 B | 1.656 ms |
 
 ### Follow-Up Notes
 
 - Blood Jolt keeps live `::t/sig` calls routed through the validating Var boundary rather than pre-macro AST elision (preserving lexical shadowing, `with-redefs` / `alter-var-root` schema updates, metadata integrity, and macro hygiene).
 - Blood Jolt multi-value Coalton unpacked producer+consumer ABI (replacing the removed unwired single-value stub) remains follow-up work.
 - Blood Jolt helper-based `in-bounds?` BCE stays disabled in production until SSA operand-tracking helper extraction replaces the removed bytecode opcode scanner.
+- Blood Jolt represents scalar integers uniformly as `JVal` `fixnum` (`java.lang.Long`) rather than distinguishing boxed `java.lang.Integer` from `java.lang.Long` at runtime. As a pre-existing VM representation constraint, `(.remove (java.util.ArrayList. [1 8]) (identity (int 1)))` evaluates to `[true [8]]` in Blood Jolt vs `[false [1 8]]` in JVM Clojure.
