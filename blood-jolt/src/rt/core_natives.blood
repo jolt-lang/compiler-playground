@@ -1613,7 +1613,9 @@ priv fn extend_proto_rt(
 
     // Clojure/Java interface impl on deftype/defrecord/reify (compiler passes JVal.class_id(cid)!)
     if proto_map.is_class() && user_type_id is .Some(tid) {
-        register_type_iface_methods(mut vm, classes, tid, .Some(proto_map.as_class_id()), norm_pairs)
+        let cid = proto_map.as_class_id()
+        jolt.comp.compiler.register_iface_method_protocol(mut vm, tid, .Some(cid), norm_pairs)?
+        register_type_iface_methods(mut vm, classes, tid, .Some(cid), norm_pairs)
         return .Ok(())
     }
 
@@ -5771,6 +5773,7 @@ pub const RT_CONT_FOREIGN_CALLBACK: u32 = 33u32
 pub const RT_CONT_DOSYNC: u32 = 34u32
 pub const RT_CONT_SHARED_FORCE: u32 = 35u32
 pub const RT_CONT_ARRAY: u32 = 36u32
+priv const RT_CONT_TEMPORAL_CALLBACK: u32 = 37u32
 pub const RT_CONT_STDLIB_EXTRA_BASE: u32 = 100u32
 pub const RT_CONT_MAP_BASE: u32 = 200u32
 pub const RT_CONT_MAP_HM: u32 = 200u32
@@ -9875,6 +9878,35 @@ priv fn seq_iter_take_peeked(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, siu: 
     f
 }
 
+priv fn temporal_callback(
+    vm: jolt.vm.eval.Vm, rt: RuntimeHost, recv: jolt.vm.value.JVal, method: str, arg: jolt.vm.value.JVal
+) -> Option<(jolt.vm.value.JVal, u32)> {
+    let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, arg)
+    if tid == jolt.vm.value.NO_ID { return .None }
+    let .Some((cid, _, _)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, recv) else { return .None }
+    if method == "with" && (cid == jolt.rt.jvm_classes.CLS_LOCAL_DATE || cid == jolt.rt.jvm_classes.CLS_LOCAL_TIME
+        || cid == jolt.rt.jvm_classes.CLS_LOCAL_DATE_TIME || cid == jolt.rt.jvm_classes.CLS_OFFSET_DATE_TIME
+        || cid == jolt.rt.jvm_classes.CLS_ZONED_DATE_TIME || cid == jolt.rt.jvm_classes.CLS_OFFSET_TIME)
+        && is_instance_rt(vm, rt, arg, jolt.rt.jvm_classes.CLS_TEMPORAL_ADJUSTER) {
+        if lookup_type_iface_method(vm, tid, "adjustInto") is .Some(callee) { return .Some((callee, cid)) }
+    }
+    if method == "range" && cid == jolt.rt.jvm_classes.CLS_OFFSET_TIME
+        && is_instance_rt(vm, rt, arg, jolt.rt.jvm_classes.CLS_TEMPORAL_FIELD) {
+        if lookup_type_iface_method(vm, tid, "rangeRefinedBy") is .Some(callee) {
+            return .Some((callee, jolt.rt.jvm_classes.CLS_VALUE_RANGE))
+        }
+    }
+    .None
+}
+
+priv fn check_temporal_callback_result(
+    mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, value: jolt.vm.value.JVal, cid: u32
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if value.is_nil() || is_instance_rt(vm, rt, value, cid) { return .Ok(value) }
+    let name = jolt.rt.jvm_classes.class_name_by_id(rt.classes, cid) ?? "Object"
+    .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ClassCastException: expected $name"))
+}
+
 priv fn invoke_method_rt(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
@@ -9888,6 +9920,12 @@ priv fn invoke_method_rt(
     let rest: Vec<jolt.vm.value.JVal> = []
     for i in 2..args.len() { rest.push(args[i]) }
 
+    if rest.len() == 1 && (mname == "with" || mname == "range") {
+        if temporal_callback(vm, rt, recv, mname, rest[0]) is .Some((callee, cid)) {
+            let value = call_with_host(mut vm, mut rt, callee, [rest[0], recv])?
+            return check_temporal_callback_result(mut vm, rt, value, cid)
+        }
+    }
     if recv.is_var() {
         let vid = recv.as_var_id()
         let vu = vid.to_u64()
@@ -16141,6 +16179,25 @@ priv fn dispatch_interop_resumable(
     if recv.is_nil() || recv.is_fixnum() || jolt.vm.value.is_inline_f64_bits(recv.word) || recv.is_float32() || recv.is_bool() || recv.is_char() || recv.is_string() {
         return .None
     }
+    if args.len() == 3 {
+        let method = get_name_str(vm.heap, args[1]).ok() ?? ""
+        if method == "with" || method == "range" {
+            if temporal_callback(vm, rt, recv, method, args[2]) is .Some((callee, cid)) {
+                return .Some(.CallAndResume {
+                    cont_kind: RT_CONT_TEMPORAL_CALLBACK
+                    step: 0u32
+                    meta0: cid.to_u64()
+                    meta1: 0u64
+                    state_regs: []
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: true
+                    callee
+                    args: [args[2], recv]
+                })
+            }
+        }
+    }
     if recv.is_obj() {
         let ru = recv.as_obj_id().to_u64()
         if ru < vm.heap.objs.len() && vm.heap.objs[ru].alive {
@@ -17701,6 +17758,7 @@ pub fn resume_host_cont(
         RT_CONT_AGENT_AWAIT => resume_agent_await_cont(mut vm, mut rt, ri, state)
         RT_CONT_TAP_RUNNER => resume_tap_runner_cont(mut vm, mut rt, ri, state)
         RT_CONT_CLEANER_RUNNER => resume_cleaner_runner_cont(mut vm, mut rt, ri)
+        RT_CONT_TEMPORAL_CALLBACK => res_to_step(check_temporal_callback_result(mut vm, rt, ri.val, ri.meta0.to_u32()))
         RT_CONT_FOREIGN_CALLBACK => resume_foreign_callback_cont(mut vm, mut rt, ri, state)
         _ => {
             if ri.cont_kind >= jolt.rt.juc_blocking.RT_CONT_JUC_BASE && ri.cont_kind < jolt.rt.juc_blocking.RT_CONT_JUC_END {
