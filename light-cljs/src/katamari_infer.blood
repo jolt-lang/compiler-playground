@@ -52,6 +52,7 @@ pub struct KatamariInteractiveState {
     pub fn_writes: Map<str, Vec<str>>
     pub fn_check_deps: Map<str, Vec<(str, str)>>
     pub register_escaped: bool
+    pub mutated_vars: Set<str> = Set.new()
 }
 
 pub fn KatamariInteractiveState.new() -> KatamariInteractiveState {
@@ -60,7 +61,8 @@ pub fn KatamariInteractiveState.new() -> KatamariInteractiveState {
         var_schemas: Map.new(),
         fn_writes: Map.new(),
         fn_check_deps: Map.new(),
-        register_escaped: false
+        register_escaped: false,
+        mutated_vars: Set.new()
     }
 }
 
@@ -194,9 +196,38 @@ priv fn named_literal_str(prog: light_cljs.ir.Program, id: light_cljs.ir.NamedLi
     if prefix_colon { ":$base" } else { base }
 }
 
+priv fn utf16_has_unpaired_surrogate(units: [u16]) -> bool {
+    let i: u64 = 0
+    while i < units.len() {
+        let cu = units[i]
+        if cu >= 0xD800u16 && cu <= 0xDBFFu16 {
+            if i + 1 < units.len() {
+                let lo = units[i + 1]
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    i += 2
+                    continue
+                }
+            }
+            return true
+        }
+        if cu >= 0xDC00u16 && cu <= 0xDFFFu16 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn utf16_to_exact_str(units: [u16]) -> Option<str> {
+    if utf16_has_unpaired_surrogate(units) {
+        return .None
+    }
+    .Some(light_cljs.compiler_data.utf16_to_utf8_lossy(units))
+}
+
 priv fn expr_string_lit(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> Option<str> {
     match prog.exprs[id.index].kind {
-        .String(sid) => .Some(light_cljs.compiler_data.utf16_to_utf8_lossy(prog.strings[sid.index]))
+        .String(sid) => utf16_to_exact_str(prog.strings[sid.index])
         .WithMeta { value, .. } => expr_string_lit(prog, value)
         _ => .None
     }
@@ -229,7 +260,10 @@ priv fn expr_atom_tag(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> 
     match prog.exprs[cur.index].kind {
         .Keyword(kid) => .Some((.Keyword, named_literal_str(prog, kid, true)))
         .Symbol(sid) => .Some((.Symbol, named_literal_str(prog, sid, false)))
-        .String(sid) => .Some((.String, light_cljs.compiler_data.utf16_to_utf8_lossy(prog.strings[sid.index])))
+        .String(sid) => match utf16_to_exact_str(prog.strings[sid.index]) {
+            .Some(s) => .Some((.String, s))
+            .None => .None
+        }
         _ => .None
     }
 }
@@ -326,7 +360,10 @@ priv fn ir_parse_atom_lit(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId)
         }
         .Keyword(kid) => .Some(.Keyword(named_literal_str(prog, kid, true)))
         .Symbol(sid) => .Some(.Symbol(named_literal_str(prog, sid, false)))
-        .String(sid) => .Some(.String(light_cljs.compiler_data.utf16_to_utf8_lossy(prog.strings[sid.index])))
+        .String(sid) => match utf16_to_exact_str(prog.strings[sid.index]) {
+            .Some(s) => .Some(.String(s))
+            .None => .None
+        }
         _ => .None
     }
 }
@@ -408,6 +445,63 @@ priv fn schema_name_for_core_fn(c: light_cljs.core_fn_id.CoreFnId) -> Option<str
     }
 }
 
+priv fn core_fn_dep_name(c: light_cljs.core_fn_id.CoreFnId) -> str {
+    match c {
+        .Get => "get"
+        .Assoc => "assoc"
+        .Dissoc => "dissoc"
+        .Contains => "contains?"
+        .Count => "count"
+        .First => "first"
+        .Nth => "nth"
+        .BitAnd => "bit-and"
+        .Int => "int"
+        .Long => "long"
+        .Inc => "inc"
+        .Dec => "dec"
+        .Add => "+"
+        .Subtract => "-"
+        .Mapv => "mapv"
+        .Filterv => "filterv"
+        .Range => "range"
+        .Vec => "vec"
+        .Apply => "apply"
+        .Equal => "="
+        .NotEqual => "not="
+        .Less => "<"
+        .LessEqual => "<="
+        .Greater => ">"
+        .GreaterEqual => ">="
+        .IsString => "string?"
+        .IsInt => "int?"
+        .IsNumber => "number?"
+        .IsBoolean => "boolean?"
+        .IsNil => "nil?"
+        .IsSome => "some?"
+        .IsVector => "vector?"
+        .IsMap => "map?"
+        .IsSet => "set?"
+        .IsKeyword => "keyword?"
+        .IsSymbol => "symbol?"
+        .IsFn => "fn?"
+        .IsIFn => "ifn?"
+        .IsSeq => "seq?"
+        .IsList => "list?"
+        .IsSequential => "sequential?"
+        .IsColl => "coll?"
+        .Not => "not"
+        .IsAny => "any?"
+        other => light_cljs.core_fn_id.CoreFnId.variant_name(other)
+    }
+}
+
+priv fn is_pure_data_ctor(c: light_cljs.core_fn_id.CoreFnId) -> bool {
+    match c {
+        .Identity | .Vector | .List | .HashMap | .ArrayMap | .HashSet => true
+        _ => false
+    }
+}
+
 priv fn is_core_pred_mutated(
     prog: light_cljs.ir.Program,
     mutated_globals: Set<light_cljs.ir.GlobalId>,
@@ -415,11 +509,63 @@ priv fn is_core_pred_mutated(
     c: light_cljs.core_fn_id.CoreFnId
 ) -> bool {
     if mutated_core_fns.contains(c) { return true }
-    if schema_name_for_core_fn(c) is .Some(nm) {
-        if find_global_by_ns_name(prog, "cljs.core", nm) is .Some(cg) && mutated_globals.contains(cg) { return true }
-        if find_global_by_ns_name(prog, "clojure.core", nm) is .Some(cg) && mutated_globals.contains(cg) { return true }
-    }
+    let nm = core_fn_dep_name(c)
+    if find_global_by_ns_name(prog, "cljs.core", nm) is .Some(cg) && mutated_globals.contains(cg) { return true }
+    if find_global_by_ns_name(prog, "clojure.core", nm) is .Some(cg) && mutated_globals.contains(cg) { return true }
     false
+}
+
+priv fn collect_schema_implied_core_preds(
+    sch: katamari.types.schema.Schema,
+    reg: katamari.types.schema.SchemaRegistry,
+    mut vis: Set<str>,
+    mut out: Vec<(str, str)>
+) {
+    match sch {
+        .Int { .. } => push_dep_unique(mut out, "core:int?", "intact")
+        .String => push_dep_unique(mut out, "core:string?", "intact")
+        .Boolean => push_dep_unique(mut out, "core:boolean?", "intact")
+        .Number => push_dep_unique(mut out, "core:number?", "intact")
+        .Keyword => push_dep_unique(mut out, "core:keyword?", "intact")
+        .Symbol => push_dep_unique(mut out, "core:symbol?", "intact")
+        .Nil => push_dep_unique(mut out, "core:nil?", "intact")
+        .Vector { elem, .. } => {
+            push_dep_unique(mut out, "core:vector?", "intact")
+            collect_schema_implied_core_preds(elem.view(), reg, mut vis, mut out)
+        }
+        .Map { fields, .. } => {
+            push_dep_unique(mut out, "core:map?", "intact")
+            for f in fields {
+                collect_schema_implied_core_preds(f.schema, reg, mut vis, mut out)
+            }
+        }
+        .Set(elem) => {
+            push_dep_unique(mut out, "core:set?", "intact")
+            collect_schema_implied_core_preds(elem.view(), reg, mut vis, mut out)
+        }
+        .Sequential(elem) => {
+            push_dep_unique(mut out, "core:sequential?", "intact")
+            collect_schema_implied_core_preds(elem.view(), reg, mut vis, mut out)
+        }
+        .Fn { .. } => push_dep_unique(mut out, "core:ifn?", "intact")
+        .Maybe(inner) => {
+            push_dep_unique(mut out, "core:nil?", "intact")
+            collect_schema_implied_core_preds(inner.view(), reg, mut vis, mut out)
+        }
+        .Or(branches) => {
+            for b in branches {
+                collect_schema_implied_core_preds(b, reg, mut vis, mut out)
+            }
+        }
+        .Ref(rn) => {
+            if vis.insert(rn.clone()) {
+                if reg.resolve_ref(rn) is .Some(rs) {
+                    collect_schema_implied_core_preds(rs, reg, mut vis, mut out)
+                }
+            }
+        }
+        _ => ()
+    }
 }
 
 priv fn ir_parse_schema(
@@ -689,7 +835,10 @@ priv fn ir_parse_schema(
                 let nm: str = match prog.exprs[ref_cur.index].kind {
                     .Symbol(sid) => named_literal_str(prog, sid, false)
                     .Keyword(kid) => named_literal_str(prog, kid, false)
-                    .String(sid) => light_cljs.compiler_data.utf16_to_utf8_lossy(prog.strings[sid.index])
+                    .String(sid) => match utf16_to_exact_str(prog.strings[sid.index]) {
+                        .Some(s) => s
+                        .None => return .None
+                    }
                     _ => return .None
                 }
                 return .Some(.Ref(move nm))
@@ -1305,7 +1454,10 @@ priv fn extract_key_eq_expr(
                                 if vs.len() == 2 && (expr_keyword_text(prog, vs[0]) ?? "") == ":ref" {
                                     let rc = unwrap_meta_do(prog, vs[1])
                                     match prog.exprs[rc.index].kind {
-                                        .String(rsid) => "ref:${light_cljs.compiler_data.utf16_to_utf8_lossy(prog.strings[rsid.index])}"
+                                        .String(rsid) => match utf16_to_exact_str(prog.strings[rsid.index]) {
+                                            .Some(s) => "ref:$s"
+                                            .None => ""
+                                        }
                                         .Symbol(rsid) => "ref:${named_literal_str(prog, rsid, false)}"
                                         .Keyword(rkid) => "ref:${named_literal_str(prog, rkid, false)}"
                                         _ => ""
@@ -1496,6 +1648,7 @@ priv struct AnalysisCtx {
     sig_checked_in_final: Set<light_cljs.ir.GlobalId> = Set.new()
     flow_mutated_globals: Set<light_cljs.ir.GlobalId> = Set.new()
     flow_mutated_core_fns: Set<light_cljs.core_fn_id.CoreFnId> = Set.new()
+    permanent_mutated_vars: Set<str> = Set.new()
     register_escaped: bool = false
     all_schemas_invalidated: bool = false
     clear_persisted_schemas: bool = false
@@ -1541,6 +1694,12 @@ priv fn record_assumption(mut ctx: AnalysisCtx, key: str, fmt: str) {
     if ctx.active_proof_assumptions.is_empty() { return }
     let pi = ctx.active_proof_assumptions.len() - 1
     push_dep_unique(mut ctx.active_proof_assumptions[pi], key, fmt)
+}
+
+priv fn collect_all_active_assumptions(ctx: AnalysisCtx, mut out: Vec<(str, str)>) {
+    for pi in 0..ctx.active_proof_assumptions.len() {
+        merge_deps_unique(mut out, ctx.active_proof_assumptions[pi].view_of())
+    }
 }
 
 priv fn record_deps_to_active(mut ctx: AnalysisCtx, deps: [(str, str)]) {
@@ -1670,7 +1829,7 @@ priv fn collect_writes_with_known(
                         if arg_s.len() == 2 {
                             let nm = match prog.exprs[unwrap_meta_do(prog, arg_s[0]).index].kind {
                                 .Symbol(sid) => named_literal_str(prog, sid, false)
-                                .String(sid) => light_cljs.compiler_data.utf16_to_utf8_lossy(prog.strings[sid.index])
+                                .String(sid) => utf16_to_exact_str(prog.strings[sid.index]) ?? "*"
                                 .Keyword(kid) => named_literal_str(prog, kid, false)
                                 _ => "*"
                             }
@@ -1892,7 +2051,18 @@ priv fn apply_schema_pred(
     }
     match schema_opt {
         .Some(sch) => {
+            let implied: Vec<(str, str)> = []
+            let ivis: Set<str> = Set.new()
+            collect_schema_implied_core_preds(sch, ctx.registry, mut ivis, mut implied)
+            let empty_bv_sp: Set<str> = Set.new()
+            if !implied.is_empty() && check_deps_broken(ctx.prog, implied.view_of(), ctx.var_schemas, ctx.registry, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, empty_bv_sp).is_some() {
+                return (val_id, val_id)
+            }
             record_assumption(mut ctx, "intact:katamari.types/valid?", "intact")
+            if !ctx.active_proof_assumptions.is_empty() && !implied.is_empty() {
+                let pi = ctx.active_proof_assumptions.len() - 1
+                merge_deps_unique(mut ctx.active_proof_assumptions[pi], implied.view_of())
+            }
             if schema_name.starts_with("var:") {
                 let fq = schema_name[4..schema_name.len()].clone()
                 let fmt = katamari.types.schema.format_schema(sch)
@@ -2050,9 +2220,10 @@ priv fn extract_branch_refine(
                             return out
                         }
                         if core_pred_refine(core) is .Some((yes_keep, no_remove)) {
-                            if schema_name_for_core_fn(core) is .Some(cnm) {
-                                record_assumption(mut ctx, "core:$cnm", "intact")
+                            if is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, core) {
+                                return out
                             }
+                            record_assumption(mut ctx, "core:${core_fn_dep_name(core)}", "intact")
                             let yv = katamari.types.domain.intersect(mut ctx.arena, cur, ctx.arena.bits_val(yes_keep))
                             let nv = katamari.types.domain.difference(mut ctx.arena, cur, ctx.arena.bits_val(no_remove))
                             out.yes.push((lid, yv))
@@ -2069,9 +2240,17 @@ priv fn extract_branch_refine(
                             if !schema_expr_has_mutated_global(ctx.prog, arg_s[0], ctx.flow_mutated_globals, 0) {
                                 let dns = ctx_def_ns(ctx, arg_s[0])
                                 if ir_parse_schema(ctx.prog, arg_s[0], dns, ctx.var_schemas, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, false, false, 0) is .Some(sch) {
+                                    let implied: Vec<(str, str)> = []
+                                    let ivis: Set<str> = Set.new()
+                                    collect_schema_implied_core_preds(sch, ctx.registry, mut ivis, mut implied)
+                                    let empty_bv_v: Set<str> = Set.new()
+                                    if !implied.is_empty() && check_deps_broken(ctx.prog, implied.view_of(), ctx.var_schemas, ctx.registry, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, empty_bv_v).is_some() {
+                                        return out
+                                    }
                                     record_assumption(mut ctx, "intact:katamari.types/valid?", "intact")
                                     if !ctx.active_proof_assumptions.is_empty() {
                                         let pi = ctx.active_proof_assumptions.len() - 1
+                                        merge_deps_unique(mut ctx.active_proof_assumptions[pi], implied.view_of())
                                         let vdeps: Vec<(str, str)> = []
                                         collect_check_var_deps(ctx.prog, arg_s[0], ctx.var_schemas, mut vdeps, 0)
                                         let rvis: Set<str> = Set.new()
@@ -2543,8 +2722,8 @@ priv fn check_deps_broken(
             if bound_vars.contains(pn) || bound_vars.contains("cljs.core/$pn") || bound_vars.contains("clojure.core/$pn") {
                 return .Some("core predicate $pn rebound")
             }
-            if core_fn_for_schema_name(pn) is .Some(cf) && is_core_pred_mutated(prog, mutated, mutated_core_fns, cf) {
-                return .Some("core predicate $pn rebound or mutated")
+            if light_cljs.core_fn_id.CoreFnId.resolve(pn) is .Some(cf) && is_core_pred_mutated(prog, mutated, mutated_core_fns, cf) {
+                return .Some("core operation $pn rebound or mutated")
             }
             if find_global_by_ns_name(prog, "cljs.core", pn) is .Some(cg) && mutated.contains(cg) {
                 return .Some("core predicate $pn rebound or mutated")
@@ -2729,7 +2908,7 @@ priv fn build_live_sig_ir_expr(
                 let rnm = match prog.exprs[ref_cur.index].kind {
                     .Symbol(rsid) => named_literal_str(prog, rsid, false)
                     .Keyword(rkid) => named_literal_str(prog, rkid, false)
-                    .String(rsid) => light_cljs.compiler_data.utf16_to_utf8_lossy(prog.strings[rsid.index])
+                    .String(rsid) => utf16_to_exact_str(prog.strings[rsid.index]) ?? ""
                     _ => ""
                 }
                 if !rnm.is_empty() {
@@ -2796,8 +2975,10 @@ priv fn eval_expr(
             }
         }
         .String(sid) => {
-            let s = light_cljs.compiler_data.utf16_to_utf8_lossy(ctx.prog.strings[sid.index])
-            let v = ctx.arena.exact_atom(.String, s)
+            let v = match utf16_to_exact_str(ctx.prog.strings[sid.index]) {
+                .Some(s) => ctx.arena.exact_atom(.String, s)
+                .None => ctx.arena.bits_val(katamari.types.domain.TypeBits.string())
+            }
             let label = if ctx.enclosing_sig_name.is_empty() { "string literal" } else { ctx.enclosing_sig_name.clone() }
             ctx.arena.with_origin(v, expr_span(ctx.prog, id, label))
         }
@@ -3256,10 +3437,7 @@ priv fn eval_expr(
                     ctx.fn_check_deps.insert(g, move prev_d)
                 } else {
                     merge_deps_unique(mut ctx.anonymous_check_deps, cdeps.view_of())
-                    if !ctx.active_closure_deps.is_empty() {
-                        let pi = ctx.active_closure_deps.len() - 1
-                        merge_deps_unique(mut ctx.active_closure_deps[pi], cdeps.view_of())
-                    }
+                    record_deps_to_active(mut ctx, cdeps.view_of())
                 }
             }
             restore_registry_entries(mut ctx.registry, pre_fn_reg.view_of())
@@ -3454,12 +3632,17 @@ priv fn eval_expr(
                 let _ = ctx.invalidated_globals.insert(g)
                 ctx.global_types.insert(g, ctx.arena.any_id)
                 let gb = ctx.prog.globals[g.index]
+                let _ = ctx.permanent_mutated_vars.insert("${gb.ns}/${gb.name}")
                 if gb.ns == "cljs.core" || gb.ns == "clojure.core" {
-                    if core_fn_for_schema_name(gb.name) is .Some(cf) {
+                    let _ = ctx.permanent_mutated_vars.insert(gb.name.clone())
+                    if light_cljs.core_fn_id.CoreFnId.resolve(gb.name) is .Some(cf) {
                         let _ = ctx.flow_mutated_core_fns.insert(cf)
                     }
                 }
             } else if ctx.prog.exprs[tgt_cur.index].kind is .CoreFn(cf) {
+                let nm = core_fn_dep_name(cf)
+                let _ = ctx.permanent_mutated_vars.insert(nm.clone())
+                let _ = ctx.permanent_mutated_vars.insert("cljs.core/$nm")
                 let _ = ctx.flow_mutated_core_fns.insert(cf)
             }
             ctx.arena.any_id
@@ -3476,7 +3659,7 @@ priv fn eval_expr(
                     ctx.global_types.insert(g, ctx.arena.any_id)
                     let gb = ctx.prog.globals[g.index]
                     if gb.ns == "cljs.core" || gb.ns == "clojure.core" {
-                        if core_fn_for_schema_name(gb.name) is .Some(cf) {
+                        if light_cljs.core_fn_id.CoreFnId.resolve(gb.name) is .Some(cf) {
                             let _ = ctx.flow_mutated_core_fns.insert(cf)
                         }
                     }
@@ -3580,9 +3763,19 @@ priv fn eval_call(
             return out
         }
         .CoreFn(core) => {
-            if !facts.core_protocols_intact() || facts.replaced(core) {
+            if !facts.core_protocols_intact() || facts.replaced(core) || is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, core) {
                 for i in 0..args.len() { let _ = eval_expr(mut ctx, mut env, args[i]) }
+                if ctx.final_pass && !is_pure_data_ctor(core) {
+                    verify_escaped_and_anon_check_deps(mut ctx, ctx.prog.exprs[call_id.index].span, ctx.prog.exprs[call_id.index].source_index)
+                }
                 return ctx.arena.any_id
+            }
+            match core {
+                .Get | .Assoc | .Dissoc | .Contains | .Count | .First | .Nth | .BitAnd | .Int | .Long | .Inc | .Dec | .Add | .Subtract | .Mapv | .Filterv | .Range | .Vec
+                | .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual | .IsString | .IsInt | .IsNumber | .IsBoolean | .IsNil | .IsSome | .IsVector | .IsMap | .IsSet | .IsKeyword | .IsSymbol | .IsFn => {
+                    record_assumption(mut ctx, "core:${core_fn_dep_name(core)}", "intact")
+                }
+                _ => ()
             }
             match core {
                 .Get if args.len() == 2 || args.len() == 3 => {
@@ -4128,6 +4321,9 @@ priv fn eval_call(
                 }
                 _ => {
                     for i in 0..args.len() { let _ = eval_expr(mut ctx, mut env, args[i]) }
+                    if ctx.final_pass && !is_pure_data_ctor(core) {
+                        verify_escaped_and_anon_check_deps(mut ctx, ctx.prog.exprs[call_id.index].span, ctx.prog.exprs[call_id.index].source_index)
+                    }
                     {
                         let aw: Vec<str> = []
                         for ai in 0..args.len() {
@@ -4146,9 +4342,24 @@ priv fn eval_call(
                 let av = eval_expr(mut ctx, mut env, args[1])
                 let nm = match ctx.prog.exprs[unwrap_meta_do(ctx.prog, args[0]).index].kind {
                     .Symbol(sid) => named_literal_str(ctx.prog, sid, false)
-                    .String(sid) => light_cljs.compiler_data.utf16_to_utf8_lossy(ctx.prog.strings[sid.index])
+                    .String(sid) => utf16_to_exact_str(ctx.prog.strings[sid.index]) ?? ""
                     .Keyword(kid) => named_literal_str(ctx.prog, kid, false)
                     _ => ""
+                }
+                if ctx.invalidated_globals.contains(g) || ctx.flow_mutated_globals.contains(g) {
+                    if nm.is_empty() {
+                        if ctx.fn_body_depth == 0u32 {
+                            invalidate_all_schemas(mut ctx)
+                        } else {
+                            ctx.registry.entries.clear()
+                        }
+                    } else {
+                        ctx.registry.remove(nm)
+                        if ctx.fn_body_depth == 0u32 {
+                            let _ = ctx.removed_schemas.insert(nm)
+                        }
+                    }
+                    return ctx.arena.any_id
                 }
                 if nm.is_empty() {
                     if ctx.fn_body_depth == 0u32 {
@@ -4214,10 +4425,7 @@ priv fn eval_call(
                                 let ref_vis: Set<str> = Set.new()
                                 collect_schema_ref_deps(sch, ctx.registry, mut ref_vis, mut deps)
                                 if !deps.is_empty() || !ctx.active_proof_assumptions.is_empty() {
-                                    if !ctx.active_proof_assumptions.is_empty() {
-                                        let pi = ctx.active_proof_assumptions.len() - 1
-                                        merge_deps_unique(mut deps, ctx.active_proof_assumptions[pi].view_of())
-                                    }
+                                    collect_all_active_assumptions(ctx, mut deps)
                                     record_deps_to_active(mut ctx, deps.view_of())
                                 }
                             }
@@ -4260,6 +4468,10 @@ priv fn eval_call(
                         }
                     }
                 }
+                if ctx.invalidated_globals.contains(g) || ctx.flow_mutated_globals.contains(g) {
+                    return ctx.arena.any_id
+                }
+                record_assumption(mut ctx, "intact:katamari.types/check", "intact")
                 return actual
             }
             if is_katamari_types_global(ctx.prog, g, "validate!") && args.len() == 2 {
@@ -4270,9 +4482,17 @@ priv fn eval_call(
                 }
                 let dns = ctx_def_ns(ctx, args[0])
                 if ir_parse_schema(ctx.prog, args[0], dns, ctx.var_schemas, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, false, false, 0) is .Some(sch) {
+                    let implied: Vec<(str, str)> = []
+                    let ivis: Set<str> = Set.new()
+                    collect_schema_implied_core_preds(sch, ctx.registry, mut ivis, mut implied)
+                    let empty_bv_val: Set<str> = Set.new()
+                    if !implied.is_empty() && check_deps_broken(ctx.prog, implied.view_of(), ctx.var_schemas, ctx.registry, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, empty_bv_val).is_some() {
+                        return ctx.arena.any_id
+                    }
                     record_assumption(mut ctx, "intact:katamari.types/validate!", "intact")
                     if !ctx.active_proof_assumptions.is_empty() {
                         let pi = ctx.active_proof_assumptions.len() - 1
+                        merge_deps_unique(mut ctx.active_proof_assumptions[pi], implied.view_of())
                         let vdeps: Vec<(str, str)> = []
                         collect_check_var_deps(ctx.prog, args[0], ctx.var_schemas, mut vdeps, 0)
                         let rvis: Set<str> = Set.new()
@@ -4310,6 +4530,10 @@ priv fn eval_call(
             }
             if is_katamari_types_global(ctx.prog, g, "valid?") {
                 for i in 0..args.len() { let _ = eval_expr(mut ctx, mut env, args[i]) }
+                if ctx.invalidated_globals.contains(g) || ctx.flow_mutated_globals.contains(g) {
+                    return ctx.arena.any_id
+                }
+                record_assumption(mut ctx, "intact:katamari.types/valid?", "intact")
                 return ctx.arena.bool_id
             }
             let arg_vals: Vec<katamari.types.domain.ValId> = []
@@ -5588,12 +5812,21 @@ priv fn scan_interactive_no_katamari_expr(
         .Fn(_) => .Ok(())
         .SetGlobal { target, value } => {
             scan_interactive_no_katamari_expr(prog, value, mut ist, mut known_g, bound_vars, depth + 1)?
-            if prog.exprs[unwrap_meta_do(prog, target).index].kind is .Global(g) {
+            let t_cur = unwrap_meta_do(prog, target)
+            if prog.exprs[t_cur.index].kind is .Global(g) {
                 let gb = prog.globals[g.index]
                 let fq = "${gb.ns}/${gb.name}"
                 let _ = ist.var_schemas.remove(fq)
                 let _ = ist.fn_writes.remove(fq)
                 let _ = known_g.remove(g)
+                let _ = ist.mutated_vars.insert(fq)
+                if gb.ns == "cljs.core" || gb.ns == "clojure.core" {
+                    let _ = ist.mutated_vars.insert(gb.name.clone())
+                }
+            } else if prog.exprs[t_cur.index].kind is .CoreFn(cf) {
+                let nm = core_fn_dep_name(cf)
+                let _ = ist.mutated_vars.insert(nm.clone())
+                let _ = ist.mutated_vars.insert("cljs.core/$nm")
             }
             .Ok(())
         }
@@ -5608,6 +5841,9 @@ priv fn scan_interactive_no_katamari_expr(
                     let gb = prog.globals[g.index]
                     let fq = "${gb.ns}/${gb.name}"
                     let _ = inner_bv.insert(fq)
+                    if gb.ns == "cljs.core" || gb.ns == "clojure.core" {
+                        let _ = inner_bv.insert(gb.name.clone())
+                    }
                     if is_katamari_types_global(prog, g, "register!")
                         || is_katamari_types_global(prog, g, "register-schema!")
                         || is_katamari_types_global(prog, g, "registry")
@@ -5615,9 +5851,9 @@ priv fn scan_interactive_no_katamari_expr(
                         ist.schemas.entries.clear()
                     }
                 } else if prog.exprs[b_tgt.index].kind is .CoreFn(cf) {
-                    if schema_name_for_core_fn(cf) is .Some(nm) {
-                        let _ = inner_bv.insert("cljs.core/$nm")
-                    }
+                    let nm = core_fn_dep_name(cf)
+                    let _ = inner_bv.insert(nm.clone())
+                    let _ = inner_bv.insert("cljs.core/$nm")
                 }
             }
             scan_interactive_no_katamari_expr(prog, body, mut ist, mut known_g, inner_bv, depth + 1)
@@ -5654,14 +5890,20 @@ priv fn scan_interactive_no_katamari_expr(
                     ist.schemas.remove(aw[wi])
                 }
             }
-            if (prog.exprs[callee.index].kind is .CoreFn(.Mapv) || prog.exprs[callee.index].kind is .CoreFn(.Filterv)) && arg_s.len() >= 2 {
-                let cb_deps: Vec<(str, str)> = []
-                collect_interactive_referenced_deps(prog, arg_s[0], ist, mut cb_deps, 0)
-                if !cb_deps.is_empty() {
-                    let empty_m: Set<light_cljs.ir.GlobalId> = Set.new()
-                    let empty_mc: Set<light_cljs.core_fn_id.CoreFnId> = Set.new()
-                    if check_deps_broken(prog, cb_deps.view_of(), ist.var_schemas, ist.schemas, empty_m, empty_mc, bound_vars) is .Some(reason) {
-                        return .Err("t/check failed: $reason")
+            let is_pure_ctor = match prog.exprs[callee.index].kind {
+                .CoreFn(cf) => is_pure_data_ctor(cf)
+                _ => false
+            }
+            if !is_pure_ctor && !arg_s.is_empty() {
+                for ai in 0..arg_s.len() {
+                    let cb_deps: Vec<(str, str)> = []
+                    collect_interactive_referenced_deps(prog, arg_s[ai], ist, mut cb_deps, 0)
+                    if !cb_deps.is_empty() {
+                        let empty_m: Set<light_cljs.ir.GlobalId> = Set.new()
+                        let empty_mc: Set<light_cljs.core_fn_id.CoreFnId> = Set.new()
+                        if check_deps_broken(prog, cb_deps.view_of(), ist.var_schemas, ist.schemas, empty_m, empty_mc, bound_vars) is .Some(reason) {
+                            return .Err("t/check failed: $reason")
+                        }
                     }
                 }
             }
@@ -5694,6 +5936,9 @@ priv fn scan_interactive_no_katamari(
         }
     }
     let bv: Set<str> = Set.new()
+    for mv in ist.mutated_vars.items_view() {
+        let _ = bv.insert(mv.clone())
+    }
     scan_interactive_no_katamari_expr(prog, prog.root, mut ist, mut known_g, bv, 0)
 }
 
@@ -5743,9 +5988,11 @@ pub fn wrap_interactive_program_with_schemas(
             seed_deps.insert(dk[di].clone(), move copy)
         }
     }
+    let seed_mut: Vec<str> = []
+    for mv in ist.mutated_vars.items_view() { seed_mut.push(mv.clone()) }
     let ctx = run_katamari_core(
         move orig, move inf, move closed, move arena, [], true,
-        .Some(move seed), .Some(move seed_vs), .Some(move seed_fw), .Some(move seed_deps), ist.register_escaped
+        .Some(move seed), .Some(move seed_vs), .Some(move seed_fw), .Some(move seed_deps), ist.register_escaped, seed_mut.view_of()
     )
     check_sig_contracts(mut ctx)
     let err_opt: Option<str> = .None
@@ -5767,6 +6014,7 @@ pub fn wrap_interactive_program_with_schemas(
     let out_fw = ctx.fn_schema_writes
     let out_deps = ctx.fn_check_deps
     let out_reg_escaped = ctx.register_escaped
+    let out_perm_mut = ctx.permanent_mutated_vars
     let known_fqns: Set<str> = Set.new()
     for k in out_vs.keys_view() { let _ = known_fqns.insert(k.clone()) }
     for k in ist.var_schemas.keys_view() { let _ = known_fqns.insert(k.clone()) }
@@ -5818,6 +6066,9 @@ pub fn wrap_interactive_program_with_schemas(
     if out_reg_escaped {
         ist.register_escaped = true
     }
+    for pm in out_perm_mut.items_view() {
+        let _ = ist.mutated_vars.insert(pm.clone())
+    }
     if !plan.sig_wrappers.is_empty() {
         inject_sig_wrappers(mut prog, wrap_def_init, wrap_sigs, wrap_schema_globals, known_fqns, plan, true)
     }
@@ -5848,7 +6099,7 @@ pub fn check_and_wrap_dev_program(
     let arena = katamari.types.domain.TypeArena.new()
     let ctx = run_katamari_core(
         move orig, move inf, move closed, move arena, [], true,
-        .None, .None, .None, .None, false
+        .None, .None, .None, .None, false, []
     )
     check_sig_contracts(mut ctx)
     let has_err = for d in ctx.diagnostics {
@@ -6003,7 +6254,8 @@ priv fn run_katamari_core(
     move seed_var_schemas: Option<Map<str, katamari.types.schema.Schema>>,
     move seed_fn_writes: Option<Map<str, Vec<str>>>,
     move seed_fn_check_deps: Option<Map<str, Vec<(str, str)>>>,
-    init_register_escaped: bool
+    init_register_escaped: bool,
+    seed_mutated_vars: [str]
 ) -> AnalysisCtx {
     let e_len = prog.exprs.len()
     let g_len = prog.globals.len()
@@ -6150,7 +6402,7 @@ priv fn run_katamari_core(
                     if arg_s.len() == 2 {
                         let nm = match prog.exprs[unwrap_meta_do(prog, arg_s[0]).index].kind {
                             .Symbol(sid) => named_literal_str(prog, sid, false)
-                            .String(sid) => light_cljs.compiler_data.utf16_to_utf8_lossy(prog.strings[sid.index])
+                            .String(sid) => utf16_to_exact_str(prog.strings[sid.index]) ?? ""
                             .Keyword(kid) => named_literal_str(prog, kid, false)
                             _ => ""
                         }
@@ -6252,7 +6504,7 @@ priv fn run_katamari_core(
             if arg_s.len() == 2 {
                 let nm = match prog.exprs[unwrap_meta_do(prog, arg_s[0]).index].kind {
                     .Symbol(sid) => named_literal_str(prog, sid, false)
-                    .String(sid) => light_cljs.compiler_data.utf16_to_utf8_lossy(prog.strings[sid.index])
+                    .String(sid) => utf16_to_exact_str(prog.strings[sid.index]) ?? ""
                     .Keyword(kid) => named_literal_str(prog, kid, false)
                     _ => ""
                 }
@@ -6478,7 +6730,7 @@ priv fn run_katamari_core(
         persisted_fn_check_deps,
         escaped_checked_fns: Set.new(),
         active_closure_deps: [],
-        active_proof_assumptions: [],
+        active_proof_assumptions: [[]],
         anonymous_check_deps: [],
         redefined_schemas: pre_redefined,
         removed_schemas: Set.new(),
@@ -6520,12 +6772,25 @@ priv fn run_katamari_core(
             }
             ctx.flow_mutated_globals.clear()
             ctx.flow_mutated_core_fns.clear()
+            for mv in seed_mutated_vars {
+                if light_cljs.core_fn_id.CoreFnId.resolve(mv) is .Some(mcf) {
+                    let _ = ctx.flow_mutated_core_fns.insert(mcf)
+                }
+                for gi in 0..ctx.prog.globals.len() {
+                    let gb = ctx.prog.globals[gi]
+                    if "${gb.ns}/${gb.name}" == mv {
+                        let gid = light_cljs.ir.GlobalId { index: gi }
+                        let _ = ctx.flow_mutated_globals.insert(gid)
+                        let _ = ctx.invalidated_globals.insert(gid)
+                    }
+                }
+            }
             let r_facts = ctx.inf.facts()
             for rcf in [light_cljs.core_fn_id.CoreFnId.IsNil, .IsBoolean, .IsInt, .IsNumber, .IsString, .IsKeyword, .IsSymbol] {
                 if r_facts.replaced(rcf) { let _ = ctx.flow_mutated_core_fns.insert(rcf) }
             }
             ctx.active_closure_deps.clear()
-            ctx.active_proof_assumptions.clear()
+            ctx.active_proof_assumptions = [[]]
             ctx.anonymous_check_deps.clear()
             ctx.register_escaped = seed_register_escaped
             ctx.all_schemas_invalidated = false
@@ -6545,11 +6810,24 @@ priv fn run_katamari_core(
         ctx.fn_check_deps.clear()
         ctx.escaped_checked_fns.clear()
         ctx.active_closure_deps.clear()
-        ctx.active_proof_assumptions.clear()
+        ctx.active_proof_assumptions = [[]]
         ctx.anonymous_check_deps.clear()
         ctx.removed_schemas.clear()
         ctx.flow_mutated_globals.clear()
         ctx.flow_mutated_core_fns.clear()
+        for mv in seed_mutated_vars {
+            if light_cljs.core_fn_id.CoreFnId.resolve(mv) is .Some(mcf) {
+                let _ = ctx.flow_mutated_core_fns.insert(mcf)
+            }
+            for gi in 0..ctx.prog.globals.len() {
+                let gb = ctx.prog.globals[gi]
+                if "${gb.ns}/${gb.name}" == mv {
+                    let gid = light_cljs.ir.GlobalId { index: gi }
+                    let _ = ctx.flow_mutated_globals.insert(gid)
+                    let _ = ctx.invalidated_globals.insert(gid)
+                }
+            }
+        }
         let f_facts = ctx.inf.facts()
         for fcf in [light_cljs.core_fn_id.CoreFnId.IsNil, .IsBoolean, .IsInt, .IsNumber, .IsString, .IsKeyword, .IsSymbol] {
             if f_facts.replaced(fcf) { let _ = ctx.flow_mutated_core_fns.insert(fcf) }
@@ -6578,7 +6856,7 @@ pub fn analyze_pre_simplify(
     let pre_closed = light_cljs.call_shapes_scan.closed_functions(prog, ops, exports)
     let pre_inf = light_cljs.inference.Inference.new(prog, ops, move facts, pre_closed)
     let arena = katamari.types.domain.TypeArena.new()
-    let ctx = run_katamari_core(move prog, move pre_inf, move pre_closed, move arena, exports, true, .None, .None, .None, .None, false)
+    let ctx = run_katamari_core(move prog, move pre_inf, move pre_closed, move arena, exports, true, .None, .None, .None, .None, false, [])
     check_sig_contracts(mut ctx)
     let out_prog = ctx.prog
     let out_facts = ctx.inf.into_facts()
@@ -6621,7 +6899,7 @@ pub fn analyze(
         }
         .None => katamari.types.domain.TypeArena.new()
     }
-    let ctx = run_katamari_core(move prog, move inf, move closed, move start_arena, exports, no_katamari_opt, .None, .None, .None, .None, false)
+    let ctx = run_katamari_core(move prog, move inf, move closed, move start_arena, exports, no_katamari_opt, .None, .None, .None, .None, false, [])
 
     // Pass 4: private-buffer eager mapv/filterv chains.
     if !no_katamari_opt {
