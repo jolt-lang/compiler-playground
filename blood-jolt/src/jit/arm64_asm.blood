@@ -8,8 +8,10 @@ namespace jolt.jit.arm64_asm
 // - x20 = regs_ptr (`REG_REGS`)
 // - x21 = steps_remaining (`REG_STEPS`)
 // - x22 = spare callee-saved (`REG_SPARE`)
+// - x27 = shared call stub in Sparkplug, saved across native recursion
+// - x28 = 16-bit fixnum tag within a Sparkplug burst
 // - x29 = FP, x30 = LR
-// - sp remains 16-byte aligned across the 48-byte frame.
+// - sp remains 16-byte aligned across the 48-byte classic and 96-byte Sparkplug frames.
 
 // General-purpose registers
 pub const X0: u8 = 0
@@ -144,31 +146,20 @@ pub const COND_GT: u8 = 0xC
 pub const COND_LE: u8 = 0xD
 pub const COND_AL: u8 = 0xE
 
-@derive(Copy, Eq, Show)
-priv enum BranchKind {
-    B
-    Bl
-    BCond
-    Cbz
-    Cbnz
-    Adr
-}
-
-@derive(Copy, Eq, Show)
+@derive(Copy)
 priv struct BranchFixup {
     offset: u64
-    label: u64
-    kind: BranchKind
-    cond_or_rt: u8
-    patched: bool
-    next_fixup: i32
+    base: u32
+    next: i32
 }
 
 pub struct AsmBuf {
     pub code: Vec<u8>
     pub range_overflow: bool
+    pub pinned_fixnum_tag: bool
+    // Bound labels store a byte offset. An unbound label holds -1
+    // (no users) or -(index + 2) for its forward fixup list.
     labels: Vec<i64>
-    label_head: Vec<i32>
     fixups: Vec<BranchFixup>
     unresolved_count: u64
 }
@@ -177,11 +168,19 @@ pub fn AsmBuf.new() -> AsmBuf {
     AsmBuf {
         code: []
         range_overflow: false
+        pinned_fixnum_tag: false
         labels: []
-        label_head: []
         fixups: []
         unresolved_count: 0u64
     }
+}
+
+// Most prototypes are small. Seed the assembler from the decoded size
+// and let vectors grow for unusually large instruction expansions.
+pub fn AsmBuf.reserve_plan(mut a: AsmBuf, n: u64) {
+    a.code.reserve(256 + n * 64)
+    a.labels.reserve(8 + n * 3)
+    a.fixups.reserve(8 + n * 3)
 }
 
 pub fn AsmBuf.len(a: AsmBuf) -> u64 {
@@ -197,131 +196,92 @@ priv fn assert_valid_fp(d: u8) {
 }
 
 @overflow(wrap)
+@inline(always)
 pub fn AsmBuf.emit_u32(mut a: AsmBuf, insn: u32) {
-    a.code.push((insn & 0xFF).to_u8())
-    a.code.push(((insn >> 8) & 0xFF).to_u8())
-    a.code.push(((insn >> 16) & 0xFF).to_u8())
-    a.code.push(((insn >> 24) & 0xFF).to_u8())
+    a.code.push_u32_le(insn)
 }
 
+// Keep the opcode and register/condition bits ready to use. Only the
+// displacement depends on the target. Zero cannot encode a legal branch.
 @overflow(wrap)
-priv fn write_u32_at(mut code: Vec<u8>, off: u64, insn: u32) {
-    assert off + 4 <= code.len()
-    code[off] = (insn & 0xFF).to_u8()
-    code[off + 1] = ((insn >> 8) & 0xFF).to_u8()
-    code[off + 2] = ((insn >> 16) & 0xFF).to_u8()
-    code[off + 3] = ((insn >> 24) & 0xFF).to_u8()
-}
-
-@overflow(wrap)
-priv fn encode_branch_word(kind: BranchKind, cond_or_rt: u8, delta_bytes: i64) -> Option<u32> {
-    if kind is .Adr {
-        if delta_bytes < -1_048_576 || delta_bytes > 1_048_575 {
-            return .None
-        }
-        let imm21 = delta_bytes.to_u32() & 0x001F_FFFFu32
-        let immlo = imm21 & 3u32
-        let immhi = (imm21 >> 2) & 0x0007_FFFFu32
-        return .Some(0x1000_0000u32 | (immlo << 29) | (immhi << 5) | (cond_or_rt.to_u32() & 0x1Fu32))
+@inline(always)
+priv fn branch_word(base: u32, delta: i64) -> u32 {
+    if (base & 0xFFFF_FFE0u32) == 0x1000_0000u32 {
+        // ADR has a split, signed 21-bit byte displacement.
+        if delta < -1_048_576 || delta > 1_048_575 { return 0 }
+        return base | ((delta.to_u32() & 3) << 29) | ((delta.to_u32() & 0x1F_FFFC) << 3)
     }
-    if (delta_bytes & 3) != 0 {
-        return .None
+    if (delta & 3) != 0 { return 0 }
+    if (base & 0x7FFF_FFFFu32) == 0x1400_0000u32 {
+        // B and BL have a signed 26-bit word displacement.
+        if delta < -134_217_728 || delta > 134_217_724 { return 0 }
+        return base | ((delta.to_u32() >> 2) & 0x03FF_FFFF)
     }
-    let imm_words = delta_bytes >> 2
-    match kind {
-        .B => {
-            if imm_words < -33_554_432 || imm_words > 33_554_431 {
-                return .None
-            }
-            .Some(0x1400_0000u32 | (imm_words.to_u32() & 0x03FF_FFFFu32))
-        }
-        .Bl => {
-            if imm_words < -33_554_432 || imm_words > 33_554_431 {
-                return .None
-            }
-            .Some(0x9400_0000u32 | (imm_words.to_u32() & 0x03FF_FFFFu32))
-        }
-        .BCond => {
-            if imm_words < -262_144 || imm_words > 262_143 {
-                return .None
-            }
-            .Some(
-                0x5400_0000u32
-                    | ((imm_words.to_u32() & 0x0007_FFFFu32) << 5)
-                    | (cond_or_rt.to_u32() & 0xFu32)
-            )
-        }
-        .Cbz => {
-            if imm_words < -262_144 || imm_words > 262_143 {
-                return .None
-            }
-            .Some(
-                0xB400_0000u32
-                    | ((imm_words.to_u32() & 0x0007_FFFFu32) << 5)
-                    | (cond_or_rt.to_u32() & 0x1Fu32)
-            )
-        }
-        .Cbnz => {
-            if imm_words < -262_144 || imm_words > 262_143 {
-                return .None
-            }
-            .Some(
-                0xB500_0000u32
-                    | ((imm_words.to_u32() & 0x0007_FFFFu32) << 5)
-                    | (cond_or_rt.to_u32() & 0x1Fu32)
-            )
-        }
-        .Adr => .None
-    }
+    // B.cond, CBZ and CBNZ have a signed 19-bit word displacement.
+    if delta < -1_048_576 || delta > 1_048_572 { return 0 }
+    base | ((delta.to_u32() & 0x1F_FFFC) << 3)
 }
 
 pub fn AsmBuf.new_label(mut a: AsmBuf) -> u64 {
     let id = a.labels.len()
     a.labels.push(-1)
-    a.label_head.push(-1i32)
     id
 }
 
-pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
-    assert label < a.labels.len()
-    assert a.labels[label] < 0
-    let target = a.code.len().to_i64()
-    a.labels[label] = target
-    let cur = a.label_head[label]
-    while cur >= 0i32 {
-        let idx = cur.to_u64()
-        let f = a.fixups[idx]
-        if !f.patched {
-            let delta = target - f.offset.to_i64()
-            match encode_branch_word(f.kind, f.cond_or_rt, delta) {
-                .Some(word) => write_u32_at(mut a.code, f.offset, word)
-                .None => a.range_overflow = true
-            }
-            a.fixups[idx] = BranchFixup {
-                offset: f.offset
-                label: f.label
-                kind: f.kind
-                cond_or_rt: f.cond_or_rt
-                patched: true
-                next_fixup: -1i32
-            }
-            if a.unresolved_count > 0u64 {
-                a.unresolved_count -= 1u64
-            }
-        }
-        cur = f.next_fixup
-    }
-    a.label_head[label] = -1i32
+// Consecutive ids let a compiler use a decoded instruction index
+// directly, without an extra indirection through a label table.
+pub fn AsmBuf.new_labels(mut a: AsmBuf, n: u64) -> u64 {
+    let base = a.labels.len()
+    for _ in 0..n { a.labels.push(-1) }
+    base
 }
 
-pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
+pub fn AsmBuf.has_forward_refs(a: AsmBuf, label: u64) -> bool {
+    a.labels[label] < -1
+}
+
+pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
+    let prev = a.labels[label]
+    assert prev < 0
+    let target = a.code.len().to_i64()
+    a.labels[label] = target
+    let cur = -prev - 2
+    while cur >= 0 {
+        let f = a.fixups[cur.to_u64()]
+        let word = branch_word(f.base, target - f.offset.to_i64())
+        if word == 0 { a.range_overflow = true }
+        a.code.put_u32_le(f.offset, word)
+        a.unresolved_count -= 1
+        cur = f.next.to_i64()
+    }
+}
+
+priv fn check_fixups(a: AsmBuf) -> Result<(), str> {
     if a.range_overflow {
         return .Err("arm64_asm: branch displacement out of range")
     }
     if a.unresolved_count != 0u64 {
         return .Err("arm64_asm: unresolved branch fixup")
     }
+    .Ok(())
+}
+
+pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
+    check_fixups(a)?
     .Ok(a.code.clone())
+}
+
+// Detach the bytes for publication and retain the assembler's workspace.
+pub fn AsmBuf.take_code(mut a: AsmBuf) -> Result<Vec<u8>, str> {
+    check_fixups(a)?
+    a.labels.clear()
+    a.fixups.clear()
+    .Ok(std.mem.replace(mut a.code, []))
+}
+
+pub fn AsmBuf.into_code(move a: AsmBuf) -> Result<Vec<u8>, str> {
+    check_fixups(a)?
+    .Ok(move a.code)
 }
 
 // ---------------------------------------------------------------------------
@@ -389,16 +349,19 @@ priv fn ldp_post(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes: i64) {
 }
 
 /// Emit shared Sparkplug resume stub (`fn(ctx_ptr: u64) -> i64`).
-/// Saves x29/x30 and x19..x26 in an 80-byte 16-byte-aligned AAPCS64 frame,
+/// Saves x29/x30 and x19..x28 in a 96-byte 16-byte-aligned AAPCS64 frame,
 /// loads all pinned Sparkplug registers from `JitCtx`, and `BR`s to `CTX_RESUME_ADDR`.
 /// Never touches `x18`.
 pub fn AsmBuf.emit_sparkplug_resume_stub(mut a: AsmBuf) {
-    stp_pre(mut a, X29, X30, SP, -80)
+    a.pinned_fixnum_tag = true
+    stp_pre(mut a, X29, X30, SP, -96)
     a.add_imm(X29, SP, 0)
     stp_off(mut a, X19, X20, SP, 16)
     stp_off(mut a, X21, X22, SP, 32)
     stp_off(mut a, X23, X24, SP, 48)
     stp_off(mut a, X25, X26, SP, 64)
+    stp_off(mut a, X27, X28, SP, 80)
+    a.movz(X28, 0xFFF8, 0)
     a.mov_reg(REG_CTX, X0)
     a.ldr_x_imm(REG_REGS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_REGS_PTR))
     a.ldr_x_imm(REG_STEPS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_STEPS_REMAINING))
@@ -407,22 +370,24 @@ pub fn AsmBuf.emit_sparkplug_resume_stub(mut a: AsmBuf) {
     a.ldr_x_imm(REG_OBJ_FAST, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_PTR))
     a.ldr_x_imm(REG_PROTO_TBL, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PROTO_TBL_PTR))
     a.ldr_x_imm(REG_GLOBAL_VARS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_GLOBAL_VARS_PTR))
+    a.ldr_x_imm(X27, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CALL_STUB_ADDR))
     a.ldr_x_imm(X16, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_RESUME_ADDR))
     a.br_reg(X16)
 }
 
 /// Emit shared Sparkplug exit stub entered via `BR` with return code in `X0`.
-/// Flushes live pinned state back into `JitCtx`, restores x19..x26/x29/x30, and `RET`s.
+/// Flushes live pinned state back into `JitCtx`, restores x19..x28/x29/x30, and `RET`s.
 pub fn AsmBuf.emit_sparkplug_exit_stub(mut a: AsmBuf) {
     a.str_x_imm(REG_REGS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_REGS_PTR))
     a.str_x_imm(REG_STEPS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_STEPS_REMAINING))
     a.str_x_imm(REG_BACKEDGES, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.plan.CTX_BACKEDGE_COUNT))
     a.str_x_imm(REG_FP, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_FRAME_PTR))
+    ldp_off(mut a, X27, X28, SP, 80)
     ldp_off(mut a, X25, X26, SP, 64)
     ldp_off(mut a, X23, X24, SP, 48)
     ldp_off(mut a, X21, X22, SP, 32)
     ldp_off(mut a, X19, X20, SP, 16)
-    ldp_post(mut a, X29, X30, SP, 80)
+    ldp_post(mut a, X29, X30, SP, 96)
     a.ret()
 }
 
@@ -480,22 +445,19 @@ pub fn AsmBuf.movk(mut a: AsmBuf, dst: u8, imm16: u16, shift: u8) {
 @overflow(wrap)
 pub fn AsmBuf.mov_imm64(mut a: AsmBuf, dst: u8, val: u64) {
     assert_valid_gp(dst)
-    if val == 0 {
-        a.movz(dst, 0, 0)
+    if val <= 0xFFFF {
+        a.emit_u32(0xD280_0000u32 | (val.to_u32() << 5) | dst.to_u32())
         return
     }
-    let emitted = false
-    for idx in 0..4u64 {
-        let shift = (idx * 16).to_u8()
-        let chunk = ((val >> (idx * 16)) & 0xFFFF).to_u16()
-        if chunk != 0 {
-            if !emitted {
-                a.movz(dst, chunk, shift)
-                emitted = true
-            } else {
-                a.movk(dst, chunk, shift)
-            }
-        }
+    // Skip empty halfwords, common in tagged immediates and call metadata.
+    let remaining = val
+    let op = 0xD280_0000u32
+    while remaining != 0 {
+        let shift = std.u64.trailing_zeros(remaining) & 48
+        let part = (remaining >> shift).to_u16()
+        a.emit_u32(op | (shift.to_u32() << 17) | (part.to_u32() << 5) | dst.to_u32())
+        remaining &= ~(0xFFFFu64 << shift)
+        op = 0xF280_0000u32
     }
 }
 
@@ -1312,65 +1274,79 @@ pub fn AsmBuf.fcvtzs_x_s(mut a: AsmBuf, xd: u8, sn: u8) {
 // Branches & Calls
 // ---------------------------------------------------------------------------
 
-priv fn emit_branch_to_label(mut a: AsmBuf, kind: BranchKind, cond_or_rt: u8, label: u64) -> u64 {
-    assert label < a.labels.len()
+priv fn emit_branch_to_label(mut a: AsmBuf, base: u32, label: u64) -> u64 {
     let off = a.code.len()
     let target = a.labels[label]
     if target >= 0 {
-        let delta = target - off.to_i64()
-        match encode_branch_word(kind, cond_or_rt, delta) {
-            .Some(word) => a.emit_u32(word)
-            .None => {
-                a.range_overflow = true
-                // ARM64 NOP placeholder; `try_finish` will reject the buffer.
-                a.emit_u32(0xD503_201Fu32)
-            }
-        }
+        let word = branch_word(base, target - off.to_i64())
+        if word == 0 { a.range_overflow = true }
+        a.emit_u32(word)
     } else {
-        let placeholder = encode_branch_word(kind, cond_or_rt, 0) ?? 0xD503_201Fu32
-        a.emit_u32(placeholder)
-        let fidx = a.fixups.len().to_i32()
-        let prev_head = a.label_head[label]
-        a.fixups.push(BranchFixup {
-            offset: off
-            label
-            kind
-            cond_or_rt
-            patched: false
-            next_fixup: prev_head
-        })
-        a.label_head[label] = fidx
-        a.unresolved_count += 1u64
+        a.emit_u32(0xD503_201Fu32)
+        a.labels[label] = -a.fixups.len().to_i64() - 2
+        a.fixups.push(BranchFixup { offset: off, base, next: (-target - 2).to_i32() })
+        a.unresolved_count += 1
     }
     off
 }
 
 pub fn AsmBuf.b_label(mut a: AsmBuf, label: u64) -> u64 {
-    emit_branch_to_label(mut a, .B, 0, label)
+    emit_branch_to_label(mut a, 0x1400_0000, label)
 }
 
 pub fn AsmBuf.bl_label(mut a: AsmBuf, label: u64) -> u64 {
-    emit_branch_to_label(mut a, .Bl, 0, label)
+    emit_branch_to_label(mut a, 0x9400_0000, label)
+}
+
+// A known single branch to a cold exit needs no label or use list.
+@derive(Copy)
+pub struct ForwardCond {
+    offset: u32
+    base: u32
+}
+
+pub fn AsmBuf.forward_cond(mut a: AsmBuf, cond: u8) -> ForwardCond {
+    assert cond <= 15 && a.code.len() <= 0xFFFF_FFFF
+    let offset = a.code.len().to_u32()
+    a.emit_u32(0xD503_201F)
+    a.unresolved_count += 1
+    ForwardCond { offset, base: 0x5400_0000u32 | cond.to_u32() }
+}
+
+pub fn AsmBuf.bind_cond(mut a: AsmBuf, site: ForwardCond) {
+    let word = branch_word(site.base, a.code.len().to_i64() - site.offset.to_i64())
+    if word == 0 { a.range_overflow = true }
+    a.code.put_u32_le(site.offset.to_u64(), word)
+    a.unresolved_count -= 1
 }
 
 pub fn AsmBuf.b_cond_label(mut a: AsmBuf, cond: u8, label: u64) -> u64 {
     assert cond <= 15
-    emit_branch_to_label(mut a, .BCond, cond, label)
+    emit_branch_to_label(mut a, 0x5400_0000u32 | cond.to_u32(), label)
 }
 
 pub fn AsmBuf.cbz_label(mut a: AsmBuf, rt: u8, label: u64) -> u64 {
     assert_valid_gp(rt)
-    emit_branch_to_label(mut a, .Cbz, rt, label)
+    emit_branch_to_label(mut a, 0xB400_0000u32 | rt.to_u32(), label)
 }
 
 pub fn AsmBuf.cbnz_label(mut a: AsmBuf, rt: u8, label: u64) -> u64 {
     assert_valid_gp(rt)
-    emit_branch_to_label(mut a, .Cbnz, rt, label)
+    emit_branch_to_label(mut a, 0xB500_0000u32 | rt.to_u32(), label)
+}
+
+// Materialize a known byte offset directly, with the same range check
+// as a label. It can be behind us or just past an adjacent branch.
+pub fn AsmBuf.adr_offset(mut a: AsmBuf, rd: u8, target: u64) {
+    assert_valid_gp(rd)
+    let word = branch_word(0x1000_0000u32 | rd.to_u32(), target.to_i64() - a.code.len().to_i64())
+    if word == 0 { a.range_overflow = true }
+    a.emit_u32(word)
 }
 
 pub fn AsmBuf.adr_label(mut a: AsmBuf, rd: u8, label: u64) -> u64 {
     assert_valid_gp(rd)
-    emit_branch_to_label(mut a, .Adr, rd, label)
+    emit_branch_to_label(mut a, 0x1000_0000u32 | rd.to_u32(), label)
 }
 
 @overflow(wrap)
@@ -1393,12 +1369,24 @@ pub fn AsmBuf.ret(mut a: AsmBuf) {
 // JVal NaN-boxing & Runtime Helper Sequences
 // ---------------------------------------------------------------------------
 
+// Sparkplug enters through its shared stub with the fixnum tag in X28.
+// Compare its value to the high 16 bits without a separate shift or scratch.
+pub fn AsmBuf.cmp_numeric_tag(mut a: AsmBuf, reg: u8) {
+    assert_valid_gp(reg)
+    assert a.pinned_fixnum_tag && reg != X28
+    a.emit_u32(0xEB40_001Fu32 | (reg.to_u32() << 16) | (48u32 << 10) | (X28.to_u32() << 5))
+}
+
 /// Verify `(reg >> 48) == 0xFFF8` (JVal Fixnum tag), branching to `fail_label` otherwise.
 pub fn AsmBuf.emit_check_fixnum(mut a: AsmBuf, reg: u8, scratch: u8, fail_label: u64) {
     assert scratch != reg
-    a.lsr_imm(scratch, reg, 48)
-    a.sub_imm_lsl12(scratch, scratch, 0xF)
-    a.cmp_imm(scratch, 0xFF8)
+    if a.pinned_fixnum_tag {
+        a.cmp_numeric_tag(reg)
+    } else {
+        a.lsr_imm(scratch, reg, 48)
+        a.sub_imm_lsl12(scratch, scratch, 0xF)
+        a.cmp_imm(scratch, 0xFF8)
+    }
     let _ = a.b_cond_label(COND_NE, fail_label)
 }
 

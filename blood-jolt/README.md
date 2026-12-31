@@ -77,7 +77,16 @@ Blood Jolt combines V8-style tiered compilation and inline caches with register-
 | **Scalar Replacement & Allocation Sinking** | **Graal Partial Escape Analysis (PEA)**, **LuaJIT 2** | Eliminates non-escaping `MakeVec(3)`, records, and dead capture-free closures, lazily materializing them from snapshot metadata (`.VirtualVec3`, `.VirtualRecord`, `.VirtualClosure`) on cold exits ([optimize.blood](src/opt/optimize.blood), [runtime.blood](src/opt/runtime.blood)). |
 | **Closed-World Devirtualization & Dependencies** | **Chez Jolt** (`--closed-world`), **Self / HotSpot / V8** code dependencies | Monomorphic protocol devirtualization and immutable record-field hoisting backed by revocable `VarDep`/`ProtocolDep`/`BuiltinDep`/`ShapeDep`/`ProtoDep` guards ([module.blood](src/opt/module.blood), [runtime.blood](src/opt/runtime.blood)). |
 | **Machine LIR, Register Allocation & Verification** | **Wimmer & Franz (2010)**, **Cranelift** (`regalloc2` checker) | Constrained ARM64 LIR with fixed-register/clobber annotations and compare-branch fusion ([lir.blood](src/opt/lir.blood)), SSA linear scan with live-range splitting and cycle-breaking parallel copies ([regalloc.blood](src/opt/regalloc.blood)), checked by an independent symbolic verifier ([alloc_check.blood](src/opt/alloc_check.blood)). |
-| **Direct Emission, Private ABI & Scoped Bridge** | **TPDE**, **Chez Scheme** | Direct single-pass ARM64 emission, private internal calling convention with direct `BL` self-recursion and cold out-of-line exit stubs ([abi.blood](src/opt/abi.blood), [arm64_emit.blood](src/opt/arm64_emit.blood)), statically verified scoped raw-pointer array/field binding (`verify_no_ptr_across_safepoints` in [verify.blood](src/opt/verify.blood)), and bit-exact `@c_fn` `std.f64.*` math wrappers ([math.blood](src/opt/math.blood)). |
+| **Direct Emission, Private ABI & Scoped Bridge** | **TPDE**, **Chez Scheme** | Direct single-pass ARM64 emission, private internal calling convention with direct `BL` self-recursion and cold out-of-line exit stubs ([abi.blood](src/opt/abi.blood), [arm64_emit.blood](src/opt/arm64_emit.blood)), statically verified scoped raw-pointer array/field binding (`verify_no_ptr_across_safepoints` in [verify.blood](src/opt/verify.blood)), and a math table matching `std.f64.*` ([math.blood](src/opt/math.blood), [pow.c](native/pow.c)). |
+
+Tier 2 selects a scalar `pow` implementation when initializing the math table.
+On ARM64 and x86-64 with FMA it uses the reduction and rounding steps from
+Blood 0.0.26 for common positive bases. Inputs outside the fast path and
+ambiguous rounding cases go to `std.f64.pow`. When upgrading Blood, compare
+`std.pow_pos64_norm` with [pow.c](native/pow.c) and run
+`blood test blood-jolt/src/ -k opt_abi_pow_matches_blood_bits --release`.
+Regenerate the checked-in tables with `python3 blood-jolt/scripts/gen_pow_tables.py`
+using Python 3.11 or newer.
 
 ### Deliberately Rejected Alternatives
 

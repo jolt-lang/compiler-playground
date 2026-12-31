@@ -617,7 +617,7 @@ priv fn collect_arity_reachable_pcs(
     reach
 }
 
-priv fn resolve_loop_header_pc(proto: jolt.vm.bytecode.FnProto, cur_pc: u32) -> Option<u32> {
+priv fn resolve_loop_header(proto: jolt.vm.bytecode.FnProto, cur_pc: u32) -> Option<(u32, bool)> {
     if !jolt.opt.decode.proto_has_possible_loop(proto) {
         return .None
     }
@@ -627,21 +627,21 @@ priv fn resolve_loop_header_pc(proto: jolt.vm.bytecode.FnProto, cur_pc: u32) -> 
     let loops = jolt.opt.decode.find_natural_loops(insns, proto)
     for li in 0u64..loops.len() {
         if loops[li].header_pc == cur_pc {
-            return .Some(cur_pc)
+            return .Some((cur_pc, loops[li].blocked()))
         }
     }
-    let best_pc: u32 = 0u32
+    let best_idx: u64 = 0
     let best_len: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
     let found = false
     for li in 0u64..loops.len() {
         let lp = loops[li]
         if lp.body_pcs.contains(cur_pc) && lp.body_pcs.len() < best_len {
-            best_pc = lp.header_pc
+            best_idx = li
             best_len = lp.body_pcs.len()
             found = true
         }
     }
-    if found { .Some(best_pc) } else { .None }
+    if found { .Some((loops[best_idx].header_pc, loops[best_idx].blocked())) } else { .None }
 }
 
 priv fn find_matching_fixed_arity(
@@ -691,17 +691,14 @@ priv fn try_materialize_one_region_with(
     mut opt: jolt.opt.runtime.OptEngine,
     mut vm: jolt.vm.eval.Vm,
     req: jolt.opt.runtime.RegionRequest,
+    loop_blocked: bool,
     owner_fiber: u64,
     start_epochs: EpochStamp,
     compile_fn: (mut PromotionManager, mut jolt.opt.runtime.OptEngine, mut jolt.vm.eval.Vm, jolt.opt.runtime.RegionRequest, EpochStamp) -> jolt.opt.runtime.RegionCompileOutcome
 ) -> RegionAttemptResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let eff_req = req
-    if (eff_req.kind is .NaturalLoop) && eff_req.proto_id.to_u64() < vm.protos.len() {
-        if resolve_loop_header_pc(vm.protos[eff_req.proto_id.to_u64()], eff_req.entry_pc) is .Some(hdr_pc) {
-            eff_req.entry_pc = hdr_pc
-        }
-    }
-    let key = RegionKey { proto_id: eff_req.proto_id, entry_pc: eff_req.entry_pc, kind: eff_req.kind }
+    // Both loop callers already resolved the natural header. Use that
+    // key for ownership, waiting fibers, and the negative cache.
+    let key = RegionKey { proto_id: req.proto_id, entry_pc: req.entry_pc, kind: req.kind }
     let gen = match begin_resolve(mut mgr, key, owner_fiber, start_epochs) {
         .Acquired { gen } => gen
         .AlreadyReady { .. } => return .AlreadyReady
@@ -711,6 +708,14 @@ priv fn try_materialize_one_region_with(
 
     if jolt.opt.runtime.sync_proto_cache_epoch(mut opt, vm.proto_cache_epoch) {
         vm.opt_sync_entries.push((0u64, 0u32, jolt.opt.runtime.OPT_ENTRY_KIND_CLEAR_ALL))
+    }
+    // Keep native cache probing and any existing Ready/Resolving state
+    // ahead of this shortcut. The loop walk already found the same
+    // structural blocker the compiler would reject after decoding again.
+    if loop_blocked && mgr.opts.native_cache_dir.is_none() {
+        opt.stats.skipped_regions += 1
+        let _ = fail_resolve(mut mgr, key, owner_fiber, gen, .Rejected(.PrescreenFailed), start_epochs, 0)
+        return .RejectedOrFailed
     }
     let snap = jolt.opt.runtime.snapshot_opt_publish(opt)
     let ncache_hits_before = opt.stats.ncache_hits
@@ -726,7 +731,7 @@ priv fn try_materialize_one_region_with(
     opt.epoch_guard_ve = start_epochs.var_epoch
     opt.epoch_guard_pe = start_epochs.proto_epoch
     let t0 = std.perf.now_ns()
-    let res = compile_fn(mut mgr, mut opt, mut vm, eff_req, start_epochs)
+    let res = compile_fn(mut mgr, mut opt, mut vm, req, start_epochs)
     let total_dt = std.perf.now_ns() - t0
     opt.epoch_guard_active = prev_eg_active
     opt.epoch_guard_pce = prev_eg_pce
@@ -755,7 +760,7 @@ priv fn try_materialize_one_region_with(
                         jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
                     }
                     .Published {
-                        key: jolt.opt.runtime.entry_key(eff_req.proto_id, entry_pc)
+                        key: jolt.opt.runtime.entry_key(req.proto_id, entry_pc)
                         uidx
                         kind_u8
                     }
@@ -779,7 +784,7 @@ priv fn try_materialize_one_region_with(
                         jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
                     }
                     .Published {
-                        key: jolt.opt.runtime.entry_key(eff_req.proto_id, entry_pc)
+                        key: jolt.opt.runtime.entry_key(req.proto_id, entry_pc)
                         uidx
                         kind_u8
                     }
@@ -866,7 +871,7 @@ priv fn handle_promote_request_with(
             param_count: ar_param_count
             kind: .Function
         }
-        match try_materialize_one_region_with(mut mgr, mut opt, mut vm, req, owner_fiber, epochs, compile_fn) {
+        match try_materialize_one_region_with(mut mgr, mut opt, mut vm, req, false, owner_fiber, epochs, compile_fn) {
             .Published { key, uidx, kind_u8 } => {
                 published.push((key, uidx, kind_u8))
                 fn_compiled = true
@@ -909,7 +914,7 @@ priv fn handle_promote_request_with(
                 if cur_lst is .Failed { .. } {
                     mgr.stats.promote_already_rejected_skips += 1u64
                 }
-            } else if resolve_loop_header_pc(proto, cur_pc) is .Some(hdr_pc) {
+            } else if resolve_loop_header(proto, cur_pc) is .Some((hdr_pc, blocked)) {
                 let hdr_fn_ready = (fn_compiled && hdr_pc == fn_entry_pc)
                     || (entry_state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .Function }) is .Ready { .. })
                 if hdr_fn_ready {
@@ -944,7 +949,7 @@ priv fn handle_promote_request_with(
                             param_count: 0u16
                             kind: .NaturalLoop
                         }
-                        match try_materialize_one_region_with(mut mgr, mut opt, mut vm, lreq, owner_fiber, epochs, compile_fn) {
+                        match try_materialize_one_region_with(mut mgr, mut opt, mut vm, lreq, blocked, owner_fiber, epochs, compile_fn) {
                             .Published { key, uidx, kind_u8 } => {
                                 published.push((key, uidx, kind_u8))
                                 loop_compiled = true
@@ -997,7 +1002,7 @@ priv fn handle_promote_request_with(
                         param_count: 0u16
                         kind: .NaturalLoop
                     }
-                    match try_materialize_one_region_with(mut mgr, mut opt, mut vm, lreq, owner_fiber, epochs, compile_fn) {
+                    match try_materialize_one_region_with(mut mgr, mut opt, mut vm, lreq, loops[li].blocked(), owner_fiber, epochs, compile_fn) {
                         .Published { key, uidx, kind_u8 } => {
                             published.push((key, uidx, kind_u8))
                             loop_compiled = true
