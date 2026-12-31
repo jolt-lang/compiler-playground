@@ -114,7 +114,7 @@ pub fn is_time_cal_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     false
 }
 
-pub fn needs_time_cal_static_io(cid_opt: Option<u32>, member: str) -> bool {
+pub fn needs_time_cal_clock(cid_opt: Option<u32>, member: str) -> bool {
     let .Some(cid) = cid_opt else { return false }
     if member != "now" { return false }
     cid == jolt.rt.jvm_classes.CLS_LOCAL_DATE
@@ -126,6 +126,17 @@ pub fn needs_time_cal_static_io(cid_opt: Option<u32>, member: str) -> bool {
         || cid == jolt.rt.jvm_classes.CLS_YEAR
         || cid == jolt.rt.jvm_classes.CLS_YEAR_MONTH
         || cid == jolt.rt.jvm_classes.CLS_MONTH_DAY
+}
+
+pub fn needs_time_cal_static_io(cid_opt: Option<u32>, member: str) -> bool {
+    let .Some(cid) = cid_opt else { return false }
+    needs_time_cal_clock(cid_opt, member) || cid == jolt.rt.jvm_classes.CLS_ZONE_ID
+        || (cid == jolt.rt.jvm_classes.CLS_CLOCK && member == "systemDefaultZone")
+        || (is_time_calendar_class(cid) && member == "parse")
+}
+
+pub fn needs_time_cal_method_io(kind: u32, method: str) -> bool {
+    kind == jolt.rt.jvm_nio_util.JVM_KIND_DATE_TIME_FORMATTER && method == "parse"
 }
 
 // ============================================================================
@@ -1354,6 +1365,7 @@ priv fn lookup_iana_zone_rule(id: str) -> Option<ZoneRule> {
         // POSIX Etc/GMT+N has inverted sign: Etc/GMT+5 is UTC-05:00!
         let sign: i32 = if id.byte(7) == '+' { -1 } else { 1 }
         let rest: view str = id[8..id.len()]
+        if rest.len() > 2 || rest.is_empty() || (rest.len() > 1 && rest.byte(0) == '0') { return .None }
         if parse_digits_u64(rest, 0, rest.len()) is .Ok(h) {
             if (sign < 0 && h <= 12u64) || (sign > 0 && h <= 14u64) {
                 return .Some(ZoneRule { std_off: sign * (h.to_i32() * 3600), dst_rule: 0u8 })
@@ -1532,7 +1544,14 @@ priv fn casablanca_offset(epoch_sec: i64) -> i32 {
     if low % 2 == 1 { 0 } else { 3600 }
 }
 
-pub fn zone_offset_for_instant(zone_id: str, epoch_sec: i64) -> i32 {
+priv fn zone_offset_for_instant(store: jolt.rt.jvm_nio_util.JvmStore, zone_id: str, epoch_sec: i64) -> i32 {
+    if store.tzif.zones.get_view(zone_id) is .Some(zone) {
+        return jolt.rt.jvm_tzif.offset_at(zone, epoch_sec)
+    }
+    builtin_zone_offset(zone_id, epoch_sec)
+}
+
+priv fn builtin_zone_offset(zone_id: str, epoch_sec: i64) -> i32 {
     let .Some(rule) = lookup_iana_zone_rule(zone_id) else { return 0 }
     if rule.dst_rule == 0u8 { return rule.std_off }
     // Guard year conversion for instants beyond the calendar's supported range.
@@ -1553,25 +1572,34 @@ pub fn zone_offset_for_instant(zone_id: str, epoch_sec: i64) -> i32 {
 }
 
 priv fn resolve_local_in_zone(
+    store: jolt.rt.jvm_nio_util.JvmStore,
     zone_id: str,
     y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8, n: i32,
     preferred_offset: Option<i32>,
     prefer_later: bool
 ) -> (i32, u8, u8, u8, u8, u8, i32, i32) {
+    let local_sec = epoch_day_from_ymd(y.to_i64(), mo.to_i64(), d.to_i64()) * SECS_PER_DAY
+        + h.to_i64() * 3600 + mi.to_i64() * 60 + s.to_i64()
+    if store.tzif.zones.get_view(zone_id) is .Some(zone) {
+        let (resolved, offset) = jolt.rt.jvm_tzif.resolve_local(zone, local_sec, preferred_offset, prefer_later)
+        if resolved == local_sec { return (y, mo, d, h, mi, s, n, offset) }
+        let ed = std.i64.div_floor(resolved, SECS_PER_DAY)
+        let sod = std.i64.rem_floor(resolved, SECS_PER_DAY)
+        let (ny, nmo, nd) = ymd_from_epoch_day(ed)
+        return (ny, nmo, nd, (sod / 3600).to_u8(), ((sod % 3600) / 60).to_u8(), (sod % 60).to_u8(), n, offset)
+    }
     let .Some(rule) = lookup_iana_zone_rule(zone_id) else {
         return (y, mo, d, h, mi, s, n, 0)
     }
     if rule.dst_rule == 0u8 {
         return (y, mo, d, h, mi, s, n, rule.std_off)
     }
-    let local_sec = epoch_day_from_ymd(y.to_i64(), mo.to_i64(), d.to_i64()) * SECS_PER_DAY
-        + h.to_i64() * 3600 + mi.to_i64() * 60 + s.to_i64()
     let std_off = rule.std_off
     let dst_off = std_off + 3600
     let cand_std_inst = local_sec - std_off.to_i64()
     let cand_dst_inst = local_sec - dst_off.to_i64()
-    let std_valid = zone_offset_for_instant(zone_id, cand_std_inst) == std_off
-    let dst_valid = zone_offset_for_instant(zone_id, cand_dst_inst) == dst_off
+    let std_valid = builtin_zone_offset(zone_id, cand_std_inst) == std_off
+    let dst_valid = builtin_zone_offset(zone_id, cand_dst_inst) == dst_off
     if std_valid && dst_valid {
         // Overlap: dst_off is earlier offset, std_off is later offset
         let chosen = match preferred_offset {
@@ -1642,11 +1670,19 @@ priv fn zone_short_ids_pairs() -> Vec<(str, str)> {
     ]
 }
 
+priv fn known_zone(store: jolt.rt.jvm_nio_util.JvmStore, id: str) -> bool {
+    store.tzif.zones.contains(id) || lookup_iana_zone_rule(id).is_some()
+}
+
+priv fn fixed_zone_offset(store: jolt.rt.jvm_nio_util.JvmStore, id: str) -> Option<i32> {
+    if store.tzif.zones.get_view(id) is .Some(zone) { return jolt.rt.jvm_tzif.fixed_offset(zone) }
+    if lookup_iana_zone_rule(id) is .Some(rule) && rule.dst_rule == 0u8 { return .Some(rule.std_off) }
+    .None
+}
+
 priv fn zone_id_of_str(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, id: str) -> Result<jolt.vm.value.JVal, str> {
-    if id.is_empty() {
-        return .Err("DateTimeException: Invalid ID for ZoneId: ")
-    }
-    if id == "Z" || id.starts_with("+") || id.starts_with("-") {
+    if id.len() <= 1 || id.starts_with("+") || id.starts_with("-") {
+        if id == "z" { return .Err("DateTimeException: Invalid ID for ZoneOffset, invalid format: $id") }
         let off = parse_zone_offset_str(id)?
         return .Ok(alloc_zone_offset(mut heap, off))
     }
@@ -1666,9 +1702,10 @@ priv fn zone_id_of_str(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
         let canon = if off == 0 { "UT" } else { "UT${format_zone_offset(off)}" }
         return .Ok(alloc_zone_region(mut heap, mut store, canon))
     }
-    if lookup_iana_zone_rule(id).is_some() {
-        return .Ok(alloc_zone_region(mut heap, mut store, id))
+    if !jolt.rt.jvm_tzif.valid_region_id(id) {
+        return .Err("DateTimeException: Invalid ID for region-based ZoneId, invalid format: $id")
     }
+    if known_zone(store, id) { return .Ok(alloc_zone_region(mut heap, mut store, id)) }
     .Err("ZoneRulesException: Unknown time-zone ID: $id")
 }
 
@@ -2386,9 +2423,6 @@ priv fn parse_iso_zoned_date_time(s: str) -> Result<(i32, u8, u8, u8, u8, u8, i3
         let odt_part: view str = s[0..lb]
         let zid_part: view str = s[(lb + 1)..(bs.len() - 1)]
         let zid = zid_part.to_owned()
-        if lookup_iana_zone_rule(zid).is_none() {
-            return .Err("DateTimeParseException: Text '$s' could not be parsed: Unknown time-zone ID: $zid")
-        }
         let (y, mo, d, h, mi, sec, nano, off) = parse_iso_offset_date_time(odt_part.to_owned())?
         return .Ok((y, mo, d, h, mi, sec, nano, off, .Some(zid)))
     }
@@ -2879,9 +2913,9 @@ priv fn format_with_formatter(
             let nano = temporal_get_long(heap, store, target, CF_NANO_OF_SECOND)?
             zdt_from_instant_parts(mut heap, mut store, sec, nano.to_i32(), zid)?
         } else {
-            if lookup_iana_zone_rule(zid) is .Some(rule) && rule.dst_rule == 0u8
+            if fixed_zone_offset(store, zid) is .Some(off)
                 && temporal_is_supported_field(heap, store, target, CF_OFFSET_SECONDS)
-                && temporal_get_long(heap, store, target, CF_OFFSET_SECONDS)? != rule.std_off.to_i64() {
+                && temporal_get_long(heap, store, target, CF_OFFSET_SECONDS)? != off.to_i64() {
                 return .Err("DateTimeException: Override zone differs from the temporal's offset")
             }
             target
@@ -3300,11 +3334,7 @@ priv fn parse_pattern_fields(
                     let zstart = ti
                     while ti < tbs.len() && tbs[ti] != ']' && tbs[ti] != ' ' { ti += 1 }
                     let zv: view str = text[zstart..ti]
-                    let zs = zv.to_owned()
-                    if lookup_iana_zone_rule(zs).is_none() {
-                        return .Err("DateTimeParseException: Text '$text' could not be parsed at index $zstart")
-                    }
-                    zone_id = .Some(zs)
+                    zone_id = .Some(zv.to_owned())
                 }
                 _ => {
                     return .Err("DateTimeParseException: Text '$text' could not be parsed at index $ti")
@@ -3483,9 +3513,13 @@ priv fn check_resolved_field(fields: Map<u32, i64>, field: u32, value: i64) -> R
 }
 
 priv fn resolve_formatter_fields(
+    store: jolt.rt.jvm_nio_util.JvmStore,
     fk: u8, pat: str, override_zone: Option<str>, calendar_text: CalendarText, text: str
 ) -> Result<(Map<u32, i64>, Option<str>, Option<i32>), str> {
     let (fields, parsed_zone, offset) = parse_formatter_fields_raw(fk, pat, calendar_text, text)?
+    if parsed_zone is .Some(zid) && !known_zone(store, zid) {
+        return .Err("ZoneRulesException: Unknown time-zone ID: $zid")
+    }
     let zone = if parsed_zone.is_some() { parsed_zone } else { override_zone }
     let smart = fk == FMT_PATTERN || fk == FMT_RFC_1123_DATE_TIME
     if fields.get_view(CF_YEAR_OF_ERA) is .Some(yoe) {
@@ -3558,7 +3592,7 @@ priv fn resolve_formatter_fields(
         } else if zone is .Some(zid) {
             let (y, mo, d) = ymd_from_epoch_day(ed)
             let (h, mi, s, n) = lt_from_nod(nod)
-            let (ry, rm, rd, rh, rmi, rs, _, off) = resolve_local_in_zone(zid, y, mo, d, h, mi, s, n, .None, false)
+            let (ry, rm, rd, rh, rmi, rs, _, off) = resolve_local_in_zone(store, zid, y, mo, d, h, mi, s, n, .None, false)
             fields.insert(CF_INSTANT_SECONDS, epoch_sec_of(ry, rm, rd, rh, rmi, rs, off))
         }
     }
@@ -3566,9 +3600,10 @@ priv fn resolve_formatter_fields(
 }
 
 priv fn parse_with_formatter_to_fields(
+    store: jolt.rt.jvm_nio_util.JvmStore,
     fk: u8, pat: str, zone_override: Option<str>, calendar_text: CalendarText, text: str
 ) -> Result<(Map<u32, i64>, Option<str>, Option<i32>), str> {
-    match resolve_formatter_fields(fk, pat, zone_override, calendar_text, text) {
+    match resolve_formatter_fields(store, fk, pat, zone_override, calendar_text, text) {
         .Ok(parsed) => .Ok(move parsed)
         .Err(err) => .Err(parse_error(text, err))
     }
@@ -3970,13 +4005,13 @@ priv fn ldt_from_epoch_second(epoch_sec: i64, nano: i32, offset_sec: i32) -> Res
 }
 
 priv fn zdt_from_instant_parts(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, epoch_sec: i64, nano: i32, zone_id: str) -> Result<jolt.vm.value.JVal, str> {
-    let off = zone_offset_for_instant(zone_id, epoch_sec)
+    let off = zone_offset_for_instant(store, zone_id, epoch_sec)
     let (y, mo, d, h, mi, s, n) = ldt_from_epoch_second(epoch_sec, nano, off)?
     .Ok(alloc_zoned_date_time(mut heap, mut store, y, mo, d, h, mi, s, n, off, zone_id))
 }
 
 priv fn odt_from_instant_parts(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, epoch_sec: i64, nano: i32, zone_id: str) -> Result<jolt.vm.value.JVal, str> {
-    let off = zone_offset_for_instant(zone_id, epoch_sec)
+    let off = zone_offset_for_instant(store, zone_id, epoch_sec)
     let (y, mo, d, h, mi, s, n) = ldt_from_epoch_second(epoch_sec, nano, off)?
     .Ok(alloc_offset_date_time(mut heap, mut store, y, mo, d, h, mi, s, n, off))
 }
@@ -4169,6 +4204,61 @@ priv fn extract_period(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmS
 // Static Dispatchers (Pure & Effectful)
 // ============================================================================
 
+priv fn load_formatter_parse_zone(
+    heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore,
+    formatter: jolt.vm.value.JVal, text: str
+) needs { std.sys.Fs, std.sys.Env } {
+    let .Ok((fk, pat, _, locale)) = extract_formatter(heap, store, formatter) else { return }
+    if fk != FMT_ISO_ZONED_DATE_TIME && fk != FMT_ISO_DATE_TIME
+        && !(fk == FMT_PATTERN && (pat.contains("V") || pat.contains("z"))) {
+        return
+    }
+    let .Ok(calendar_text) = calendar_text_for_locale(heap, store, locale) else { return }
+    if parse_formatter_fields_raw(fk, pat, calendar_text, text) is .Ok((_, .Some(id), _)) {
+        jolt.rt.jvm_tzif.load(mut store.tzif, id)
+    }
+}
+
+pub fn dispatch_time_cal_static_io(
+    mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore,
+    reg: jolt.rt.jvm_classes.ClassRegistry, cid: u32, member: str, args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if cid == jolt.rt.jvm_classes.CLS_ZONE_ID && member == "of" && (args.len() == 1 || args.len() == 2) {
+        let id = zone_id_argument(mut heap, store, args)?
+        jolt.rt.jvm_tzif.load(mut store.tzif, id)
+        return zone_id_of_str(mut heap, mut store, id)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_ZONE_ID && member == "getAvailableZoneIds" && args.is_empty() {
+        jolt.rt.jvm_tzif.discover(mut store.tzif)
+    }
+    if args.is_empty() && (needs_time_cal_clock(.Some(cid), member)
+        || (cid == jolt.rt.jvm_classes.CLS_ZONE_ID && member == "systemDefault")
+        || (cid == jolt.rt.jvm_classes.CLS_CLOCK && member == "systemDefaultZone")) {
+        let id = store.default_tz_id.clone()
+        jolt.rt.jvm_tzif.load(mut store.tzif, id)
+    }
+    if member == "parse" && args.len() == 2 && arg_str(heap, args[0]) is .Ok(text) {
+        load_formatter_parse_zone(heap, mut store, args[1], text)
+    }
+    if cid == jolt.rt.jvm_classes.CLS_ZONED_DATE_TIME && member == "parse" && args.len() == 1
+        && arg_str(heap, args[0]) is .Ok(text)
+        && parse_iso_zoned_date_time(text) is .Ok((_, _, _, _, _, _, _, _, .Some(id))) {
+        jolt.rt.jvm_tzif.load(mut store.tzif, id)
+    }
+    dispatch_time_cal_static(mut heap, mut store, reg, cid, member, args)
+}
+
+pub fn dispatch_formatter_parse_io(
+    mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore,
+    recv: jolt.vm.value.JVal, pidx: u32, args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs, std.sys.Env } {
+    if args.len() == 1 {
+        let text = arg_char_sequence(heap, store, args[0])?
+        load_formatter_parse_zone(heap, mut store, recv, text)
+    }
+    dispatch_formatter_method(mut heap, mut store, recv, pidx, "parse", args)
+}
+
 pub fn dispatch_time_cal_static(
     mut heap: jolt.vm.heap.Heap,
     mut store: jolt.rt.jvm_nio_util.JvmStore,
@@ -4179,7 +4269,7 @@ pub fn dispatch_time_cal_static(
 ) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Clock } {
     if member == "now" && args.len() <= 1 {
         let (sec, nano, zid) = now_parts_for_args(heap, store, args)?
-        let off = zone_offset_for_instant(zid, sec)
+        let off = zone_offset_for_instant(store, zid, sec)
         if cid == jolt.rt.jvm_classes.CLS_OFFSET_TIME {
             return .Ok(offset_time_from_instant(mut heap, mut store, sec, nano, off))
         }
@@ -4242,7 +4332,7 @@ priv fn dispatch_time_cal_static_inner(
         if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, p)) {
             if k == jolt.rt.jvm_nio_util.JVM_KIND_CLOCK {
                 let (sec, nano, zid) = clock_instant_parts_pure(store, p)?
-                let off = zone_offset_for_instant(zid, sec)
+                let off = zone_offset_for_instant(store, zid, sec)
                 if cid == jolt.rt.jvm_classes.CLS_OFFSET_TIME {
                     return .Ok(offset_time_from_instant(mut heap, mut store, sec, nano, off))
                 }
@@ -4469,6 +4559,23 @@ priv fn zone_offset_hms(mut heap: jolt.vm.heap.Heap, h: i64, m: i64, s: i64) -> 
     .Ok(alloc_zone_offset(mut heap, tot.to_i32()))
 }
 
+priv fn zone_id_argument(
+    mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]
+) -> Result<str, str> {
+    if args.len() == 1 { return arg_str(heap, args[0]) }
+    let s = arg_str(heap, args[0])?
+    let mapped: Option<str> = if jolt.vm.ops.is_map_val(heap, args[1]) {
+        let kv = jolt.vm.heap.alloc_string(mut heap, s)
+        let mv = jolt.vm.ops.map_get(heap, args[1], kv, jolt.vm.value.JVal.nil())
+        if mv.is_string() { .Some(jolt.vm.intern.get_str(heap.intern.strings, mv.as_string_id())) } else { .None }
+    } else if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]) is .Some((_, k, _)) && k == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP {
+        let kv = jolt.vm.heap.alloc_string(mut heap, s)
+        let mv = jolt.rt.jvm_nio_util.hash_map_get(heap, store, args[1], kv).ok() ?? jolt.vm.value.JVal.nil()
+        if mv.is_string() { .Some(jolt.vm.intern.get_str(heap.intern.strings, mv.as_string_id())) } else { .None }
+    } else { .None }
+    .Ok(mapped ?? s)
+}
+
 priv fn dispatch_zone_id_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if member == "SHORT_IDS" && args.is_empty() {
         let hm = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
@@ -4485,29 +4592,19 @@ priv fn dispatch_zone_id_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.
     }
     if member == "getAvailableZoneIds" && args.is_empty() {
         let hs = jolt.rt.jvm_nio_util.hash_set_new(mut heap, mut store)
-        for id in available_zone_ids_list() {
+        let ids = match store.tzif.available {
+            .Some(ids) if !ids.is_empty() => ids.clone()
+            _ => available_zone_ids_list()
+        }
+        for id in ids {
             let sv = jolt.vm.heap.alloc_string(mut heap, id)
             let _ = jolt.rt.jvm_nio_util.hash_set_add(heap, mut store, hs, sv)
         }
         return .Ok(hs)
     }
-    if member == "of" && args.len() == 1 {
-        let s = arg_str(heap, args[0])?
-        return zone_id_of_str(mut heap, mut store, s)
-    }
-    if member == "of" && args.len() == 2 {
-        let s = arg_str(heap, args[0])?
-        let mapped: Option<str> = if jolt.vm.ops.is_map_val(heap, args[1]) {
-            let kv = jolt.vm.heap.alloc_string(mut heap, s)
-            let mv = jolt.vm.ops.map_get(heap, args[1], kv, jolt.vm.value.JVal.nil())
-            if mv.is_string() { .Some(jolt.vm.intern.get_str(heap.intern.strings, mv.as_string_id())) } else { .None }
-        } else if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[1]) is .Some((_, k, _)) && k == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP {
-            let kv = jolt.vm.heap.alloc_string(mut heap, s)
-            let mv = jolt.rt.jvm_nio_util.hash_map_get(heap, store, args[1], kv).ok() ?? jolt.vm.value.JVal.nil()
-            if mv.is_string() { .Some(jolt.vm.intern.get_str(heap.intern.strings, mv.as_string_id())) } else { .None }
-        } else { .None }
-        let target = mapped ?? s
-        return zone_id_of_str(mut heap, mut store, target)
+    if member == "of" && (args.len() == 1 || args.len() == 2) {
+        let id = zone_id_argument(mut heap, store, args)?
+        return zone_id_of_str(mut heap, mut store, id)
     }
     if member == "ofOffset" && args.len() == 2 {
         let pfx = arg_str(heap, args[0])?
@@ -4562,7 +4659,7 @@ priv fn dispatch_local_date_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.
     if member == "ofInstant" && args.len() == 2 {
         let (sec, nano) = extract_instant_parts(heap, store, args[0])?
         let zid = extract_zone_id_str(heap, store, args[1])?
-        let off = zone_offset_for_instant(zid, sec)
+        let off = zone_offset_for_instant(store, zid, sec)
         let (y, mo, d, _, _, _, _) = ldt_from_epoch_second(sec, nano, off)?
         return .Ok(alloc_local_date(mut heap, mut store, y, mo, d))
     }
@@ -4574,7 +4671,7 @@ priv fn dispatch_local_date_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.
     if member == "parse" && args.len() == 2 {
         let s = arg_str(heap, args[0])?
         let (fk, pat, zo, locale) = extract_formatter(heap, store, args[1])?
-        let (fields, _, _) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
+        let (fields, _, _) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
         let (y, mo, d) = resolve_date_from_fields(fields)?
         return .Ok(alloc_local_date(mut heap, mut store, y, mo, d))
     }
@@ -4624,7 +4721,7 @@ priv fn dispatch_local_time_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.
     if member == "ofInstant" && args.len() == 2 {
         let (sec, nano) = extract_instant_parts(heap, store, args[0])?
         let zid = extract_zone_id_str(heap, store, args[1])?
-        let off = zone_offset_for_instant(zid, sec)
+        let off = zone_offset_for_instant(store, zid, sec)
         let (_, _, _, h, mi, s, n) = ldt_from_epoch_second(sec, nano, off)?
         return .Ok(alloc_local_time(mut heap, mut store, h, mi, s, n))
     }
@@ -4636,7 +4733,7 @@ priv fn dispatch_local_time_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.
     if member == "parse" && args.len() == 2 {
         let s = arg_str(heap, args[0])?
         let (fk, pat, zo, locale) = extract_formatter(heap, store, args[1])?
-        let (fields, _, _) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
+        let (fields, _, _) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
         let (h, mi, sec, n) = resolve_time_from_fields(fields)?
         return .Ok(alloc_local_time(mut heap, mut store, h, mi, sec, n))
     }
@@ -4675,7 +4772,7 @@ priv fn dispatch_offset_time_static(mut heap: jolt.vm.heap.Heap, mut store: jolt
     if member == "ofInstant" && args.len() == 2 {
         let (sec, nano) = extract_instant_parts(heap, store, args[0])?
         let zone = extract_zone_id_str(heap, store, args[1])?
-        return .Ok(offset_time_from_instant(mut heap, mut store, sec, nano, zone_offset_for_instant(zone, sec)))
+        return .Ok(offset_time_from_instant(mut heap, mut store, sec, nano, zone_offset_for_instant(store, zone, sec)))
     }
     if member == "from" && args.len() == 1 {
         if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, jolt.rt.jvm_nio_util.JVM_KIND_OFFSET_TIME, _)) {
@@ -4696,7 +4793,7 @@ priv fn dispatch_offset_time_static(mut heap: jolt.vm.heap.Heap, mut store: jolt
     if member == "parse" && args.len() == 2 {
         let text = arg_char_sequence(heap, store, args[0])?
         let (fk, pat, zo, locale) = extract_formatter(heap, store, args[1])?
-        let (fields, zopt, oopt) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, text)?
+        let (fields, zopt, oopt) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, text)?
         let (h, mi, s, n) = resolve_time_from_fields(fields)?
         let off = if oopt is .Some(offset) {
             offset
@@ -4755,7 +4852,7 @@ priv fn dispatch_local_date_time_static(mut heap: jolt.vm.heap.Heap, mut store: 
     if member == "ofInstant" && args.len() == 2 {
         let (sec, nano) = extract_instant_parts(heap, store, args[0])?
         let zid = extract_zone_id_str(heap, store, args[1])?
-        let off = zone_offset_for_instant(zid, sec)
+        let off = zone_offset_for_instant(store, zid, sec)
         let (y, mo, d, h, mi, s, n) = ldt_from_epoch_second(sec, nano, off)?
         return .Ok(alloc_local_date_time(mut heap, mut store, y, mo, d, h, mi, s, n))
     }
@@ -4767,7 +4864,7 @@ priv fn dispatch_local_date_time_static(mut heap: jolt.vm.heap.Heap, mut store: 
     if member == "parse" && args.len() == 2 {
         let s = arg_str(heap, args[0])?
         let (fk, pat, zo, locale) = extract_formatter(heap, store, args[1])?
-        let (fields, _, _) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
+        let (fields, _, _) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
         let (y, mo, d) = resolve_date_from_fields(fields)?
         let (h, mi, sec, n) = resolve_time_from_fields(fields)?
         return .Ok(alloc_local_date_time(mut heap, mut store, y, mo, d, h, mi, sec, n))
@@ -4834,7 +4931,7 @@ priv fn dispatch_odt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
     if member == "parse" && args.len() == 2 {
         let s = arg_str(heap, args[0])?
         let (fk, pat, zo, locale) = extract_formatter(heap, store, args[1])?
-        let (fields, _, off_opt) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
+        let (fields, _, off_opt) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
         let (y, mo, d) = resolve_date_from_fields(fields)?
         let (h, mi, sec, n) = resolve_time_from_fields(fields)?
         let .Some(off) = off_opt else { return .Err("DateTimeParseException: Unable to obtain ZoneOffset from TemporalAccessor") }
@@ -4858,14 +4955,14 @@ priv fn dispatch_zdt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
     if member == "of" && args.len() == 2 {
         let (y, mo, d, h, mi, s, n) = extract_local_date_time(heap, store, args[0])?
         let zid = extract_zone_id_str(heap, store, args[1])?
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, y, mo, d, h, mi, s, n, .None, false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, y, mo, d, h, mi, s, n, .None, false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     if member == "of" && args.len() == 3 {
         let (y, mo, d) = extract_local_date(heap, store, args[0])?
         let (h, mi, s, n) = extract_local_time(heap, store, args[1])?
         let zid = extract_zone_id_str(heap, store, args[2])?
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, y, mo, d, h, mi, s, n, .None, false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, y, mo, d, h, mi, s, n, .None, false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     if member == "of" && args.len() == 8 {
@@ -4879,7 +4976,7 @@ priv fn dispatch_zdt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
         let zid = extract_zone_id_str(heap, store, args[7])?
         let (yi, moi, di) = validate_ymd(y, mo, d)?
         let (hi, mii, si, ni) = validate_hmsn(h, mi, s, n)?
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, yi, moi, di, hi, mii, si, ni, .None, false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, yi, moi, di, hi, mii, si, ni, .None, false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     if member == "ofInstant" && args.len() == 2 {
@@ -4898,19 +4995,22 @@ priv fn dispatch_zdt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
         let (y, mo, d, h, mi, s, n) = extract_local_date_time(heap, store, args[0])?
         let zid = extract_zone_id_str(heap, store, args[1])?
         let pref: Option<i32> = if args[2].is_nil() { .None } else { .Some(extract_zone_offset(heap, args[2])?) }
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, y, mo, d, h, mi, s, n, pref, false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, y, mo, d, h, mi, s, n, pref, false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     if member == "parse" && args.len() == 1 {
         let s = arg_str(heap, args[0])?
         let (y, mo, d, h, mi, sec, n, off, zone) = parse_iso_zoned_date_time(s)?
+        if zone is .Some(id) && !known_zone(store, id) {
+            return .Err("ZoneRulesException: Unknown time-zone ID: $id")
+        }
         let zid = zone ?? format_zone_offset(off)
         return zdt_from_instant_parts(mut heap, mut store, epoch_sec_of(y, mo, d, h, mi, sec, off), n, zid)
     }
     if member == "parse" && args.len() == 2 {
         let s = arg_str(heap, args[0])?
         let (fk, pat, zo, locale) = extract_formatter(heap, store, args[1])?
-        let (fields, zopt, oopt) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
+        let (fields, zopt, oopt) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
         if fk == FMT_ISO_INSTANT && zopt is .Some(zid) && fields.get_view(CF_INSTANT_SECONDS) is .Some(esec) {
             let nano = fields.get_view(CF_NANO_OF_SECOND) ?? 0
             return zdt_from_instant_parts(mut heap, mut store, esec, nano.to_i32(), zid)
@@ -4927,7 +5027,7 @@ priv fn dispatch_zdt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
         if oopt is .Some(off) {
             return zdt_from_instant_parts(mut heap, mut store, epoch_sec_of(y, mo, d, h, mi, sec, off), n, zid)
         }
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, y, mo, d, h, mi, sec, n, .None, false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, y, mo, d, h, mi, sec, n, .None, false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     if member == "from" && args.len() == 1 {
@@ -4946,7 +5046,7 @@ priv fn dispatch_zdt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
         let nod = temporal_get_long(heap, store, args[0], CF_NANO_OF_DAY)?
         let (y, mo, d) = ymd_from_epoch_day(ed)
         let (h, mi, sec, n) = lt_from_nod(nod)
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, y, mo, d, h, mi, sec, n, .None, false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, y, mo, d, h, mi, sec, n, .None, false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     .Err("NoSuchMethodError: ZonedDateTime.$member")
@@ -5015,7 +5115,7 @@ priv fn dispatch_year_static(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio
     if member == "parse" && args.len() == 2 {
         let s = arg_str(heap, args[0])?
         let (fk, pat, zo, locale) = extract_formatter(heap, store, args[1])?
-        let (fields, _, _) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
+        let (fields, _, _) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
         let .Some(y) = fields.get_view(CF_YEAR) else { return .Err("DateTimeParseException: Unable to obtain Year") }
         return .Ok(alloc_year(mut heap, validate_year(y)?))
     }
@@ -5041,7 +5141,7 @@ priv fn dispatch_year_month_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.
     if member == "parse" && args.len() == 2 {
         let s = arg_str(heap, args[0])?
         let (fk, pat, zo, locale) = extract_formatter(heap, store, args[1])?
-        let (fields, _, _) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
+        let (fields, _, _) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
         let .Some(y) = fields.get_view(CF_YEAR) else { return .Err("DateTimeParseException: Unable to obtain YearMonth") }
         let .Some(m) = fields.get_view(CF_MONTH_OF_YEAR) else { return .Err("DateTimeParseException: Unable to obtain YearMonth") }
         if m < 1 || m > 12 { return .Err("DateTimeException: Invalid value for MonthOfYear: $m") }
@@ -5072,7 +5172,7 @@ priv fn dispatch_month_day_static(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jv
     if member == "parse" && args.len() == 2 {
         let s = arg_str(heap, args[0])?
         let (fk, pat, zo, locale) = extract_formatter(heap, store, args[1])?
-        let (fields, _, _) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
+        let (fields, _, _) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
         let .Some(m) = fields.get_view(CF_MONTH_OF_YEAR) else { return .Err("DateTimeParseException: Unable to obtain MonthDay") }
         let .Some(d) = fields.get_view(CF_DAY_OF_MONTH) else { return .Err("DateTimeParseException: Unable to obtain MonthDay") }
         if m < 1 || m > 12 || d < 1 || d > days_in_month(2000, m) { return .Err("DateTimeException: Invalid MonthDay") }
@@ -5780,12 +5880,7 @@ priv fn dispatch_zone_id_method(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_
         return .Ok(jolt.vm.heap.alloc_string(mut heap, id_c))
     }
     if method == "normalized" && args.is_empty() {
-        if id_c == "UTC" || id_c == "GMT" || id_c == "UT"
-            || id_c.starts_with("UTC+") || id_c.starts_with("UTC-")
-            || id_c.starts_with("GMT+") || id_c.starts_with("GMT-")
-            || id_c.starts_with("UT+") || id_c.starts_with("UT-")
-        {
-            let off = zone_offset_for_instant(id_c, 0)
+        if fixed_zone_offset(store, id_c) is .Some(off) {
             return .Ok(alloc_zone_offset(mut heap, off))
         }
         return .Ok(recv)
@@ -5819,7 +5914,7 @@ priv fn dispatch_local_date_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.
     }
     if method == "atStartOfDay" && args.len() == 1 {
         let zid = extract_zone_id_str(heap, store, args[0])?
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, year, month, day, 0u8, 0u8, 0u8, 0, .None, false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, year, month, day, 0u8, 0u8, 0u8, 0, .None, false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     if method == "atTime" {
@@ -6400,7 +6495,7 @@ priv fn dispatch_local_date_time_method(mut heap: jolt.vm.heap.Heap, mut store: 
     }
     if method == "atZone" && args.len() == 1 {
         let zid = extract_zone_id_str(heap, store, args[0])?
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, year, month, day, hour, minute, second, nano, .None, false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, year, month, day, hour, minute, second, nano, .None, false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     if method == "atOffset" && args.len() == 1 {
@@ -6645,7 +6740,7 @@ priv fn dispatch_odt_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
     }
     if method == "atZoneSimilarLocal" && args.len() == 1 {
         let zid = extract_zone_id_str(heap, store, args[0])?
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, year, month, day, hour, minute, second, nano, .Some(offset_sec), false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, year, month, day, hour, minute, second, nano, .Some(offset_sec), false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     if (method == "isBefore" || method == "isAfter" || method == "isEqual") && args.len() == 1 {
@@ -6728,11 +6823,11 @@ priv fn dispatch_zdt_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
             return .Ok(alloc_zoned_date_time(mut heap, mut store, year, month, day, hour, minute, second, nano, offset_sec, os))
         }
         if method == "withEarlierOffsetAtOverlap" {
-            let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, year, month, day, hour, minute, second, nano, .None, false)
+            let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, year, month, day, hour, minute, second, nano, .None, false)
             return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
         }
         if method == "withLaterOffsetAtOverlap" {
-            let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, year, month, day, hour, minute, second, nano, .None, true)
+            let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, year, month, day, hour, minute, second, nano, .None, true)
             return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
         }
         if method == "getYear" { return .Ok(jolt.vm.value.JVal.fixnum(year.to_i64())) }
@@ -6750,7 +6845,7 @@ priv fn dispatch_zdt_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
         let field = extract_chrono_field(heap, args[0])?
         if field == CF_OFFSET_SECONDS {
             let requested = cf_check_valid(field, arg_i64(heap, args[1])?)?.to_i32()
-            let (ry, rm, rd, rh, rmi, rs, rn, resolved) = resolve_local_in_zone(zid, year, month, day, hour, minute, second, nano, .Some(requested), false)
+            let (ry, rm, rd, rh, rmi, rs, rn, resolved) = resolve_local_in_zone(store, zid, year, month, day, hour, minute, second, nano, .Some(requested), false)
             if resolved != requested || offset_sec == requested { return .Ok(recv) }
             return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rm, rd, rh, rmi, rs, rn, resolved, zid))
         }
@@ -6761,7 +6856,7 @@ priv fn dispatch_zdt_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
     }
     if method == "withZoneSameLocal" && args.len() == 1 {
         let nz = extract_zone_id_str(heap, store, args[0])?
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(nz, year, month, day, hour, minute, second, nano, .Some(offset_sec), false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, nz, year, month, day, hour, minute, second, nano, .Some(offset_sec), false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, nz))
     }
     if (method == "isBefore" || method == "isAfter" || method == "isEqual") && args.len() == 1 {
@@ -6812,7 +6907,7 @@ priv fn dispatch_zdt_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
             }
             return .Ok(jolt.vm.ops.make_long(mut heap, ans))
         }
-        let off2 = zone_offset_for_instant(zid, es2)
+        let off2 = zone_offset_for_instant(store, zid, es2)
         let (y2, mo2, d2, h2, mi2, s2, nn2) = ldt_from_epoch_second(es2, n2, off2)?
         let res = ldt_until_unit_raw(year, month, day, hour, minute, second, nano, y2, mo2, d2, h2, mi2, s2, nn2, cu)?
         return .Ok(jolt.vm.ops.make_long(mut heap, res))
@@ -6853,7 +6948,7 @@ priv fn dispatch_zdt_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_
     let .Some((_, _, lp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, ldt) else { return .Err("NoSuchMethodError: ZonedDateTime.$method") }
     let res = dispatch_local_date_time_method(mut heap, mut store, ldt, lp, method, args)?
     if extract_local_date_time(heap, store, res) is .Ok((ny, nm, nd, nh, nmi, ns, nn)) {
-        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(zid, ny, nm, nd, nh, nmi, ns, nn, .Some(offset_sec), false)
+        let (ry, rmo, rd, rh, rmi, rs, rn, off) = resolve_local_in_zone(store, zid, ny, nm, nd, nh, nmi, ns, nn, .Some(offset_sec), false)
         return .Ok(alloc_zoned_date_time(mut heap, mut store, ry, rmo, rd, rh, rmi, rs, rn, off, zid))
     }
     .Ok(res)
@@ -7211,7 +7306,7 @@ priv fn dispatch_formatter_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.r
     }
     if method == "parse" && args.len() == 1 {
         let s = arg_char_sequence(heap, store, args[0])?
-        let (fields, zopt, oopt) = parse_with_formatter_to_fields(fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
+        let (fields, zopt, oopt) = parse_with_formatter_to_fields(store, fk, pat, zo, calendar_text_for_locale(heap, store, locale)?, s)?
         return .Ok(alloc_parsed_temporal(mut heap, mut store, move fields, zopt, oopt))
     }
     if method == "withZone" && args.len() == 1 {

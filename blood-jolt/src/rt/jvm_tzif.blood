@@ -1,0 +1,497 @@
+namespace jolt.rt.jvm_tzif
+
+const SECONDS_PER_DAY: i64 = 86_400
+const GREGORIAN_CYCLE_SECONDS: i64 = 146_097 * 86_400
+const HEADER_SIZE: u64 = 44
+
+@derive(Copy)
+priv struct Header {
+    version: u8
+    utc_count: u64
+    standard_count: u64
+    leap_count: u64
+    time_count: u64
+    type_count: u64
+    name_count: u64
+}
+
+@derive(Copy)
+priv struct Transition {
+    instant: i64
+    offset: i32
+}
+
+@derive(Copy)
+priv enum RuleDay {
+    Julian(i64)
+    DayOfYear(i64)
+    MonthWeekday { month: i64, week: i64, weekday: i64 }
+}
+
+@derive(Copy)
+priv enum TimeBasis {
+    Wall
+    Standard
+    Utc
+}
+
+@derive(Copy)
+priv struct Rule {
+    day: RuleDay
+    time: i64
+    basis: TimeBasis
+}
+
+priv struct Recurrence {
+    offset: i32
+    start: Rule
+    end: Rule
+}
+
+priv struct Footer {
+    standard: i32
+    daylight: Option<Recurrence>
+}
+
+pub struct Zone {
+    initial: i32
+    transitions: Vec<Transition>
+    footer: Option<Footer>
+    offsets: Vec<i32>
+    min_offset: i32
+    max_offset: i32
+}
+
+priv fn has_magic(bytes: [u8], start: u64) -> bool {
+    bytes.len() - start >= 4 && bytes[start] == 'T' && bytes[start + 1] == 'Z'
+        && bytes[start + 2] == 'i' && bytes[start + 3] == 'f'
+}
+
+priv fn signed_be(bytes: [u8], start: u64, width: u64) -> i64 {
+    let value = (bytes[start].to_i64() ^ 128) - 128
+    for i in (start + 1)..(start + width) {
+        value = value * 256 + bytes[i].to_i64()
+    }
+    value
+}
+
+priv fn count_at(bytes: [u8], pos: u64) -> u64 {
+    (signed_be(bytes, pos, 4) & 0xffff_ffff).to_u64()
+}
+
+priv fn header_at(bytes: [u8], start: u64) -> Result<Header, ()> {
+    if bytes.len() - start < HEADER_SIZE || !has_magic(bytes, start) { return .Err(()) }
+    let version = bytes[start + 4]
+    if version != 0 && version != '2' && version != '3' { return .Err(()) }
+    let header = Header {
+        version
+        utc_count: count_at(bytes, start + 20)
+        standard_count: count_at(bytes, start + 24)
+        leap_count: count_at(bytes, start + 28)
+        time_count: count_at(bytes, start + 32)
+        type_count: count_at(bytes, start + 36)
+        name_count: count_at(bytes, start + 40)
+    }
+    if header.type_count == 0 || header.type_count > 256 || header.name_count == 0
+        || (header.utc_count != 0 && header.utc_count != header.type_count)
+        || (header.standard_count != 0 && header.standard_count != header.type_count) {
+        return .Err(())
+    }
+    .Ok(header)
+}
+
+priv fn block_size(header: Header, width: u64) -> u64 {
+    header.time_count * (width + 1) + header.type_count * 6 + header.name_count
+        + header.leap_count * (width + 4) + header.standard_count + header.utc_count
+}
+
+priv fn add_offset(mut offsets: Vec<i32>, offset: i32) {
+    if !offsets.contains(offset) { offsets.push(offset) }
+}
+
+pub fn parse(bytes: [u8]) -> Result<Zone, ()> {
+    let first = header_at(bytes, 0)?
+    let (start, width, header) = if first.version == 0 {
+        (HEADER_SIZE, 4u64, first)
+    } else {
+        let next = HEADER_SIZE + block_size(first, 4)
+        if next > bytes.len() { return .Err(()) }
+        let second = header_at(bytes, next)?
+        if second.version != first.version { return .Err(()) }
+        (next + HEADER_SIZE, 8u64, second)
+    }
+    let end = start + block_size(header, width)
+    if end > bytes.len() { return .Err(()) }
+
+    let indices = start + header.time_count * width
+    let types = indices + header.time_count
+    let names = types + header.type_count * 6
+    // A final NUL guarantees termination for every in-range designation index.
+    if bytes[names + header.name_count - 1] != 0 { return .Err(()) }
+    let type_offsets: Vec<i32> = []
+    for i in 0..header.type_count {
+        let pos = types + i * 6
+        let offset = signed_be(bytes, pos, 4).to_i32()
+        let is_dst = bytes[pos + 4]
+        let name_idx = bytes[pos + 5].to_u64()
+        if offset == std.i32.MIN || is_dst > 1 || name_idx >= header.name_count { return .Err(()) }
+        type_offsets.push(offset)
+    }
+
+    let initial = type_offsets[0]
+    let offsets: Vec<i32> = [initial]
+    let transitions: Vec<Transition> = Vec.with_capacity(header.time_count)
+    for i in 0..header.time_count {
+        let instant = signed_be(bytes, start + i * width, width)
+        let index = bytes[indices + i].to_u64()
+        if index >= type_offsets.len() || (i > 0 && instant <= transitions[i - 1].instant) {
+            return .Err(())
+        }
+        let offset = type_offsets[index]
+        transitions.push(Transition { instant, offset })
+        add_offset(mut offsets, offset)
+    }
+
+    let footer: Option<Footer> = if width == 8 {
+        if bytes.len() - end < 2 || bytes[end] != '\n' || bytes[bytes.len() - 1] != '\n' {
+            return .Err(())
+        }
+        if bytes.len() - end == 2 { .None } else {
+            .Some(parse_footer(bytes[(end + 1)..(bytes.len() - 1)])?)
+        }
+    } else { .None }
+    if footer is .Some(rule) {
+        if transitions.is_empty() { offsets.clear() }
+        add_offset(mut offsets, rule.standard)
+        if rule.daylight is .Some(dst) { add_offset(mut offsets, dst.offset) }
+    }
+    let min_offset = offsets[0]
+    let max_offset = offsets[0]
+    for offset in offsets {
+        min_offset = std.num.min(min_offset, offset)
+        max_offset = std.num.max(max_offset, offset)
+    }
+    .Ok(Zone { initial, transitions: move transitions, footer: move footer, offsets: move offsets, min_offset, max_offset })
+}
+
+priv fn letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn consume(bytes: [u8], mut pos: u64, b: u8) -> bool {
+    if pos >= bytes.len() || bytes[pos] != b { return false }
+    pos += 1
+    true
+}
+
+priv fn designation(bytes: [u8], mut pos: u64) -> bool {
+    let quoted = consume(bytes, mut pos, '<')
+    let start = pos
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        if !letter(b) && !(quoted && (digit(b) || b == '+' || b == '-')) { break }
+        pos += 1
+    }
+    let len = pos - start
+    len >= 3 && (!quoted || consume(bytes, mut pos, '>'))
+}
+
+priv fn number(bytes: [u8], mut pos: u64, max: i64) -> Result<i64, ()> {
+    let start = pos
+    let value: i64 = 0
+    while pos < bytes.len() && digit(bytes[pos]) {
+        value = value * 10 + (bytes[pos] - '0').to_i64()
+        if value > max { return .Err(()) }
+        pos += 1
+    }
+    if pos == start { return .Err(()) }
+    .Ok(value)
+}
+
+priv fn hms(bytes: [u8], mut pos: u64, max_hour: i64) -> Result<i64, ()> {
+    let sign: i64 = if consume(bytes, mut pos, '-') { -1 } else {
+        let _ = consume(bytes, mut pos, '+')
+        1
+    }
+    let hour = number(bytes, mut pos, max_hour)?
+    let total = hour * 3600
+    if consume(bytes, mut pos, ':') {
+        total += number(bytes, mut pos, 59)? * 60
+        if consume(bytes, mut pos, ':') { total += number(bytes, mut pos, 59)? }
+    }
+    .Ok(sign * total)
+}
+
+priv fn transition_rule(bytes: [u8], mut pos: u64) -> Result<Rule, ()> {
+    let day: RuleDay = if consume(bytes, mut pos, 'M') {
+        let month = number(bytes, mut pos, 12)?
+        if month == 0 || !consume(bytes, mut pos, '.') { return .Err(()) }
+        let week = number(bytes, mut pos, 5)?
+        if week == 0 || !consume(bytes, mut pos, '.') { return .Err(()) }
+        let weekday = number(bytes, mut pos, 6)?
+        .MonthWeekday { month, week, weekday }
+    } else if consume(bytes, mut pos, 'J') {
+        let n = number(bytes, mut pos, 365)?
+        if n == 0 { return .Err(()) }
+        .Julian(n)
+    } else {
+        .DayOfYear(number(bytes, mut pos, 365)?)
+    }
+    let time: i64 = 7200
+    let basis: TimeBasis = .Wall
+    if consume(bytes, mut pos, '/') {
+        time = hms(bytes, mut pos, 167)?
+        if consume(bytes, mut pos, 's') {
+            basis = .Standard
+        } else if consume(bytes, mut pos, 'u') || consume(bytes, mut pos, 'g') || consume(bytes, mut pos, 'z') {
+            basis = .Utc
+        } else {
+            let _ = consume(bytes, mut pos, 'w')
+        }
+    }
+    .Ok(Rule { day, time, basis })
+}
+
+priv fn parse_footer(bytes: [u8]) -> Result<Footer, ()> {
+    let pos: u64 = 0
+    if !designation(bytes, mut pos) { return .Err(()) }
+    // POSIX offsets measure what must be added to local time to get UTC.
+    let standard = (-hms(bytes, mut pos, 24)?).to_i32()
+    if pos == bytes.len() { return .Ok(Footer { standard, daylight: .None }) }
+    if !designation(bytes, mut pos) { return .Err(()) }
+    let offset = if pos == bytes.len() || bytes[pos] == ',' {
+        standard + 3600
+    } else {
+        (-hms(bytes, mut pos, 24)?).to_i32()
+    }
+    // POSIX leaves omitted start/end rules implementation-defined. Use modern US rules.
+    let (start, end) = if pos == bytes.len() {
+        (
+            Rule { day: .MonthWeekday { month: 3, week: 2, weekday: 0 }, time: 7200, basis: .Wall },
+            Rule { day: .MonthWeekday { month: 11, week: 1, weekday: 0 }, time: 7200, basis: .Wall }
+        )
+    } else {
+        if !consume(bytes, mut pos, ',') { return .Err(()) }
+        let start = transition_rule(bytes, mut pos)?
+        if !consume(bytes, mut pos, ',') { return .Err(()) }
+        let end = transition_rule(bytes, mut pos)?
+        if pos != bytes.len() { return .Err(()) }
+        (start, end)
+    }
+    // The TZif all-year DST form leaves no interval in standard time.
+    if offset < standard && (start.day is .DayOfYear(0) || start.day is .Julian(1))
+        && start.basis is .Wall && start.time == 0
+        && end.day is .Julian(365) && end.basis is .Wall
+        && end.time == SECONDS_PER_DAY + offset.to_i64() - standard.to_i64() {
+        return .Ok(Footer { standard: offset, daylight: .None })
+    }
+    .Ok(Footer { standard, daylight: .Some(Recurrence { offset, start, end }) })
+}
+
+priv fn rule_epoch_day(rule: RuleDay, year: i64) -> i64 {
+    match rule {
+        .Julian(n) => jolt.rt.jvm_time_calendar.epoch_day_from_ymd(year, 1, 1) + n - 1
+            + if jolt.rt.jvm_time_calendar.is_leap_year(year) && n >= 60 { 1 } else { 0 }
+        .DayOfYear(n) => jolt.rt.jvm_time_calendar.epoch_day_from_ymd(year, 1, 1) + n
+        .MonthWeekday { month, week, weekday } => {
+            let first = jolt.rt.jvm_time_calendar.epoch_day_from_ymd(year, month, 1)
+            let first_weekday = jolt.rt.jvm_time_calendar.dow_from_epoch_day(first).to_i64() % 7
+            let day = 1 + std.i64.rem_floor(weekday - first_weekday, 7) + (week - 1) * 7
+            // Week 5 means the final occurrence, even in a month with only four.
+            first + day - 1 - if day > jolt.rt.jvm_time_calendar.days_in_month(year, month) { 7 } else { 0 }
+        }
+    }
+}
+
+priv fn rule_instant(rule: Rule, year: i64, standard: i32, before: i32) -> i64 {
+    let offset = match rule.basis {
+        .Wall => before
+        .Standard => standard
+        .Utc => 0
+    }
+    rule_epoch_day(rule.day, year) * SECONDS_PER_DAY + rule.time - offset.to_i64()
+}
+
+priv fn footer_offset(footer: Footer, instant: i64) -> i32 {
+    let .Some(dst) = footer.daylight else { return footer.standard }
+    // Gregorian dates and weekdays repeat every 400 years. Reduce first to handle any i64 instant.
+    let cycle_sec = std.i64.rem_floor(instant, GREGORIAN_CYCLE_SECONDS)
+    let (year, _, _) = jolt.rt.jvm_time_calendar.ymd_from_epoch_day(cycle_sec / SECONDS_PER_DAY)
+    let latest = std.i64.MIN
+    let offset = footer.standard
+    // Signed transition times and offsets can move a rule across a year boundary.
+    for y in (year.to_i64() - 2)..(year.to_i64() + 2) {
+        let start = rule_instant(dst.start, y, footer.standard, footer.standard)
+        let end = rule_instant(dst.end, y, footer.standard, dst.offset)
+        if start <= cycle_sec && start > latest {
+            latest = start
+            offset = dst.offset
+        }
+        if end <= cycle_sec && end >= latest {
+            latest = end
+            offset = footer.standard
+        }
+    }
+    offset
+}
+
+priv fn upper_bound(transitions: [Transition], instant: i64) -> u64 {
+    let low: u64 = 0
+    let high = transitions.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if transitions[mid].instant <= instant { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+pub fn offset_at(zone: Zone, instant: i64) -> i32 {
+    let transitions = zone.transitions.view_of()
+    if zone.footer is .Some(footer)
+        && (transitions.is_empty() || instant >= transitions[transitions.len() - 1].instant) {
+        return footer_offset(footer, instant)
+    }
+    let after = upper_bound(transitions, instant)
+    if after == 0 { zone.initial } else { transitions[after - 1].offset }
+}
+
+pub fn fixed_offset(zone: Zone) -> Option<i32> {
+    if zone.offsets.len() == 1 { .Some(zone.offsets[0]) } else { .None }
+}
+
+priv fn in_gap(local: i64, instant: i64, before: i32, after: i32) -> bool {
+    before < after && local >= instant + before.to_i64() && local < instant + after.to_i64()
+}
+
+// Resolve local epoch seconds in the java.time calendar range. Return the local time after
+// any gap adjustment and the selected wall offset. The larger overlap offset is earlier.
+pub fn resolve_local(zone: Zone, local: i64, preferred: Option<i32>, later: bool) -> (i64, i32) {
+    let chosen: Option<i32> = .None
+    for offset in zone.offsets {
+        if offset_at(zone, local - offset.to_i64()) == offset {
+            if preferred == .Some(offset) { return (local, offset) }
+            chosen = .Some(match chosen {
+                .Some(other) => if later { std.num.min(offset, other) } else { std.num.max(offset, other) }
+                .None => offset
+            })
+        }
+    }
+    if chosen is .Some(offset) { return (local, offset) }
+
+    let transitions = zone.transitions.view_of()
+    let earliest = local - zone.max_offset.to_i64()
+    let latest = local - zone.min_offset.to_i64()
+    for i in upper_bound(transitions, earliest)..transitions.len() {
+        let transition = transitions[i]
+        if transition.instant > latest { break }
+        let before = if i == 0 { zone.initial } else { transitions[i - 1].offset }
+        if in_gap(local, transition.instant, before, transition.offset) {
+            return (local + transition.offset.to_i64() - before.to_i64(), transition.offset)
+        }
+    }
+    if zone.footer is .Some(footer) && footer.daylight is .Some(dst) {
+        let cutoff = if transitions.is_empty() { std.i64.MIN } else { transitions[transitions.len() - 1].instant }
+        let (year, _, _) = jolt.rt.jvm_time_calendar.ymd_from_epoch_day(std.i64.div_floor(local, SECONDS_PER_DAY))
+        for y in (year.to_i64() - 1)..(year.to_i64() + 2) {
+            let start = rule_instant(dst.start, y, footer.standard, footer.standard)
+            let end = rule_instant(dst.end, y, footer.standard, dst.offset)
+            if start > cutoff && in_gap(local, start, footer.standard, dst.offset) {
+                return (local + dst.offset.to_i64() - footer.standard.to_i64(), dst.offset)
+            }
+            if end > cutoff && in_gap(local, end, dst.offset, footer.standard) {
+                return (local + footer.standard.to_i64() - dst.offset.to_i64(), footer.standard)
+            }
+        }
+    }
+    (local, offset_at(zone, earliest))
+}
+
+pub fn valid_region_id(id: str) -> bool {
+    if id.len() < 2 || !letter(id.byte(0)) { return false }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        if !letter(b) && !digit(b) && b != '/' && b != '~'
+            && b != '.' && b != '_' && b != '+' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn file_id(id: str) -> bool {
+    if !valid_region_id(id) || id.ends_with("/") || id.ends_with("/.") || id.ends_with("/..")
+        || id.contains("//") || id.contains("/./") || id.contains("/../") {
+        return false
+    }
+    id != "posix" && id != "right" && !id.starts_with("posix/") && !id.starts_with("right/")
+        && id != "posixrules" && id != "localtime" && id != "leapseconds" && id != "Factory"
+        && !id.ends_with(".tab")
+}
+
+pub struct Database {
+    directory: Option<str>
+    pub zones: Map<str, Zone>
+    pub available: Option<Vec<str>>
+}
+
+pub fn Database.new() -> Database {
+    Database { directory: .None, zones: Map.new(), available: .None }
+}
+
+priv fn directory(mut db: Database) -> str needs { std.sys.Env } {
+    if db.directory is .Some(root) { return root.clone() }
+    let root = match std.sys.Env.var("TZDIR") {
+        .Some(path) if !path.is_empty() => path
+        _ => "/usr/share/zoneinfo"
+    }
+    db.directory = .Some(root.clone())
+    root
+}
+
+priv fn read_zone(path: str) -> Option<Zone> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if !(st.kind is .File) { return .None }
+        let bytes = std.sys.Fs.read(path)?
+        parse(bytes).ok()
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+pub fn load(mut db: Database, id: str) needs { std.sys.Fs, std.sys.Env } {
+    if !file_id(id) || db.zones.contains(id) { return }
+    // The Java fixed-offset forms need no filesystem access.
+    if id == "UTC" || id == "GMT" || id == "UT" || id.starts_with("UTC+") || id.starts_with("UTC-")
+        || id.starts_with("GMT+") || id.starts_with("GMT-") || id.starts_with("UT+") || id.starts_with("UT-") {
+        return
+    }
+    let root = directory(mut db)
+    if read_zone(std.path.join(root, id)) is .Some(zone) { db.zones.insert(id.clone(), move zone) }
+}
+
+priv fn scan(mut db: Database, root: str, prefix: str, mut ids: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(std.path.join(root, prefix)) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let id = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+        if !file_id(id) { continue }
+        if entry.kind is .Dir {
+            scan(mut db, root, id, mut ids)
+        } else if db.zones.contains(id) {
+            ids.push(id.clone())
+        } else if read_zone(std.path.join(root, id)) is .Some(zone) {
+            db.zones.insert(id.clone(), move zone)
+            ids.push(move id)
+        }
+    }
+}
+
+pub fn discover(mut db: Database) needs { std.sys.Fs, std.sys.Env } {
+    if db.available.is_some() { return }
+    let root = directory(mut db)
+    let ids: Vec<str> = []
+    scan(mut db, root, "", mut ids)
+    db.available = .Some(move ids)
+}
