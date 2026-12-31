@@ -282,6 +282,7 @@ pub struct PrintStreamData {
 }
 
 pub struct BaisData {
+    pub zip_owner: jolt.vm.value.JVal = jolt.vm.value.JVal.nil()
     pub bytes: Vec<u8>
     pub pos: u32
     pub count: u32
@@ -358,6 +359,8 @@ pub struct FosData {
     pub raw_fd: i32
     pub write_pos: u64
     pub fd_backed: bool
+    pub positional_append: bool = false
+    pub sync: Option<std.os.SyncMode> = .None
 }
 
 pub struct DeflaterData {
@@ -1160,6 +1163,7 @@ pub struct JvmStore {
     pub free_map_views: Vec<u32>
     pub free_sub_lists: Vec<u32>
     pub free_enumerations: Vec<u32>
+    pub ext: jolt.rt.jvm_io_net_zip_ext.IoNetZipExtStore
 }
 
 @overflow(wrap)
@@ -1436,6 +1440,7 @@ pub fn JvmStore.new() -> JvmStore {
         free_map_views: []
         free_sub_lists: []
         free_enumerations: []
+        ext: jolt.rt.jvm_io_net_zip_ext.IoNetZipExtStore.new()
     }
 }
 
@@ -2479,6 +2484,13 @@ pub fn gc_visit_jvm_obj(heap: jolt.vm.heap.Heap, mut store: JvmStore, kind: u32,
     }
     if kind == JVM_KIND_ENUMERATION && idx < store.enumerations.len() {
         for item in store.enumerations[idx].items { out_roots.push(item) }
+    if kind == JVM_KIND_BYTE_ARRAY_INPUT_STREAM && idx < store.bais_list.len() {
+        let owner = store.bais_list[idx].zip_owner
+        if !owner.is_nil() { out_roots.push(owner) }
+        return
+    }
+    if kind >= jolt.rt.jvm_io_net_zip_ext.JVM_KIND_EXT_MIN {
+        jolt.rt.jvm_io_net_zip_ext.gc_visit_ext(store, kind, payload_idx, mut out_roots)
     }
 }
 
@@ -2594,6 +2606,7 @@ pub fn gc_visit_jvm_singleton_roots(store: JvmStore, mut out_roots: Vec<jolt.vm.
     for v in store.copy_option_vals { out_roots.push(v) }
     for v in store.rounding_mode_vals { out_roots.push(v) }
     for v in store.math_context_presets { out_roots.push(v) }
+    jolt.rt.jvm_io_net_zip_ext.gc_visit_ext_singletons(store, mut out_roots)
     // Keep active cleaner thunks alive through the cycle in which their referent dies;
     // referents themselves are intentionally NOT strongly rooted.
     let cw: u64 = 0u64
@@ -2694,6 +2707,10 @@ priv fn reclaim_matcher_slot(mut store: JvmStore, pidx: u32) {
 pub fn reclaim_unique_jvm_obj(mut store: JvmStore, kind: u32, payload_idx: u32) {
     let u = payload_idx.to_u64()
     let nil_v = jolt.vm.value.JVal.nil()
+    if kind >= jolt.rt.jvm_io_net_zip_ext.JVM_KIND_EXT_MIN {
+        jolt.rt.jvm_io_net_zip_ext.reclaim_ext_slot(mut store.ext, kind, payload_idx)
+        return
+    }
     if (kind == JVM_KIND_STRING_BUILDER || kind == JVM_KIND_STRING_BUFFER) && u < store.string_builders.len() {
         let _ = std.mem.replace(mut store.string_builders[u].chars, [])
         store.string_builders[u].cap = 0u32
@@ -2852,6 +2869,7 @@ pub fn reclaim_unique_jvm_obj(mut store: JvmStore, kind: u32, payload_idx: u32) 
         store.bais_list[u].count = 0u32
         store.bais_list[u].mark = 0u32
         store.bais_list[u].closed = true
+        store.bais_list[u].zip_owner = nil_v
         store.free_bais_list.push(payload_idx)
         return
     }
@@ -3263,9 +3281,10 @@ pub fn gc_sweep_jvm_store(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, dead
     }
 
     // 2. O(dead) Deftype matcher_ext cleanup (generation-keyed).
-    if !store.matcher_ext.is_empty() {
+    if !store.matcher_ext.is_empty() || !store.ext.io_reader_marks.is_empty() {
         for pair in dead.dead_deftypes {
             let k = obj_gen_key(pair.0, pair.1)
+            let _ = store.ext.io_reader_marks.remove(k)
             if store.matcher_ext.remove(k) is .Some(pidx) {
                 reclaim_matcher_slot(mut store, pidx)
             }
@@ -5507,6 +5526,12 @@ priv fn jvm_hash_code_step_with_cache(
                     if kind == JVM_KIND_CHARSET && pu < store.charsets.len() {
                         vals.push(jolt.vm.intern.hash_utf8_as_utf16_java(store.charsets[pu]))
                         continue
+                }
+                    if kind >= jolt.rt.jvm_io_net_zip_ext.JVM_KIND_EXT_MIN {
+                        if jolt.rt.jvm_io_net_zip_ext.ext_hash_code(heap, store, kind, pidx) is .Some(h) {
+                            vals.push(h)
+                            continue
+                        }
                     }
                 }
                 let cls = classify_jvm_coll(heap, v)
@@ -6114,6 +6139,11 @@ priv fn jvm_obj_equals_step_with_cache(
                                 }
                             } else if ka == JVM_KIND_CHARSET && pa.to_u64() < store.charsets.len() && pb.to_u64() < store.charsets.len() {
                                 if store.charsets[pa.to_u64()] != store.charsets[pb.to_u64()] {
+                                    cur_ok = false
+                                    break
+                                }
+                            } else if ka >= jolt.rt.jvm_io_net_zip_ext.JVM_KIND_EXT_MIN {
+                                if !jolt.rt.jvm_io_net_zip_ext.ext_equals(heap, store, ka, pa, pb) {
                                     cur_ok = false
                                     break
                                 }
@@ -6744,6 +6774,9 @@ pub fn jval_to_display_str(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
                 return "#<AtomicReference self>"
             }
             return jval_to_display_str(heap, store, inner)
+        }
+        if kind >= jolt.rt.jvm_io_net_zip_ext.JVM_KIND_EXT_MIN {
+            return jolt.rt.jvm_io_net_zip_ext.ext_display_str(heap, store, kind, pidx)
         }
         if kind == JVM_KIND_ARRAY_LIST && u < store.array_lists.len() {
             let parts: Vec<str> = []
