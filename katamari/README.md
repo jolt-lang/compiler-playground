@@ -11,6 +11,7 @@ libraries by package name. Chez Jolt remains an independent reference.
 | --- | --- | --- |
 | [`katamari.syntax`](syntax/src/) | Byte scanner, literal checks, line index, incremental parser, syntax tree and UTF conversions | Reader features, alias resolution, tagged values, diagnostics and runtime representation |
 | [`katamari.prims`](prims/src/) | Integer arithmetic, round-trip float formatting, Unicode data and the regex engine | Coercions, equality, Java-pattern translation, JS opcodes, serialized image layout and caches |
+| [`katamari.types`](types/src/) | Abstract value domain, schema parser/registry (`0.1.0`), containment checks, counterexamples, typed holes, Malli importer and explain/interop formatters | Reader features, binding resolution, runtime validation, bytecode or JS emission, live-binding invalidation and JVM overload dispatch |
 
 ### Reading a source file
 

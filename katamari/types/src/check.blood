@@ -1,0 +1,782 @@
+namespace katamari.types.check
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TargetDialect {
+    LightCljs
+    BloodJolt
+    Jvm
+}
+
+@derive(Eq, Show)
+pub enum CheckResult {
+    Ok
+    Mismatch {
+        reason: str
+        counterexample: str
+        expected: str
+        actual: str
+    }
+    Unsupported {
+        reason: str
+    }
+}
+
+priv fn default_val_for_schema(reg: katamari.types.schema.SchemaRegistry, schema: katamari.types.schema.Schema, depth: u32) -> str {
+    if depth >= katamari.types.domain.MAX_DEPTH { return "nil" }
+    match schema {
+        .Any | .Infer => "0"
+        .Nil => "nil"
+        .Boolean => "false"
+        .Int { min, max } => {
+            if min is .Some(mn) { return "$mn" }
+            if max is .Some(mx) {
+                return if mx < 1 { "$mx" } else { "1" }
+            }
+            "1"
+        }
+        .Number => "1"
+        .String => "\"x\""
+        .Keyword => ":k"
+        .Symbol => "'s"
+        .Map { fields, .. } => {
+            let parts: Vec<str> = []
+            for f in fields {
+                if !f.optional {
+                    let fv = default_val_for_schema(reg, f.schema, depth + 1)
+                    parts.push("${f.key} $fv")
+                }
+            }
+            let body = std.text.join(parts, " ")
+            "{$body}"
+        }
+        .Vector { min, elem, .. } => {
+            if min == 0 { return "[]" }
+            let ev = default_val_for_schema(reg, elem.view(), depth + 1)
+            let parts: Vec<str> = []
+            for _ in 0..min { parts.push(ev.clone()) }
+            let body = std.text.join(parts, " ")
+            "[$body]"
+        }
+        .Set(_) => "#{}"
+        .Sequential(_) => "[]"
+        .Maybe(_) => "nil"
+        .Or(branches) => {
+            if branches.is_empty() { "nil" } else { default_val_for_schema(reg, branches[0], depth + 1) }
+        }
+        .Enum(lits) => {
+            if lits.is_empty() { "nil" } else { katamari.types.schema.format_atom_lit(lits[0]) }
+        }
+        .Eq(lit) => katamari.types.schema.format_atom_lit(lit)
+        .Ref(name) => match reg.resolve_ref(name) {
+            .Some(s) => default_val_for_schema(reg, s, depth + 1)
+            .None => "nil"
+        }
+        .Fn { .. } => "(fn [] nil)"
+    }
+}
+
+priv fn default_val_for_valtype(arena: katamari.types.domain.TypeArena, id: katamari.types.domain.ValId, depth: u32) -> str {
+    if depth >= katamari.types.domain.MAX_DEPTH { return "nil" }
+    let v = arena.nodes[id.index.to_u64()]
+    if (v.bits.bits & katamari.types.domain.BIT_NIL) != 0 { return "nil" }
+    if (v.bits.bits & katamari.types.domain.BIT_STRING) != 0 {
+        if !v.atoms.open_str {
+            for item in v.atoms.items {
+                if item.kind == .String { return "\"${item.text}\"" }
+            }
+        }
+        return "\"7\""
+    }
+    if (v.bits.bits & katamari.types.domain.BIT_INT) != 0 {
+        if v.int_range.known { return "${v.int_range.lo}" }
+        return "0"
+    }
+    if (v.bits.bits & katamari.types.domain.BIT_BOOL) != 0 { return "false" }
+    if (v.bits.bits & katamari.types.domain.BIT_KEYWORD) != 0 {
+        if !v.atoms.open_kw {
+            for item in v.atoms.items {
+                if item.kind == .Keyword { return item.text.clone() }
+            }
+        }
+        return ":other"
+    }
+    if (v.bits.bits & katamari.types.domain.BIT_SYMBOL) != 0 {
+        if !v.atoms.open_sym {
+            for item in v.atoms.items {
+                if item.kind == .Symbol { return "'${item.text}" }
+            }
+        }
+        return "'x"
+    }
+    if (v.bits.bits & katamari.types.domain.BIT_VECTOR) != 0 {
+        if v.coll is .Some(cd) && cd.min_len == 0 { return "[]" }
+        return "[0]"
+    }
+    if (v.bits.bits & katamari.types.domain.BIT_MAP) != 0 {
+        if v.maps is .Some(md) && !md.alts.is_empty() {
+            let alt = md.alts[0]
+            let parts: Vec<str> = []
+            for e in alt.entries {
+                if e.state is .Required(fv) {
+                    parts.push("${e.key} ${default_val_for_valtype(arena, fv, depth + 1)}")
+                }
+            }
+            let body = std.text.join(parts, " ")
+            return "{$body}"
+        }
+        return "{}"
+    }
+    "nil"
+}
+
+priv fn alt_has_key(alt: katamari.types.domain.MapAlt, key: str) -> Option<katamari.types.domain.KeyState> {
+    for e in alt.entries {
+        if e.key == key { return .Some(e.state) }
+    }
+    .None
+}
+
+priv fn schema_has_field(fields: [katamari.types.schema.MapField], key: str) -> bool {
+    for f in fields {
+        if f.key == key { return true }
+    }
+    false
+}
+
+priv fn check_lit_match(
+    arena: katamari.types.domain.TypeArena,
+    actual: katamari.types.domain.ValId,
+    lit: katamari.types.schema.AtomLit
+) -> bool {
+    let v = arena.nodes[actual.index.to_u64()]
+    match lit {
+        .Nil => v.bits.bits == katamari.types.domain.BIT_NIL
+        .Bool(_) => v.bits.bits == katamari.types.domain.BIT_BOOL
+        .Int(n) => v.bits.bits == katamari.types.domain.BIT_INT && v.int_range.known && v.int_range.lo == n && v.int_range.hi == n
+        .Keyword(k) => v.bits.bits == katamari.types.domain.BIT_KEYWORD && v.atoms.is_singleton() && v.atoms.contains_exact(.Keyword, k)
+        .Symbol(s) => v.bits.bits == katamari.types.domain.BIT_SYMBOL && v.atoms.is_singleton() && v.atoms.contains_exact(.Symbol, s)
+        .String(s) => v.bits.bits == katamari.types.domain.BIT_STRING && v.atoms.is_singleton() && v.atoms.contains_exact(.String, s)
+    }
+}
+
+priv fn check_enum_match(
+    arena: katamari.types.domain.TypeArena,
+    actual: katamari.types.domain.ValId,
+    lits: [katamari.types.schema.AtomLit]
+) -> bool {
+    let v = arena.nodes[actual.index.to_u64()]
+    if v.bits.is_never() { return true }
+    let has_nil = false
+    let has_bool = false
+    let kw_ok: Vec<str> = []
+    let sym_ok: Vec<str> = []
+    let str_ok: Vec<str> = []
+    let int_ok: Vec<i64> = []
+    for lit in lits {
+        match lit {
+            .Nil => { has_nil = true }
+            .Bool(_) => { has_bool = true }
+            .Keyword(k) => kw_ok.push(k.clone())
+            .Symbol(s) => sym_ok.push(s.clone())
+            .String(s) => str_ok.push(s.clone())
+            .Int(n) => int_ok.push(n)
+        }
+    }
+    let rem = v.bits.bits & katamari.types.domain.BIT_ANY
+    if (rem & katamari.types.domain.BIT_NIL) != 0 {
+        if !has_nil { return false }
+        rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_NIL)
+    }
+    if (rem & katamari.types.domain.BIT_BOOL) != 0 {
+        if !has_bool { return false }
+        rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_BOOL)
+    }
+    if (rem & katamari.types.domain.BIT_KEYWORD) != 0 {
+        if v.atoms.open_kw { return false }
+        for item in v.atoms.items {
+            if item.kind == .Keyword && !kw_ok.contains(item.text) { return false }
+        }
+        rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_KEYWORD)
+    }
+    if (rem & katamari.types.domain.BIT_SYMBOL) != 0 {
+        if v.atoms.open_sym { return false }
+        for item in v.atoms.items {
+            if item.kind == .Symbol && !sym_ok.contains(item.text) { return false }
+        }
+        rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_SYMBOL)
+    }
+    if (rem & katamari.types.domain.BIT_STRING) != 0 {
+        if v.atoms.open_str { return false }
+        for item in v.atoms.items {
+            if item.kind == .String && !str_ok.contains(item.text) { return false }
+        }
+        rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_STRING)
+    }
+    if (rem & katamari.types.domain.BIT_INT) != 0 {
+        if !v.int_range.known || v.int_range.lo != v.int_range.hi || !int_ok.contains(v.int_range.lo) {
+            return false
+        }
+        rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_INT)
+    }
+    rem == 0
+}
+
+priv fn check_map_alt(
+    arena: katamari.types.domain.TypeArena,
+    reg: katamari.types.schema.SchemaRegistry,
+    alt: katamari.types.domain.MapAlt,
+    closed: bool,
+    fields: [katamari.types.schema.MapField],
+    mut visiting: Vec<str>,
+    depth: u32
+) -> CheckResult {
+    if closed && !alt.closed {
+        return .Mismatch {
+            reason: "open map may contain extra keys disallowed by closed schema"
+            counterexample: "{:extra 1}"
+            expected: "closed map"
+            actual: "open map"
+        }
+    }
+    if closed {
+        for e in alt.entries {
+            if !(e.state is .Absent) && !schema_has_field(fields, e.key) {
+                return .Mismatch {
+                    reason: "unexpected key ${e.key} in closed map"
+                    counterexample: "{${e.key} 1}"
+                    expected: "closed map"
+                    actual: "map with ${e.key}"
+                }
+            }
+        }
+    }
+    for f in fields {
+        let st = match alt_has_key(alt, f.key) {
+            .Some(s) => s
+            .None => if alt.closed { katamari.types.domain.KeyState.Absent } else { katamari.types.domain.KeyState.Optional(alt.extra_val) }
+        }
+        match st {
+            .Required(fv) => {
+                let res = check_subtype_inner(arena, reg, fv, f.schema, mut visiting, depth + 1)
+                if res is .Mismatch { counterexample, .. } {
+                    let parts: Vec<str> = []
+                    for f2 in fields {
+                        if f2.key == f.key {
+                            parts.push("${f2.key} $counterexample")
+                        } else if !f2.optional {
+                            parts.push("${f2.key} ${default_val_for_schema(reg, f2.schema, depth + 1)}")
+                        }
+                    }
+                    let body = std.text.join(parts, " ")
+                    return .Mismatch {
+                        reason: "field ${f.key} does not satisfy schema"
+                        counterexample: "{$body}"
+                        expected: katamari.types.schema.format_schema(f.schema)
+                        actual: katamari.types.domain.format(arena, fv)
+                    }
+                }
+                if res is .Unsupported { reason } {
+                    return .Unsupported { reason }
+                }
+            }
+            .Optional(fv) => {
+                if !f.optional {
+                    let parts: Vec<str> = []
+                    for f2 in fields {
+                        if f2.key != f.key && !f2.optional {
+                            parts.push("${f2.key} ${default_val_for_schema(reg, f2.schema, depth + 1)}")
+                        }
+                    }
+                    let body = std.text.join(parts, " ")
+                    return .Mismatch {
+                        reason: "required key ${f.key} may be absent"
+                        counterexample: "{$body}"
+                        expected: katamari.types.schema.format_schema(f.schema)
+                        actual: "optional ${katamari.types.domain.format(arena, fv)}"
+                    }
+                }
+                let res = check_subtype_inner(arena, reg, fv, f.schema, mut visiting, depth + 1)
+                if !(res is .Ok) { return res }
+            }
+            .Absent => {
+                if !f.optional {
+                    let parts: Vec<str> = []
+                    for f2 in fields {
+                        if f2.key != f.key && !f2.optional {
+                            parts.push("${f2.key} ${default_val_for_schema(reg, f2.schema, depth + 1)}")
+                        }
+                    }
+                    let body = std.text.join(parts, " ")
+                    return .Mismatch {
+                        reason: "required key ${f.key} is absent"
+                        counterexample: "{$body}"
+                        expected: katamari.types.schema.format_schema(f.schema)
+                        actual: "absent"
+                    }
+                }
+            }
+        }
+    }
+    .Ok
+}
+
+priv fn mismatch_simple(
+    arena: katamari.types.domain.TypeArena,
+    actual: katamari.types.domain.ValId,
+    expected: katamari.types.schema.Schema,
+    reason: str
+) -> CheckResult {
+    .Mismatch {
+        reason: reason.clone()
+        counterexample: default_val_for_valtype(arena, actual, 0)
+        expected: katamari.types.schema.format_schema(expected)
+        actual: katamari.types.domain.format(arena, actual)
+    }
+}
+
+priv fn check_subtype_inner(
+    arena: katamari.types.domain.TypeArena,
+    reg: katamari.types.schema.SchemaRegistry,
+    actual: katamari.types.domain.ValId,
+    expected: katamari.types.schema.Schema,
+    mut visiting: Vec<str>,
+    depth: u32
+) -> CheckResult {
+    let v = arena.nodes[actual.index.to_u64()]
+    if v.bits.is_never() { return .Ok }
+    if depth >= katamari.types.domain.MAX_DEPTH {
+        return match expected {
+            .Any | .Infer => .Ok
+            _ => .Unsupported { reason: "schema nesting exceeded MAX_DEPTH" }
+        }
+    }
+    match expected {
+        .Any | .Infer => .Ok
+        .Nil => {
+            if v.bits.bits == katamari.types.domain.BIT_NIL { .Ok }
+            else { mismatch_simple(arena, actual, expected, "expected nil") }
+        }
+        .Boolean => {
+            if v.bits.bits == katamari.types.domain.BIT_BOOL { .Ok }
+            else { mismatch_simple(arena, actual, expected, "expected boolean") }
+        }
+        .Int { min, max } => {
+            if v.bits.bits != katamari.types.domain.BIT_INT {
+                return mismatch_simple(arena, actual, expected, "expected int")
+            }
+            if min is .Some(mn) {
+                if !v.int_range.known || v.int_range.lo < mn {
+                    let bad = if v.int_range.known { "${v.int_range.lo}" } else { "${mn - 1}" }
+                    return .Mismatch {
+                        reason: "integer may be below minimum $mn"
+                        counterexample: bad
+                        expected: katamari.types.schema.format_schema(expected)
+                        actual: katamari.types.domain.format(arena, actual)
+                    }
+                }
+            }
+            if max is .Some(mx) {
+                if !v.int_range.known || v.int_range.hi > mx {
+                    let bad = if v.int_range.known { "${v.int_range.hi}" } else { "${mx + 1}" }
+                    return .Mismatch {
+                        reason: "integer may exceed maximum $mx"
+                        counterexample: bad
+                        expected: katamari.types.schema.format_schema(expected)
+                        actual: katamari.types.domain.format(arena, actual)
+                    }
+                }
+            }
+            .Ok
+        }
+        .Number => {
+            if v.bits.is_subset_of(katamari.types.domain.TypeBits.number()) { .Ok }
+            else { mismatch_simple(arena, actual, expected, "expected number") }
+        }
+        .String => {
+            if v.bits.bits == katamari.types.domain.BIT_STRING { .Ok }
+            else { mismatch_simple(arena, actual, expected, "expected string") }
+        }
+        .Keyword => {
+            if v.bits.bits == katamari.types.domain.BIT_KEYWORD { .Ok }
+            else { mismatch_simple(arena, actual, expected, "expected keyword") }
+        }
+        .Symbol => {
+            if v.bits.bits == katamari.types.domain.BIT_SYMBOL { .Ok }
+            else { mismatch_simple(arena, actual, expected, "expected symbol") }
+        }
+        .Eq(lit) => {
+            if check_lit_match(arena, actual, lit) { .Ok }
+            else { mismatch_simple(arena, actual, expected, "value does not equal required literal") }
+        }
+        .Enum(lits) => {
+            if check_enum_match(arena, actual, lits.view_of()) { .Ok }
+            else { mismatch_simple(arena, actual, expected, "value is outside enum") }
+        }
+        .Maybe(inner) => {
+            if v.bits.bits == katamari.types.domain.BIT_NIL { return .Ok }
+            if (v.bits.bits & katamari.types.domain.BIT_NIL) != 0 {
+                let non_nil_bits = katamari.types.domain.TypeBits.difference(v.bits, katamari.types.domain.TypeBits.nil())
+                let tmp = clone_arena_with_bits(arena, non_nil_bits, actual)
+                return check_subtype_inner(tmp.0, reg, tmp.1, inner.view(), mut visiting, depth + 1)
+            }
+            check_subtype_inner(arena, reg, actual, inner.view(), mut visiting, depth + 1)
+        }
+        .Or(branches) => {
+            for b in branches {
+                if check_subtype_inner(arena, reg, actual, b, mut visiting, depth + 1) is .Ok {
+                    return .Ok
+                }
+            }
+            // Also accept map unions when every alternative individually matches one branch.
+            if v.bits.bits == katamari.types.domain.BIT_MAP && v.maps is .Some(md) {
+                let all_ok = for alt in md.alts {
+                    let alt_ok = for b in branches {
+                        let resolved = match b {
+                            .Ref(rn) => reg.resolve_ref(rn)
+                            other => Option.Some(other.clone_val())
+                        }
+                        if resolved is .Some(.Map { closed, fields }) {
+                            if check_map_alt(arena, reg, alt, closed, fields.view_of(), mut visiting, depth + 1) is .Ok {
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if !alt_ok {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_ok { return .Ok }
+            }
+            mismatch_simple(arena, actual, expected, "value does not match any :or branch")
+        }
+        .Map { closed, fields } => {
+            if v.bits.bits != katamari.types.domain.BIT_MAP {
+                return mismatch_simple(arena, actual, expected, "expected map")
+            }
+            let .Some(md) = v.maps else {
+                return .Mismatch {
+                    reason: "unrefined map may be missing required keys"
+                    counterexample: "{}"
+                    expected: katamari.types.schema.format_schema(expected)
+                    actual: katamari.types.domain.format(arena, actual)
+                }
+            }
+            for alt in md.alts {
+                let res = check_map_alt(arena, reg, alt, closed, fields.view_of(), mut visiting, depth + 1)
+                if !(res is .Ok) { return res }
+            }
+            .Ok
+        }
+        .Vector { min, max, elem } => {
+            if v.bits.bits != katamari.types.domain.BIT_VECTOR {
+                return mismatch_simple(arena, actual, expected, "expected vector")
+            }
+            let .Some(cd) = v.coll else {
+                let ce = if min > 0 { "[]" } else { "[nil]" }
+                return .Mismatch {
+                    reason: "unrefined vector does not prove length or element type"
+                    counterexample: ce
+                    expected: katamari.types.schema.format_schema(expected)
+                    actual: katamari.types.domain.format(arena, actual)
+                }
+            }
+            if cd.min_len < min {
+                let ce = if cd.min_len == 0 {
+                    "[]"
+                } else {
+                    let ev = default_val_for_valtype(arena, cd.elem, depth + 1)
+                    let parts: Vec<str> = []
+                    for _ in 0..cd.min_len { parts.push(ev.clone()) }
+                    "[${std.text.join(parts, " ")}]"
+                }
+                return .Mismatch {
+                    reason: "vector length ${cd.min_len} may be less than minimum $min"
+                    counterexample: ce
+                    expected: katamari.types.schema.format_schema(expected)
+                    actual: katamari.types.domain.format(arena, actual)
+                }
+            }
+            if max is .Some(mx) {
+                let too_long = match cd.max_len {
+                    .Some(amx) => amx > mx
+                    .None => true
+                }
+                if too_long {
+                    return .Mismatch {
+                        reason: "vector length may exceed maximum $mx"
+                        counterexample: "[]"
+                        expected: katamari.types.schema.format_schema(expected)
+                        actual: katamari.types.domain.format(arena, actual)
+                    }
+                }
+            }
+            let er = check_subtype_inner(arena, reg, cd.elem, elem.view(), mut visiting, depth + 1)
+            if er is .Mismatch { counterexample, .. } {
+                return .Mismatch {
+                    reason: "vector element does not satisfy schema"
+                    counterexample: "[$counterexample]"
+                    expected: katamari.types.schema.format_schema(expected)
+                    actual: katamari.types.domain.format(arena, actual)
+                }
+            }
+            er
+        }
+        .Set(elem) => {
+            if v.bits.bits != katamari.types.domain.BIT_SET {
+                return mismatch_simple(arena, actual, expected, "expected set")
+            }
+            let .Some(cd) = v.coll else {
+                return mismatch_simple(arena, actual, expected, "unrefined set does not prove element type")
+            }
+            check_subtype_inner(arena, reg, cd.elem, elem.view(), mut visiting, depth + 1)
+        }
+        .Sequential(elem) => {
+            let seq_bits = katamari.types.domain.TypeBits.union(
+                katamari.types.domain.TypeBits.vector(),
+                katamari.types.domain.TypeBits.union(
+                    katamari.types.domain.TypeBits.list(),
+                    katamari.types.domain.TypeBits.seq()
+                )
+            )
+            if !v.bits.is_subset_of(seq_bits) {
+                return mismatch_simple(arena, actual, expected, "expected sequential")
+            }
+            let .Some(cd) = v.coll else {
+                return mismatch_simple(arena, actual, expected, "unrefined sequential does not prove element type")
+            }
+            check_subtype_inner(arena, reg, cd.elem, elem.view(), mut visiting, depth + 1)
+        }
+        .Ref(name) => {
+            if visiting.contains(name) {
+                return .Unsupported { reason: "recursive schema reference '$name'" }
+            }
+            let .Some(resolved) = reg.lookup(name) else {
+                return .Unsupported { reason: "unknown schema reference '$name'" }
+            }
+            visiting.push(name.clone())
+            let res = check_subtype_inner(arena, reg, actual, resolved, mut visiting, depth + 1)
+            let _ = visiting.pop() ?? ""
+            res
+        }
+        .Fn { .. } => {
+            .Unsupported { reason: "arrow schema checking requires function signature tracking" }
+        }
+    }
+}
+
+priv fn clone_arena_with_bits(
+    arena: katamari.types.domain.TypeArena,
+    bits: katamari.types.domain.TypeBits,
+    base_id: katamari.types.domain.ValId
+) -> (katamari.types.domain.TypeArena, katamari.types.domain.ValId) {
+    let nodes: Vec<katamari.types.domain.ValType> = []
+    for n in arena.nodes { nodes.push(n.clone_val()) }
+    let copy = katamari.types.domain.TypeArena {
+        nodes
+        never_id: arena.never_id
+        any_id: arena.any_id
+        nil_id: arena.nil_id
+        bool_id: arena.bool_id
+        int_id: arena.int_id
+        float_id: arena.float_id
+        string_id: arena.string_id
+        keyword_id: arena.keyword_id
+        symbol_id: arena.symbol_id
+    }
+    let v = copy.nodes[base_id.index.to_u64()].clone_val()
+    v.bits = bits
+    let new_id = copy.intern(move v)
+    (copy, new_id)
+}
+
+pub fn check_subtype(
+    arena: katamari.types.domain.TypeArena,
+    reg: katamari.types.schema.SchemaRegistry,
+    actual: katamari.types.domain.ValId,
+    expected: katamari.types.schema.Schema
+) -> CheckResult {
+    let visiting: Vec<str> = []
+    check_subtype_inner(arena, reg, actual, expected, mut visiting, 0)
+}
+
+pub fn synthesize_counterexample(
+    arena: katamari.types.domain.TypeArena,
+    reg: katamari.types.schema.SchemaRegistry,
+    actual: katamari.types.domain.ValId,
+    expected: katamari.types.schema.Schema
+) -> str {
+    match check_subtype(arena, reg, actual, expected) {
+        .Mismatch { counterexample, .. } => counterexample
+        _ => ""
+    }
+}
+
+/// Builds a minimal Clojure EDN counterexample witnessing a failing constraint at `path`.
+pub fn synthesize_order_counterexample(
+    reg: katamari.types.schema.SchemaRegistry,
+    schema: katamari.types.schema.Schema,
+    path: str
+) -> str {
+    let resolved = match schema {
+        .Ref(name) => reg.resolve_ref(name) ?? schema.clone_val()
+        other => other.clone_val()
+    }
+    match resolved {
+        .Map { fields, .. } => {
+            let parts: Vec<str> = []
+            for f in fields {
+                if f.key == path {
+                    let bad = match f.schema {
+                        .Vector { .. } => "[]"
+                        .Maybe(_) => "nil"
+                        .Int { min, .. } => if min is .Some(mn) { "${mn - 1}" } else { "0" }
+                        .String => "nil"
+                        _ => "nil"
+                    }
+                    parts.push("${f.key} $bad")
+                } else if !f.optional {
+                    parts.push("${f.key} ${default_val_for_schema(reg, f.schema, 0)}")
+                }
+            }
+            let body = std.text.join(parts, " ")
+            "{$body}"
+        }
+        .Vector { .. } => "[]"
+        _ => default_val_for_schema(reg, resolved, 0)
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProducerConsumerDiag {
+    pub producer_span: katamari.types.domain.SourceSpan
+    pub consumer_span: katamari.types.domain.SourceSpan
+    pub producer_desc: str
+    pub consumer_desc: str
+    pub key_or_expr: str
+    pub expected: str
+    pub actual: str
+    pub target: TargetDialect
+    pub consequence: str
+}
+
+pub fn format_target(target: TargetDialect) -> str {
+    match target {
+        .LightCljs => "light-cljs"
+        .BloodJolt => "blood-jolt"
+        .Jvm => "jvm"
+    }
+}
+
+pub fn format_producer_consumer_diag(diag: ProducerConsumerDiag) -> str {
+    let lines: Vec<str> = []
+    lines.push("type mismatch at ${diag.consumer_span.format()} [${format_target(diag.target)}]")
+    lines.push("  expr: ${diag.key_or_expr}")
+    lines.push("  expected: ${diag.expected}, actual: ${diag.actual}")
+    lines.push("  producer: ${diag.producer_span.format()} — ${diag.producer_desc}")
+    lines.push("  consumer: ${diag.consumer_span.format()} — ${diag.consumer_desc}")
+    if !diag.consequence.is_empty() {
+        lines.push("  consequence: ${diag.consequence}")
+    }
+    std.text.join(lines, "\n")
+}
+
+@derive(Eq, Show)
+pub struct HoleRequest {
+    pub tag: str
+    pub input_name: str
+    pub input_arg: Option<katamari.types.domain.ValId>
+    pub expected_ret: Option<katamari.types.schema.Schema>
+}
+
+@derive(Eq, Show)
+pub struct HoleSolution {
+    pub tag: str
+    pub signature: str
+    pub suggestions: Vec<str>
+    pub is_open: bool
+}
+
+priv fn format_schema_human(s: katamari.types.schema.Schema) -> str {
+    match s {
+        .String => "string"
+        .Int { min, max } => {
+            if min.is_none() && max.is_none() { "int" } else { katamari.types.schema.format_schema(s) }
+        }
+        .Boolean => "boolean"
+        .Keyword => "keyword"
+        .Symbol => "symbol"
+        .Nil => "nil"
+        .Number => "number"
+        .Any => "any"
+        .Infer => "?"
+        other => katamari.types.schema.format_schema(other)
+    }
+}
+
+pub fn solve_hole(
+    arena: katamari.types.domain.TypeArena,
+    reg: katamari.types.schema.SchemaRegistry,
+    req: HoleRequest
+) -> HoleSolution {
+    let in_desc = if !req.input_name.is_empty() {
+        req.input_name.clone()
+    } else if req.input_arg is .Some(arg_id) {
+        katamari.types.domain.format(arena, arg_id)
+    } else {
+        "?"
+    }
+    let is_open = match req.expected_ret {
+        .None => true
+        .Some(.Infer) => true
+        _ => false
+    }
+    if is_open {
+        return HoleSolution {
+            tag: req.tag.clone()
+            signature: "$in_desc -> ?"
+            suggestions: []
+            is_open: true
+        }
+    }
+    let .Some(ret_schema) = req.expected_ret else {
+        return HoleSolution { tag: req.tag.clone(), signature: "$in_desc -> ?", suggestions: [], is_open: true }
+    }
+    let suggestions: Vec<str> = []
+    if req.input_arg is .Some(arg_id) {
+        let v = arena.nodes[arg_id.index.to_u64()]
+        if v.maps is .Some(md) && !md.alts.is_empty() {
+            let first_alt = md.alts[0]
+            for e in first_alt.entries {
+                if e.state is .Required(fv) {
+                    if check_subtype(arena, reg, fv, ret_schema) is .Ok {
+                        let all_match = for i in 1..md.alts.len() {
+                            match alt_has_key(md.alts[i], e.key) {
+                                .Some(.Required(ov)) => {
+                                    if !(check_subtype(arena, reg, ov, ret_schema) is .Ok) {
+                                        break false
+                                    }
+                                }
+                                _ => break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_match {
+                            suggestions.push(e.key.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    HoleSolution {
+        tag: req.tag.clone()
+        signature: "$in_desc -> ${format_schema_human(ret_schema)}"
+        suggestions
+        is_open: false
+    }
+}

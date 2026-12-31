@@ -14,7 +14,7 @@ bloodtest:
 
 katamari-test:
 	blood pkg fetch
-	blood test katamari/syntax/src/ katamari/prims/src/ --timeout 60
+	blood test katamari/syntax/src/ katamari/prims/src/ katamari/types/src/ --timeout 60
 
 light-cljs-build:
 	mkdir -p light-cljs/target

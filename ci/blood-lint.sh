@@ -18,7 +18,7 @@ blood check --all-errors
 
 # Blood exits successfully on advice. Require zero findings in project sources,
 # including tests, without linting the fetched verify package.
-blood --frozen --json lint blood-jolt/src/ katamari/prims/src/ katamari/syntax/src/ \
+blood --frozen --json lint blood-jolt/src/ katamari/prims/src/ katamari/syntax/src/ katamari/types/src/ \
   light-cljs/src/ light-cljs/cli/src/ light-cljs/playground/wasm/src/ \
   light-cljs/scripter/wasm/src/ | jq --unbuffered -ser '
   if length != 1 then error("expected one Blood lint report") else .[0] end |
