@@ -88,10 +88,9 @@ pub struct SparkplugProto {
     pub invalidated: bool
     pub max_regs: u16
     pub code_bytes: u64
-    // Reuse the code generator's offsets relative to base_addr. Both
-    // backends emit resume entries in increasing bytecode PC order.
+    // Reuse the code generator's offsets relative to base_addr.
     pub fresh_arity_entries: Vec<(u16, bool, u32, u32)>
-    pub resume_entries: Vec<(u32, u32)>
+    pub resume_offsets: Vec<u32>
     pub integer_chains: Vec<jolt.jit.wide_int.Chain>
     pub projections: Vec<jolt.jit.projection.Projection>
     local_pc: u32
@@ -7313,7 +7312,7 @@ priv fn compile_sparkplug(
     plan.find_type_method_hid = engine.comp_find_type_method_hid
     plan.try_type_field_hid = engine.comp_try_type_field_or_err_hid
     let numeric_leaf_offset = 0u32
-    let (code, fresh_rel, resume_rel, next_fic_seq): (Vec<u8>, Vec<(u16, bool, u32, u32)>, Vec<(u32, u32)>, u32) = if engine.target.arch is .Arm64 {
+    let (code, fresh_rel, resume_rel, next_fic_seq): (Vec<u8>, Vec<(u16, bool, u32, u32)>, Vec<u32>, u32) = if engine.target.arch is .Arm64 {
         match jolt.jit.compiler_arm64.compile_sparkplug_with_scratch(
             mut engine.arm_scratch,
             plan,
@@ -7326,7 +7325,7 @@ priv fn compile_sparkplug(
         ) {
             .Ok(c) => {
                 numeric_leaf_offset = c.numeric_leaf_offset
-                (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
+                (move c.code, move c.fresh_arity_entries, move c.resume_offsets, c.next_sp_field_ic_seq)
             }
             .Err(_) => {
                 engine.stats.skipped += 1
@@ -7344,7 +7343,7 @@ priv fn compile_sparkplug(
             protos[0..immutable_end],
             local_pc
         ) {
-            .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
+            .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_offsets, c.next_sp_field_ic_seq)
             .Err(_) => {
                 engine.stats.skipped += 1
                 engine.stats.jit_ns += (std.perf.now_ns() - t0)
@@ -7383,7 +7382,7 @@ priv fn compile_sparkplug(
         local_pc
         local_trace: .None
         local_resume: 0
-        resume_entries: move resume_rel
+        resume_offsets: move resume_rel
         proto_wrapper: plan_proto_wrapper
         opt_loop_headers: move plan.opt_loop_headers
     }
@@ -7493,21 +7492,8 @@ priv fn lookup_sparkplug_resume_addr(
     if !engine.immutable_protos && sp.proto_fingerprint != fn_proto_fingerprint(vm.protos[pu]) {
         return 0u64
     }
-    let lo: u64 = 0u64
-    let hi: u64 = sp.resume_entries.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let mpc = sp.resume_entries[mid].0
-        if mpc == pc {
-            return sp.base_addr + sp.resume_entries[mid].1.to_u64()
-        }
-        if mpc < pc {
-            lo = mid + 1u64
-        } else {
-            hi = mid
-        }
-    }
-    0u64
+    let .Some(offset) = jolt.jit.plan.resume_at(sp.resume_offsets, pc) else { return 0u64 }
+    sp.base_addr + offset.to_u64()
 }
 
 priv fn lookup_sparkplug_fresh_addr(
@@ -13867,7 +13853,8 @@ priv fn try_sp_single_fiber_continue(
 // escaping reference, or a missing resume label leaves the original loop
 // intact. As with a native block, never cross a pending GC or preemption.
 priv fn try_local_state(
-    mut engine: JitEngine, vm: jolt.vm.eval.Vm, slot: u32, fp: u64, base: u64, pc: u32, remaining: u64
+    mut engine: JitEngine, vm: jolt.vm.eval.Vm, slot: u32, fp: u64, base: u64, pc: u32, remaining: u64,
+    mut last_trace: u64
 ) -> bool {
     let pid = engine.burst_frames[fp + NF_PROTO_FLAGS].to_u32()
     if !engine.immutable_protos || pid.to_u64() >= engine.sparkplug_proto_idx.len() { return false }
@@ -13886,7 +13873,14 @@ priv fn try_local_state(
         engine.sparkplug_protos[idx].local_trace = .Some(move t)
     }
     let .Some(t) = engine.sparkplug_protos[idx].local_trace else { return false }
-    if remaining <= t.cost || !jolt.jit.local_state.run(t, vm, slot, mut engine.burst_regs, base) { return false }
+    if remaining <= t.cost { return false }
+    let ok = if last_trace == idx {
+        jolt.jit.local_state.run_with_checked_vars(t, vm, slot, mut engine.burst_regs, base)
+    } else {
+        jolt.jit.local_state.run(t, vm, slot, mut engine.burst_regs, base)
+    }
+    if !ok { return false }
+    last_trace = idx
     engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = remaining - t.cost
     engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] += 1
     engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = engine.sparkplug_protos[idx].local_resume
@@ -14000,12 +13994,20 @@ priv fn sparkplug_run_seeded_burst(
     engine.in_native_burst = true
     let out: SparkplugBurstOutcome = .NotEntered
     let last_fc: u64 = 1u64
+    // A successful trace makes no calls into the VM. Only consecutive
+    // helper yields to the same trace can reuse those Var checks.
+    let last_trace = jolt.vm.value.NO_ID.to_u64()
+    let last_epoch = vm.env.var_epoch
     loop {
         let cell_first = jolt.jit.cells.begin(engine.obj_fast_len, vm.heap)
         engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT] = cell_first
         let partition = engine.sp_ctx[jolt.jit.host.CTX_PARTITION_CELL]
         let prefix = if partition != 0 { mask_partition(mut engine, vm.heap, partition) } else { 0u64 }
         if partition != 0 && prefix == 0 { engine.sp_ctx[jolt.jit.host.CTX_PARTITION_CELL] = 0 }
+        // Clear before calling native code so every other exit path,
+        // including a callback or VM fallback, drops the previous proof.
+        let checked = last_trace
+        last_trace = jolt.vm.value.NO_ID.to_u64()
         let rc = jolt.jit.host.call_native(engine.resume_stub_addr, engine.sp_ctx_addr)
         let cell_end = engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT]
         let used_window = false
@@ -14112,9 +14114,15 @@ priv fn sparkplug_run_seeded_burst(
             let cur_regs_ptr = engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR]
             let cur_local_base = (cur_regs_ptr - engine.burst_regs_addr) >> 3u64
             let cur_fp_idx = (cur_fp - frame_base_ptr) >> 3u64
-            if ((h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && h_op >> 48 == 1)
-                || h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_CLOSURE)
-                && try_local_state(mut engine, vm, slot, cur_fp_idx, cur_local_base, yield_pc, rem_steps) { continue }
+            if (h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && h_op >> 48 == 1)
+                || h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_CLOSURE {
+                if vm.env.var_epoch != last_epoch { checked = jolt.vm.value.NO_ID.to_u64() }
+                if try_local_state(mut engine, vm, slot, cur_fp_idx, cur_local_base, yield_pc, rem_steps, mut checked) {
+                    last_trace = checked
+                    last_epoch = vm.env.var_epoch
+                    continue
+                }
+            }
             let may_project = h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_MAP
             if h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && (h_op >> 48) >= 1 && (h_op >> 48) <= 3 {
                 let f = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] }

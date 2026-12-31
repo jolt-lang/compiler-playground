@@ -8,8 +8,10 @@ namespace jolt.jit.arm64_asm
 // - x20 = regs_ptr (`REG_REGS`)
 // - x21 = steps_remaining (`REG_STEPS`)
 // - x22 = spare callee-saved (`REG_SPARE`)
+// - x27 = shared call stub in Sparkplug, saved across native recursion
+// - x28 = 16-bit fixnum tag within a Sparkplug burst
 // - x29 = FP, x30 = LR
-// - sp remains 16-byte aligned across the 48-byte frame.
+// - sp remains 16-byte aligned across the 48-byte classic and 96-byte Sparkplug frames.
 
 // General-purpose registers
 pub const X0: u8 = 0
@@ -154,6 +156,7 @@ priv struct BranchFixup {
 pub struct AsmBuf {
     pub code: Vec<u8>
     pub range_overflow: bool
+    pub pinned_fixnum_tag: bool
     // Bound labels store a byte offset. An unbound label holds -1
     // (no users) or -(index + 2) for its forward fixup list.
     labels: Vec<i64>
@@ -165,6 +168,7 @@ pub fn AsmBuf.new() -> AsmBuf {
     AsmBuf {
         code: []
         range_overflow: false
+        pinned_fixnum_tag: false
         labels: []
         fixups: []
         unresolved_count: 0u64
@@ -345,16 +349,19 @@ priv fn ldp_post(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes: i64) {
 }
 
 /// Emit shared Sparkplug resume stub (`fn(ctx_ptr: u64) -> i64`).
-/// Saves x29/x30 and x19..x26 in an 80-byte 16-byte-aligned AAPCS64 frame,
+/// Saves x29/x30 and x19..x28 in a 96-byte 16-byte-aligned AAPCS64 frame,
 /// loads all pinned Sparkplug registers from `JitCtx`, and `BR`s to `CTX_RESUME_ADDR`.
 /// Never touches `x18`.
 pub fn AsmBuf.emit_sparkplug_resume_stub(mut a: AsmBuf) {
-    stp_pre(mut a, X29, X30, SP, -80)
+    a.pinned_fixnum_tag = true
+    stp_pre(mut a, X29, X30, SP, -96)
     a.add_imm(X29, SP, 0)
     stp_off(mut a, X19, X20, SP, 16)
     stp_off(mut a, X21, X22, SP, 32)
     stp_off(mut a, X23, X24, SP, 48)
     stp_off(mut a, X25, X26, SP, 64)
+    stp_off(mut a, X27, X28, SP, 80)
+    a.movz(X28, 0xFFF8, 0)
     a.mov_reg(REG_CTX, X0)
     a.ldr_x_imm(REG_REGS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_REGS_PTR))
     a.ldr_x_imm(REG_STEPS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_STEPS_REMAINING))
@@ -363,22 +370,24 @@ pub fn AsmBuf.emit_sparkplug_resume_stub(mut a: AsmBuf) {
     a.ldr_x_imm(REG_OBJ_FAST, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_PTR))
     a.ldr_x_imm(REG_PROTO_TBL, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PROTO_TBL_PTR))
     a.ldr_x_imm(REG_GLOBAL_VARS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_GLOBAL_VARS_PTR))
+    a.ldr_x_imm(X27, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CALL_STUB_ADDR))
     a.ldr_x_imm(X16, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_RESUME_ADDR))
     a.br_reg(X16)
 }
 
 /// Emit shared Sparkplug exit stub entered via `BR` with return code in `X0`.
-/// Flushes live pinned state back into `JitCtx`, restores x19..x26/x29/x30, and `RET`s.
+/// Flushes live pinned state back into `JitCtx`, restores x19..x28/x29/x30, and `RET`s.
 pub fn AsmBuf.emit_sparkplug_exit_stub(mut a: AsmBuf) {
     a.str_x_imm(REG_REGS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_REGS_PTR))
     a.str_x_imm(REG_STEPS, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_STEPS_REMAINING))
     a.str_x_imm(REG_BACKEDGES, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.plan.CTX_BACKEDGE_COUNT))
     a.str_x_imm(REG_FP, REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_FRAME_PTR))
+    ldp_off(mut a, X27, X28, SP, 80)
     ldp_off(mut a, X25, X26, SP, 64)
     ldp_off(mut a, X23, X24, SP, 48)
     ldp_off(mut a, X21, X22, SP, 32)
     ldp_off(mut a, X19, X20, SP, 16)
-    ldp_post(mut a, X29, X30, SP, 80)
+    ldp_post(mut a, X29, X30, SP, 96)
     a.ret()
 }
 
@@ -1360,12 +1369,24 @@ pub fn AsmBuf.ret(mut a: AsmBuf) {
 // JVal NaN-boxing & Runtime Helper Sequences
 // ---------------------------------------------------------------------------
 
+// Sparkplug enters through its shared stub with the fixnum tag in X28.
+// Compare its value to the high 16 bits without a separate shift or scratch.
+pub fn AsmBuf.cmp_numeric_tag(mut a: AsmBuf, reg: u8) {
+    assert_valid_gp(reg)
+    assert a.pinned_fixnum_tag && reg != X28
+    a.emit_u32(0xEB40_001Fu32 | (reg.to_u32() << 16) | (48u32 << 10) | (X28.to_u32() << 5))
+}
+
 /// Verify `(reg >> 48) == 0xFFF8` (JVal Fixnum tag), branching to `fail_label` otherwise.
 pub fn AsmBuf.emit_check_fixnum(mut a: AsmBuf, reg: u8, scratch: u8, fail_label: u64) {
     assert scratch != reg
-    a.lsr_imm(scratch, reg, 48)
-    a.sub_imm_lsl12(scratch, scratch, 0xF)
-    a.cmp_imm(scratch, 0xFF8)
+    if a.pinned_fixnum_tag {
+        a.cmp_numeric_tag(reg)
+    } else {
+        a.lsr_imm(scratch, reg, 48)
+        a.sub_imm_lsl12(scratch, scratch, 0xF)
+        a.cmp_imm(scratch, 0xFF8)
+    }
     let _ = a.b_cond_label(COND_NE, fail_label)
 }
 
