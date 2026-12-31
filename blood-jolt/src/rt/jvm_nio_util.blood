@@ -486,11 +486,33 @@ pub struct RandomData {
     pub next_gaussian: f64
 }
 
+@derive(Copy)
+pub struct TreeMapBound {
+    pub key: jolt.vm.value.JVal
+    pub inclusive: bool
+}
+
+@derive(Copy)
+pub struct TreeMapView {
+    pub backing: jolt.vm.value.JVal
+    pub lower: Option<TreeMapBound>
+    pub upper: Option<TreeMapBound>
+    pub root: u32
+    pub descending: bool
+}
+
 pub struct TreeMapData {
     pub entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
     pub comparator: jolt.vm.value.JVal
-    pub reverse: bool
     pub key_set: Option<jolt.vm.value.JVal> = .None
+    pub range_view: Option<TreeMapView> = .None
+    // The insertion ranks use the backing map's order, even for descending views.
+    pub range_start: u64 = 0
+    pub range_end: u64 = 0
+    pub entries_version: u64 = 0
+    pub views_version: u64 = 0
+    // Weak payload slots and handles. Each reclaimed view unregisters itself.
+    pub views: Vec<(u32, jolt.vm.value.JVal)> = []
 }
 
 pub struct TreeSetData {
@@ -1821,6 +1843,40 @@ pub fn alloc_tree_map_slot(mut store: JvmStore, move data: TreeMapData) -> u32 {
     if pop_u32(mut store.free_tree_maps) is .Some(r) { store.tree_maps[r.to_u64()] = move data; return r }
     let n = store.tree_maps.len().to_u32(); store.tree_maps.push(move data); n
 }
+pub fn tree_map_span(store: JvmStore, u: u64) -> (u64, u64, u64, bool) {
+    if store.tree_maps[u].range_view is .Some(view_data) {
+        let start = store.tree_maps[u].range_start
+        return (view_data.root.to_u64(), start, std.num.max(start, store.tree_maps[u].range_end), view_data.descending)
+    }
+    (u, 0, store.tree_maps[u].entries.len(), false)
+}
+
+pub fn tree_map_entries(store: JvmStore, u: u64) -> Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
+    let (root, start, end, descending) = tree_map_span(store, u)
+    let out = Vec.with_capacity(end - start)
+    for offset in 0..end - start {
+        out.push(store.tree_maps[root].entries[if descending { end - 1 - offset } else { start + offset }])
+    }
+    move out
+}
+
+pub fn tree_map_delete_range(mut store: JvmStore, root: u64, start: u64, end: u64) {
+    if start == end { return }
+    let n = store.tree_maps[root].entries.len()
+    let entries = Vec.with_capacity(n - (end - start))
+    for i in 0..start { entries.push(store.tree_maps[root].entries[i]) }
+    for i in end..n { entries.push(store.tree_maps[root].entries[i]) }
+    store.tree_maps[root].entries = move entries
+    store.tree_maps[root].entries_version += 1
+    for i in 0..store.tree_maps[root].views.len() {
+        let u = store.tree_maps[root].views[i].0.to_u64()
+        let range_start = store.tree_maps[u].range_start
+        let range_end = store.tree_maps[u].range_end
+        store.tree_maps[u].range_start -= std.num.min(end, std.num.max(start, range_start)) - start
+        store.tree_maps[u].range_end -= std.num.min(end, std.num.max(start, range_end)) - start
+    }
+}
+
 pub fn alloc_tree_set_slot(mut store: JvmStore, move data: TreeSetData) -> u32 {
     if pop_u32(mut store.free_tree_sets) is .Some(r) { store.tree_sets[r.to_u64()] = move data; return r }
     let n = store.tree_sets.len().to_u32(); store.tree_sets.push(move data); n
@@ -2302,6 +2358,11 @@ pub fn gc_visit_jvm_obj(heap: jolt.vm.heap.Heap, mut store: JvmStore, kind: u32,
     if kind == JVM_KIND_TREE_MAP && idx < store.tree_maps.len() {
         out_roots.push(store.tree_maps[idx].comparator)
         if store.tree_maps[idx].key_set is .Some(keys) { out_roots.push(keys) }
+        if store.tree_maps[idx].range_view is .Some(view_data) {
+            out_roots.push(view_data.backing)
+            if view_data.lower is .Some(bound) { out_roots.push(bound.key) }
+            if view_data.upper is .Some(bound) { out_roots.push(bound.key) }
+        }
         for pair in store.tree_maps[idx].entries {
             out_roots.push(pair.0)
             out_roots.push(pair.1)
@@ -3022,6 +3083,20 @@ pub fn reclaim_unique_jvm_obj(mut store: JvmStore, kind: u32, payload_idx: u32) 
         let _ = std.mem.replace(mut store.tree_maps[u].entries, [])
         store.tree_maps[u].comparator = nil_v
         store.tree_maps[u].key_set = .None
+        if store.tree_maps[u].range_view is .Some(view_data) {
+            let root = view_data.root.to_u64()
+            let index: Option<u64> = for i in 0..store.tree_maps[root].views.len() {
+                if store.tree_maps[root].views[i].0 == payload_idx { break Option.Some(i) }
+            } else { .None }
+            if index is .Some(i) {
+                let last = store.tree_maps[root].views.len() - 1
+                let last_slot = store.tree_maps[root].views[last]
+                store.tree_maps[root].views[i] = last_slot
+                store.tree_maps[root].views.truncate(last)
+            }
+        }
+        store.tree_maps[u].range_view = .None
+        let _ = std.mem.replace(mut store.tree_maps[u].views, [])
         store.free_tree_maps.push(payload_idx)
         return
     }
@@ -4130,6 +4205,11 @@ priv fn push_potential_cycle_children(
                     cur = node.next
                 }
             } else if kind == JVM_KIND_TREE_MAP && pu < store.tree_maps.len() {
+                if store.tree_maps[pu].range_view is .Some(view_data) {
+                    push_if_cycle_node(heap, view_data.backing, mut out)
+                    if view_data.lower is .Some(bound) { push_if_cycle_node(heap, bound.key, mut out) }
+                    if view_data.upper is .Some(bound) { push_if_cycle_node(heap, bound.key, mut out) }
+                }
                 for pair in store.tree_maps[pu].entries {
                     push_if_cycle_node(heap, pair.0, mut out)
                     push_if_cycle_node(heap, pair.1, mut out)
@@ -5766,11 +5846,7 @@ pub fn collect_map_entries_any_with_types(
             return move out
         }
         if kind == JVM_KIND_TREE_MAP && pu < store.tree_maps.len() {
-            let out: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(store.tree_maps[pu].entries.len())
-            for pair in store.tree_maps[pu].entries {
-                out.push(pair)
-            }
-            return move out
+            return tree_map_entries(store, pu)
         }
         if kind == JVM_KIND_UNMODIFIABLE_MAP && pu < store.unmod_maps.len() {
             if pu < store.unmod_map_backings.len() && !store.unmod_map_backings[pu].is_nil() {
@@ -6855,7 +6931,7 @@ pub fn jval_to_display_str(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
         }
         if kind == JVM_KIND_TREE_MAP && u < store.tree_maps.len() {
             let parts: Vec<str> = []
-            for pair in store.tree_maps[u].entries {
+            for pair in tree_map_entries(store, u) {
                 let ks = jval_to_display_str(heap, store, pair.0)
                 let vs = jval_to_display_str(heap, store, pair.1)
                 parts.push("$ks=$vs")
