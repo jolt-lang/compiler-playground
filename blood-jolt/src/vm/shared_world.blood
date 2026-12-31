@@ -189,12 +189,13 @@ pub struct SharedChmState {
     pub active_remaps: Map<i32, u64>
 }
 
-@derive(Copy)
 pub struct SharedReentrantLockState {
     pub owner_tid: u64
     pub hold_count: i32
     pub fair: bool
     pub waiters_count: i64
+    pub next_waiter_id: u64
+    pub fair_queue: Vec<u64>
 }
 
 pub struct SharedConditionState {
@@ -209,9 +210,10 @@ pub struct SharedCyclicBarrierState {
     pub waiting: i32
     pub generation: u64
     pub broken: bool
-    pub broken_gens: Set<u64>
+    pub broken_gen_waiters: Map<u64, i32>
     pub action: SharedVal
     pub action_running: bool
+    pub action_owner_tid: u64
 }
 
 // Immutable snapshot of a FnProto (split from domain-local hot counters & JIT addresses per Astra H5!).
@@ -373,6 +375,7 @@ pub struct SharedImmState {
     pub reentrant_locks: Map<u64, SharedReentrantLockState>
     pub conditions: Map<u64, SharedConditionState>
     pub cyclic_barriers: Map<u64, SharedCyclicBarrierState>
+    pub thread_interrupted: Map<u64, bool>
     pub exported_objs_total: u64
     pub large_slabs_shared: u64
 }
@@ -436,6 +439,7 @@ pub fn SharedWorld.new_with_ffi_sizes(ffi_sizes: u64) -> SharedWorld {
         reentrant_locks: Map.new()
         conditions: Map.new()
         cyclic_barriers: Map.new()
+        thread_interrupted: Map.new()
         exported_objs_total: 0u64
         large_slabs_shared: 0u64
     }
@@ -1402,6 +1406,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.Jv
                 .AtomicBoolRef { cell_id: cid }
             } else if jkind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_REF && payload_idx.to_u64() < jvm.atomic_refs.len() {
                 let init_local = jvm.atomic_refs[payload_idx.to_u64()]
+                jvm.atomic_refs[payload_idx.to_u64()] = jolt.vm.value.JVal.nil()
                 let init_sv = export_jval(mut heap, mut jvm, w, init_local, ref_type_id)
                 let cid = w.imm.with_mutex { mut st =>
                     let id = st.next_cell_id; st.next_cell_id += 1u64
@@ -1439,8 +1444,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.Jv
             } else if jkind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE && payload_idx.to_u64() < jvm.blocking_queues.len() {
                 let bqu = payload_idx.to_u64()
                 let cap = jvm.blocking_queues[bqu].capacity
-                let local_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(jvm.blocking_queues[bqu].items.len())
-                Vec.append_copy(mut local_items, jvm.blocking_queues[bqu].items)
+                let local_items = std.mem.take(mut jvm.blocking_queues[bqu].items)
                 let takes = std.mem.take(mut jvm.blocking_queues[bqu].take_waiters)
                 let puts = std.mem.take(mut jvm.blocking_queues[bqu].put_waiters)
                 let shared_items = export_val_vec(mut heap, mut jvm, w, local_items, ref_type_id)
@@ -1462,7 +1466,11 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.Jv
                 }
                 .BlockingQueueRef { cell_id: cid, is_array: class_id == jolt.rt.jvm_classes.CLS_ARRAY_BLOCKING_QUEUE }
             } else if jkind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_LINKED_QUEUE && payload_idx.to_u64() < jvm.juc_ext.cl_queues.len() {
-                let local_items = jolt.rt.jvm_util_juc_ext.clq_to_vec(jvm.juc_ext.cl_queues[payload_idx.to_u64()])
+                let clqu = payload_idx.to_u64()
+                let local_items = jolt.rt.jvm_util_juc_ext.clq_to_vec(jvm.juc_ext.cl_queues[clqu])
+                jvm.juc_ext.cl_queues[clqu].buf.clear()
+                jvm.juc_ext.cl_queues[clqu].head = 0u64
+                jvm.juc_ext.cl_queues[clqu].count = 0u64
                 let shared_items = export_val_vec(mut heap, mut jvm, w, local_items, ref_type_id)
                 let cid = w.imm.with_mutex { mut st =>
                     let id = st.next_cell_id; st.next_cell_id += 1u64
@@ -1472,8 +1480,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.Jv
                 .ConcurrentLinkedQueueRef { cell_id: cid }
             } else if jkind == jolt.rt.jvm_nio_util.JVM_KIND_COW_ARRAY_LIST && payload_idx.to_u64() < jvm.juc_ext.cow_lists.len() {
                 let cu = payload_idx.to_u64()
-                let local_items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(jvm.juc_ext.cow_lists[cu].len())
-                Vec.append_copy(mut local_items, jvm.juc_ext.cow_lists[cu])
+                let local_items = std.mem.take(mut jvm.juc_ext.cow_lists[cu])
                 let shared_items = export_val_vec(mut heap, mut jvm, w, local_items, ref_type_id)
                 let cid = w.imm.with_mutex { mut st =>
                     let id = st.next_cell_id; st.next_cell_id += 1u64
@@ -1484,9 +1491,15 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.Jv
             } else if jkind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP && payload_idx.to_u64() < jvm.hash_maps.len() {
                 let mu = payload_idx.to_u64()
                 let local_entries: Vec<(i32, jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(jvm.hash_maps[mu].count.to_u64())
-                for bucket in jvm.hash_maps[mu].buckets {
-                    for e in bucket { local_entries.push((e.hash, e.key, e.val)) }
+                for bi in 0..jvm.hash_maps[mu].buckets.len() {
+                    for e in jvm.hash_maps[mu].buckets[bi] { local_entries.push((e.hash, e.key, e.val)) }
+                    jvm.hash_maps[mu].buckets[bi].clear()
                 }
+                jvm.hash_maps[mu].order_nodes.clear()
+                jvm.hash_maps[mu].order_free.clear()
+                jvm.hash_maps[mu].order_head = jolt.vm.value.NO_ID
+                jvm.hash_maps[mu].order_tail = jolt.vm.value.NO_ID
+                jvm.hash_maps[mu].count = 0u32
                 let buckets: Map<i32, Vec<SharedChmEntry>> = Map.new()
                 let cnt: u64 = 0u64
                 for entry in local_entries {
@@ -1514,17 +1527,30 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.Jv
                     dom_hi | fid_lo
                 } else { 0u64 }
                 let waiters = std.mem.take(mut jvm.reentrant_locks[lu].waiters)
+                let fq: Vec<u64> = []
+                let next_wid: u64 = 1u64
+                let wids: Vec<u64> = Vec.with_capacity(waiters.len())
+                for _ in 0..waiters.len() {
+                    let wid = next_wid
+                    next_wid += 1u64
+                    wids.push(wid)
+                    if fair { fq.push(wid) }
+                }
+                let wcnt = waiters.len().to_i64()
                 let cid = w.imm.with_mutex { mut st =>
                     let id = st.next_cell_id; st.next_cell_id += 1u64
-                    st.reentrant_locks.insert(id, SharedReentrantLockState { owner_tid, hold_count: holds, fair, waiters_count: 0i64 })
+                    st.reentrant_locks.insert(id, SharedReentrantLockState {
+                        owner_tid, hold_count: holds, fair, waiters_count: wcnt, next_waiter_id: next_wid, fair_queue: move fq
+                    })
                     id
                 }
-                for waiter in waiters {
+                for wi in 0..waiters.len() {
+                    let waiter = waiters[wi]
                     let wfid = if waiter.fiber_id == 0u64 { 1u64 } else { waiter.fiber_id & 0xffff_ffffu64 }
                     let restore = if waiter.flags == 0xFFFFu16 || waiter.flags == 0u16 { 1i32 } else { waiter.flags.to_i32() }
                     heap.promoted_juc_waits.push(jolt.vm.heap.PromotedJucWait {
                         recv: v, payload: jolt.vm.value.JVal.nil(), cell_id: cid, waiter
-                        kind: .ReentrantLock { owner_tid: dom_hi | wfid, restore_holds: restore }
+                        kind: .ReentrantLock { owner_tid: dom_hi | wfid, restore_holds: restore, waiter_id: wids[wi] }
                     })
                 }
                 .ReentrantLockRef { cell_id: cid }
@@ -1542,12 +1568,27 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.Jv
                         }
                     } else { Option<u64>.None }
                     if lock_cid_opt is .Some(lock_cid) {
+                        let local_waiters = std.mem.take(mut jvm.conditions[cu].waiters)
+                        let cwids: Vec<u64> = Vec.with_capacity(local_waiters.len())
+                        let next_cwid: u64 = 1u64
+                        for _ in 0..local_waiters.len() {
+                            cwids.push(next_cwid)
+                            next_cwid += 1u64
+                        }
+                        let cwids_copy: Vec<u64> = Vec.with_capacity(cwids.len())
+                        Vec.append_copy(mut cwids_copy, cwids)
                         let cid = w.imm.with_mutex { mut st =>
                             let id = st.next_cell_id; st.next_cell_id += 1u64
                             st.conditions.insert(id, SharedConditionState {
-                                lock_cell_id: lock_cid, next_waiter_id: 1u64, waiters: [], signalled: Set.new()
+                                lock_cell_id: lock_cid, next_waiter_id: next_cwid, waiters: move cwids_copy, signalled: Set.new()
                             })
                             id
+                        }
+                        for wi in 0..local_waiters.len() {
+                            heap.promoted_juc_waits.push(jolt.vm.heap.PromotedJucWait {
+                                recv: v, payload: lv, cell_id: cid, waiter: local_waiters[wi]
+                                kind: .Condition { waiter_id: cwids[wi] }
+                            })
                         }
                         .ConditionRef { cell_id: cid, lock_cell_id: lock_cid, lock_val: lock_sv }
                     } else {
@@ -1563,14 +1604,13 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.Jv
                 let broken = jvm.cyclic_barriers[bu].broken
                 let gen_v = jvm.cyclic_barriers[bu].generation
                 let act_local = jvm.cyclic_barriers[bu].action
+                jvm.cyclic_barriers[bu].action = jolt.vm.value.JVal.nil()
                 let waiters = std.mem.take(mut jvm.cyclic_barriers[bu].waiters)
                 let act_sv = export_jval(mut heap, mut jvm, w, act_local, ref_type_id)
                 let cid = w.imm.with_mutex { mut st =>
                     let id = st.next_cell_id; st.next_cell_id += 1u64
-                    let bgs: Set<u64> = Set.new()
-                    if broken { let _ = bgs.insert(gen_v) }
                     st.cyclic_barriers.insert(id, SharedCyclicBarrierState {
-                        parties, waiting, generation: gen_v, broken, broken_gens: move bgs, action: act_sv, action_running: false
+                        parties, waiting, generation: gen_v, broken, broken_gen_waiters: Map.new(), action: act_sv, action_running: false, action_owner_tid: 0u64
                     })
                     id
                 }
@@ -4412,6 +4452,7 @@ pub fn collect_quiescent(w: SharedWorld) {
         }
         for cid in dead {
             let _ = st.futures.remove(cid)
+            let _ = st.thread_interrupted.remove(cid)
             st.reclaimed_futures += 1u64
         }
         for id in 0..st.objs.len() {

@@ -982,3 +982,323 @@ test "jolt_jvm_compat_shared_juc_gc_stress" {
     }
     }
 }
+
+test "jolt_jvm_compat_w2f_r1_s1_to_s5" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (do
+          (import '[java.util.concurrent LinkedBlockingQueue ConcurrentLinkedQueue
+                                         CopyOnWriteArrayList ConcurrentHashMap CyclicBarrier
+                                         TimeUnit TimeoutException BrokenBarrierException]
+                  '[java.util Collections ArrayList HashSet ArrayDeque HashMap])
+          ;; S1: 8 blocked future consumers + 9th producer future (no main-domain rescue)
+          ;;     + 10-party 2-generation CyclicBarrier (> 8 workers).
+          (let [lbq (LinkedBlockingQueue.)
+                consumers (doall (for [_ (range 8)] (future (.take lbq))))
+                _ (Thread/sleep 20)
+                producer (future (dotimes [i 8] (.put lbq i)) :produced)
+                s1-cons (vec (sort (mapv deref consumers)))
+                s1-prod @producer
+                cb10 (CyclicBarrier. 10)
+                cb10-futs (doall (for [_ (range 10)] (future [(.await cb10) (.await cb10)])))
+                cb10-res (mapv deref cb10-futs)
+                s1-cb10 [(= (set (range 10)) (set (map first cb10-res)))
+                         (= (set (range 10)) (set (map second cb10-res)))]
+
+                ;; S2: shared drainTo validates dst BEFORE removing elements, and supports CLQ/HashSet/ArrayDeque
+                q2 (LinkedBlockingQueue.)
+                _ (do (.put q2 :a) (.put q2 :b) (.put q2 :c) (.put q2 :d))
+                _ @(future (.size q2))
+                s2-errs [(try (.drainTo q2 nil) :ok (catch NullPointerException _ :npe))
+                         (try (.drainTo q2 nil 0) :ok (catch NullPointerException _ :npe))
+                         (try (.drainTo q2 q2) :ok (catch IllegalArgumentException _ :iae))
+                         (try (.drainTo q2 q2 0) :ok (catch IllegalArgumentException _ :iae))
+                         (try (.drainTo q2 []) :ok (catch UnsupportedOperationException _ :uoe))
+                         (try (.drainTo q2 (Collections/unmodifiableList (ArrayList.))) :ok (catch UnsupportedOperationException _ :uoe))
+                         (try (.drainTo q2 123) :ok (catch ClassCastException _ :cce))
+                         (try (.drainTo q2 (HashMap.)) :ok (catch ClassCastException _ :cce))]
+                s2-kept (.size q2)
+                dst-clq (ConcurrentLinkedQueue.)
+                _ @(future (.size dst-clq))
+                n-clq (.drainTo q2 dst-clq 2)
+                dst-local-clq (ConcurrentLinkedQueue.)
+                n-lclq (.drainTo q2 dst-local-clq 1)
+                dst-ad (ArrayDeque.)
+                n-ad (.drainTo q2 dst-ad)
+                s2-drains [n-clq (vec dst-clq) n-lclq (vec dst-local-clq) n-ad (vec dst-ad) (.size q2)]
+
+                ;; S3: local CHM computeIfAbsent / compute / merge callback exports the map -> commits to shared CHM
+                m3a (ConcurrentHashMap.)
+                r3a (.computeIfAbsent m3a "k" (fn [_] @(future (.size m3a)) 42))
+                m3b (doto (ConcurrentHashMap.) (.put "a" 10))
+                r3b (.compute m3b "a" (fn [_ v] @(future (.get m3b "a")) (+ v 5)))
+                m3c (doto (ConcurrentHashMap.) (.put "a" 10))
+                r3c (.merge m3c "a" 7 (fn [o n] @(future (.get m3c "a")) (+ o n)))
+                s3-res [r3a @(future (.get m3a "k")) r3b @(future (.get m3b "a")) r3c @(future (.get m3c "a"))]
+
+                ;; S4(a): sealed generation while barrier action executes -> extra arrivals wait for next gen
+                runs (atom 0)
+                cb4a (CyclicBarrier. 2 (fn [] (swap! runs inc) (Thread/sleep 70)))
+                f4a1 (future (.await cb4a))
+                f4a2 (future (.await cb4a))
+                _ (Thread/sleep 20)
+                f4a3 (future (.await cb4a))
+                f4a4 (future (.await cb4a))
+                s4a [(= #{0 1} #{@f4a1 @f4a2}) (= #{0 1} #{@f4a3 @f4a4}) @runs]
+
+                ;; S4(b): timed peer waits for barrier action instead of timing out and breaking tripped gen
+                ;;        (both succeeding action AND throwing action!)
+                act-done (atom 0)
+                cb4b (CyclicBarrier. 2 (fn [] (Thread/sleep 70) (swap! act-done inc)))
+                p4b1 (future (try (.await cb4b 40 TimeUnit/MILLISECONDS)
+                                  (catch TimeoutException _ :timeout)
+                                  (catch BrokenBarrierException _ :broken)))
+                _ (Thread/sleep 10)
+                p4b2 (future (.await cb4b))
+                cb4c (CyclicBarrier. 2 (fn [] (Thread/sleep 70) (throw (RuntimeException. "boom"))))
+                p4c1 (future (try (.await cb4c 40 TimeUnit/MILLISECONDS)
+                                  (catch TimeoutException _ :timeout)
+                                  (catch BrokenBarrierException _ :broken)))
+                _ (Thread/sleep 10)
+                p4c2 (future (try (.await cb4c)
+                                  (catch RuntimeException _ :act-err)
+                                  (catch BrokenBarrierException _ :broken)))
+                s4b [@p4b1 @p4b2 (.isBroken cb4b) @act-done @p4c1 @p4c2 (.isBroken cb4c)]
+
+                ;; S5(a): promoted timed barrier waiter times out after export -> breaks shared gen
+                cb5a (CyclicBarrier. 2)
+                f5a (jolt.fibers/spawn (fn []
+                                         (try (.await cb5a 35 TimeUnit/MILLISECONDS) :ok
+                                              (catch TimeoutException _ :timeout)
+                                              (catch BrokenBarrierException _ :broken))))
+                _ (Thread/sleep 5)
+                _ @(future (.getParties cb5a))
+                r5a (jolt.fibers/join f5a)
+                b5a-broken (.isBroken cb5a)
+                b5a-peer (try @(future (.await cb5a)) :passed
+                              (catch Throwable _ :broken))
+
+                ;; S5(b): killed shared barrier waiter breaks shared gen (no phantom arrival)
+                cb5b (CyclicBarrier. 2)
+                _ @(future (.getParties cb5b))
+                f5b (jolt.fibers/spawn (fn [] (.await cb5b)))
+                _ (Thread/sleep 15)
+                _ (jolt.fibers/kill! f5b (RuntimeException. "kill-cb"))
+                r5b (try (jolt.fibers/join f5b) :ok (catch Throwable _ :killed))
+                b5b-broken (.isBroken cb5b)
+                b5b-peer (try @(future (.await cb5b)) :passed
+                              (catch Throwable _ :broken))]
+            [s1-cons s1-prod s1-cb10
+             s2-errs s2-kept s2-drains
+             s3-res s4a s4b
+             [r5a b5a-broken b5a-peer]
+             [r5b b5b-broken b5b-peer]]))
+        """
+        let expected = "[[0 1 2 3 4 5 6 7] :produced [true true] [:npe :npe :iae :iae :uoe :uoe :cce :cce] 4 [2 [:a :b] 1 [:c] 1 [:d] 0] [42 42 15 15 17 17] [true true 2] [1 0 false 1 :broken :act-err true] [:timeout true :broken] [:killed true :broken]]"
+        assert run_mc(src, true) == expected
+        assert run_mc(src, false) == expected
+    }
+    }
+    }
+}
+
+test "jolt_jvm_compat_w2f_r1_s6_to_s14" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (do
+          (import '[java.util.concurrent LinkedBlockingQueue ArrayBlockingQueue ConcurrentLinkedQueue
+                                         CopyOnWriteArrayList ConcurrentHashMap CyclicBarrier
+                                         TimeUnit TimeoutException BrokenBarrierException]
+                  '[java.util.concurrent.locks ReentrantLock]
+                  '[java.lang.ref WeakReference])
+          ;; S6: Condition created BEFORE parent ReentrantLock is exported; only lock is exported later
+          (let [lk6 (ReentrantLock.)
+                c6 (.newCondition lk6)
+                held6 (atom false)
+                rel6 (promise)
+                w6 (future
+                     (.lock lk6)
+                     (try
+                       (reset! held6 true)
+                       @rel6
+                       (finally (.unlock lk6))))
+                _ (while (not @held6) (Thread/sleep 2))
+                s6-non-owner (try (.signal c6) :ok (catch IllegalMonitorStateException _ :imse))
+                _ (deliver rel6 true)
+                _ @w6
+                ;; Also verify await/signal work through shared lock after promotion
+                s6-sig-ok (do (.lock lk6)
+                              (try
+                                (let [w6b (future
+                                            (.lock lk6)
+                                            (try (.signal c6) (finally (.unlock lk6))))]
+                                  (let [res (.await c6 500 TimeUnit/MILLISECONDS)]
+                                    @w6b
+                                    res))
+                                (finally (.unlock lk6))))
+
+                ;; S7: Killed fiber blocked in shared Condition.await* removes its waiter ID and join never hangs
+                lk7 (ReentrantLock.)
+                c7 (.newCondition lk7)
+                _ @(future (.isFair lk7))
+                _ @(future (try (.signal c7) (catch IllegalMonitorStateException _ :ok)))
+                f7-in (atom false)
+                f7 (jolt.fibers/spawn (fn []
+                                        (.lock lk7)
+                                        (try
+                                          (reset! f7-in true)
+                                          (.await c7)
+                                          (finally (when (.isHeldByCurrentThread lk7) (.unlock lk7))))))
+                _ (while (not @f7-in) (Thread/sleep 2))
+                _ (Thread/sleep 10)
+                w7-in (atom false)
+                w7 (future
+                     (.lock lk7)
+                     (try
+                       (reset! w7-in true)
+                       (.await c7 1000 TimeUnit/MILLISECONDS)
+                       (finally (.unlock lk7))))
+                _ (while (not @w7-in) (Thread/sleep 2))
+                _ (Thread/sleep 15)
+                _ (jolt.fibers/kill! f7 (RuntimeException. "kill-cond"))
+                r7-kill (try (jolt.fibers/join f7) :ok (catch Throwable _ :killed))
+                _ (do (.lock lk7) (try (.signal c7) (finally (.unlock lk7))))
+                r7-live @w7
+
+                ;; S8: Cross-domain Thread.interrupt wakes lockInterruptibly and preserves interrupt in awaitUninterruptibly
+                lk8 (ReentrantLock.)
+                _ (.lock lk8)
+                t8a-res (atom nil)
+                t8a (Thread. (fn []
+                               (reset! t8a-res
+                                       (try (.lockInterruptibly lk8) :acquired
+                                            (catch InterruptedException _ :interrupted)))))
+                _ (.start t8a)
+                _ (Thread/sleep 25)
+                _ (.interrupt t8a)
+                _ (.join t8a)
+                _ (.unlock lk8)
+
+                lk8b (ReentrantLock.)
+                c8b (.newCondition lk8b)
+                t8b-in (atom false)
+                t8b-res (atom nil)
+                t8b (Thread. (fn []
+                               (.lock lk8b)
+                               (.lock lk8b)
+                               (try
+                                 (reset! t8b-in true)
+                                 (.awaitUninterruptibly c8b)
+                                 (reset! t8b-res [(.getHoldCount lk8b)
+                                                  (.isInterrupted (Thread/currentThread))
+                                                  (Thread/interrupted)
+                                                  (.isInterrupted (Thread/currentThread))])
+                                 (finally (.unlock lk8b) (.unlock lk8b)))))
+                _ (.start t8b)
+                _ (while (not @t8b-in) (Thread/sleep 2))
+                _ (Thread/sleep 15)
+                _ (.interrupt t8b)
+                _ (Thread/sleep 15)
+                t8b-early (some? @t8b-res)
+                _ (do (.lock lk8b) (try (.signal c8b) (finally (.unlock lk8b))))
+                _ (.join t8b)
+
+                ;; S9: ChmEntry.setValue survives worker scratch arena exit and GC
+                m9 (doto (ConcurrentHashMap.) (.put "k" "old"))
+                _ @(future (.size m9))
+                _ @(future
+                     (let [e (first (.entrySet m9))]
+                       (.setValue e {:tag (str "fresh-" (+ 20 22)) :xs [1 2 3]}))
+                     :ok)
+                _ (dotimes [_ 3] (System/gc))
+                s9-val (.get m9 "k")
+
+                ;; S10: Promoted JUC collections clear obsolete local backing so pre-export items are GC'd after clear()
+                s10-res (let [lbq10 (LinkedBlockingQueue.)
+                              abq10 (ArrayBlockingQueue. 4)
+                              clq10 (ConcurrentLinkedQueue.)
+                              cow10 (CopyOnWriteArrayList.)
+                              chm10 (ConcurrentHashMap.)
+                              populate (fn []
+                                         (let [o1 (hash-map :s10 1 :xs (vec (range 8)))
+                                               o2 (hash-map :s10 2 :xs (vec (range 8)))
+                                               o3 (hash-map :s10 3 :xs (vec (range 8)))
+                                               o4 (hash-map :s10 4 :xs (vec (range 8)))
+                                               o5 (hash-map :s10 5 :xs (vec (range 8)))]
+                                           (.put lbq10 o1)
+                                           (.put abq10 o2)
+                                           (.offer clq10 o3)
+                                           (.add cow10 o4)
+                                           (.put chm10 "k" o5)
+                                           [(WeakReference. o1) (WeakReference. o2) (WeakReference. o3) (WeakReference. o4) (WeakReference. o5)]))
+                              wrs (populate)]
+                          @(future [(.size lbq10) (.size abq10) (.size clq10) (.size cow10) (.size chm10)])
+                          (.clear lbq10) (.clear abq10) (.clear clq10) (.clear cow10) (.clear chm10)
+                          (dotimes [_ 5] (System/gc))
+                          (mapv #(nil? (.get %)) wrs))
+
+                ;; S11: Shared CHM keySet(), values(), entrySet() are live views
+                m11 (doto (ConcurrentHashMap.) (.put "a" 1))
+                _ @(future (.size m11))
+                ks11 (.keySet m11)
+                vs11 (.values m11)
+                es11 (.entrySet m11)
+                _ @(future (.put m11 "b" 2) (.put m11 "c" 3))
+                s11-seen [(.size ks11) (.contains ks11 "b") (.size vs11) (.contains vs11 2) (.size es11) (count ks11)]
+                rm-k (.remove ks11 "a")
+                rm-v (.remove vs11 2)
+                rm-e (.remove es11 (first es11))
+                s11-rm [rm-k rm-v rm-e (.isEmpty m11) (.size ks11)]
+
+                ;; S12: Shared CHM computeIfAbsent checks existing key BEFORE Recursive update on hash collision
+                m12 (doto (ConcurrentHashMap.) (.put "Aa" 100))
+                _ @(future (.size m12))
+                r12 (.computeIfAbsent m12 "BB" (fn [_] (.computeIfAbsent m12 "Aa" (fn [_] 999))))
+                r12-rec (try (.computeIfAbsent m12 "CC" (fn [_] (.computeIfAbsent m12 "CC" (fn [_] 1)))) :ok
+                             (catch IllegalStateException _ :ise))
+
+                ;; S13: Fair shared ReentrantLock(true) enforces FIFO queue ordering & no tryLock(0, ms) barging
+                lk13 (ReentrantLock. true)
+                _ (.lock lk13)
+                order13 (atom [])
+                w13-1 (future (.lock lk13) (try (swap! order13 conj 1) (finally (.unlock lk13))))
+                _ (while (< (.getQueueLength lk13) 1) (Thread/sleep 2))
+                w13-2 (future (.lock lk13) (try (swap! order13 conj 2) (finally (.unlock lk13))))
+                _ (while (< (.getQueueLength lk13) 2) (Thread/sleep 2))
+                _ (.unlock lk13)
+                ;; Immediately after unlock while w13-1/w13-2 are queued, tryLock(0, ms) MUST NOT barge!
+                barge0 (.tryLock lk13 0 TimeUnit/MILLISECONDS)
+                _ @w13-1
+                _ @w13-2
+                barge-free @(future (if (.tryLock lk13) (do (.unlock lk13) true) false))
+
+                ;; S14: Repeated CyclicBarrier timeout + reset() cycles cleanly without growing broken state
+                cb14 (CyclicBarrier. 2)
+                _ @(future (.getParties cb14))
+                _ (dotimes [_ 40]
+                    (try (.await cb14 1 TimeUnit/MILLISECONDS) (catch TimeoutException _ nil))
+                    (.reset cb14))
+                f14 (future (.await cb14))
+                m14 (.await cb14)
+                s14-ok [(= #{0 1} #{@f14 m14}) (.isBroken cb14)]]
+            [[s6-non-owner s6-sig-ok]
+             [r7-kill r7-live]
+             [@t8a-res t8b-early @t8b-res]
+             s9-val
+             s10-res
+             [s11-seen s11-rm]
+             [r12 (.get m12 "BB") r12-rec]
+             [@order13 barge0 barge-free]
+             s14-ok]))
+        """
+        let expected = "[[:imse true] [:killed true] [:interrupted false [2 true true false]] {:tag \"fresh-42\", :xs [1 2 3]} [true true true true true] [[3 true 3 true 3 3] [true true true true 0]] [100 100 :ise] [[1 2] false true] [true false]]"
+        assert run_mc(src, true) == expected
+        assert run_mc(src, false) == expected
+    }
+    }
+    }
+}
