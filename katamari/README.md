@@ -3,7 +3,7 @@
 Katamari is the portable compiler code shared by Blood Jolt and light-cljs.
 Both packages build without a runtime, host services or FFI. The root
 [Blood workspace](../workspace.blood) pins one toolchain and resolves the
-libraries by relative path. Chez Jolt remains an independent reference.
+libraries by package name. Chez Jolt remains an independent reference.
 
 ## Shared boundaries
 
@@ -14,8 +14,8 @@ libraries by relative path. Chez Jolt remains an independent reference.
 
 ### Reading a source file
 
-The [Jolt](../blood-jolt/src/parser.blood) and
-[light-cljs](../light-cljs/src/parser.blood) entry points supply the active
+The [Jolt](https://github.com/jolt-lang/compiler-playground/blob/main/blood-jolt/src/parser.blood) and
+[light-cljs](https://github.com/isaksky/light-cljs/blob/master/src/parser.blood) entry points supply the active
 features. Jolt selects `:jolt` and `:clj`. light-cljs selects `:lcljs` and
 `:cljs`. Jolt's `read-string` can replace its defaults with a custom set,
 including qualified names. The parser and semantic readers use the same
@@ -45,11 +45,10 @@ its own string indices. See [source and license details](THIRD_PARTY_NOTICES.md)
 
 ## Checking changes
 
-Run `make katamari-test` for the library tests and `make katamari-smoke`
-for the [same input](../ci/katamari.cljc) evaluated by both native CLIs.
-The [root build guide](../README.md#blood-workspace) covers both consumer
-suites and the Wasm checks. The [performance gate](../benchmarks/blood-gate/README.md)
-copies just Blood Jolt and these libraries to a clean candidate workspace.
+Run `blood test katamari/syntax/src/ katamari/prims/src/` from the
+light-cljs root. In [compiler-playground](https://github.com/jolt-lang/compiler-playground#blood-workspace),
+run `make katamari-test` and `make katamari-smoke` from the playground root
+to test the libraries and exercise both native CLIs on the same input.
 
 ## Next extraction steps
 

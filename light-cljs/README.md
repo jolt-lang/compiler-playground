@@ -112,13 +112,12 @@ Comparisons use unrounded medians. The warm-JVM time is the best of four shadow-
 ### Build
 
 light-cljs is written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) and embeds big-boy-pants-js directly.
-This checkout uses [Katamari](../katamari/README.md) in the parent Blood workspace.
-With Blood `0.0.26` and Clang 16+ installed, start in `compiler-playground`.
+Standalone builds use the local workspace and `katamari/`. In compiler-playground,
+the workspace and Katamari are one directory up. With Blood `0.0.26` and Clang
+16+ installed, run the following from this directory in either checkout.
 
 ```sh
-cd light-cljs
 blood pkg fetch
-mkdir -p target
 blood build light_cljs.cli.main -o target/light-cljs
 ./target/light-cljs -e '(mapv inc [1 2 3])'
 # [2 3 4]

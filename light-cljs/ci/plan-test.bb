@@ -62,6 +62,14 @@
     (is (true? (:node_runtime p)))
     (is (false? (:site p)))))
 
+(deftest cli-and-shared-library-changes
+  (doseq [[file wasm?] [["cli/src/cli.blood" false]
+                        ["katamari/syntax/src/parser.blood" true]
+                        ["katamari/prims/src/integer.blood" true]]]
+    (let [p (plan/compute-plan {:event "pull_request" :files [file]})]
+      (is (:blood p) file)
+      (is (= wasm? (:wasm p)) file))))
+
 (deftest compiler-src-pr-runs-blood-and-wasm
   (let [p (plan/compute-plan {:event "pull_request"
                               :ref "refs/pull/16/merge"

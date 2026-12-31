@@ -15,7 +15,7 @@ gate (light-cljs-1007)".
 ## Commands
 
 From the repository root, with `LIGHT` an immutable copy of a light-cljs
-binary (`blood build -o target/light-cljs`), named for its commit (see also
+binary (`blood build light_cljs.cli.main -o target/light-cljs`), named for its commit (see also
 [`benchmarks/runtime-micro.bb`](../runtime-micro.bb) for the unified runtime
 micro-benchmark runner covering `core-ops`, `extend-ops`, and
 `persistent-edits`):

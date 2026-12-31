@@ -6,7 +6,7 @@ Unified Babashka benchmark suite for closing the remaining gaps between `light-c
 
 ```sh
 # 1. Build a release binary (or point --light at an immutable binary)
-blood build -o target/light-cljs
+blood build light_cljs.cli.main -o target/light-cljs
 
 # 2. First run: builds & caches the shadow-cljs baseline, runs full head-to-head (~6–7 min)
 bb benchmarks/gap-bench/run.bb --fresh-shadow --light target/light-cljs

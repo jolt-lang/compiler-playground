@@ -662,7 +662,7 @@
                               (cell :prepare-ms) (cell :peak-rss-mb))))))
     (.append sb "\n## Reproduction\n\n")
     (.append sb "```sh\n")
-    (.append sb "blood build -o target/light-cljs\n")
+    (.append sb "blood build light_cljs.cli.main -o target/light-cljs\n")
     (.append sb (format "bb benchmarks/edit-analysis/run.bb --sizes %s --runs %d --out benchmarks/edit-analysis/baseline\n"
                         (str/join "," (get-in env [:options :sizes]))
                         (get-in env [:options :runs])))
@@ -730,7 +730,7 @@
               (validate-baseline-coverage! data expected-keys)
               data))]
       (when-not (fs/exists? binary)
-        (throw (ex-info (str "Binary not found: " binary " (run `blood build -o target/light-cljs`)")
+        (throw (ex-info (str "Binary not found: " binary " (run `blood build light_cljs.cli.main -o target/light-cljs`)")
                         {:binary (str binary)})))
       (when (and baseline-bin (not (fs/exists? baseline-bin)))
         (throw (ex-info (str "Baseline binary not found: " baseline-bin) {:baseline-bin (str baseline-bin)})))

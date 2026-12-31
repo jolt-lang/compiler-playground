@@ -39,7 +39,7 @@ cannot expose a pooled ancestor to a later iteration.
 
 ```sh
 # Build release binary first
-blood build -o target/light-cljs
+blood build light_cljs.cli.main -o target/light-cljs
 
 # Full head-to-head run (light-cljs vs shadow-cljs + separate instrumentation)
 bb benchmarks/persistent-edits/run.bb --light target/light-cljs

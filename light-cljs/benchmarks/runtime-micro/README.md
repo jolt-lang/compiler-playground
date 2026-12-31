@@ -22,7 +22,7 @@ All three standalone suite runners remain intact and usable directly.
 
 ## Modes and commands
 
-Build `light-cljs` first with `blood build -o target/light-cljs`, or pass
+Build `light-cljs` first with `blood build light_cljs.cli.main -o target/light-cljs`, or pass
 `--light BIN` (or `LIGHT_CLJS_BINARY`).
 
 | Command | Coverage |

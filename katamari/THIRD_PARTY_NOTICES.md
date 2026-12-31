@@ -1,10 +1,10 @@
 # Katamari sources and third-party notices
 
 The shared reader and portable runtime routines were extracted from
-[Blood Jolt](../blood-jolt/) and
+[Blood Jolt](https://github.com/jolt-lang/compiler-playground/tree/main/blood-jolt/) and
 [light-cljs at d92012121](https://github.com/isaksky/light-cljs/tree/d92012121c1b4e77f0cb9cdc4c72f1773e31df1f).
 See the [repository license](../LICENSE) and the
-[light-cljs notices](../light-cljs/THIRD_PARTY_NOTICES.md).
+[light-cljs notices](https://github.com/isaksky/light-cljs/blob/master/THIRD_PARTY_NOTICES.md).
 
 ## Runtime code
 
@@ -22,7 +22,7 @@ The identifier, emoji, case-folding and property tables under
 ([MIT license](licenses/QUICKJS-LICENSE)) and the
 [Unicode 17.0.0 Character Database](https://www.unicode.org/Public/17.0.0/ucd/)
 ([Unicode License v3](licenses/UNICODE-LICENSE)).
-See the [upstream source hashes](../light-cljs/runtime/licenses/case_fold_provenance.txt).
+See the [upstream source hashes](https://github.com/isaksky/light-cljs/blob/master/runtime/licenses/case_fold_provenance.txt).
 
 The original files differed only in the comment naming the generator.
 The table data is unchanged. The original generator,

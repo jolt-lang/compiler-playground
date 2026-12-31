@@ -16,10 +16,10 @@ Some of our non-goals:
 
 ## Blood Workspace & Repository Layout
 
-This subtree uses the parent **Blood `0.0.26`** workspace.
+Run commands from this directory with **Blood `0.0.26`**.
 
-- `../workspace.blood` includes the compiler library in `package.blood`, the native entry point in `cli/`, and both Wasm packages. Run `make bloodlint` in the parent directory for the workspace lint gate.
-- `../katamari/` owns tokenization, syntax, literal decoding, number formatting, integer arithmetic and regex matching.
+- Standalone builds use `workspace.blood` and `katamari/`. In compiler-playground, use `../workspace.blood` and `../katamari/`. Run `make katamari-smoke` from the playground root after shared changes.
+- The compiler library lives in `package.blood` and the native CLI in `cli/`. Both Wasm packages share the library.
 - `src/` contains the compiler library, dialect-specific reader, analyzer, macro hosts, emitter, dev session and generated data modules.
 - `src/bbp/` contains the embedded big-boy-pants-js (BBP) JavaScript VM, bytecode compiler/interpreter, ARM64 and x64 JIT, snapshots, and host shims.
 - `c/`: minimal per-OS FFI shims (`host_macos.c`, `host_linux.c`, `host_windows.c`, `jsc_shim.c`).
@@ -34,7 +34,6 @@ blood pkg fetch
 blood check src/ cli/src/
 blood test src/ cli/src/ --all-reaching
 blood lint src/ cli/src/
-mkdir -p target
 blood build light_cljs.cli.main -o target/light-cljs
 bb scripts/build_pgo.bb                    # optional LLVM PGO build
 ```

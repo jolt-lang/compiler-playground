@@ -71,7 +71,7 @@
                       (str (fs/path repo-root "target/light-cljs")))]
     (policy/ensure! (fs/executable? candidate)
                     (str "No executable light-cljs binary at " candidate
-                         "; run `blood build -o target/light-cljs` or pass --light BIN")
+                         "; run `blood build light_cljs.cli.main -o target/light-cljs` or pass --light BIN")
                     {:binary candidate})
     (str (fs/absolutize candidate))))
 

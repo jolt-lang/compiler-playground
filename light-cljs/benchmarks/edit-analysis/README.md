@@ -38,7 +38,7 @@ bb benchmarks/edit-analysis/test.bb
 
 ```sh
 # Build the light-cljs binary:
-blood build -o target/light-cljs
+blood build light_cljs.cli.main -o target/light-cljs
 
 # Record or refresh baseline.edn and baseline.md:
 bb benchmarks/edit-analysis/run.bb --out benchmarks/edit-analysis/baseline

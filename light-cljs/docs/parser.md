@@ -1,6 +1,6 @@
 # Syntax parser
 
-[Katamari](../../katamari/syntax/src/parser.blood) provides the Blood parser
+[Katamari](https://github.com/jolt-lang/compiler-playground/blob/main/katamari/syntax/src/parser.blood) provides the Blood parser
 for light-cljs and Blood Jolt. It reads tokens on demand, loops over siblings
 and recurses only for nested forms. The light-cljs entry point selects the
 `:lcljs` and `:cljs` reader features.
@@ -134,5 +134,5 @@ and `parser_corpus::parse_clojurescript_checkout` in `cargo test --release --tes
 frontend -- --ignored`) parse every `.clj`, `.cljs` and `.cljc` file in the
 gitignored `research/clojurescript` checkout pinned at
 `a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e`. This is structural coverage, not
-proof of semantic equivalence. See [benchmark results](../benchmarks/parser.md)
+proof of semantic equivalence. See [benchmark results](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/parser.md)
 for allocation and construction measurements.
