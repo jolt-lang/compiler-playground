@@ -88,6 +88,15 @@ pub struct StmTxnState {
     pub old_vals: Map<u32, jolt.vm.value.JVal>
 }
 
+struct ChmReservation {
+    id: u64
+    map_idx: u64
+    hash: i32
+    owner: u64
+    owner_slot: u32
+    waiters: Vec<jolt.vm.stack.FiberWaiter>
+}
+
 pub struct RuntimeHost {
     pub ffi: jolt.rt.ffi.State
     pub classes: jolt.rt.jvm_classes.ClassRegistry
@@ -154,7 +163,7 @@ pub struct RuntimeHost {
     pub next_offload_job_id: u64
     pub completed_foreign_replies: Vec<(u64, ForeignReply)>
     pub chm_next_res_id: u64
-    pub chm_reservations: Vec<(u64, u64, i32, jolt.vm.value.JVal)>
+    chm_reservations: Vec<ChmReservation>
     // Layer 1 MVCC STM state (per-domain active transactions, GC-rooted in gc_collect)
     pub active_txns: Map<u64, StmTxnState>
     pub next_local_txn_id: u64
@@ -274,7 +283,7 @@ pub fn strip_err_class_prefix(msg: str) -> Option<str> {
     .Some(msg.clone())
 }
 
-priv fn err_from_str(mut vm: jolt.vm.eval.Vm, msg: str) -> jolt.vm.value.JVal {
+pub fn err_from_str(mut vm: jolt.vm.eval.Vm, msg: str) -> jolt.vm.value.JVal {
     let cid = err_str_to_class(msg)
     match strip_err_class_prefix(msg) {
         .Some(clean) => err_val(mut vm, cid, clean)
@@ -544,7 +553,7 @@ pub fn get_str_arg(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str
     .Err("ClassCastException: expected string")
 }
 
-priv fn get_name_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str, str> {
+pub fn get_name_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str, str> {
     if v.is_string() {
         return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
     }
@@ -2370,6 +2379,17 @@ priv fn realize_coll_items_host(
             for x in rt.jvm.blocking_queues[u].items { out.push(x) }
             return .Ok(move out)
         }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_COW_ARRAY_LIST && u < rt.jvm.juc_ext.cow_lists.len() {
+            for x in rt.jvm.juc_ext.cow_lists[u] { out.push(x) }
+            return .Ok(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_PRIORITY_BLOCKING_QUEUE && u < rt.jvm.juc_ext.pb_queues.len() {
+            for x in rt.jvm.juc_ext.pb_queues[u].items { out.push(x) }
+            return .Ok(move out)
+        }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_LINKED_QUEUE && u < rt.jvm.juc_ext.cl_queues.len() {
+            return .Ok(jolt.rt.jvm_util_juc_ext.clq_to_vec(rt.jvm.juc_ext.cl_queues[u]))
+        }
         return .Ok(move out)
     }
     let rm = jolt.vm.heap.root_mark(vm.heap)
@@ -3320,6 +3340,9 @@ priv fn coll_count_host(
             return .Ok(jolt.rt.jvm_nio_util.collect_map_entries_any(vm.heap, rt.jvm, rt.jvm.map_views[u].map_val).len())
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE && u < rt.jvm.blocking_queues.len() { return .Ok(rt.jvm.blocking_queues[u].items.len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_COW_ARRAY_LIST && u < rt.jvm.juc_ext.cow_lists.len() { return .Ok(rt.jvm.juc_ext.cow_lists[u].len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_PRIORITY_BLOCKING_QUEUE && u < rt.jvm.juc_ext.pb_queues.len() { return .Ok(rt.jvm.juc_ext.pb_queues[u].items.len()) }
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_LINKED_QUEUE && u < rt.jvm.juc_ext.cl_queues.len() { return .Ok(rt.jvm.juc_ext.cl_queues[u].count) }
         return .Ok(0u64)
     }
     let rm = jolt.vm.heap.root_mark(vm.heap)
@@ -3939,7 +3962,7 @@ pub fn stream_copy_bytes_io(
     .Ok(total)
 }
 
-priv fn resolve_ns_imported_class_name(vm: jolt.vm.eval.Vm, rt: RuntimeHost, cname: str) -> str {
+pub fn resolve_ns_imported_class_name(vm: jolt.vm.eval.Vm, rt: RuntimeHost, cname: str) -> str {
     if cname.contains(".") { return cname.clone() }
     let nid = active_ns_id(vm, rt).to_u64()
     if nid < vm.env.namespaces.len() {
@@ -5405,9 +5428,6 @@ pub fn push_runtime_roots(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost) -> u64 {
     for oe in rt.offload_entries {
         for pv in oe.pinned_vals { jolt.vm.heap.push_root(mut vm.heap, pv) }
     }
-    for cr in rt.chm_reservations {
-        jolt.vm.heap.push_root(mut vm.heap, cr.3)
-    }
     let jvm_roots: Vec<jolt.vm.value.JVal> = []
     jolt.rt.jvm_nio_util.gc_visit_jvm_singleton_roots(rt.jvm, mut jvm_roots)
     for v in jvm_roots {
@@ -6090,9 +6110,6 @@ pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.Gc
         }
         rt.cleaner_waiters = move kept_cw
     }
-    for cr in rt.chm_reservations {
-        jolt.vm.heap.push_root(mut vm.heap, cr.3)
-    }
     let mut_out: Vec<jolt.vm.value.JVal> = []
     jolt.rt.jvm_nio_util.gc_visit_jvm_singleton_roots(rt.jvm, mut mut_out)
     for v in mut_out {
@@ -6114,6 +6131,17 @@ pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.Gc
                     match h.objs[u].obj {
                         .JvmObj { kind, payload_idx, .. } => {
                             jolt.rt.jvm_nio_util.gc_visit_jvm_obj_with_waiters(h, fibs, mut rt.jvm, kind, payload_idx, mut out, mut out_fibs)
+                            if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP {
+                                for r in rt.chm_reservations {
+                                    if r.map_idx == payload_idx.to_u64() {
+                                        let owner = r.owner_slot.to_u64()
+                                        if owner < fibs.len() && fibs[owner].id == r.owner { out_fibs.push(r.owner_slot) }
+                                        for w in r.waiters {
+                                            if jolt.vm.fiber.is_fiber_waiter_live(fibs, w) { out_fibs.push(w.fiber_slot) }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         .Throwable { .. } => {
                             jolt.rt.jvm_nio_util.gc_visit_throwable_suppressed(h, rt.jvm, oid, mut out)
@@ -6127,6 +6155,21 @@ pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.Gc
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
     rt.jvm.gc_count += 1u64
     let t_jvm: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+    if !rt.chm_reservations.is_empty() {
+        let dead_maps: Set<u64> = Set.new()
+        for (kind, slot) in dead_list.dead_jvm_objs {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP {
+                let _ = dead_maps.insert(slot.to_u64())
+            }
+        }
+        if !dead_maps.is_empty() {
+            // Drop reservations for collected fibers before their map slots can be reused.
+            let reservations = std.mem.take(mut rt.chm_reservations)
+            for r in move reservations {
+                if !dead_maps.contains(r.map_idx) { rt.chm_reservations.push(move r) }
+            }
+        }
+    }
     jolt.rt.jvm_nio_util.gc_sweep_jvm_store(mut vm.heap, mut rt.jvm, dead_list)
     if !rt.java_bigint_keys.is_empty() {
         let dead_bi: Vec<u64> = []
@@ -8784,7 +8827,7 @@ priv fn unmunge_dashes(s: str) -> str {
     s.replace("_", "-")
 }
 
-priv fn lookup_user_type_method_any(vm: jolt.vm.eval.Vm, type_id: u32, mname: str) -> Option<jolt.vm.value.JVal> {
+pub fn lookup_user_type_method_any(vm: jolt.vm.eval.Vm, type_id: u32, mname: str) -> Option<jolt.vm.value.JVal> {
     let clean = if mname.starts_with("-") && mname.len() > 1 {
         let tail: view str = mname[1..mname.len()]
         tail.to_owned()
@@ -15890,6 +15933,7 @@ priv fn dispatch_interop_resumable(
                     && kind != jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE
                     && kind != jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK
                     && kind != jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR
+                    && !jolt.rt.jvm_util_juc_ext.is_ext_resumable_kind(kind)
                 {
                     if jolt.rt.jvm_nio_util.classify_jvm_coll(vm.heap, recv) == 0u8 {
                         return .None
@@ -15989,6 +16033,9 @@ priv fn dispatch_interop_resumable(
             }
             return .Some(res_to_step(r))
         }
+        if jolt.rt.jvm_util_juc_ext.dispatch_ext_method_resumable(mut vm, mut rt, recv, kind, pidx, mname, rest) is .Some(hs) {
+            return .Some(move hs)
+        }
         if jolt.rt.juc_blocking.dispatch_juc_method_resumable(mut vm, mut rt, recv, kind, pidx, mname, rest) is .Some(hs) {
             return .Some(move hs)
         }
@@ -16028,6 +16075,9 @@ priv fn dispatch_interop_resumable(
             if mname == "replace" && rest.len() == 3 { return .Some(start_hm_resumable(mut vm, mut rt, recv, 7u64, is_conc, rest[0], rest[1], rest[2])) }
             if mname == "computeIfAbsent" && rest.len() == 2 { return .Some(start_hm_resumable(mut vm, mut rt, recv, 8u64, is_conc, rest[0], rest[1], nil_v)) }
             if is_conc && mname == "merge" && rest.len() == 3 { return .Some(start_hm_resumable(mut vm, mut rt, recv, 9u64, true, rest[0], rest[1], rest[2])) }
+            if is_conc && mname == "compute" && rest.len() == 2 { return .Some(start_hm_resumable(mut vm, mut rt, recv, 12u64, true, rest[0], rest[1], nil_v)) }
+            if is_conc && mname == "remove" && rest.len() == 2 { return .Some(start_hm_resumable(mut vm, mut rt, recv, 13u64, true, rest[0], rest[1], nil_v)) }
+            if is_conc && mname == "clear" && rest.is_empty() { return .Some(start_hm_resumable(mut vm, mut rt, recv, 14u64, true, nil_v, nil_v, nil_v)) }
         }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_HASH_MAP && pidx.to_u64() < rt.jvm.linked_hash_maps.len() {
             if mname == "put" && rest.len() == 2 { return .Some(start_lhm_resumable(mut vm, mut rt, recv, 0u64, rest[0], rest[1])) }
@@ -17427,6 +17477,9 @@ pub fn resume_host_cont(
             if ri.cont_kind >= jolt.rt.juc_blocking.RT_CONT_JUC_BASE && ri.cont_kind < jolt.rt.juc_blocking.RT_CONT_JUC_END {
                 return jolt.rt.juc_blocking.resume_juc_cont(mut vm, mut rt, ri, state)
             }
+            if ri.cont_kind >= jolt.rt.jvm_util_juc_ext.RT_CONT_EXT_BASE && ri.cont_kind < jolt.rt.jvm_util_juc_ext.RT_CONT_EXT_END {
+                return jolt.rt.jvm_util_juc_ext.resume_ext_cont(mut vm, mut rt, ri, state)
+            }
             if ri.cont_kind >= RT_CONT_STDLIB_EXTRA_BASE && ri.cont_kind < RT_CONT_MAP_BASE {
                 return jolt.rt.stdlib_extra.resume_stdlib_cont(mut vm, mut rt, ri, state)
             }
@@ -17554,12 +17607,58 @@ priv fn pack_hm_meta1(op: u64, is_conc: bool, h: i32) -> u64 {
     (op & 0xfu64) | (if is_conc { 16u64 } else { 0u64 }) | (h_bits << 32u64)
 }
 
-priv fn remove_chm_reservation(mut rt: RuntimeHost, res_id: u64) {
-    let next: Vec<(u64, u64, i32, jolt.vm.value.JVal)> = []
-    for r in rt.chm_reservations {
-        if r.0 != res_id { next.push(r) }
+priv fn remove_chm_reservation(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, res_id: u64) {
+    let reservations = std.mem.replace(mut rt.chm_reservations, [])
+    for r in move reservations {
+        if r.id == res_id {
+            for w in r.waiters {
+                let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, jolt.vm.value.JVal.nil(), w.result_reg)
+            }
+        } else {
+            rt.chm_reservations.push(move r)
+        }
     }
-    rt.chm_reservations = move next
+}
+
+// Only writers wait for a remapping callback. Serialize matching hashes
+// while allowing reads and updates to other hashes during that callback.
+priv fn chm_wait_for_remap(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    u: u64,
+    op: u64,
+    hash: i32,
+    state: [jolt.vm.value.JVal],
+    resuming: bool
+) -> Option<jolt.vm.eval.HostStepResult> {
+    if op == 1u64 || op == 2u64 || op == 3u64 { return .None }
+    for i in 0..rt.chm_reservations.len() {
+        if rt.chm_reservations[i].map_idx != u { continue }
+        if op != 14u64 && rt.chm_reservations[i].hash != hash { continue }
+        let slot = vm.cur_fiber_slot
+        if slot == jolt.vm.value.NO_ID || rt.chm_reservations[i].owner == current_fiber_id(vm) {
+            return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Recursive update")))
+        }
+        let meta = pack_hm_meta1(op, true, hash)
+        let w = if resuming {
+            jolt.vm.eval.update_top_host_frame_for_park(mut vm, slot, 5u32, u, meta, state)
+        } else {
+            jolt.vm.eval.push_host_cont_frame_for_park(mut vm, slot, RT_CONT_MAP_HM, 5u32, u, meta, state, .Propagate)
+        }
+        vm.fibers[slot.to_u64()].uninterruptible_park = true
+        rt.chm_reservations[i].waiters.push(w)
+        return .Some(.Parked)
+    }
+    .None
+}
+
+priv fn remove_hm_entry(mut map: jolt.rt.jvm_nio_util.JvmHashMapData, bidx: u64, pos: u64) {
+    let oidx = map.buckets[bidx][pos].order_idx
+    let last = map.buckets[bidx].len() - 1
+    map.buckets[bidx][pos] = map.buckets[bidx][last]
+    map.buckets[bidx].truncate(last)
+    jolt.rt.jvm_nio_util.hash_map_order_unlink(mut map, oidx)
+    map.count -= 1u32
 }
 
 priv fn commit_hm_op_after_find(
@@ -17612,14 +17711,7 @@ priv fn commit_hm_op_after_find(
         // remove(k)
         let .Some((_, mval, live_loc)) = matched else { return .Return(nil_v) }
         let .Some((bidx, pos)) = live_loc else { return .Return(mval) }
-        let oidx = rt.jvm.hash_maps[u].buckets[bidx][pos].order_idx
-        let last = rt.jvm.hash_maps[u].buckets[bidx].len() - 1
-        if pos != last {
-            rt.jvm.hash_maps[u].buckets[bidx][pos] = rt.jvm.hash_maps[u].buckets[bidx][last]
-        }
-        rt.jvm.hash_maps[u].buckets[bidx].truncate(last)
-        jolt.rt.jvm_nio_util.hash_map_order_unlink(mut rt.jvm.hash_maps[u], oidx)
-        rt.jvm.hash_maps[u].count -= 1u32
+        remove_hm_entry(mut rt.jvm.hash_maps[u], bidx, pos)
         return .Return(mval)
     }
     if op == 5u64 {
@@ -17654,65 +17746,50 @@ priv fn commit_hm_op_after_find(
         }
         return .Return(nil_v)
     }
-    if op == 7u64 {
-        // replace(k, old_v, new_v): compare mval vs arg1 resumably
+    if op == 7u64 || op == 13u64 {
+        // Conditional replace or removal compares the current value resumably.
         let .Some((eid, mval, _)) = matched else {
             return .Return(jolt.vm.value.JVal.false_val())
         }
-        return step_hm_replace3_eq(mut vm, mut rt, u, recv, is_conc, h, key, arg1, arg2, eid, mval)
+        return step_hm_replace3_eq(mut vm, mut rt, u, recv, op, is_conc, h, key, arg1, arg2, eid, mval)
     }
-    if op == 8u64 {
-        // HashMap / CHM computeIfAbsent(k, fn)
-        if matched is .Some((_, mval, _)) && !mval.is_nil() {
-            return .Return(mval)
+    if op == 8u64 || op == 9u64 || op == 12u64 {
+        let (entry_id, old_v) = if matched is .Some((eid, v, _)) {
+            (jolt.vm.value.JVal.fixnum(eid.to_i64()), v)
+        } else {
+            (nil_v, nil_v)
         }
-        let res_id: u64 = 0u64
+        if op == 8u64 && !old_v.is_nil() { return .Return(old_v) }
+        if op == 9u64 && entry_id.is_nil() {
+            return commit_hm_op_after_find(mut vm, mut rt, u, recv, 10u64, true, h, key, arg1, nil_v, .None)
+        }
+        let fn_obj = if op == 9u64 { arg2 } else { arg1 }
+        let args: Vec<jolt.vm.value.JVal> = if op == 8u64 { [key] }
+            else if op == 9u64 { [old_v, arg1] }
+            else { [key, old_v] }
+        let (callee, cargs) = match jolt.rt.jvm_util_juc_ext.resolve_callable(vm, fn_obj, ["apply"], args) {
+            .Ok(pair) => move pair
+            .Err(m) => return .Throw(err_from_str(mut vm, m))
+        }
+        let res_id = rt.chm_next_res_id
+        rt.chm_next_res_id += 1u64
         if is_conc {
-            // Check recursive update reservation on same (map, hash, key)
-            for cr in rt.chm_reservations {
-                if cr.1 == u && cr.2 == h {
-                    if jolt.rt.jvm_nio_util.jvm_obj_equals_step_with_types(vm.heap, rt.jvm, vm.env.types, cr.3, key) is .True {
-                        return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Recursive update"))
-                    }
-                }
-            }
-            res_id = rt.chm_next_res_id
-            rt.chm_next_res_id += 1u64
-            rt.chm_reservations.push((res_id, u, h, key))
+            rt.chm_reservations.push(ChmReservation {
+                id: res_id, map_idx: u, hash: h, owner: current_fiber_id(vm), owner_slot: vm.cur_fiber_slot, waiters: []
+            })
         }
-        let (fn_callee, fn_args) = resolve_fn_or_iface_apply(vm, arg1, [key])
         return .CallAndResume {
             cont_kind: RT_CONT_MAP_HM
             step: 3u32
             meta0: res_id
             meta1: pack_hm_meta1(op, is_conc, h)
-            state_regs: [nil_v, recv, key, arg1, arg2]
+            state_regs: [recv, key, entry_id]
             catch_throw: false
             has_cleanup: is_conc
             replay_safe: false
-            callee: fn_callee
-            args: move fn_args
+            callee
+            args: move cargs
         }
-    }
-    if op == 9u64 {
-        // CHM merge(k, v, fn)
-        if matched is .Some((_, old_v, _)) {
-            let (fn_callee, fn_args) = resolve_fn_or_iface_apply(vm, arg2, [old_v, arg1])
-            return .CallAndResume {
-                cont_kind: RT_CONT_MAP_HM
-                step: 4u32
-                meta0: 0u64
-                meta1: pack_hm_meta1(op, is_conc, h)
-                state_regs: [nil_v, recv, key, arg1, arg2]
-                catch_throw: false
-                has_cleanup: false
-                replay_safe: false
-                callee: fn_callee
-                args: move fn_args
-            }
-        }
-        // Absent: insert arg1 (put)
-        return start_hm_resumable(mut vm, mut rt, recv, 10u64, true, key, arg1, nil_v)
     }
     if op == 10u64 {
         // Internal: put(k, arg1) and return arg1 (for computeIfAbsent / merge)
@@ -17737,14 +17814,7 @@ priv fn commit_hm_op_after_find(
     if op == 11u64 {
         // Internal: remove(k) and return nil (for merge when remapping fn returned nil)
         if matched is .Some((_, _, .Some((bidx, pos)))) {
-            let oidx = rt.jvm.hash_maps[u].buckets[bidx][pos].order_idx
-            let last = rt.jvm.hash_maps[u].buckets[bidx].len() - 1
-            if pos != last {
-                rt.jvm.hash_maps[u].buckets[bidx][pos] = rt.jvm.hash_maps[u].buckets[bidx][last]
-            }
-            rt.jvm.hash_maps[u].buckets[bidx].truncate(last)
-            jolt.rt.jvm_nio_util.hash_map_order_unlink(mut rt.jvm.hash_maps[u], oidx)
-            rt.jvm.hash_maps[u].count -= 1u32
+            remove_hm_entry(mut rt.jvm.hash_maps[u], bidx, pos)
         }
         return .Return(nil_v)
     }
@@ -17756,6 +17826,7 @@ priv fn step_hm_replace3_eq(
     mut rt: RuntimeHost,
     u: u64,
     recv: jolt.vm.value.JVal,
+    op: u64,
     is_conc: bool,
     h: i32,
     key: jolt.vm.value.JVal,
@@ -17770,7 +17841,8 @@ priv fn step_hm_replace3_eq(
         match jolt.rt.jvm_nio_util.jvm_obj_equals_step_with_types(vm.heap, rt.jvm, vm.env.types, mval, old_v) {
             .True => {
                 if hash_map_relocate_entry_id(rt.jvm, u, h, eid) is .Some((lb, lp)) {
-                    jolt.rt.jvm_nio_util.hash_map_set_value(mut vm.heap, mut rt.jvm, u, lb, lp, new_v)
+                    if op == 13u64 { remove_hm_entry(mut rt.jvm.hash_maps[u], lb, lp) }
+                    else { jolt.rt.jvm_nio_util.hash_map_set_value(mut vm.heap, mut rt.jvm, u, lb, lp, new_v) }
                 }
                 return .Return(jolt.vm.value.JVal.true_val())
             }
@@ -17781,7 +17853,7 @@ priv fn step_hm_replace3_eq(
                         cont_kind: RT_CONT_MAP_HM
                         step: 2u32
                         meta0: eid
-                        meta1: pack_hm_meta1(7u64, is_conc, h)
+                        meta1: pack_hm_meta1(op, is_conc, h)
                         state_regs: [lz, recv, key, old_v, new_v, mval]
                         catch_throw: false
                         has_cleanup: false
@@ -17866,8 +17938,12 @@ priv fn step_hm_hash_phase(
     is_conc: bool,
     key: jolt.vm.value.JVal,
     arg1: jolt.vm.value.JVal,
-    arg2: jolt.vm.value.JVal
+    arg2: jolt.vm.value.JVal,
+    resuming: bool
 ) -> jolt.vm.eval.HostStepResult {
+    if op == 14u64 {
+        return step_hm_after_hash(mut vm, mut rt, u, recv, op, is_conc, 0i32, key, arg1, arg2, resuming)
+    }
     let hash_when_unalloc = is_conc || op == 0u64 || op == 4u64 || op == 5u64 || op == 8u64 || op == 9u64 || op == 10u64 || op == 11u64
     if !hash_when_unalloc && !rt.jvm.hash_maps[u].table_allocated {
         return commit_hm_op_after_find(mut vm, mut rt, u, recv, op, is_conc, 0i32, key, arg1, arg2, .None)
@@ -17897,6 +17973,30 @@ priv fn step_hm_hash_phase(
             .Err(msg) => return .Throw(err_from_str(mut vm, msg))
         }
     }
+    step_hm_after_hash(mut vm, mut rt, u, recv, op, is_conc, h, key, arg1, arg2, resuming)
+}
+
+priv fn step_hm_after_hash(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    u: u64,
+    recv: jolt.vm.value.JVal,
+    op: u64,
+    is_conc: bool,
+    h: i32,
+    key: jolt.vm.value.JVal,
+    arg1: jolt.vm.value.JVal,
+    arg2: jolt.vm.value.JVal,
+    resuming: bool
+) -> jolt.vm.eval.HostStepResult {
+    if is_conc {
+        if chm_wait_for_remap(mut vm, mut rt, u, op, h, [recv, key, arg1, arg2], resuming) is .Some(step) {
+            return move step
+        }
+        if op == 14u64 {
+            return res_to_step(map_str_err(mut vm, jolt.rt.jvm_nio_util.hash_map_clear(vm.heap, mut rt.jvm, recv)))
+        }
+    }
     // Step 2: Post-hash candidate snapshot from live bucket!
     let nb = rt.jvm.hash_maps[u].buckets.len()
     let bidx = jolt.rt.jvm_nio_util.bucket_index(h, nb)
@@ -17922,18 +18022,21 @@ priv fn start_hm_resumable(
     arg2: jolt.vm.value.JVal
 ) -> jolt.vm.eval.HostStepResult {
     if is_conc {
-        let bad_null = key.is_nil()
+        let bad_null = (op != 14u64 && key.is_nil())
             || ((op == 0u64 || op == 5u64 || op == 6u64 || op == 9u64 || op == 10u64) && arg1.is_nil())
+            || ((op == 8u64 || op == 12u64) && arg1.is_nil())
+            || (op == 9u64 && arg2.is_nil())
             || (op == 7u64 && (arg1.is_nil() || arg2.is_nil()))
         if bad_null {
             return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))
         }
     }
+    if op == 13u64 && arg1.is_nil() { return .Return(jolt.vm.value.JVal.false_val()) }
     let u = match map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, recv)) {
         .Ok(idx) => idx
         .Err(e) => return .Throw(e)
     }
-    step_hm_hash_phase(mut vm, mut rt, u, recv, op, is_conc, key, arg1, arg2)
+    step_hm_hash_phase(mut vm, mut rt, u, recv, op, is_conc, key, arg1, arg2, false)
 }
 
 priv fn resume_hm_cont(
@@ -17946,24 +18049,32 @@ priv fn resume_hm_cont(
     let is_conc = ((ri.meta1 >> 4u64) & 1u64) != 0u64
     let h = ((ri.meta1 >> 32u64) & 0xffff_ffffu64).to_u32().to_i32()
     if ri.step == 3u32 {
-        // computeIfAbsent mapping fn cleanup or return
-        if is_conc {
-            remove_chm_reservation(mut rt, ri.meta0)
+        remove_chm_reservation(mut vm, mut rt, ri.meta0)
+        if ri.mode is .UnwindCleanup { return .CleanupDone }
+        let recv = state[0]
+        let u = match map_idx_err(mut vm, jolt.rt.jvm_nio_util.hash_map_get_idx(vm.heap, rt.jvm, recv)) {
+            .Ok(idx) => idx
+            .Err(e) => return .Throw(e)
         }
-        if ri.mode is .UnwindCleanup {
-            return .CleanupDone
+        let nil_v = jolt.vm.value.JVal.nil()
+        let write_op = if ri.val.is_nil() { 11u64 } else { 10u64 }
+        if op != 12u64 {
+            if op == 8u64 && ri.val.is_nil() { return .Return(nil_v) }
+            // These existing remappers rehash the key after the callback, which
+            // can mutate a collection key or introduce lazy data into it.
+            return step_hm_hash_phase(mut vm, mut rt, u, recv, write_op, is_conc, state[1], ri.val, nil_v, true)
         }
-        let nv = ri.val
-        if nv.is_nil() { return .Return(nv) }
-        return start_hm_resumable(mut vm, mut rt, state[1], 10u64, is_conc, state[2], nv, jolt.vm.value.JVal.nil())
+        let matched: Option<(u64, jolt.vm.value.JVal, Option<(u64, u64)>)> = if state[2].is_nil() {
+            .None
+        } else {
+            let eid = state[2].as_fixnum().to_u64()
+            .Some((eid, nil_v, hash_map_relocate_entry_id(rt.jvm, u, h, eid)))
+        }
+        return commit_hm_op_after_find(mut vm, mut rt, u, recv, write_op, true, h, state[1], ri.val, nil_v, matched)
     }
-    if ri.step == 4u32 {
-        // merge remapping fn returned
-        let nv = ri.val
-        if nv.is_nil() {
-            return start_hm_resumable(mut vm, mut rt, state[1], 11u64, true, state[2], jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil())
-        }
-        return start_hm_resumable(mut vm, mut rt, state[1], 10u64, true, state[2], nv, jolt.vm.value.JVal.nil())
+    if ri.step == 5u32 {
+        if ri.mode is .UnwindCleanup { return .CleanupDone }
+        return step_hm_after_hash(mut vm, mut rt, ri.meta0, state[0], op, true, h, state[1], state[2], state[3], true)
     }
     commit_lazy_val(mut vm, state[0], ri.val)
     let recv = state[1]
@@ -17975,7 +18086,11 @@ priv fn resume_hm_cont(
         .Err(e) => return .Throw(e)
     }
     if ri.step == 0u32 {
-        return step_hm_hash_phase(mut vm, mut rt, u, recv, op, is_conc, key, arg1, arg2)
+        return step_hm_hash_phase(mut vm, mut rt, u, recv, op, is_conc, key, arg1, arg2, true)
+    }
+    // A suspended comparison may have observed a stale entry or reservation.
+    if is_conc && op != 1u64 && op != 2u64 && op != 3u64 {
+        return step_hm_after_hash(mut vm, mut rt, u, recv, op, true, h, key, arg1, arg2, true)
     }
     if ri.step == 1u32 {
         let snap_flat: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len() - 5)
@@ -17983,7 +18098,7 @@ priv fn resume_hm_cont(
         return step_hm_compare_loop(mut vm, mut rt, u, recv, op, is_conc, h, key, arg1, arg2, snap_flat, ri.meta0)
     }
     // step == 2: replace3 equality resume
-    step_hm_replace3_eq(mut vm, mut rt, u, recv, is_conc, h, key, arg1, arg2, ri.meta0, state[5])
+    step_hm_replace3_eq(mut vm, mut rt, u, recv, op, is_conc, h, key, arg1, arg2, ri.meta0, state[5])
 }
 
 priv fn commit_lhm_op_after_find(
@@ -18771,6 +18886,9 @@ priv fn dispatch_static_resumable(
     args: [jolt.vm.value.JVal]
 ) -> Option<jolt.vm.eval.HostStepResult> {
     if args.len() < 2 { return .None }
+    if jolt.rt.jvm_util_juc_ext.dispatch_ext_static_resumable(mut vm, mut rt, args) is .Some(hs) {
+        return .Some(move hs)
+    }
     if args[1].is_string() {
         let mv = jolt.vm.intern.get_str_view(vm.heap.intern.strings, args[1].as_string_id())
         if mv != "startVirtualThread" && mv != "currentThread" && mv != "interrupted" && mv != "yield" && mv != "sleep" {
@@ -19875,7 +19993,7 @@ priv fn resume_tap_runner_cont(
 
 // --- ReferenceQueue parking & Async Cleaner + Deterministic Drain ---
 
-priv fn wake_ref_queue_waiters(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, rqu: u64) {
+pub fn wake_ref_queue_waiters(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, rqu: u64) {
     if rqu >= rt.jvm.ref_queues.len() { return }
     while !rt.jvm.ref_queues[rqu].items.is_empty() && !rt.jvm.ref_queues[rqu].waiters.is_empty() {
         let w = rt.jvm.ref_queues[rqu].waiters[0]
@@ -19885,12 +20003,7 @@ priv fn wake_ref_queue_waiters(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, rqu
         }
         rt.jvm.ref_queues[rqu].waiters = move rest_w
         if jolt.vm.fiber.try_claim_fiber_wait(mut vm.fibers, w.fiber_slot, w.fiber_id, w.wait_gen) {
-            let item = rt.jvm.ref_queues[rqu].items[0]
-            let rest_i: Vec<jolt.vm.value.JVal> = []
-            for j in 1..rt.jvm.ref_queues[rqu].items.len() {
-                rest_i.push(rt.jvm.ref_queues[rqu].items[j])
-            }
-            rt.jvm.ref_queues[rqu].items = move rest_i
+            let item = jolt.rt.jvm_util_conc.ref_queue_pop(vm.heap, mut rt.jvm, rqu)
             jolt.vm.fiber.wake_fiber_claimed(mut vm, w.fiber_slot, item, w.result_reg)
         }
     }
@@ -19915,13 +20028,7 @@ priv fn step_ref_queue_remove_resumable(
         timeout_ms = m
     }
     if !rt.jvm.ref_queues[u].items.is_empty() {
-        let item = rt.jvm.ref_queues[u].items[0]
-        let rem: Vec<jolt.vm.value.JVal> = []
-        for i in 1..rt.jvm.ref_queues[u].items.len() {
-            rem.push(rt.jvm.ref_queues[u].items[i])
-        }
-        rt.jvm.ref_queues[u].items = move rem
-        return .Return(item)
+        return .Return(jolt.rt.jvm_util_conc.ref_queue_pop(vm.heap, mut rt.jvm, u))
     }
     let slot = vm.cur_fiber_slot
     if slot == jolt.vm.value.NO_ID {
