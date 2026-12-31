@@ -404,6 +404,10 @@ test "jolt_cli_e2e_jimg_core_image_completeness_roundtrip_and_corruption" {
         assert_msg(ow == "[\"OK\" true 42 7 \"42\" \"foo.clj\" 42]\n", "warm expr stdout='$ow' stderr='$ew'")
         assert_msg(ew.contains("core_img=hit"), "expected core_img=hit in '$ew'")
 
+        // Macro expansion in a thawed VM must see the new lazy helper.
+        let (cf, of, ef) = run_captured(["-e", "(vec (for [x '(3 4) :let [y (inc x)]] y))"], tmp.path(), env_on, "")
+        assert_msg(cf == 0 && of == "[4 5]\n" && ef.contains("core_img=hit"), "for on warm image: $of $ef")
+
         // 3. Corrupt JIMG -> fallback to miss & rewrite -> subsequent hit
         let bad: [u8] = [0x4a, 0x49, 0x4d, 0x47, 0xde, 0xad, 0xbe, 0xef]
         try {
@@ -443,6 +447,16 @@ test "jolt_cli_e2e_pipe_readline_flush_nanotime_and_repl" {
         let (c1, o1, e1) = run_captured(["-e", pipe_expr], tmp.path(), env_cfg, "ping\npong\n")
         assert_msg(c1 == 0, "stderr=$e1")
         assert_msg(o1 == "workload-ready\nping pong nil\ntrue\n", "got stdout='$o1' stderr='$e1'")
+
+        std.sys.Env.Test.set("JOLT_CLOCK_TEST", "visible")
+        let system_calls = """
+            [(pos? (System/nanoTime))
+             (System/getenv "JOLT_CLOCK_TEST")
+             (pos? (java.lang.System/currentTimeMillis))
+             (java.lang.System/getenv "JOLT_CLOCK_TEST")]
+            """
+        let (cs, os, es) = run_captured(["-e", system_calls], tmp.path(), env_cfg, "")
+        assert_msg(cs == 0 && os == "[true \"visible\" true \"visible\"]\n", "System calls stdout='$os' stderr='$es'")
 
         let repl_in = "(+ 1 2)\n(defn sq [x]\n  (* x x))\n(sq 7)\n:repl/quit\n"
         let (c2, o2, e2) = run_captured(["repl"], tmp.path(), env_cfg, repl_in)
@@ -900,6 +914,57 @@ pub fn check_cached_domain_source(src: str, expected: str) needs {
     }
     let closed = try tmp.close()
     assert closed is .Ok(_)
+}
+
+test "jolt_cli_cached_string_access_and_live_numeric_predicates" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        check_cached_domain_source("""
+            (let [ch (fn [s i] (int (.charAt ^String s i)))
+                  text "0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+                  seen (atom [])
+                  divisible? (fn [i] (zero? (mod i 3)))]
+              [(mapv divisible? [3 4 -3])
+               (with-redefs [zero? (constantly :live)] (divisible? 3))
+               (reduce + (mapv (fn [i] (ch text i)) (range 46)))
+               [(ch "Aλ🚀" 1) (ch "Aλ🚀" 2) (ch "Aλ🚀" 3)]
+               (int (.charAt (do (swap! seen conj 1) (StringBuilder. "ab")) (do (swap! seen conj 2) 1)))
+               @seen
+               (try (ch "a" -1) (catch Exception _ :bad))
+               (try (ch "a" 4294967296) (catch Exception _ :bad))])
+        """, "[[true false true] :live 3897 [955 55357 56960] 98 [1 2] :bad :bad]")
+    }
+    } }
+}
+
+test "jolt_cli_record_fields_retain_earlier_vectors_and_custom_methods" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_record_fields")?
+        let expr = """
+            (do
+              (defprotocol HasCharacter (charAt [this i]))
+              (defrecord R [i v a b c] HasCharacter (charAt [_ n] (char (+ n 65))))
+              (defn rows [n]
+                (loop [i 0 v []]
+                  (if (< i n)
+                    (recur (inc i) (conj v (->R i [i] v (+ i 3) [i i]))) v)))
+              (let [xs (rows 129) f (fn [v] (count v))]
+                [(every? (fn [r] (and (= [(:i r)] (:v r)) (= (:i r) (f (:a r)))
+                                      (= (+ 3 (:i r)) (:b r)) (= [(:i r) (:i r)] (:c r)))) xs)
+                 (with-redefs [count (constantly :live)] (f xs))
+                 (f (subvec xs 3 9))
+                 (int (.charAt ^String (first xs) 1))]))
+        """
+        for no_jit in [true, false] {
+            let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+            cfg.no_jit = no_jit
+            let (code, out, err) = run_captured(["-e", expr.clone()], tmp.path(), cfg, "")
+            assert_msg(code == 0 && out == "[true :live 6 66]\n", "out=$out err=$err")
+        }
+        let _ = try tmp.close()
+    }
+    } }
 }
 
 test "jolt_edit_guard_cached_update_redefs" {
@@ -1400,6 +1465,44 @@ priv fn count_line_occurrences(text: str, needle: str) -> u64 {
         }
     }
     n
+}
+
+test "jolt_cli_e2e_requiring_resolve_uses_live_vars_and_preserves_caller_ns" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_resolve_")?
+        let src = std.path.join(tmp.path(), "src")
+        let _ = try std.sys.Fs.make_dir_all(src)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}")
+        write_text_checked(std.path.join(src, "rr.clj"), "(ns rr)\n(println \"INIT|rr\")\n(def answer 42)\n")
+        let expr = """
+            (let [orig (requiring-resolve 'rr/answer)
+                  other (create-ns 'other)]
+              (binding [*ns* other]
+                (prn [(identical? orig (requiring-resolve 'rr/answer))
+                      (identical? orig (requiring-resolve "rr/answer"))
+                      (nil? (requiring-resolve 'rr/missing))
+                      (= other *ns*)
+                      (try (requiring-resolve 'answer) (catch RuntimeException _ :unqualified))
+                      (try (requiring-resolve :rr/answer) (catch IllegalArgumentException _ :type))
+                      (try (requiring-resolve) (catch clojure.lang.ArityException _ :arity))]))
+              (remove-ns 'rr)
+              (let [current (intern (create-ns 'rr) 'answer 99)]
+                (prn [@orig (identical? current (requiring-resolve 'rr/answer)) @(requiring-resolve 'rr/answer)])))
+            """
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, false, false)
+        cfg.trace_init = true
+        for no_jit in [false, true] {
+            cfg.no_jit = no_jit
+            let (code, out, err) = run_captured(["-e", expr.clone()], tmp.path(), cfg, "")
+            assert_msg(code == 0, "requiring-resolve failed: $err")
+            assert_msg(out == "INIT|rr\n[true true true true :unqualified :type :arity]\n[42 true 99]\n", "stdout='$out'")
+            let inits = count_line_occurrences(err, "INIT_TRACE|rr|source") + count_line_occurrences(err, "INIT_TRACE|rr|cache")
+            assert_msg(inits == 1, "init trace='$err'")
+        }
+        tmp.close()?
+    }
+    } }
 }
 
 test "jolt_cli_e2e_bundle_app_delayed_requiring_resolve_override_and_trace_init" {

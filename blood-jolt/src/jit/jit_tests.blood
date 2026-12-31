@@ -7053,7 +7053,7 @@ priv fn run_sparkplug_test_vm_with_host(
 }
 
 test "jolt_jit_wave2b_ctx_layout_and_flags" {
-    assert jolt.jit.host.CTX_SLOT_COUNT == 239u64
+    assert jolt.jit.host.CTX_SLOT_COUNT == 240u64
     assert jolt.jit.host.CTX_PENDING_STORE == 195u64
     assert jolt.jit.host.CTX_CELL_NEXT == 196u64
     assert jolt.jit.host.CTX_JVAL_SLAB_PTR == 197u64
@@ -7062,6 +7062,7 @@ test "jolt_jit_wave2b_ctx_layout_and_flags" {
     assert jolt.jit.host.CTX_PAIR_SLAB_LEN == 200u64
     assert jolt.jit.host.CTX_CELL_STUB_ADDR == 201u64
     assert jolt.jit.host.CTX_PENDING_LAZY == 202u64
+    assert jolt.jit.host.CTX_VEC_CACHE_CAP == 239u64
     assert jolt.jit.host.CTX_MAP_POOL_PTR == 43u64
     assert jolt.jit.host.CTX_MAP_POOL_LEN == 44u64
     assert jolt.jit.host.CTX_FIELD_IC_PTR == 45u64
@@ -10138,9 +10139,10 @@ test "jolt_jit_wave4a_atom_fast_leaves_and_slab_conj" {
             assert res.is_ok()
             // 1 + 25 + 1 + 40 + 0 - 1 + 33 + 34 = 133
             assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 133i64
-            // 3 atom misses + 1 empty make-vec + 33 conj after the first two staged appends.
-            // (OP_DEREF x2 and BOTH OP_NTH v[33] & v[34] hit direct jval_slab mirror with ZERO yields!)
-            assert yields == 37u64
+            // Three atom misses and one empty vector. ARM64 only needs
+            // a helper at the leaf boundary. Both tail reads stay native.
+            let appends = if probe.arch is .Arm64 { 1u64 } else { 33u64 }
+            assert yields == 4 + appends
         }
     }
 }
@@ -11233,9 +11235,10 @@ test "jolt_jit_direct_slab_nth_and_array_map_get_across_growth_and_gc" {
             // Direct slab reads never touch map_pool or vec_tail_cache!
             assert engine.map_pool_len == 0u64
             assert engine.vec_tail_cache_len == 0u64
-            // 31000 OP_MAKE_MAP + 5200 OP_MAKE_VEC + 1 empty OP_MAKE_VEC + 38 non-staged OP_CONJ.
-            // ZERO yields from 62,000 OP_GETs and 10,401 OP_NTHs!
-            assert engine.sparkplug_helper_yields == 36239u64
+            // 31,000 maps, 5,200 vectors and one empty vector. Only
+            // the leaf boundary needs a conj helper on ARM64. No reads yield.
+            let appends = if jolt.jit.host.detect_target().arch is .Arm64 { 1u64 } else { 38u64 }
+            assert engine.sparkplug_helper_yields == 36201 + appends
         }
     }
 }
@@ -11711,6 +11714,101 @@ test "jolt_jit_a3_sparkplug_plan_and_compilers_opt_loop_headers" {
             assert engine.sp_ctx[jolt.jit.host.CTX_BAIL_PC] == 5u64
             assert engine.sp_ctx[jolt.jit.host.CTX_BAIL_PHASE] == jolt.jit.host.BAIL_PHASE_BEFORE_INSN
             assert engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] == 50u64
+        }
+    }
+}
+
+test "jolt_jit_tier2_poll_short_remainder_keeps_the_native_stack" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.sparkplug_enabled = true
+            engine.immutable_protos = true
+            engine.hot_threshold = 1
+            engine.tier2_promote_enabled = true
+            engine.tier2_threshold = 1024
+            // Poll every 4096 steps without promoting the loop. After two
+            // setup instructions, the 10k slice ends inside a 3-op block.
+            engine.tier2_first_user_proto_id = jolt.vm.value.NO_ID
+            let vm = jolt.vm.eval.Vm.new()
+            let proto = make_proto("remainder", 1, 3, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1, 0),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2, 0),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1, 1, 0),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 2, 1, 0),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 2, -3),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+            ], [])
+            proto.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, move proto).ok() ?? jolt.vm.value.NO_ID
+            let slot = setup_manual_frame(mut vm, pid, [jolt.vm.value.JVal.fixnum(4500)])
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[slot.to_u64()].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+            jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+                mut engine, mut vm, [], [], [], [], false
+            ) { _vm, _ev, _hid, _args, _ri => .Return(jolt.vm.value.JVal.nil()) }
+            assert vm.fibers[slot.to_u64()].result == jolt.vm.value.JVal.fixnum(4500)
+            assert vm.step_count == 13_503
+            assert engine.stats.native_steps == vm.step_count
+        }
+    }
+}
+
+test "jolt_jit_tier2_epoch_change_retries_only_active_or_newly_executed_code" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.sparkplug_enabled = true
+            engine.immutable_protos = true
+            engine.hot_threshold = 1
+            engine.tier2_promote_enabled = true
+            engine.tier2_threshold = 64
+            engine.tier2_first_user_proto_id = 0
+            let vm = jolt.vm.eval.Vm.new()
+            let ids: Vec<u32> = []
+            for name in ["previous", "current"] {
+                let proto = make_proto(name, 1, 3, [
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1, 1, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 2, 1, 0),
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 2, -3),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+                ], [])
+                proto.call_count = 1
+                ids.push(jolt.vm.eval.register_proto(mut vm, move proto).ok() ?? jolt.vm.value.NO_ID)
+            }
+            // First reject a hot loop, then load unrelated definitions.
+            // Polling the other loop must leave the idle function alone.
+            // Fresh work restores eligibility even off the stack.
+            for phase in 0..4u64 {
+                if phase == 1 { vm.env.var_epoch += 1 }
+                if phase == 2 { vm.protos[ids[0].to_u64()].call_count += 32 }
+                if phase == 3 { vm.env.protocol_epoch += 1 }
+                let target = if phase == 1 || phase == 2 { ids[1] } else { ids[0] }
+                let slot = setup_manual_frame(mut vm, target, [jolt.vm.value.JVal.fixnum(1500)])
+                vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                vm.fibers[slot.to_u64()].state = .Ready
+                jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                let seen: Vec<u32> = []
+                jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+                    mut engine, mut vm, [], [], [], [], false
+                ) { _vm, ev, hid, _args, _ri =>
+                    if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_PROMOTE {
+                        seen.push(hid)
+                        .Return(jolt.vm.value.JVal { word: jolt.jit.runtime.OPT_PROMOTE_RES_SETTLED_PROTO_REJECTED })
+                    } else {
+                        .Return(jolt.vm.value.JVal.nil())
+                    }
+                }
+                assert vm.fibers[slot.to_u64()].result == jolt.vm.value.JVal.fixnum(1500)
+                assert seen.len() == 1
+                assert seen[0] == (if phase == 1 { ids[1] } else { ids[0] })
+            }
         }
     }
 }

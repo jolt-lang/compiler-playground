@@ -126,11 +126,15 @@ priv fn sort_small(
     let items = [miss; 8]
     let keys = [miss; 8]
     let tag = jolt.vm.value.ValTag.Nil
+    let cursor = coll
     for i in 0..n {
         let item = if map_off is .Some(off) {
             let key = jolt.vm.value.JVal { word: heap.pair_slab.get(off + 2 * i) }
             let val = jolt.vm.value.JVal { word: heap.pair_slab.get(off + 2 * i + 1) }
             jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key, val })
+        } else if cursor.is_obj() && heap.objs[cursor.as_obj_id().to_u64()].obj is .List { first, rest, .. } {
+            cursor = rest
+            first
         } else {
             let .Ok(v) = jolt.vm.ops.vec_nth(heap, coll, i.to_u32()) else { return miss }
             v
@@ -161,6 +165,8 @@ pub fn try_sort_by(
     let .Some(plan) = steps(vm, key_fn) else { return miss }
     let names = plan.len > 0 && plan.steps[plan.len - 1] is .Name
     let items = match vm.heap.objs[u].obj {
+        .List { count, .. } if count <= 8 =>
+            return sort_small(mut vm.heap, plan, names, coll, .None, count.to_u64())
         .ArrayMap { off, len, .. } if len <= 8 =>
             return sort_small(mut vm.heap, plan, names, coll, .Some(off.to_u64()), len.to_u64())
         .ArrayMap { .. } | .HashMap { .. } if jolt.vm.ops.map_count(vm.heap, coll) <= jolt.vm.fold.BATCH =>
@@ -186,4 +192,123 @@ pub fn try_sort_by(
     }
     for i in 0..keys.len() { items[i] = keys[i].1 }
     jolt.vm.ops.list_from_slice(mut vm.heap, items)
+}
+
+// A short vector key can be compared column by column without creating a
+// vector per row. Require independent field reads in output order, optionally
+// followed by numeric negation or the original core name function.
+@derive(Copy)
+priv enum ColumnOp { Field, Negate, Name }
+
+@derive(Copy)
+priv struct Columns {
+    keys: [jolt.vm.value.JVal; 4]
+    mode: [ColumnOp; 4]
+    width: u64
+}
+
+priv fn field_columns(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Columns> {
+    if !f.is_obj() { return .None }
+    let u = f.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+    let .Closure { proto_id, .. } = vm.heap.objs[u].obj else { return .None }
+    if proto_id.to_u64() >= vm.protos.len() { return .None }
+    let p = vm.protos[proto_id.to_u64()]
+    if p.arities.len() != 1 || p.arities[0].is_variadic || p.arities[0].param_count != 1
+        || !p.handlers.is_empty() || p.code.len() < 6 { return .None }
+    let end = p.code.len() - 2
+    let make = p.code[end]
+    let base = jolt.vm.bytecode.dec_b(make)
+    let width = jolt.vm.bytecode.dec_c(make).to_u64()
+    if jolt.vm.bytecode.dec_op(make) != jolt.vm.bytecode.OP_MAKE_VEC || width < 2 || width > 4 || base == 0
+        || base.to_u64() + width > 252
+        || p.code[end + 1] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, jolt.vm.bytecode.dec_a(make), 0, 0) { return .None }
+    let pc = p.arities[0].entry_pc.to_u64()
+    let plan = Columns { keys: [jolt.vm.value.JVal.nil(); 4], mode: [ColumnOp.Field; 4], width }
+    // r0 stays the input. Each expression may only write its destination
+    // and higher scratch registers, leaving earlier columns intact.
+    for i in 0..width {
+        if pc + 1 >= end { return .None }
+        let dst = base + i.to_u8()
+        let name = jolt.vm.bytecode.dec_op(p.code[pc]) == jolt.vm.bytecode.OP_GET_VAR_IC
+        let callee = jolt.vm.bytecode.dec_a(p.code[pc])
+        if name {
+            let idx = jolt.vm.bytecode.dec_bx(p.code[pc]).to_u64()
+            if callee < dst || callee > 252 || idx >= vm.ics.get_var.len() { return .None }
+            let id = vm.ics.get_var[idx].var_id.to_u64()
+            if id >= vm.env.vars.len() || id == vm.env.ns_var_id.to_u64() { return .None }
+            let cell = vm.env.vars[id]
+            if !cell.is_bound || cell.ever_bound || cell.is_dynamic
+                || cell.root != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_NAME) { return .None }
+            pc += 1
+        }
+        if pc + 1 >= end { return .None }
+        let tmp = jolt.vm.bytecode.dec_a(p.code[pc])
+        let get = p.code[pc + 1]
+        let arg = jolt.vm.bytecode.dec_a(get)
+        let ix = jolt.vm.bytecode.dec_c(get).to_u64()
+        if tmp < dst || arg < dst || p.code[pc] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, tmp, 0, 0)
+            || jolt.vm.bytecode.dec_op(get) != jolt.vm.bytecode.OP_GET_KEYWORD_IC
+            || jolt.vm.bytecode.dec_b(get) != tmp || ix >= vm.ics.get_keyword.len() { return .None }
+        plan.keys[i] = jolt.vm.value.JVal.keyword_id(vm.ics.get_keyword[ix].kw_id)
+        pc += 2
+        if name {
+            if tmp == callee || arg != callee + 1 || pc >= end
+                || p.code[pc] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, dst, callee, 1) { return .None }
+            plan.mode[i] = .Name
+            pc += 1
+        } else if pc < end && p.code[pc] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NEG, dst, arg, 0) {
+            plan.mode[i] = .Negate
+            pc += 1
+        } else if arg != dst { return .None }
+    }
+    if pc == end { .Some(plan) } else { .None }
+}
+
+// The source is already realized into coll. On a miss, reuse coll for
+// ordinary projection so effects in a lazy source are never replayed.
+pub fn try_sort_by_fields(
+    mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, cmp: jolt.vm.value.JVal,
+    source: jolt.vm.value.JVal, coll: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if vm.active_fiber_count > 1 || cmp != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_COMPARE)
+        || !jolt.vm.ops.is_vector_or_subvec(vm.heap, coll) || !source.is_obj()
+        || vm.heap.objs[source.as_obj_id().to_u64()].obj is .JvmObj { .. }
+        || !jolt.vm.ops.coll_meta(vm.heap, source).is_nil() { return miss }
+    let n = jolt.vm.ops.vec_count(vm.heap, coll).to_u64()
+    if n < 2 || n > 8 { return miss }
+    let .Some(plan) = field_columns(vm, f) else { return miss }
+    let tags = [jolt.vm.value.ValTag.Nil; 4]
+    let keys = [[miss; 4]; 8]
+    let items = [miss; 8]
+    let order = [0u64; 8]
+    for i in 0..n {
+        let .Ok(item) = jolt.vm.ops.vec_nth(vm.heap, coll, i.to_u32()) else { return miss }
+        if !item.is_obj() || !(vm.heap.objs[item.as_obj_id().to_u64()].obj is .ArrayMap { .. } | .HashMap { .. }) { return miss }
+        for k in 0..plan.width {
+            let kw = plan.keys[k]
+            let v = jolt.vm.ops.map_get(vm.heap, item, kw, miss)
+            if plan.mode[k] is .Name && !v.is_keyword() { return miss }
+            if plan.mode[k] is .Negate && (!v.is_fixnum() || v.as_fixnum() == jolt.vm.value.FIXNUM_MIN) { return miss }
+            if !valid_key(mut tags[k], v) { return miss }
+            keys[i][k] = v
+        }
+        let j = i
+        while j > 0 {
+            let c = 0i32
+            for k in 0..plan.width {
+                c = compare_key(vm.heap, plan.mode[k] is .Name, keys[i][k], keys[order[j - 1]][k])
+                if plan.mode[k] is .Negate { c = -c }
+                if c != 0 { break }
+            }
+            if c >= 0 { break }
+            items[j] = items[j - 1]
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = i
+        items[j] = item
+    }
+    jolt.vm.ops.list_from_slice(mut vm.heap, items[0..n])
 }
