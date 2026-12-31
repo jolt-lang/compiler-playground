@@ -76,7 +76,7 @@
           (str/starts-with? raw ":") [{:kind :keyword :raw raw} pos]
           (= raw "nil") [{:kind :nil :raw raw} pos]
           (or (= raw "true") (= raw "false")) [{:kind :boolean :raw raw} pos]
-          (re-matches #"-?[0-9]+(\.[0-9]+)?" raw) [{:kind :number :raw raw} pos]
+          (re-matches #"^[+-]?([0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?[MN]?|[0-9]+/[0-9]+|0[xX][0-9a-fA-F]+N?|[0-9]+[rR][0-9a-zA-Z]+)$" raw) [{:kind :number :raw raw} pos]
           :else [{:kind :symbol :raw raw} pos]))
       (recur (inc pos)))))
 
@@ -349,7 +349,7 @@
                                              (= mk :keyword)
                                              (= mk :string)
                                              (= mk :symbol)
-                                             (and (= mk :number) (not (str/includes? mraw "."))))]
+                                             (and (= mk :number) (re-matches #"^-?[0-9]+$" mraw)))]
                              (if scalar?
                                (recur (inc i) (conj acc (node-raw (nth items i))))
                                (do

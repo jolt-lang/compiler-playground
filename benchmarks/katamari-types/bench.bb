@@ -171,6 +171,7 @@
                 42 \"one\" \"xy\" -1 \"\" 7 \"hello\" 99 \"a\" \"bcde\" 0 \"\" 512 \"katamari\" 13 \"z\"]]
   (set! js/__ktOut (pr-str (label-lengths sample-in)))
   (set! js/__ktBenchOut (pr-str (label-lengths bench-in)))
+  (set! js/__ktBenchSum (fn [v] (reduce + 0 v)))
   (set! js/__ktBench (fn [] (label-lengths bench-in))))")
 
 (def dispatch-only-src
@@ -249,6 +250,7 @@ const code = fs.readFileSync(jsPath, 'utf8');
 const fn = new Function(code);
 globalThis.__ktOut = undefined;
 globalThis.__ktBenchOut = undefined;
+globalThis.__ktBenchSum = undefined;
 globalThis.__ktBench = undefined;
 fn();
 if (globalThis.__ktOut !== '[3 2 0]') {
@@ -260,21 +262,35 @@ if (globalThis.__ktBenchOut !== expectedBenchOut) {
   console.error('unexpected bench output:', globalThis.__ktBenchOut);
   process.exit(1);
 }
-const benchOut = 18;
+const expectedBenchSum = 48;
 const times = [];
 let sink = 0;
-for (let w = 0; w < 200; w++) { const v = globalThis.__ktBench(); if (v == null) process.exit(2); sink += 1; }
+let last = null;
+for (let w = 0; w < 200; w++) { last = globalThis.__ktBench(); if (last == null) process.exit(2); sink += 1; }
+if (globalThis.__ktBenchSum(last) !== expectedBenchSum) {
+  console.error('unexpected warmup bench sum:', globalThis.__ktBenchSum(last));
+  process.exit(1);
+}
 for (let r = 0; r < 7; r++) {
   const t0 = performance.now();
-  for (let it = 0; it < 2000; it++) { const v = globalThis.__ktBench(); if (v == null) process.exit(2); sink += 1; }
+  for (let it = 0; it < 2000; it++) { last = globalThis.__ktBench(); if (last == null) process.exit(2); sink += 1; }
   times.push(performance.now() - t0);
+}
+const benchOut = globalThis.__ktBenchSum(last);
+if (benchOut !== expectedBenchSum) {
+  console.error('unexpected timed bench sum:', benchOut);
+  process.exit(1);
 }
 const allocPerCall = [];
 for (let r = 0; r < 5; r++) {
   globalThis.gc();
   const h0 = process.memoryUsage().heapUsed;
-  for (let it = 0; it < 200; it++) { const v = globalThis.__ktBench(); if (v == null) process.exit(2); sink += 1; }
+  for (let it = 0; it < 200; it++) { last = globalThis.__ktBench(); if (last == null) process.exit(2); sink += 1; }
   allocPerCall.push((process.memoryUsage().heapUsed - h0) / 200);
+}
+if (globalThis.__ktBenchSum(last) !== expectedBenchSum) {
+  console.error('unexpected alloc bench sum:', globalThis.__ktBenchSum(last));
+  process.exit(1);
 }
 times.sort((a, b) => a - b);
 allocPerCall.sort((a, b) => a - b);

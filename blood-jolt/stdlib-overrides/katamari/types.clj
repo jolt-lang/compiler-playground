@@ -38,14 +38,19 @@
   [name]
   (lookup name))
 
+(defn snapshot-registry
+  "Return an immutable snapshot of the current schema registry map."
+  []
+  @registry*)
+
 (defmacro def
   "Register `schema` in the katamari.types registry and bind `name` to it,
    evaluating `schema` strictly once."
   [name schema]
-  `(do
-     (~'def ~name ~schema)
-     (katamari.types/register! '~name ~name)
-     ~name))
+  (list 'do
+        (list 'def name schema)
+        (list 'katamari.types/register! (list 'quote name) name)
+        name))
 
 (defn- mk-err [path schema value reason]
   {:katamari.types/error :validation-failed
@@ -54,7 +59,7 @@
    :value value
    :reason reason})
 
-(defn- first-error [schema x path expanding]
+(defn- first-error-in [reg schema x path expanding]
   (cond
     (or (= schema :any) (= schema :infer) (= schema 'any?))
     nil
@@ -121,7 +126,7 @@
                         opt? (boolean (:optional fopts))
                         fschema (if fhas-opts? (nth entry 2) (nth entry 1))]
                     (if (contains? x k)
-                      (if-let [e (first-error fschema (get x k) (conj path k) #{})]
+                      (if-let [e (first-error-in reg fschema (get x k) (conj path k) #{})]
                         e
                         (recur (inc i)))
                       (if opt?
@@ -152,7 +157,7 @@
               :else
               (loop [i 0]
                 (when (< i n)
-                  (if-let [e (first-error eschema (nth x i) (conj path i) #{})]
+                  (if-let [e (first-error-in reg eschema (nth x i) (conj path i) #{})]
                     e
                     (recur (inc i))))))))
 
@@ -162,7 +167,7 @@
           (let [eschema (nth schema 1)]
             (loop [xs (seq x) i 0]
               (when xs
-                (if-let [e (first-error eschema (first xs) (conj path i) #{})]
+                (if-let [e (first-error-in reg eschema (first xs) (conj path i) #{})]
                   e
                   (recur (next xs) (inc i)))))))
 
@@ -172,17 +177,17 @@
           (let [eschema (nth schema 1)]
             (loop [xs (seq x) i 0]
               (when xs
-                (if-let [e (first-error eschema (first xs) (conj path i) #{})]
+                (if-let [e (first-error-in reg eschema (first xs) (conj path i) #{})]
                   e
                   (recur (next xs) (inc i)))))))
 
         :maybe
         (when-not (nil? x)
-          (first-error (nth schema 1) x path expanding))
+          (first-error-in reg (nth schema 1) x path expanding))
 
         :or
         (let [branches (subvec schema 1)]
-          (if (some #(nil? (first-error % x path expanding)) branches)
+          (if (some #(nil? (first-error-in reg % x path expanding)) branches)
             nil
             (mk-err path schema x "value did not match any :or branch")))
 
@@ -201,8 +206,8 @@
         (let [ref-name (key-name (nth schema 1))]
           (if (contains? expanding ref-name)
             (mk-err path schema x (str "unproductive recursive schema ref: " ref-name))
-            (if-let [target (lookup ref-name)]
-              (first-error target x path (conj expanding ref-name))
+            (if-let [target (get reg ref-name)]
+              (first-error-in reg target x path (conj expanding ref-name))
               (mk-err path schema x (str "unknown schema ref: " ref-name)))))
 
         :->
@@ -215,8 +220,8 @@
     (let [rn (key-name schema)]
       (if (contains? expanding rn)
         (mk-err path schema x (str "unproductive recursive schema ref: " rn))
-        (if-let [target (lookup rn)]
-          (first-error target x path (conj expanding rn))
+        (if-let [target (get reg rn)]
+          (first-error-in reg target x path (conj expanding rn))
           (mk-err path schema x (str "unknown schema ref: " rn)))))
 
     (fn? schema)
@@ -229,13 +234,20 @@
 (defn valid?
   "Returns true if `x` satisfies `schema`."
   [schema x]
-  (nil? (first-error schema x [] #{})))
+  (nil? (first-error-in @registry* schema x [] #{})))
 
 (defn validate!
   "Always-active boundary validation. Returns `x` if valid or throws ex-info
    with concrete `:path`, `:schema`, `:value`, and `:reason`."
   [schema x]
-  (if-let [err (first-error schema x [] #{})]
+  (if-let [err (first-error-in @registry* schema x [] #{})]
+    (throw (ex-info (str "katamari.types validation failed at " (:path err) ": " (:reason err)) err))
+    x))
+
+(defn validate-with-registry!
+  "Always-active boundary validation against an explicit frozen registry snapshot."
+  [reg schema x]
+  (if-let [err (first-error-in reg schema x [] #{})]
     (throw (ex-info (str "katamari.types validation failed at " (:path err) ": " (:reason err)) err))
     x))
 

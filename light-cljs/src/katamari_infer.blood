@@ -30,14 +30,12 @@ pub struct SigParamSpec {
     pub schema: katamari.types.schema.Schema
     pub schema_global: Option<light_cljs.ir.GlobalId>
     pub schema_name: Option<str>
-    pub snapshot_schema: Option<katamari.types.schema.Schema> = .None
 }
 
 pub struct SigContract {
     pub global: light_cljs.ir.GlobalId
     pub args: Vec<SigParamSpec>
     pub ret: katamari.types.schema.Schema
-    pub ret_snapshot: Option<katamari.types.schema.Schema> = .None
 }
 
 pub struct KatamariEmitPlan {
@@ -618,6 +616,8 @@ pub fn is_protected_global(prog: light_cljs.ir.Program, g: light_cljs.ir.GlobalI
     if gb.ns == "katamari.types" {
         return gb.name == "register!"
             || gb.name == "register-schema!"
+            || gb.name == "snapshot-registry"
+            || gb.name == "validate-with-registry!"
             || gb.name == "check"
             || gb.name == "valid?"
             || gb.name == "validate!"
@@ -654,7 +654,7 @@ pub fn has_katamari_annotations(prog: light_cljs.ir.Program) -> bool {
             if prog.exprs[callee.index].kind is .Global(g) {
                 let gb = prog.globals[g.index]
                 if gb.ns == "katamari.types" {
-                    if gb.name == "check" || gb.name == "hole" || gb.name == "hole-runtime" || gb.name == "register!" || gb.name == "register-schema!" {
+                    if gb.name == "check" || gb.name == "hole" || gb.name == "hole-runtime" || gb.name == "register!" || gb.name == "register-schema!" || gb.name == "snapshot-registry" || gb.name == "validate-with-registry!" {
                         return true
                     }
                 }
@@ -671,7 +671,7 @@ pub fn collect_contract_retain_exports(prog: light_cljs.ir.Program, mut exports:
     let schema_names: Set<str> = Set.new()
     for gi in 0..prog.globals.len() {
         let gb = prog.globals[gi]
-        if gb.ns == "katamari.types" && (gb.name == "validate!" || gb.name == "register!" || gb.name == "register-schema!") {
+        if gb.ns == "katamari.types" && (gb.name == "validate!" || gb.name == "register!" || gb.name == "register-schema!" || gb.name == "snapshot-registry" || gb.name == "validate-with-registry!" || gb.name == "check" || gb.name == "hole" || gb.name == "hole-runtime") {
             exports.push(light_cljs.ir.GlobalId { index: gi })
         }
         if gb.metadata is .Some(md) {
@@ -697,6 +697,38 @@ pub fn collect_contract_retain_exports(prog: light_cljs.ir.Program, mut exports:
     for gi in 0..prog.globals.len() {
         if schema_names.contains(prog.globals[gi].name) {
             exports.push(light_cljs.ir.GlobalId { index: gi })
+        }
+    }
+    // Retain any top-level def whose body contains explicit t/hole or t/check obligations
+    // so DCE cannot erase them before static checking (`B6`).
+    let ob_stack: Vec<light_cljs.ir.ExprId> = []
+    let ob_children: Vec<light_cljs.ir.ExprId> = []
+    for ei in 0..prog.exprs.len() {
+        if prog.exprs[ei].kind is .Def { global, init, .. } {
+            if init.to_opt() is .Some(init_id) {
+                ob_stack.clear()
+                ob_stack.push(init_id)
+                let has_ob = false
+                while !ob_stack.is_empty() {
+                    let cur = ob_stack.pop() catch { std.NotFound { .. } => break }
+                    let kind = prog.exprs[cur.index].kind
+                    if kind is .Call { callee, .. } {
+                        if prog.exprs[callee.index].kind is .Global(cg) {
+                            let cgb = prog.globals[cg.index]
+                            if cgb.ns == "katamari.types" && (cgb.name == "hole" || cgb.name == "hole-runtime" || cgb.name == "check") {
+                                has_ob = true
+                                break
+                            }
+                        }
+                    }
+                    ob_children.clear()
+                    light_cljs.program_fragment.push_children_fast(prog, kind, mut ob_children)
+                    for ci in 0..ob_children.len() { ob_stack.push(ob_children[ci]) }
+                }
+                if has_ob {
+                    exports.push(global)
+                }
+            }
         }
     }
 }
@@ -1243,9 +1275,87 @@ priv struct AnalysisCtx {
     fn_schema_writes: Map<light_cljs.ir.GlobalId, Vec<str>> = Map.new()
     redefined_schemas: Set<str> = Set.new()
     removed_schemas: Set<str> = Set.new()
+    sig_ret_proven: Set<light_cljs.ir.GlobalId> = Set.new()
+    sig_checked_in_final: Set<light_cljs.ir.GlobalId> = Set.new()
+    all_schemas_invalidated: bool = false
+    clear_persisted_schemas: bool = false
     final_pass: bool
     round_num: u32
     no_katamari_opt: bool
+}
+
+priv fn snapshot_registry_entries(reg: katamari.types.schema.SchemaRegistry) -> Vec<katamari.types.schema.SchemaEntry> {
+    let out: Vec<katamari.types.schema.SchemaEntry> = []
+    for ei in 0..reg.entries.len() {
+        out.push(katamari.types.schema.SchemaEntry {
+            name: reg.entries[ei].name.clone(),
+            schema: reg.entries[ei].schema.clone_val()
+        })
+    }
+    move out
+}
+
+priv fn restore_registry_entries(mut reg: katamari.types.schema.SchemaRegistry, src: [katamari.types.schema.SchemaEntry]) {
+    reg.entries.clear()
+    for ei in 0..src.len() {
+        reg.entries.push(katamari.types.schema.SchemaEntry {
+            name: src[ei].name.clone(),
+            schema: src[ei].schema.clone_val()
+        })
+    }
+}
+
+priv fn join_registry_entries(mut ctx: AnalysisCtx, branches: [Vec<katamari.types.schema.SchemaEntry>]) {
+    if branches.is_empty() { return }
+    let all_names: Set<str> = Set.new()
+    for bi in 0..branches.len() {
+        for ei in 0..branches[bi].len() {
+            let _ = all_names.insert(branches[bi][ei].name.clone())
+        }
+    }
+    let kept: Vec<katamari.types.schema.SchemaEntry> = []
+    for nm in all_names.items_view() {
+        let common_fmt: Option<str> = .None
+        let common_sc: Option<katamari.types.schema.Schema> = .None
+        let same = for bi in 0..branches.len() {
+            let found: Option<str> = .None
+            let found_sc: Option<katamari.types.schema.Schema> = .None
+            for ei in 0..branches[bi].len() {
+                if branches[bi][ei].name == nm {
+                    found = .Some(katamari.types.schema.format_schema(branches[bi][ei].schema))
+                    if bi == 0 {
+                        found_sc = .Some(branches[bi][ei].schema.clone_val())
+                    }
+                    break
+                }
+            }
+            match found {
+                .Some(f) => {
+                    match common_fmt {
+                        .None => {
+                            common_fmt = .Some(f)
+                            common_sc = move found_sc
+                        }
+                        .Some(cf) => {
+                            if cf != f { break false }
+                        }
+                    }
+                }
+                .None => break false
+            }
+        } else {
+            true
+        }
+        if same {
+            if common_sc is .Some(cs) {
+                kept.push(katamari.types.schema.SchemaEntry { name: nm.clone(), schema: move cs })
+            }
+        } else {
+            let _ = ctx.redefined_schemas.insert(nm.clone())
+            let _ = ctx.removed_schemas.insert(nm.clone())
+        }
+    }
+    ctx.registry.entries = move kept
 }
 
 priv fn push_diag_unique(mut ctx: AnalysisCtx, move d: KatamariDiagnostic) {
@@ -2068,6 +2178,15 @@ priv fn eval_expr(
                 eval_expr(mut ctx, mut n_env, no)
             } else if no_dead && !yes_dead {
                 eval_expr(mut ctx, mut y_env, yes)
+            } else if ctx.fn_body_depth == 0u32 {
+                let pre_reg = snapshot_registry_entries(ctx.registry)
+                let yv = eval_expr(mut ctx, mut y_env, yes)
+                let y_reg = snapshot_registry_entries(ctx.registry)
+                restore_registry_entries(mut ctx.registry, pre_reg.view_of())
+                let nv = eval_expr(mut ctx, mut n_env, no)
+                let n_reg = snapshot_registry_entries(ctx.registry)
+                join_registry_entries(mut ctx, [y_reg, n_reg])
+                katamari.types.domain.join(mut ctx.arena, yv, nv)
             } else {
                 let yv = eval_expr(mut ctx, mut y_env, yes)
                 let nv = eval_expr(mut ctx, mut n_env, no)
@@ -2088,7 +2207,13 @@ priv fn eval_expr(
                 .Some((lid, _)) => .Some(lookup_local_val(ctx, env, lid))
                 .None => .None
             }
+            let track_reg = ctx.fn_body_depth == 0u32
+            let pre_reg_c: Vec<katamari.types.schema.SchemaEntry> = if track_reg {
+                snapshot_registry_entries(ctx.registry)
+            } else { [] }
+            let branch_regs: Vec<Vec<katamari.types.schema.SchemaEntry>> = []
             for i in 0..bs.len() {
+                if track_reg { restore_registry_entries(mut ctx.registry, pre_reg_c.view_of()) }
                 let tags = eval_case_test_tags(ctx.prog, bs[i].first)
                 let b_env = LocalEnv.clone_env(env)
                 if key_info is .Some((lid, ref_key)) && !tags.is_empty() && !ctx.inf.pinned(lid) {
@@ -2106,16 +2231,24 @@ priv fn eval_expr(
                     reproject_key_aliases(mut ctx.arena, mut b_env, lid, yes_acc)
                 }
                 let bv = eval_expr(mut ctx, mut b_env, bs[i].second)
+                if track_reg { branch_regs.push(snapshot_registry_entries(ctx.registry)) }
                 acc = katamari.types.domain.join(mut ctx.arena, acc, bv)
             }
             if default_branch.to_opt() is .Some(db) {
+                if track_reg { restore_registry_entries(mut ctx.registry, pre_reg_c.view_of()) }
                 let d_env = LocalEnv.clone_env(env)
                 if key_info is .Some((lid, _)) && rem_val is .Some(rv) && !ctx.inf.pinned(lid) {
                     d_env.vals.insert(lid, rv)
                     reproject_key_aliases(mut ctx.arena, mut d_env, lid, rv)
                 }
                 let dv = eval_expr(mut ctx, mut d_env, db)
+                if track_reg { branch_regs.push(snapshot_registry_entries(ctx.registry)) }
                 acc = katamari.types.domain.join(mut ctx.arena, acc, dv)
+            } else if track_reg {
+                branch_regs.push(pre_reg_c)
+            }
+            if track_reg && !branch_regs.is_empty() {
+                join_registry_entries(mut ctx, branch_regs.view_of())
             }
             acc
         }
@@ -2200,45 +2333,14 @@ priv fn eval_expr(
             let gv = match init.to_opt() {
                 .Some(init_id) => {
                     ctx.flow_def_init.insert(global, init_id)
-                    let updated_sig: Option<SigContract> = if ctx.fn_body_depth == 0u32 {
-                        if ctx.sig_contracts.get_view(global) is .Some(sc) {
-                            let new_args: Vec<SigParamSpec> = []
-                            for ai in 0..sc.args.len() {
-                                let ap = sc.args[ai]
-                                let snap: Option<katamari.types.schema.Schema> = if schema_has_ref(ap.schema) {
-                                    resolve_acyclic_schema(ctx.registry, ap.schema, 0u32, [])
-                                } else {
-                                    .None
-                                }
-                                new_args.push(SigParamSpec {
-                                    index: ap.index,
-                                    schema: ap.schema.clone_val(),
-                                    schema_global: ap.schema_global,
-                                    schema_name: ap.schema_name.clone(),
-                                    snapshot_schema: snap
-                                })
-                            }
-                            let ret_snap: Option<katamari.types.schema.Schema> = if schema_has_ref(sc.ret) {
-                                resolve_acyclic_schema(ctx.registry, sc.ret, 0u32, [])
-                            } else {
-                                .None
-                            }
-                            .Some(SigContract {
-                                global: sc.global,
-                                args: move new_args,
-                                ret: sc.ret.clone_val(),
-                                ret_snapshot: ret_snap
-                            })
-                        } else {
-                            .None
+                    let v = eval_expr(mut ctx, mut env, init_id)
+                    if ctx.fn_body_depth == 0u32 && ctx.final_pass {
+                        if ctx.sig_contracts.get_view(global).is_some() {
+                            check_single_sig_contract(mut ctx, global, init_id)
+                            let _ = ctx.sig_checked_in_final.insert(global)
                         }
-                    } else {
-                        .None
                     }
-                    if updated_sig is .Some(new_sc) {
-                        ctx.sig_contracts.insert(global, move new_sc)
-                    }
-                    eval_expr(mut ctx, mut env, init_id)
+                    v
                 }
                 .None => ctx.arena.nil_id
             }
@@ -2258,11 +2360,20 @@ priv fn eval_expr(
         }
         .Try(tid) => {
             let td = ctx.prog.try_data(tid)
+            let track_reg = ctx.fn_body_depth == 0u32
+            let pre_reg: Vec<katamari.types.schema.SchemaEntry> = if track_reg { snapshot_registry_entries(ctx.registry) } else { [] }
+            let branch_regs: Vec<Vec<katamari.types.schema.SchemaEntry>> = if track_reg { [snapshot_registry_entries(ctx.registry)] } else { [] }
             let acc = eval_expr(mut ctx, mut env, td.body)
+            if track_reg { branch_regs.push(snapshot_registry_entries(ctx.registry)) }
             for ci in 0..td.catches.len() {
+                if track_reg { restore_registry_entries(mut ctx.registry, pre_reg.view_of()) }
                 let c_env = LocalEnv.clone_env(env)
                 c_env.vals.insert(td.catches[ci].binding, ctx.arena.any_id)
                 acc = katamari.types.domain.join(mut ctx.arena, acc, eval_expr(mut ctx, mut c_env, td.catches[ci].body))
+                if track_reg { branch_regs.push(snapshot_registry_entries(ctx.registry)) }
+            }
+            if track_reg {
+                join_registry_entries(mut ctx, branch_regs.view_of())
             }
             if td.finally_expr is .Some(fe) {
                 let _ = eval_expr(mut ctx, mut env, fe)
@@ -2858,6 +2969,28 @@ priv fn eval_call(
                     }
                     return ctx.arena.bits_val(katamari.types.domain.TypeBits.vector())
                 }
+                .Apply if args.len() >= 1 => {
+                    for i in 0..args.len() { let _ = eval_expr(mut ctx, mut env, args[i]) }
+                    if ctx.fn_body_depth == 0u32 {
+                        let callee_cur = unwrap_meta_do(ctx.prog, args[0])
+                        if ctx.prog.exprs[callee_cur.index].kind is .Global(ag) {
+                            let is_reg = is_katamari_types_global(ctx.prog, ag, "register!")
+                                || is_katamari_types_global(ctx.prog, ag, "register-schema!")
+                                || ctx.fn_schema_writes.contains(ag)
+                            if is_reg {
+                                for ei in 0..ctx.registry.entries.len() {
+                                    let enm = ctx.registry.entries[ei].name.clone()
+                                    let _ = ctx.redefined_schemas.insert(enm.clone())
+                                    let _ = ctx.removed_schemas.insert(enm)
+                                }
+                                ctx.registry.entries.clear()
+                                ctx.all_schemas_invalidated = true
+                                ctx.clear_persisted_schemas = true
+                            }
+                        }
+                    }
+                    return ctx.arena.any_id
+                }
                 .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual | .IsString | .IsInt | .IsNumber | .IsBoolean | .IsNil | .IsSome | .IsVector | .IsMap | .IsSet | .IsKeyword | .IsSymbol | .IsFn => {
                     for i in 0..args.len() { let _ = eval_expr(mut ctx, mut env, args[i]) }
                     return ctx.arena.bool_id
@@ -2878,35 +3011,47 @@ priv fn eval_call(
                     .Keyword(kid) => named_literal_str(ctx.prog, kid, false)
                     _ => ""
                 }
-                if !nm.is_empty() && ctx.fn_body_depth == 0u32 {
-                    let schema_rhs = args[1]
-                    let sr_cur = unwrap_meta_do(ctx.prog, schema_rhs)
-                    if ctx.prog.exprs[sr_cur.index].kind is .Global(sg) {
-                        if ctx.flow_def_init.lookup(sg) is .Some(def_rhs) {
-                            schema_rhs = def_rhs
-                        } else if ctx.global_def_init.lookup(sg) is .Some(def_rhs2) {
-                            schema_rhs = def_rhs2
+                if ctx.fn_body_depth == 0u32 {
+                    if nm.is_empty() {
+                        // Computed registration name: conservatively invalidate all registry facts (`B5`).
+                        for ei in 0..ctx.registry.entries.len() {
+                            let enm = ctx.registry.entries[ei].name.clone()
+                            let _ = ctx.redefined_schemas.insert(enm.clone())
+                            let _ = ctx.removed_schemas.insert(enm)
                         }
-                    }
-                    if ctx.registry.lookup(nm).is_some() {
-                        let _ = ctx.redefined_schemas.insert(nm.clone())
-                    }
-                    match ir_parse_schema(ctx.prog, schema_rhs, ctx.schema_global_names, 0) {
-                        .Some(sch) => {
-                            let _ = ctx.removed_schemas.remove(nm)
-                            ctx.registry.define(nm, move sch)
-                            for gi in 0..ctx.prog.globals.len() {
-                                if ctx.prog.globals[gi].name == nm {
-                                    let sg = light_cljs.ir.GlobalId { index: gi }
-                                    ctx.schema_global_names.insert(sg, nm.clone())
-                                    ctx.schema_name_globals.insert(nm.clone(), sg)
-                                }
+                        ctx.registry.entries.clear()
+                        ctx.all_schemas_invalidated = true
+                        ctx.clear_persisted_schemas = true
+                    } else {
+                        let schema_rhs = args[1]
+                        let sr_cur = unwrap_meta_do(ctx.prog, schema_rhs)
+                        if ctx.prog.exprs[sr_cur.index].kind is .Global(sg) {
+                            if ctx.flow_def_init.lookup(sg) is .Some(def_rhs) {
+                                schema_rhs = def_rhs
+                            } else if ctx.global_def_init.lookup(sg) is .Some(def_rhs2) {
+                                schema_rhs = def_rhs2
                             }
                         }
-                        .None => {
-                            // Remove stale schema on dynamic/unparseable re-registration (`B5`) instead of defining .Any.
-                            ctx.registry.remove(nm)
-                            let _ = ctx.removed_schemas.insert(nm)
+                        if ctx.registry.lookup(nm).is_some() {
+                            let _ = ctx.redefined_schemas.insert(nm.clone())
+                        }
+                        match ir_parse_schema(ctx.prog, schema_rhs, ctx.schema_global_names, 0) {
+                            .Some(sch) => {
+                                let _ = ctx.removed_schemas.remove(nm)
+                                ctx.registry.define(nm, move sch)
+                                for gi in 0..ctx.prog.globals.len() {
+                                    if ctx.prog.globals[gi].name == nm {
+                                        let sg = light_cljs.ir.GlobalId { index: gi }
+                                        ctx.schema_global_names.insert(sg, nm.clone())
+                                        ctx.schema_name_globals.insert(nm.clone(), sg)
+                                    }
+                                }
+                            }
+                            .None => {
+                                // Remove stale schema on dynamic/unparseable re-registration (`B5`) instead of defining .Any.
+                                ctx.registry.remove(nm)
+                                let _ = ctx.removed_schemas.insert(nm)
+                            }
                         }
                     }
                 }
@@ -3014,6 +3159,8 @@ priv fn eval_call(
                                 let _ = ctx.removed_schemas.insert(nm)
                             }
                             ctx.registry.entries.clear()
+                            ctx.all_schemas_invalidated = true
+                            ctx.clear_persisted_schemas = true
                         } else {
                             ctx.registry.remove(ws[wi])
                             let _ = ctx.redefined_schemas.insert(ws[wi].clone())
@@ -3024,12 +3171,16 @@ priv fn eval_call(
             }
             // Check ::t/sig contract calls for proof-based wrapper elision (C6: never reuse after a failing visit).
             if ctx.sig_contracts.get_view(g) is .Some(sc) && sc.args.len() == arg_vals.len() {
-                let schema_invalid = for i in 0..sc.args.len() {
-                    if sc.args[i].schema_global is .Some(sg) {
-                        if ctx.invalidated_globals.contains(sg) { break true }
-                    }
-                    if schema_refs_any(sc.args[i].schema, ctx.redefined_schemas) { break true }
-                } else { false }
+                let schema_invalid = schema_refs_any(sc.ret, ctx.redefined_schemas)
+                    || (ctx.all_schemas_invalidated && schema_has_ref(sc.ret))
+                    || (!(sc.ret is .Infer) && !(sc.ret is .Any) && !ctx.sig_ret_proven.contains(g))
+                    || for i in 0..sc.args.len() {
+                        if sc.args[i].schema_global is .Some(sg) {
+                            if ctx.invalidated_globals.contains(sg) { break true }
+                        }
+                        if schema_refs_any(sc.args[i].schema, ctx.redefined_schemas) { break true }
+                        if ctx.all_schemas_invalidated && schema_has_ref(sc.args[i].schema) { break true }
+                    } else { false }
                 let all_ok = !schema_invalid && for i in 0..arg_vals.len() {
                     if !(katamari.types.check.check_subtype(ctx.arena, ctx.registry, arg_vals[i], sc.args[i].schema) is .Ok) {
                         break false
@@ -3437,60 +3588,70 @@ priv fn detect_buf_chains(mut ctx: AnalysisCtx) {
 // Contract checking & ::t/sig wrapper injection
 // =============================================================================
 
+priv fn check_single_sig_contract(mut ctx: AnalysisCtx, g: light_cljs.ir.GlobalId, init_id: light_cljs.ir.ExprId) {
+    let .Some(sc) = ctx.sig_contracts.get_view(g) else { return }
+    let gname = ctx.prog.globals[g.index].name.clone()
+    let _ = ctx.emit_plan.sig_wrappers.insert(g)
+    if sc.ret is .Infer {
+        let _ = ctx.sig_ret_proven.insert(g)
+        return
+    }
+    let .Some((_, method)) = unwrap_single_fn(ctx.prog, init_id) else { return }
+    let body_val = if method.body.index < ctx.expr_types.len() {
+        ctx.expr_types[method.body.index]
+    } else {
+        ctx.arena.any_id
+    }
+    match katamari.types.check.check_subtype(ctx.arena, ctx.registry, body_val, sc.ret) {
+        .Ok => {
+            let _ = ctx.sig_ret_proven.insert(g)
+        }
+        .Mismatch { reason, counterexample, expected, actual } => {
+            let _ = ctx.sig_ret_proven.remove(g)
+            let ce = counterexample
+            let body_cur = unwrap_meta_do(ctx.prog, method.body)
+            if ce == "nil" {
+                let field_key = find_first_field_key(ctx.prog, body_cur)
+                if field_key is .Some(fk) && !sc.args.is_empty() {
+                    let synthesized = katamari.types.check.synthesize_order_counterexample(ctx.registry, sc.args[0].schema, fk)
+                    if !synthesized.is_empty() { ce = synthesized }
+                }
+            }
+            push_diag_unique(mut ctx, KatamariDiagnostic {
+                kind: .ContractMismatch,
+                is_error: true,
+                message: "$gname violates ::t/sig: $reason (expected $expected, got $actual; counterexample: $ce)",
+                span: ctx.prog.exprs[init_id.index].span,
+                source_index: ctx.prog.exprs[init_id.index].source_index,
+                counterexample: ce,
+                hole_solution: .None,
+                producer_consumer: .None
+            })
+        }
+        .Unsupported { reason } => {
+            let _ = ctx.sig_ret_proven.remove(g)
+            push_diag_unique(mut ctx, KatamariDiagnostic {
+                kind: .ContractMismatch,
+                is_error: true,
+                message: "$gname ::t/sig check unsupported: $reason",
+                span: ctx.prog.exprs[init_id.index].span,
+                source_index: ctx.prog.exprs[init_id.index].source_index,
+                counterexample: "",
+                hole_solution: .None,
+                producer_consumer: .None
+            })
+        }
+    }
+}
+
 priv fn check_sig_contracts(mut ctx: AnalysisCtx) {
     let g_keys = ctx.sig_contracts.keys_view()
     for i in 0..g_keys.len() {
         let g = g_keys[i]
-        let .Some(sc) = ctx.sig_contracts.get_view(g) else { continue }
-        let gname = ctx.prog.globals[g.index].name.clone()
-        // Always guard every ::t/sig public entry with validate! (proven internal
-        // call sites may bypass via unchecked helper when optimization is enabled).
         let _ = ctx.emit_plan.sig_wrappers.insert(g)
-        if sc.ret is .Infer { continue }
+        if ctx.sig_checked_in_final.contains(g) { continue }
         let .Some(init_id) = ctx.global_def_init.lookup(g) else { continue }
-        let .Some((_, method)) = unwrap_single_fn(ctx.prog, init_id) else { continue }
-        let body_val = if method.body.index < ctx.expr_types.len() {
-            ctx.expr_types[method.body.index]
-        } else {
-            ctx.arena.any_id
-        }
-        match katamari.types.check.check_subtype(ctx.arena, ctx.registry, body_val, sc.ret) {
-            .Ok => ()
-            .Mismatch { reason, counterexample, expected, actual } => {
-                let ce = counterexample
-                // Synthesize concrete input counterexample when `(first (:items order))` returns nil.
-                let body_cur = unwrap_meta_do(ctx.prog, method.body)
-                if ce == "nil" {
-                    let field_key = find_first_field_key(ctx.prog, body_cur)
-                    if field_key is .Some(fk) && !sc.args.is_empty() {
-                        let synthesized = katamari.types.check.synthesize_order_counterexample(ctx.registry, sc.args[0].schema, fk)
-                        if !synthesized.is_empty() { ce = synthesized }
-                    }
-                }
-                push_diag_unique(mut ctx, KatamariDiagnostic {
-                    kind: .ContractMismatch,
-                    is_error: true,
-                    message: "$gname violates ::t/sig: $reason (expected $expected, got $actual; counterexample: $ce)",
-                    span: ctx.prog.exprs[init_id.index].span,
-                    source_index: ctx.prog.exprs[init_id.index].source_index,
-                    counterexample: ce,
-                    hole_solution: .None,
-                    producer_consumer: .None
-                })
-            }
-            .Unsupported { reason } => {
-                push_diag_unique(mut ctx, KatamariDiagnostic {
-                    kind: .ContractMismatch,
-                    is_error: true,
-                    message: "$gname ::t/sig check unsupported: $reason",
-                    span: ctx.prog.exprs[init_id.index].span,
-                    source_index: ctx.prog.exprs[init_id.index].source_index,
-                    counterexample: "",
-                    hole_solution: .None,
-                    producer_consumer: .None
-                })
-            }
-        }
+        check_single_sig_contract(mut ctx, g, init_id)
     }
 }
 
@@ -3808,63 +3969,6 @@ priv fn schema_refs_any(s: katamari.types.schema.Schema, names: Set<str>) -> boo
     }
 }
 
-priv fn resolve_acyclic_schema(
-    reg: katamari.types.schema.SchemaRegistry,
-    s: katamari.types.schema.Schema,
-    depth: u32,
-    visiting: [str]
-) -> Option<katamari.types.schema.Schema> {
-    if depth >= 16u32 { return .None }
-    match s {
-        .Ref(rn) => {
-            for v in visiting { if v == rn { return .None } }
-            let .Some(target) = reg.lookup(rn) else { return .None }
-            let next_v: Vec<str> = []
-            for v in visiting { next_v.push(v.clone()) }
-            next_v.push(rn.clone())
-            resolve_acyclic_schema(reg, target, depth + 1u32, next_v.view_of())
-        }
-        .Vector { min, max, elem } => match resolve_acyclic_schema(reg, elem.view(), depth + 1u32, visiting) {
-            .Some(e) => .Some(.Vector { min, max, elem: std.Box.new(move e) })
-            .None => .None
-        }
-        .Set(elem) => match resolve_acyclic_schema(reg, elem.view(), depth + 1u32, visiting) {
-            .Some(e) => .Some(.Set(std.Box.new(move e)))
-            .None => .None
-        }
-        .Sequential(elem) => match resolve_acyclic_schema(reg, elem.view(), depth + 1u32, visiting) {
-            .Some(e) => .Some(.Sequential(std.Box.new(move e)))
-            .None => .None
-        }
-        .Maybe(inner) => match resolve_acyclic_schema(reg, inner.view(), depth + 1u32, visiting) {
-            .Some(e) => .Some(.Maybe(std.Box.new(move e)))
-            .None => .None
-        }
-        .Map { closed, fields } => {
-            let nf: Vec<katamari.types.schema.MapField> = []
-            for f in fields {
-                match resolve_acyclic_schema(reg, f.schema, depth + 1u32, visiting) {
-                    .Some(fs) => nf.push(katamari.types.schema.MapField { key: f.key.clone(), optional: f.optional, schema: move fs })
-                    .None => return .None
-                }
-            }
-            .Some(.Map { closed, fields: move nf })
-        }
-        .Or(bs) => {
-            let nb: Vec<katamari.types.schema.Schema> = []
-            for b in bs {
-                match resolve_acyclic_schema(reg, b, depth + 1u32, visiting) {
-                    .Some(bs2) => nb.push(move bs2)
-                    .None => return .None
-                }
-            }
-            .Some(.Or(move nb))
-        }
-        .Fn { .. } => .None
-        other => .Some(other.clone_val())
-    }
-}
-
 priv fn collect_fn_schema_writes(
     prog: light_cljs.ir.Program,
     root: light_cljs.ir.ExprId,
@@ -3899,9 +4003,9 @@ priv fn collect_fn_schema_writes(
     }
 }
 
-priv fn find_or_add_validate_global(mut prog: light_cljs.ir.Program) -> light_cljs.ir.GlobalId {
+priv fn find_or_add_katamari_global(mut prog: light_cljs.ir.Program, name: str) -> light_cljs.ir.GlobalId {
     for gi in 0..prog.globals.len() {
-        if is_katamari_types_global(prog, light_cljs.ir.GlobalId { index: gi }, "validate!") {
+        if is_katamari_types_global(prog, light_cljs.ir.GlobalId { index: gi }, name) {
             return light_cljs.ir.GlobalId { index: gi }
         }
     }
@@ -3915,17 +4019,17 @@ priv fn find_or_add_validate_global(mut prog: light_cljs.ir.Program) -> light_cl
         boolean_tag: false,
         metadata: .None,
         ns: "katamari.types",
-        name: "validate!",
+        name: name.clone(),
         span: katamari.tokenizer.Span { start: 0, end: 0 },
         source_index: 0
     })
     gid
 }
 
-/// Injects runtime `katamari.types/validate!` entry wrappers for every `::t/sig`
-/// function in `sig_wrappers` (supporting literal, named, and mixed schemas across
-/// all optimization levels and `--no-katamari-opt`). Only redirects proven, non-disproven
-/// internal call sites to an unchecked helper when `no_katamari_opt` is false.
+/// Injects runtime `katamari.types/validate!` + frozen-registry `validate-with-registry!`
+/// entry wrappers for every `::t/sig` function in `sig_wrappers` (supporting literal, named,
+/// cyclic, and arbitrary-depth schemas across all optimization levels and `--no-katamari-opt`).
+/// Only redirects proven, non-disproven internal call sites to an unchecked helper when `no_katamari_opt` is false.
 priv fn inject_sig_wrappers(
     mut prog: light_cljs.ir.Program,
     global_def_init: Map<light_cljs.ir.GlobalId, light_cljs.ir.ExprId>,
@@ -3936,7 +4040,9 @@ priv fn inject_sig_wrappers(
 ) {
     let w_items = plan.sig_wrappers.items_view()
     if w_items.is_empty() { return }
-    let validate_g = find_or_add_validate_global(mut prog)
+    let validate_g = find_or_add_katamari_global(mut prog, "validate!")
+    let snap_reg_g = find_or_add_katamari_global(mut prog, "snapshot-registry")
+    let val_reg_g = find_or_add_katamari_global(mut prog, "validate-with-registry!")
     let redirected: Map<light_cljs.ir.GlobalId, light_cljs.ir.GlobalId> = Map.new()
     for wi in 0..w_items.len() {
         let g = w_items[wi]
@@ -3958,14 +4064,27 @@ priv fn inject_sig_wrappers(
         } else { false }
         let impl_copy = light_cljs.ir.ExprId { index: prog.exprs.len() }
         prog.exprs.push(prog.exprs[def_init_id.index])
-        // Always capture the original implementation in a fresh local binding so
-        // `(def g f)` + redefining `f` preserves `g`'s identity and semantics (`C5`).
+        // Capture implementation, frozen registry snapshot, and definition-time schema values
+        // in fresh outer locals so cyclic/deep ref graphs and redefinitions remain sound (`B5`/`B3`).
         let impl_lid = light_cljs.ir.LocalId { index: prog.locals.len() }
-        prog.locals.push(light_cljs.ir.LocalBinding {
-            name: "__kt_impl_${wi}",
-            span: sp,
-            source_index: src_idx
-        })
+        prog.locals.push(light_cljs.ir.LocalBinding { name: "__kt_impl_${wi}", span: sp, source_index: src_idx })
+        let outer_inits: Vec<light_cljs.ir.LocalInit> = [light_cljs.ir.LocalInit { local: impl_lid, init: impl_copy }]
+        let captures: Vec<light_cljs.ir.LocalId> = [impl_lid]
+        let needs_reg_snap = schema_has_ref(sc.ret) || for pi in 0..sc.args.len() {
+            if schema_has_ref(sc.args[pi].schema) || sc.args[pi].schema_global.is_some() { break true }
+        } else { false }
+        let reg_lid_opt: Option<light_cljs.ir.LocalId> = if needs_reg_snap {
+            let r_lid = light_cljs.ir.LocalId { index: prog.locals.len() }
+            prog.locals.push(light_cljs.ir.LocalBinding { name: "__kt_reg_${wi}", span: sp, source_index: src_idx })
+            let snap_fn = push_ir_expr(mut prog, .Global(snap_reg_g), sp, src_idx, ch)
+            let empty_args = prog.push_expr_slice([])
+            let snap_call = push_ir_expr(mut prog, .Call { callee: snap_fn, args: empty_args }, sp, src_idx, ch)
+            outer_inits.push(light_cljs.ir.LocalInit { local: r_lid, init: snap_call })
+            captures.push(r_lid)
+            .Some(r_lid)
+        } else {
+            .None
+        }
         let stmts: Vec<light_cljs.ir.ExprId> = []
         let param_locals: Vec<light_cljs.ir.LocalId> = []
         for pi in 0..sc.args.len() {
@@ -3986,11 +4105,20 @@ priv fn inject_sig_wrappers(
             let call_v = light_cljs.ir.ExprId { index: prog.exprs.len() }
             prog.exprs.push(light_cljs.ir.Expr { kind: .Call { callee: v_expr, args: a_sp }, span: sp, source_index: src_idx, context: .Discard, compile_half: ch })
             stmts.push(call_v)
-            if sc.args[pi].snapshot_schema is .Some(snap_sc) {
-                let vs_expr = push_ir_expr(mut prog, .Global(validate_g), sp, src_idx, ch)
-                let snap_ir = build_schema_ir_expr(mut prog, snap_sc, schema_name_globals, sp, src_idx, ch)
+            if reg_lid_opt is .Some(r_lid) && (schema_has_ref(sc.args[pi].schema) || sc.args[pi].schema_global.is_some()) {
+                let snap_p_lid = light_cljs.ir.LocalId { index: prog.locals.len() }
+                prog.locals.push(light_cljs.ir.LocalBinding { name: "__kt_s${pi}_${wi}", span: sp, source_index: src_idx })
+                let snap_s_expr = match sc.args[pi].schema_global {
+                    .Some(sg) => push_ir_expr(mut prog, .Global(sg), sp, src_idx, ch)
+                    .None => build_schema_ir_expr(mut prog, sc.args[pi].schema, schema_name_globals, sp, src_idx, ch)
+                }
+                outer_inits.push(light_cljs.ir.LocalInit { local: snap_p_lid, init: snap_s_expr })
+                captures.push(snap_p_lid)
+                let vs_expr = push_ir_expr(mut prog, .Global(val_reg_g), sp, src_idx, ch)
+                let vr_expr = push_ir_expr(mut prog, .Local(r_lid), sp, src_idx, ch)
+                let vsc_expr = push_ir_expr(mut prog, .Local(snap_p_lid), sp, src_idx, ch)
                 let ps_expr = push_ir_expr(mut prog, .Local(new_lid), sp, src_idx, ch)
-                let as_sp = prog.push_expr2(snap_ir, ps_expr)
+                let as_sp = prog.push_expr_slice([vr_expr, vsc_expr, ps_expr])
                 let call_vs = light_cljs.ir.ExprId { index: prog.exprs.len() }
                 prog.exprs.push(light_cljs.ir.Expr { kind: .Call { callee: vs_expr, args: as_sp }, span: sp, source_index: src_idx, context: .Discard, compile_half: ch })
                 stmts.push(call_vs)
@@ -4010,10 +4138,16 @@ priv fn inject_sig_wrappers(
             let r_sp = prog.push_expr2(r_s_expr, call_u)
             let call_rv = light_cljs.ir.ExprId { index: prog.exprs.len() }
             prog.exprs.push(light_cljs.ir.Expr { kind: .Call { callee: rv_expr, args: r_sp }, span: sp, source_index: src_idx, context: .Return, compile_half: ch })
-            if sc.ret_snapshot is .Some(rs) {
-                let rvs_expr = push_ir_expr(mut prog, .Global(validate_g), sp, src_idx, ch)
-                let rs_ir = build_schema_ir_expr(mut prog, rs, schema_name_globals, sp, src_idx, ch)
-                let rs_sp = prog.push_expr2(rs_ir, call_rv)
+            if reg_lid_opt is .Some(r_lid) && schema_has_ref(sc.ret) {
+                let snap_r_lid = light_cljs.ir.LocalId { index: prog.locals.len() }
+                prog.locals.push(light_cljs.ir.LocalBinding { name: "__kt_r_${wi}", span: sp, source_index: src_idx })
+                let snap_r_expr = build_schema_ir_expr(mut prog, sc.ret, schema_name_globals, sp, src_idx, ch)
+                outer_inits.push(light_cljs.ir.LocalInit { local: snap_r_lid, init: snap_r_expr })
+                captures.push(snap_r_lid)
+                let rvs_expr = push_ir_expr(mut prog, .Global(val_reg_g), sp, src_idx, ch)
+                let rvr_expr = push_ir_expr(mut prog, .Local(r_lid), sp, src_idx, ch)
+                let rvsc_expr = push_ir_expr(mut prog, .Local(snap_r_lid), sp, src_idx, ch)
+                let rs_sp = prog.push_expr_slice([rvr_expr, rvsc_expr, call_rv])
                 let call_rvs = light_cljs.ir.ExprId { index: prog.exprs.len() }
                 prog.exprs.push(light_cljs.ir.Expr { kind: .Call { callee: rvs_expr, args: rs_sp }, span: sp, source_index: src_idx, context: .Return, compile_half: ch })
                 call_rvs
@@ -4047,12 +4181,12 @@ priv fn inject_sig_wrappers(
                 rest: .None,
                 body: body_do,
                 target: rt_id,
-                captures: [impl_lid],
+                captures,
                 asynchronous: false
             }]
         })
         let wrap_fn = push_ir_expr(mut prog, .Fn(fn_data_id), sp, src_idx, ch)
-        let bind_sp = prog.push_local_init1(light_cljs.ir.LocalInit { local: impl_lid, init: impl_copy })
+        let bind_sp = prog.push_local_inits(outer_inits.view_of())
         let wrap_let = push_ir_expr(mut prog, .Let { bindings: bind_sp, body: wrap_fn }, sp, src_idx, ch)
         let wrap_def = light_cljs.ir.ExprId { index: prog.exprs.len() }
         prog.exprs.push(light_cljs.ir.Expr {
@@ -4156,12 +4290,17 @@ pub fn wrap_interactive_program_with_schemas(
     let plan = ctx.emit_plan
     let out_reg = ctx.registry
     let removed = ctx.removed_schemas
+    let clear_all = ctx.clear_persisted_schemas
     prog = move checked_prog
     if err_opt is .Some(msg) {
         return .Err(msg)
     }
-    for rn in removed.items_view() {
-        persisted.remove(rn)
+    if clear_all {
+        persisted.entries.clear()
+    } else {
+        for rn in removed.items_view() {
+            persisted.remove(rn)
+        }
     }
     for ei in 0..out_reg.entries.len() {
         persisted.define(out_reg.entries[ei].name.clone(), out_reg.entries[ei].schema.clone_val())
@@ -4382,10 +4521,10 @@ priv fn run_katamari_core(
     let any_dynamic_fn_write = false
     let top_register_calls: Vec<light_cljs.ir.ExprId> = []
     if e_len > 0 {
-        let tl_stack: Vec<light_cljs.ir.ExprId> = [prog.root]
+        let tl_stack: Vec<(light_cljs.ir.ExprId, bool)> = [(prog.root, false)]
         let tl_children: Vec<light_cljs.ir.ExprId> = []
         while !tl_stack.is_empty() {
-            let cur = tl_stack.pop() catch { std.NotFound { .. } => break }
+            let (cur, in_branch) = tl_stack.pop() catch { std.NotFound { .. } => break }
             let kind = prog.exprs[cur.index].kind
             if kind is .Def { global, init, .. } {
                 if init.to_opt() is .Some(init_id) {
@@ -4428,18 +4567,51 @@ priv fn run_katamari_core(
                             .Keyword(kid) => named_literal_str(prog, kid, false)
                             _ => ""
                         }
-                        if !nm.is_empty() {
+                        if nm.is_empty() {
+                            any_dynamic_fn_write = true
+                        } else if in_branch {
+                            let _ = fn_mutated_schemas.insert(nm)
+                        } else {
                             let c = register_counts.lookup(nm) ?? 0u32
                             register_counts.insert(nm, c + 1u32)
                             top_register_calls.push(cur)
                         }
+                    } else {
+                        any_dynamic_fn_write = true
                     }
                 }
             }
-            tl_children.clear()
-            light_cljs.program_fragment.push_children_fast(prog, kind, mut tl_children)
-            for ci in 0..tl_children.len() {
-                tl_stack.push(tl_children[ci])
+            match kind {
+                .If { test_expr, yes, no } => {
+                    tl_stack.push((test_expr, in_branch))
+                    tl_stack.push((yes, true))
+                    tl_stack.push((no, true))
+                }
+                .Case { test_expr, branches, default_branch, .. } => {
+                    tl_stack.push((test_expr, in_branch))
+                    let bs = prog.expr_pair_slice(branches)
+                    for bi in 0..bs.len() {
+                        tl_stack.push((bs[bi].first, true))
+                        tl_stack.push((bs[bi].second, true))
+                    }
+                    if default_branch.to_opt() is .Some(db) {
+                        tl_stack.push((db, true))
+                    }
+                }
+                .Try(_) | .Loop { .. } => {
+                    tl_children.clear()
+                    light_cljs.program_fragment.push_children_fast(prog, kind, mut tl_children)
+                    for ci in 0..tl_children.len() {
+                        tl_stack.push((tl_children[ci], true))
+                    }
+                }
+                _ => {
+                    tl_children.clear()
+                    light_cljs.program_fragment.push_children_fast(prog, kind, mut tl_children)
+                    for ci in 0..tl_children.len() {
+                        tl_stack.push((tl_children[ci], in_branch))
+                    }
+                }
             }
         }
     }
@@ -4528,11 +4700,10 @@ priv fn run_katamari_core(
                                     index: ai,
                                     schema: args[ai].clone_val(),
                                     schema_global: sg_opt,
-                                    schema_name: sname,
-                                    snapshot_schema: .None
+                                    schema_name: sname
                                 })
                             }
-                            sig_contracts.insert(gid, SigContract { global: gid, args: specs, ret: ret.view().clone_val(), ret_snapshot: .None })
+                            sig_contracts.insert(gid, SigContract { global: gid, args: specs, ret: ret.view().clone_val() })
                         }
                     }
                     _ => {
@@ -4629,6 +4800,10 @@ priv fn run_katamari_core(
         fn_schema_writes,
         redefined_schemas: pre_redefined,
         removed_schemas: Set.new(),
+        sig_ret_proven: Set.new(),
+        sig_checked_in_final: Set.new(),
+        all_schemas_invalidated: false,
+        clear_persisted_schemas: false,
         final_pass: false,
         round_num: 0,
         no_katamari_opt
@@ -4651,26 +4826,20 @@ priv fn run_katamari_core(
             })
         }
         for round in 0..4 {
-            ctx.registry.entries.clear()
-            for ei in 0..seed_entries.len() {
-                ctx.registry.entries.push(katamari.types.schema.SchemaEntry {
-                    name: seed_entries[ei].name.clone(),
-                    schema: seed_entries[ei].schema.clone_val()
-                })
-            }
+            restore_registry_entries(mut ctx.registry, seed_entries.view_of())
+            ctx.all_schemas_invalidated = false
+            ctx.clear_persisted_schemas = false
             ctx.round_num = round.to_u32()
             ctx.final_pass = false
             let env = LocalEnv.empty()
             let _ = eval_expr(mut ctx, mut env, ctx.prog.root)
         }
-        ctx.registry.entries.clear()
-        for ei in 0..seed_entries.len() {
-            ctx.registry.entries.push(katamari.types.schema.SchemaEntry {
-                name: seed_entries[ei].name.clone(),
-                schema: seed_entries[ei].schema.clone_val()
-            })
-        }
+        restore_registry_entries(mut ctx.registry, seed_entries.view_of())
         ctx.removed_schemas.clear()
+        ctx.all_schemas_invalidated = false
+        ctx.clear_persisted_schemas = false
+        ctx.sig_ret_proven.clear()
+        ctx.sig_checked_in_final.clear()
         ctx.round_num = 4
         ctx.final_pass = true
         let env_final = LocalEnv.empty()
