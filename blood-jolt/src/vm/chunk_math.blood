@@ -20,6 +20,11 @@ pub struct Program {
     guard_count: u64
     var_ids: [u32; 4]
     roots: [u64; 4]
+    // A short scalar program may also serve as a guarded native leaf.
+    // Retain its nested call count and a single stable child prototype.
+    callee: u32 = jolt.vm.value.NO_ID
+    calls: u16 = 0
+    returns: u16 = 0
 }
 
 // Outside the fixnum range, hence unusable as a successful intermediate.
@@ -119,6 +124,9 @@ pub fn prepare_mapping(
 ) -> bool {
     plan.count = 0
     plan.guard_count = 0
+    plan.callee = jolt.vm.value.NO_ID
+    plan.calls = 0
+    plan.returns = 0
     plan.comparison = .None
     plan.width = 0
     lookup = jolt.vm.value.JVal.nil()
@@ -215,8 +223,92 @@ priv fn prepare_expr(
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return false }
     let .Closure { proto_id, upvalues, .. } = vm.heap.objs[u].obj else { return false }
     if proto_id.to_u64() >= vm.protos.len() { return false }
+    if depth != 0 {
+        if plan.calls == 0 { plan.callee = proto_id }
+        else if plan.callee != proto_id { plan.callee = jolt.vm.value.NO_ID }
+        plan.calls += 1
+    }
     let p = vm.protos[proto_id.to_u64()]
     let .Some(ai) = jolt.vm.eval.select_arity(p, arity) else { return false }
+    prepare_code(mut plan, vm, p, ai, upvalues, x, y, mut next, mut lookup, depth, mut fuel)
+}
+
+// For the lazy optimizer only. Estimate the arithmetic in a small
+// straight-line body after following live numeric callees. Unknowns
+// must take the full profitability screen, including loops, captures
+// in the entry, and non-scalar operations.
+pub fn scalar_cost(vm: jolt.vm.eval.Vm, p: jolt.vm.bytecode.FnProto, ai: u64) -> Option<u64> {
+    let plan = Program.new()
+    let steps = 0u16
+    if !prepare_scalar(mut plan, vm, p, ai, mut steps) { return .None }
+    .Some(plan.count)
+}
+
+priv fn prepare_scalar(
+    mut plan: Program, vm: jolt.vm.eval.Vm, p: jolt.vm.bytecode.FnProto, ai: u64, mut steps: u16
+) -> bool {
+    if p.code.len() > 32 || !p.upvalues.is_empty() { return false }
+    let arity = p.arities[ai].param_count
+    if arity != 1 && arity != 2 { return false }
+    let next = 2u8
+    let fuel = 64u8
+    let lookup = jolt.vm.value.JVal.nil()
+    let empty = jolt.vm.heap.Captures.with_capacity(0)
+    if !prepare_code(mut plan, vm, p, ai, empty, 0, 1, mut next, mut lookup, 0, mut fuel)
+        || !lookup.is_nil() || !plan.comparison.is_none() || plan.width != 0 { return false }
+    steps = 64 - fuel.to_u16() + plan.returns
+    true
+}
+
+// Immutable, straight-line arithmetic with at most four temporary
+// results. Every observed Var has a guard, including nested reads.
+// Restrict this entry to one capture-free child so a native caller can
+// preserve its profile without materializing any intermediate frames.
+pub struct ScalarLeaf {
+    pub steps: u16
+    pub callee: u32
+    pub calls: u16
+    pub guards: Vec<(u32, u64)>
+    pub ops: Vec<u32>
+    pub values: Vec<i64>
+}
+
+pub fn scalar_leaf(vm: jolt.vm.eval.Vm, p: jolt.vm.bytecode.FnProto) -> Option<ScalarLeaf> {
+    if p.code.len() < 4 || p.code.len() > 24 || p.arities.len() != 1 || p.arities[0].entry_pc != 0
+        || !p.handlers.is_empty() || !p.upvalues.is_empty() || vm.multicore_active
+        || (p.arities[0].param_count != 1 && p.arities[0].param_count != 2) { return .None }
+    let plan = Program.new()
+    let steps = 0u16
+    if !prepare_scalar(mut plan, vm, p, 0, mut steps) || plan.count < 2 || plan.count > 5
+        || plan.guard_count > plan.var_ids.len() || plan.callee == jolt.vm.value.NO_ID
+        || plan.callee == p.id || !vm.protos[plan.callee.to_u64()].upvalues.is_empty() { return .None }
+    if plan.result != jolt.vm.bytecode.dec_a(plan.ops[plan.count - 1]).to_u64() { return .None }
+    let ops: Vec<u32> = Vec.with_capacity(plan.count)
+    for i in 0..plan.count {
+        let op = jolt.vm.bytecode.dec_op(plan.ops[i])
+        if op < jolt.vm.bytecode.OP_ADD || op > jolt.vm.bytecode.OP_MOD || op == jolt.vm.bytecode.OP_DIV { return .None }
+        ops.push(plan.ops[i])
+    }
+    let guards: Vec<(u32, u64)> = []
+    for i in 0..plan.guard_count {
+        let root = jolt.vm.value.JVal { word: plan.roots[i] }
+        if root.is_obj() {
+            let .Closure { proto_id, upvalues, .. } = vm.heap.objs[root.as_obj_id().to_u64()].obj else { return .None }
+            if proto_id != plan.callee || !upvalues.is_empty() { return .None }
+        }
+        if !guards.contains((plan.var_ids[i], root.word)) { guards.push((plan.var_ids[i], root.word)) }
+    }
+    let values: Vec<i64> = Vec.with_capacity(plan.result + 1)
+    for i in 0..(plan.result + 1) { values.push(plan.regs[i]) }
+    .Some(ScalarLeaf { steps, callee: plan.callee, calls: plan.calls, guards: move guards, ops: move ops, values: move values })
+}
+
+priv fn prepare_code(
+    mut plan: Program, vm: jolt.vm.eval.Vm, p: jolt.vm.bytecode.FnProto, ai: u64,
+    upvalues: jolt.vm.heap.Captures, x: u8, y: u8, mut next: u8, mut lookup: jolt.vm.value.JVal,
+    depth: u8, mut fuel: u8
+) -> bool {
+    let arity = p.arities[ai].param_count
     if p.arities[ai].is_variadic || !p.handlers.is_empty() || p.max_regs > 32 { return false }
 
     let callees = [jolt.vm.value.JVal.nil(); 32]
@@ -291,7 +383,11 @@ priv fn prepare_expr(
             }
             if !prepare_expr(mut plan, vm, callees[b], c.to_u16(), slots[b + 1], slots[b + c],
                 mut next, mut lookup, depth + 1, mut fuel) { return false }
-            if tail { return true }
+            if tail {
+                // A physical CALL still charges its adjacent RETURN.
+                if op == jolt.vm.bytecode.OP_CALL { plan.returns += 1 }
+                return true
+            }
             slots[a] = plan.result.to_u8()
             continue
         }
@@ -421,6 +517,55 @@ priv fn reduce_words(mut plan: Program, init: i64, words: [u64]) -> i64 {
     acc
 }
 
+priv fn numeric_batch(
+    mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal,
+    coll: jolt.vm.value.JVal, first: i64, stride: i64, n: u64
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !prepare_reducer(mut vm, f) {
+        return jolt.vm.chunk.try_reducing_steps(mut vm, f, init, coll, first, stride, n)
+    }
+    let acc = init.as_fixnum()
+    if stride == 0 {
+        let pos = first.to_u64()
+        let end = pos + n
+        while pos < end {
+            let .Some(words) = jolt.vm.ops.vec_chunk(vm.heap, coll, pos.to_u32()) else { return miss }
+            let size = std.num.min(end - pos, words.len())
+            if size == 0 { return miss }
+            acc = reduce_words(mut vm.numeric_reducer, acc, words[0..size])
+            if acc == MISS { return miss }
+            pos += size
+        }
+    } else {
+        for i in 0..n {
+            acc = run(mut vm.numeric_reducer, acc, first + i.to_i64() * stride)
+            if acc == MISS { return miss }
+        }
+    }
+    jolt.vm.value.JVal.fixnum(acc)
+}
+
+// The old whole-range helper must never report a partial success, even
+// for a previously built image. Only the indexed loop advances by BATCH.
+pub fn try_range_batch(
+    mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal,
+    coll: jolt.vm.value.JVal, start: i64
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !coll.is_obj() || start < 0 { return miss }
+    let u = coll.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
+    let .LongRange { cur, end, step, .. } = vm.heap.objs[u].obj else { return miss }
+    let len = jolt.vm.ops.range_long_count(cur, end, step)
+    if len <= jolt.vm.fold.BATCH.to_u64() { return try_indexed(mut vm, f, init, coll, start) }
+    if !init.is_fixnum() || start.to_u64() >= len || !jolt.vm.value.fits_fixnum(cur)
+        || !jolt.vm.value.fits_fixnum(end) || !jolt.vm.value.fits_fixnum(step)
+        || !jolt.vm.value.fits_fixnum(end - cur) { return miss }
+    let n = std.num.min(len - start.to_u64(), jolt.vm.fold.BATCH.to_u64())
+    numeric_batch(mut vm, f, init, coll, cur + start * step, step, n)
+}
+
 // Reduce a bounded indexed input into a numeric accumulator or a private
 // vector. Any miss drops the speculative result, so reduce can replay this
 // batch with the original arguments, including late errors or promotion.
@@ -466,26 +611,7 @@ pub fn try_indexed(
             let .Ok(x) = jolt.vm.ops.vec_nth(vm.heap, coll, first.to_u32()) else { return miss }
             if !x.is_fixnum() { return miss }
         }
-        if !prepare_reducer(mut vm, f) { return miss }
-        let acc = init.as_fixnum()
-        if stride == 0 {
-            let pos = first.to_u64()
-            let end = pos + n
-            while pos < end {
-                let .Some(words) = jolt.vm.ops.vec_chunk(vm.heap, coll, pos.to_u32()) else { return miss }
-                let size = std.num.min(end - pos, words.len())
-                if size == 0 { return miss }
-                acc = reduce_words(mut vm.numeric_reducer, acc, words[0..size])
-                if acc == MISS { return miss }
-                pos += size
-            }
-        } else {
-            for i in 0..n {
-                acc = run(mut vm.numeric_reducer, acc, first + i.to_i64() * stride)
-                if acc == MISS { return miss }
-            }
-        }
-        return jolt.vm.value.JVal.fixnum(acc)
+        return numeric_batch(mut vm, f, init, coll, first, stride, n)
     }
     let plan = Program.new()
     let next = 2u8
@@ -493,7 +619,7 @@ pub fn try_indexed(
     let lookup = miss
     if !prepare_expr(mut plan, vm, f, 2, ACCUMULATOR, 1, mut next, mut lookup, 0, mut fuel)
         || plan.edit_index == UNSET {
-        return jolt.vm.chunk.try_append_steps(mut vm, f, init, coll, first, stride, n)
+        return jolt.vm.chunk.try_reducing_steps(mut vm, f, init, coll, first, stride, n)
     }
     let .Ok(out) = jolt.vm.ops.vec_transient_checked(mut vm.heap, init) else { return miss }
     for i in 0..n {
