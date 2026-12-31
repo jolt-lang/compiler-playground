@@ -73,6 +73,9 @@ pub struct OutputStreamWriterData {
     pub buf: str
     pub closed: bool
     pub wrote_bom: bool = false
+    // A ZIP writer keeps its Path in dst_val and publishes these bytes on close.
+    zip_entry: bool = false
+    zip_bytes: Vec<u8> = []
 }
 
 pub struct StreamObjData {
@@ -1003,13 +1006,19 @@ priv fn flush_writer_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_
         if store.ext.output_stream_writers[u].closed { return .Err("IOException: Stream closed") }
         let pending = std.mem.replace(mut store.ext.output_stream_writers[u].buf, "")
         let dst = store.ext.output_stream_writers[u].dst_val
+        let zip_owned = store.ext.output_stream_writers[u].zip_entry
         let cs = store.ext.output_stream_writers[u].charset.clone()
         if !pending.is_empty() {
             let charset = if cs == "UTF-16" && store.ext.output_stream_writers[u].wrote_bom { "UTF-16BE" } else { cs }
-            let encoded = jolt.rt.jvm_io_zip_net.encode_str_charset(pending, charset)
-            write_bytes_ext_io(heap, mut store, dst, encoded)?
+            if zip_owned {
+                encode_zip_writer_bytes(mut store.ext.output_stream_writers[u].zip_bytes, pending, charset)?
+            } else {
+                let encoded = jolt.rt.jvm_io_zip_net.encode_str_charset(pending, charset)
+                write_bytes_ext_io(heap, mut store, dst, encoded)?
+            }
             store.ext.output_stream_writers[u].wrote_bom = true
         }
+        if zip_owned { return .Ok(()) }
         return flush_output_stream_io(heap, mut store, dst)
     }
     if k == JVM_KIND_BUFFERED_WRITER && u < store.ext.buffered_writers.len() {
@@ -1053,7 +1062,13 @@ priv fn close_writer_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_
             let flushed = flush_writer_io(mut heap, mut store, writer_val)
             store.ext.output_stream_writers[u].closed = true
             let dst = store.ext.output_stream_writers[u].dst_val
-            let closed = close_output_stream_io(heap, mut store, dst)
+            let closed = if store.ext.output_stream_writers[u].zip_entry {
+                let bytes = std.mem.replace(mut store.ext.output_stream_writers[u].zip_bytes, [])
+                store.ext.output_stream_writers[u].dst_val = jolt.vm.value.JVal.nil()
+                jolt.rt.jvm_io_zip_net.zipfs_write_entry_bytes(heap, mut store, dst, move bytes)
+            } else {
+                close_output_stream_io(heap, mut store, dst)
+            }
             flushed?
             closed?
         }
@@ -1706,7 +1721,7 @@ priv fn dispatch_bw_method_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if method == "newLine" && args.is_empty() {
-        store.ext.buffered_writers[u].buf.push("\n")
+        store.ext.buffered_writers[u].buf.push(jolt.rt.jvm_time_io.system_line_separator())
         return .Ok(jolt.vm.value.JVal.nil())
     }
     if method == "write" && (args.len() == 1 || args.len() == 3) {
@@ -2527,6 +2542,23 @@ priv fn collect_iterable_strings(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio
     .Ok(move out)
 }
 
+priv fn encode_zip_writer_bytes(mut bytes: Vec<u8>, text: str, charset: str) -> Result<(), str> {
+    if text.is_empty() { return .Ok(()) }
+    if charset == "US-ASCII" || charset == "ISO-8859-1" {
+        let limit: u32 = if charset == "US-ASCII" { 128 } else { 256 }
+        for cp in text.chars() {
+            if cp >= limit {
+                let units: u32 = if cp > 0xffffu32 { 2 } else { 1 }
+                return .Err("UnmappableCharacterException: Input length = $units")
+            }
+            bytes.push(cp.to_u8())
+        }
+    } else {
+        Vec.append_copy(mut bytes, jolt.rt.jvm_io_zip_net.encode_str_charset(text, charset))
+    }
+    .Ok(())
+}
+
 priv fn walk_dir_dfs_io(
     p: str,
     depth: i64,
@@ -2626,9 +2658,6 @@ pub fn try_dispatch_files_static_io(mut heap: jolt.vm.heap.Heap, mut store: jolt
     }
     // Files/write(Path, Iterable, [Charset], OpenOption...) — only intercept when arg1 is NOT byte[]
     if member == "write" && args.len() >= 2 && !is_byte_array_val(heap, store, args[1]) {
-        if zip_fs.is_some() {
-            return .Some(.Err("UnsupportedOperationException: iterable writes to ZipFileSystem"))
-        }
         let p = match arg_str(heap, store, args[0]) { .Ok(s) => s, .Err(e) => return .Some(.Err(e)) }
         let lines = match collect_iterable_strings(heap, store, args[1]) {
             .Ok(ls) => move ls
@@ -2648,9 +2677,21 @@ pub fn try_dispatch_files_static_io(mut heap: jolt.vm.heap.Heap, mut store: jolt
             .Err(e) => return .Some(.Err(e))
         }
         let out_text = ""
+        let newline = jolt.rt.jvm_time_io.system_line_separator()
         for ln in lines {
             out_text.push(ln)
-            out_text.push("\n")
+            out_text.push(newline)
+        }
+        if zip_fs is .Some(fid) {
+            let bytes = match jolt.rt.jvm_io_zip_net.zipfs_open_entry_write(store, fid, p, opts) {
+                .Ok(b) => move b
+                .Err(e) => return .Some(.Err(e))
+            }
+            let encoded = encode_zip_writer_bytes(mut bytes, out_text, cs)
+            let written = jolt.rt.jvm_io_zip_net.zipfs_write_entry_bytes(heap, mut store, args[0], move bytes)
+            if encoded is .Err(e) { return .Some(.Err(e)) }
+            if written is .Err(e) { return .Some(.Err(e)) }
+            return .Some(.Ok(args[0]))
         }
         let encoded = jolt.rt.jvm_io_zip_net.encode_str_charset(out_text, cs)
         let wr = jolt.rt.jvm_io_zip_net.write_bytes_with_open_opts_io(p, encoded, opts)
@@ -2792,9 +2833,6 @@ pub fn try_dispatch_files_static_io(mut heap: jolt.vm.heap.Heap, mut store: jolt
         return .Some(buffered_reader_new(mut heap, mut store, [isr]))
     }
     if member == "newBufferedWriter" && !args.is_empty() {
-        if zip_fs.is_some() {
-            return .Some(.Err("UnsupportedOperationException: buffered writes to ZipFileSystem"))
-        }
         let p = match arg_str(heap, store, args[0]) { .Ok(s) => s, .Err(e) => return .Some(.Err(e)) }
         let (cs, opt_start): (str, u64) = if args.len() >= 2 && is_charset_val(heap, store, args[1]) {
             let c = match jolt.rt.jvm_io_zip_net.charset_name_from_val(heap, store, args[1]) {
@@ -2809,18 +2847,28 @@ pub fn try_dispatch_files_static_io(mut heap: jolt.vm.heap.Heap, mut store: jolt
             .Ok(o) => o
             .Err(e) => return .Some(.Err(e))
         }
-        jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut store)
-        let fd = match jolt.rt.jvm_io_zip_net.open_nio_write_io(p, opts) {
-            .Ok(f) => move f
-            .Err(e) => return .Some(.Err(e))
+        let (dst, zip_bytes) = if zip_fs is .Some(fid) {
+            let bytes = match jolt.rt.jvm_io_zip_net.zipfs_open_entry_write(store, fid, p, opts) {
+                .Ok(b) => move b
+                .Err(e) => return .Some(.Err(e))
+            }
+            (args[0], move bytes)
+        } else {
+            jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut store)
+            let fd = match jolt.rt.jvm_io_zip_net.open_nio_write_io(p, opts) {
+                .Ok(f) => move f
+                .Err(e) => return .Some(.Err(e))
+            }
+            let pidx = jolt.rt.jvm_nio_util.alloc_fos_slot(mut store, jolt.rt.jvm_nio_util.FosData {
+                path: p, bytes: [], append: opts.append, closed: false, raw_fd: std.os.into_raw(move fd),
+                write_pos: 0u64, fd_backed: true
+            })
+            let fos = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM, pidx)
+            let bytes: Vec<u8> = []
+            (fos, move bytes)
         }
-        let pidx = jolt.rt.jvm_nio_util.alloc_fos_slot(mut store, jolt.rt.jvm_nio_util.FosData {
-            path: p, bytes: [], append: opts.append, closed: false, raw_fd: std.os.into_raw(move fd),
-            write_pos: 0u64, fd_backed: true
-        })
-        let fos = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_FILE_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM, pidx)
         let osw_idx = alloc_ext_slot(mut store.ext.output_stream_writers, mut store.ext.free_slots, JVM_KIND_OUTPUT_STREAM_WRITER, OutputStreamWriterData {
-            dst_val: fos, charset: move cs, buf: "", closed: false
+            dst_val: dst, charset: move cs, buf: "", closed: false, zip_entry: zip_fs.is_some(), zip_bytes: move zip_bytes
         })
         let osw = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OUTPUT_STREAM_WRITER, JVM_KIND_OUTPUT_STREAM_WRITER, osw_idx)
         return .Some(buffered_writer_new(mut heap, mut store, [osw]))
