@@ -1,0 +1,672 @@
+namespace jolt.comp.katamari_types_tests
+
+// End-to-end tests for:
+//   - embedded katamari.types runtime API (version, def, valid?, validate!, check, hole, explain)
+//   - katamari.types.malli importer (orders/check.cljc & Logseq declarations)
+//   - katamari_check compile-time checking, holes, counterexamples, checked/unchecked split, live redef
+//   - unannotated correlated pipelines (event/label?/label-lengths, case, payload, Jolt IR, broken Sample)
+//   - SSA optimizer: bit-and 0..1023 -> unchecked I64Inc (1..1024) + native execution,
+//     branch-fact non-leakage, scalar replacement, Coalton experiment 3 unpacked direct call
+//     with max_inline_depth = 0, and in-bounds? helper BCE (< eliminated, <= and other coll preserved).
+
+priv fn boot_vm() -> (jolt.vm.eval.Vm, jolt.rt.core_natives.RuntimeHost) {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    (move vm, move rt)
+}
+
+priv fn eval_clj_res(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, str> {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(jolt.vm.eval.throwable_message(vm.heap, e))
+    }
+}
+
+priv fn add_node(mut g: jolt.opt.ir.Graph, n: jolt.opt.ir.Node, fact: jolt.opt.ir.Fact) -> u32 {
+    g.add_node(n, fact, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+}
+
+priv fn add_const(mut g: jolt.opt.ir.Graph, bits: u64) -> u32 {
+    let idx = g.constants.len().to_u32()
+    g.constants.push(bits)
+    idx
+}
+
+// ============================================================================
+// 1. Embedded katamari.types runtime API
+// ============================================================================
+
+priv fn eval_file_in_loader(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("jolt_kt_eval_") catch {
+        std.sys.IoError { .. } => return .Err("TempDir failed")
+    }
+    let path = std.path.join_in(std.path.host_flavor(), tmp.path(), "prog.clj")
+    std.sys.write_text(path, src) catch {
+        std.sys.IoError { .. } => {
+            tmp.close() catch { std.sys.IoError { .. } => () }
+            return .Err("write failed")
+        }
+    }
+    let loader = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
+    let res = jolt.comp.loader.load_file_with_gc(mut loader, mut vm, path) { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        }
+    }
+    tmp.close() catch { std.sys.IoError { .. } => () }
+    match move res {
+        .Ok(v) => .Ok(v)
+        .Err(d) => .Err(d.message)
+    }
+}
+
+test "jolt_comp_katamari_types_runtime_api" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(ns kt.runtime.demo
+  (:require [katamari.types :as t]))
+
+(t/def Line [:map {:closed true} [:sku :string] [:quantity [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:rush {:optional true} :boolean] [:items [:vector {:min 1} Line]]])
+
+(let [ok {:id 1 :items [{:sku "A" :quantity 2}]}
+      bad {:id 1 :items []}]
+  (pr-str
+    {:ver t/version
+     :ok-valid (t/valid? Order ok)
+     :bad-valid (t/valid? Order bad)
+     :check-pass (t/check Order ok)
+     :validated (t/validate! Order ok)
+     :bad-err (try (t/validate! Order bad) :no-err (catch Throwable e (ex-message e)))
+     :closed-err (try (t/validate! Line {:sku "A" :quantity 1 :extra 7}) :no-err (catch Throwable e (ex-message e)))
+     :explain-has-sections (let [s (t/explain ok)]
+                             (and (clojure.string/includes? s "Values:")
+                                  (clojure.string/includes? s "Ownership/Escape:")
+                                  (clojure.string/includes? s "Representation:")))}))
+"""
+    let .Ok(res) = eval_file_in_loader(mut vm, mut rt, src) else {
+        assert false
+        return
+    }
+    let out = jolt.rt.print_read.str_val(vm.heap, res)
+    assert out.contains(":ver \"0.1.0\"")
+    assert out.contains(":ok-valid true")
+    assert out.contains(":bad-valid false")
+    assert out.contains(":bad-err \"katamari.types validation failed")
+    assert out.contains(":closed-err \"katamari.types validation failed")
+    assert out.contains(":explain-has-sections true")
+    }
+}
+
+// ============================================================================
+// 2. Compile-time katamari.types checking, counterexamples, holes & split
+// ============================================================================
+
+test "jolt_comp_katamari_types_contracts_holes_and_split" {
+    // 2a. Explicit contract failure on first-sku when :min 1 is removed -> counterexample {:id 1 :items []}
+    let bad_order_src = """
+(t/def Line [:map {:closed true} [:sku :string] [:quantity [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector Line]]])
+(defn first-sku {::t/sig [:-> Order :string]} [order]
+  (:sku (first (:items order))))
+"""
+    let rep_bad = jolt.comp.katamari_check.analyze_source_program(bad_order_src)
+    let saw_ce = false
+    for d in rep_bad.diagnostics {
+        if d.is_error && d.message.contains("{:id 1 :items []}") {
+            saw_ce = true
+        }
+    }
+    assert saw_ce
+
+    // 2b. Hole suggestion on explicit return (:sku) vs open return on :infer
+    let hole_explicit_src = """
+(t/def Line [:map {:closed true} [:sku :string] [:quantity [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector {:min 1} Line]]])
+(defn skus {::t/sig [:-> Order [:vector :string]]} [order]
+  (mapv (fn [line] (t/hole :project)) (:items order)))
+"""
+    let rep_he = jolt.comp.katamari_check.analyze_source_program(hole_explicit_src)
+    assert rep_he.hole_solutions.len() == 1u64
+    assert rep_he.hole_solutions[0].signature == "Line -> string"
+    assert !rep_he.hole_solutions[0].is_open
+    assert rep_he.hole_solutions[0].suggestions.contains(":sku")
+
+    let hole_infer_src = """
+(t/def Line [:map {:closed true} [:sku :string] [:quantity [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector {:min 1} Line]]])
+(defn skus {::t/sig [:-> Order :infer]} [order]
+  (mapv (fn [line] (t/hole :project)) (:items order)))
+"""
+    let rep_hi = jolt.comp.katamari_check.analyze_source_program(hole_infer_src)
+    assert rep_hi.hole_solutions.len() == 1u64
+    assert rep_hi.hole_solutions[0].is_open
+    assert rep_hi.hole_solutions[0].signature == "Line -> ?"
+
+    // 2c. Live VM check: ::t/sig splits checked public entry + unchecked private helper,
+    // and redefining the var invalidates the unchecked split entry.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let split_src = """
+(ns kt.split.demo
+  (:require [katamari.types :as t]))
+(t/def Order [:map [:id :int]])
+(defn read-id {::t/sig [:-> Order :int]} [o] (:id o))
+"""
+    assert eval_file_in_loader(mut vm, mut rt, split_src).is_ok()
+    assert vm.load_state.katamari_unchecked_vars.contains("kt.split.demo/read-id")
+    assert eval_file_in_loader(mut vm, mut rt, "(ns kt.split.demo) (defn read-id [o] (:id o))").is_ok()
+    assert !vm.load_state.katamari_unchecked_vars.contains("kt.split.demo/read-id")
+
+    // Nested hole fails compilation in the live VM loader.
+    let hole_res = eval_file_in_loader(mut vm, mut rt, "(defn bad-hole [x] (katamari.types/hole :missing))")
+    assert hole_res.is_err()
+    }
+}
+
+// ============================================================================
+// 3. Malli importer on orders/check.cljc & Logseq schemas
+// ============================================================================
+
+test "jolt_comp_katamari_malli_importer_orders_and_logseq" {
+    let orders_src = """
+(ns orders.check
+  (:require [malli.core :as m]
+            [malli.transform :as mt]))
+(def line [:map {:closed true} [:sku string?] [:quantity [:int {:min 1}]]])
+(def order (m/schema [:map [:id :int] [:rush {:optional true} :boolean] [:items [:vector {:min 1} line]]]))
+(def decode (m/decoder order (mt/string-transformer)))
+"""
+    let o_res = katamari.types.malli_import.import_malli_source(orders_src)
+    assert o_res.emitted_source.contains("[:map {:closed true}")
+    assert o_res.emitted_source.contains("[:int {:min 1}]")
+    assert o_res.emitted_source.contains("[:vector {:min 1} line]")
+    let saw_decoder = false
+    for f in o_res.findings {
+        if f.kind is .UnsupportedDecoder {
+            saw_decoder = true
+        }
+    }
+    assert saw_decoder
+
+    let logseq_src = """
+(ns frontend.util)
+(m/=> escape [:=> [:cat :string] :string])
+(defn find-item {:malli/schema [:=> [:cat [:map [:name :string] [:score {:optional true} :int]]] [:maybe :string]]} [m]
+  (:name m))
+"""
+    let l_res = katamari.types.malli_import.import_malli_source(logseq_src)
+    assert l_res.emitted_source.contains("[:-> :string :string]")
+    assert l_res.emitted_source.contains("[:maybe :string]")
+}
+
+// ============================================================================
+// 4. Unannotated correlated pipelines, case, payload, Jolt IR, broken Sample
+// ============================================================================
+
+test "jolt_comp_katamari_unannotated_correlated_analysis" {
+    let pipeline_src = """
+(defn event [x]
+  (if (string? x)
+    {:kind :label :value x}
+    {:kind :sample :value (bit-and (long x) 1023)}))
+(defn label? [e] (= :label (:kind e)))
+(defn payload [e] (:value e))
+(defn label-lengths [xs]
+  (->> (mapv event xs)
+       (filterv label?)
+       (mapv (comp count :value))))
+(defn dispatch-kind [e]
+  (case (:kind e)
+    :label (:value e)
+    :sample (inc (:value e))))
+(defn in-bounds? [xs i] (and (<= 0 i) (< i (count xs))))
+(defn inclusive-bad? [xs i] (and (<= 0 i) (<= i (count xs))))
+"""
+    let rep = jolt.comp.katamari_check.analyze_source_program(pipeline_src)
+    assert rep.pred_summaries.contains("label?")
+    assert rep.helper_summaries.contains("payload")
+    assert rep.in_bounds_helpers.get_view("in-bounds?").is_some()
+    let .Some(ib_ok) = rep.in_bounds_helpers.get_view("in-bounds?") else { assert false; return }
+    assert ib_ok.strict_upper
+    let .Some(ib_bad) = rep.in_bounds_helpers.get_view("inclusive-bad?") else { assert false; return }
+    assert !ib_bad.strict_upper
+    assert rep.unpacked_producers.contains("event")
+    let .Some(up) = rep.unpacked_producers.get_view("event") else { assert false; return }
+    assert up.has_int_payload
+    assert up.int_lo == 0i64
+    assert up.int_hi == 1023i64
+
+    // Runtime output check: [42 "one" "xy" -1 ""] -> [3 2 0]
+    let (vm, rt) = boot_vm()
+    let rt_src = """
+(ns demo.pipe)
+(defn event [x]
+  (if (string? x)
+    {:kind :label :value x}
+    {:kind :sample :value (bit-and (long x) 1023)}))
+(defn label? [e] (= :label (:kind e)))
+(defn label-lengths [xs]
+  (->> (mapv event xs)
+       (filterv label?)
+       (mapv (comp count :value))))
+(pr-str (label-lengths [42 "one" "xy" -1 ""]))
+"""
+    let .Ok(res) = eval_clj_res(mut vm, mut rt, rt_src) else { assert false; return }
+    assert jolt.rt.print_read.str_val(vm.heap, res) == "[3 2 0]"
+
+    // Jolt IR visitor :args -> :argv mismatch diagnostic (extra fields valid)
+    let ir_src = """
+(let [node {:op :invoke :args [1 2] :extra true}]
+  (:argv node))
+"""
+    let ir_rep = jolt.comp.katamari_check.analyze_source_program(ir_src)
+    let saw_argv = false
+    for d in ir_rep.diagnostics {
+        if d.message.contains(":argv") && d.message.contains("producer:") && d.message.contains("consumer:") {
+            saw_argv = true
+        }
+    }
+    assert saw_argv
+
+    // Broken Sample string -> inc diagnostic reports JVM/Blood Jolt ClassCastException
+    let broken_src = """
+(defn bad-sample [] (inc "not-a-number"))
+"""
+    let br_rep = jolt.comp.katamari_check.analyze_source_program(broken_src)
+    let saw_cce = false
+    for d in br_rep.diagnostics {
+        if d.is_error && d.message.contains("JVM/Blood Jolt throws ClassCastException at inc") {
+            saw_cce = true
+        }
+    }
+    assert saw_cce
+}
+
+// ============================================================================
+// 5. SSA Optimizer: 0..1023 bit-and -> unchecked I64Inc (1..1024) + native exec
+// ============================================================================
+
+test "jolt_comp_katamari_ssa_bitand_1023_unchecked_inc" {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let g = jolt.opt.ir.Graph.empty(.Function, 501u32, 0u32, 4u16)
+    let b0_first = g.nodes.len().to_u32()
+    let c_mask = add_const(mut g, jolt.vm.value.JVal.fixnum(1023i64).word)
+    let mask_n = add_node(mut g, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: c_mask }, jolt.opt.ir.Fact.exact_int(1023i64))
+    let p_x = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let band = add_node(mut g, jolt.opt.ir.Node.mk(.DynBitAnd, .JVal, p_x, mask_n, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let inc_n = add_node(mut g, jolt.opt.ir.Node.mk(.DynInc, .JVal, band, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _ret = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, inc_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b0_first, node_count: g.nodes.len().to_u32() - b0_first
+        first_param: 0u32, param_count: 0u16, first_edge: 0u32, edge_count: 0u16
+        flags: 0u16, loop_depth: 0u16, idom: jolt.opt.ir.NO_ID, bc_pc: 0u32
+    })
+    g.block_order.push(0u32)
+
+    let timings = jolt.opt.optimize.OptPassTimings.empty()
+    let .Ok(opt_g) = jolt.opt.optimize.optimize_graph_with_inliner(m, vm, move g, jolt.opt.optimize.OptConfig.default_cfg(), mut timings) { _pid, _ar => .None } else {
+        assert false
+        return
+    }
+    let saw_and_range = false
+    let saw_unchecked_inc = false
+    let saw_infallible_box = false
+    for ni in 0..opt_g.nodes.len() {
+        let n = opt_g.nodes[ni]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+        if n.op is .I64And {
+            let f = opt_g.facts[ni]
+            if f.range.known && f.range.lo == 0i64 && f.range.hi == 1023i64 {
+                saw_and_range = true
+            }
+        }
+        if n.op is .I64Inc {
+            let f = opt_g.facts[ni]
+            if f.range.known && f.range.lo == 1i64 && f.range.hi == 1024i64 {
+                saw_unchecked_inc = true
+            }
+        }
+        if n.op is .BoxI64Infallible {
+            saw_infallible_box = true
+        }
+    }
+    assert saw_and_range
+    assert saw_unchecked_inc
+    assert saw_infallible_box
+}
+
+// ============================================================================
+// 6. Branch-fact non-leakage & in-bounds? BCE (< eliminated, <= / other coll kept)
+// ============================================================================
+
+test "jolt_comp_katamari_ssa_branch_fact_non_leakage" {
+    let g = jolt.opt.ir.Graph.empty(.Function, 502u32, 0u32, 4u16)
+    let entry_n = add_node(mut g, jolt.opt.ir.Node { op: .EntryCollectionVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact.top())
+    let cond_n = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .Bool, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact.top())
+    let _br = add_node(mut g, jolt.opt.ir.Node.mk(.Branch, .Void, cond_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 0u32, node_count: 3u32, first_param: 0u32, param_count: 0u16, first_edge: 0u32, edge_count: 2u16, flags: 0u16, loop_depth: 0u16, idom: jolt.opt.ir.NO_ID, bc_pc: 0u32 })
+    g.edges.push(jolt.opt.ir.Edge { target: 1u32, arg_start: 0u32, arg_count: 0u16, flags: 0u16 })
+    g.edges.push(jolt.opt.ir.Edge { target: 2u32, arg_start: 0u32, arg_count: 0u16, flags: 0u16 })
+
+    // b1: dominated branch uses entry_n (gets PiRefine).
+    let use1 = add_node(mut g, jolt.opt.ir.Node.mk(.Copy, .JVal, entry_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _r1 = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, use1, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 3u32, node_count: 2u32, first_param: 0u32, param_count: 0u16, first_edge: 2u32, edge_count: 0u16, flags: 0u16, loop_depth: 0u16, idom: 0u32, bc_pc: 1u32 })
+
+    // b2: sibling branch must keep unnarrowed entry_n.
+    let use2 = add_node(mut g, jolt.opt.ir.Node.mk(.Copy, .JVal, entry_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _r2 = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, use2, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 5u32, node_count: 2u32, first_param: 0u32, param_count: 0u16, first_edge: 2u32, edge_count: 0u16, flags: 0u16, loop_depth: 0u16, idom: 0u32, bc_pc: 2u32 })
+    g.block_order.push(0u32)
+    g.block_order.push(1u32)
+    g.block_order.push(2u32)
+
+    let refined = jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.from_bounds(0i64, 1023i64), known_const: false, const_bits: 0u64, non_nil: true }
+    let out = jolt.opt.optimize.apply_branch_pi_refine_on_graph(move g, 1u32, entry_n, refined)
+
+    // Entry node stays Top (never leaked).
+    let out_entry = out.blocks[0].first_node
+    assert out.facts[out_entry.to_u64()].tag is .Any
+    // Match branches by bc_pc (ensure_cfg orders blocks in RPO).
+    let b_ref_idx: u64 = 0u64
+    let b_sib_idx: u64 = 0u64
+    for bi in 0u64..out.blocks.len() {
+        if out.blocks[bi].bc_pc == 1u32 { b_ref_idx = bi }
+        if out.blocks[bi].bc_pc == 2u32 { b_sib_idx = bi }
+    }
+    let b1 = out.blocks[b_ref_idx]
+    assert b1.node_count == 3u32
+    let b1_first = out.nodes[b1.first_node.to_u64()]
+    assert b1_first.op is .PiRefine
+    let b1_copy = out.nodes[(b1.first_node + 1u32).to_u64()]
+    assert b1_copy.op is .Copy
+    assert b1_copy.a == b1.first_node
+    // Sibling branch copy still reads the unnarrowed entry node directly.
+    let b2_copy = out.nodes[out.blocks[b_sib_idx].first_node.to_u64()]
+    assert b2_copy.op is .Copy
+    assert b2_copy.a == out_entry
+}
+
+priv fn run_in_bounds_case(strict_upper: bool, same_coll: bool) -> bool {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let g = jolt.opt.ir.Graph.empty(.Function, 510u32, 0u32, 4u16)
+    let xs = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact.top())
+    let ys = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 1u32 }, jolt.opt.ir.Fact.top())
+    let idx = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .I64, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 2u32 }, jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let pred = add_node(mut g, jolt.opt.ir.Node { op: .CallDirectNative, rep: .Bool, flags: jolt.opt.ir.NODE_FLAG_PURE, a: xs, b: idx, aux: 900u32 }, jolt.opt.ir.Fact.top())
+    let _br = add_node(mut g, jolt.opt.ir.Node.mk(.Branch, .Void, pred, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 0u32, node_count: 5u32, first_param: 0u32, param_count: 0u16, first_edge: 0u32, edge_count: 2u16, flags: 0u16, loop_depth: 0u16, idom: jolt.opt.ir.NO_ID, bc_pc: 0u32 })
+    g.edges.push(jolt.opt.ir.Edge { target: 1u32, arg_start: 0u32, arg_count: 0u16, flags: 0u16 })
+    g.edges.push(jolt.opt.ir.Edge { target: 2u32, arg_start: 0u32, arg_count: 0u16, flags: 0u16 })
+
+    let target_coll = if same_coll { xs } else { ys }
+    let len_n = add_node(mut g, jolt.opt.ir.Node.mk(.ArrayLen, .I64, target_coll, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let _bc = add_node(mut g, jolt.opt.ir.Node.mk(.ArrayBoundsCheck, .Void, idx, len_n, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _r1 = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, len_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 5u32, node_count: 3u32, first_param: 0u32, param_count: 0u16, first_edge: 2u32, edge_count: 0u16, flags: 0u16, loop_depth: 0u16, idom: 0u32, bc_pc: 1u32 })
+
+    let _r2 = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, idx, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 8u32, node_count: 1u32, first_param: 0u32, param_count: 0u16, first_edge: 2u32, edge_count: 0u16, flags: 0u16, loop_depth: 0u16, idom: 0u32, bc_pc: 2u32 })
+    g.block_order.push(0u32)
+    g.block_order.push(1u32)
+    g.block_order.push(2u32)
+
+    let gctx = jolt.opt.optimize.GroupOptContext.empty()
+    gctx.in_bounds_helpers.push(jolt.opt.optimize.InBoundsHelperSpec {
+        proto_id: 900u32, var_id: 42u32, var_version: 1u64, coll_param: 0u16, idx_param: 1u16, strict_upper
+    })
+    let timings = jolt.opt.optimize.OptPassTimings.empty()
+    let .Ok(out) = jolt.opt.optimize.optimize_graph_for_group(m, vm, move g, jolt.opt.optimize.OptConfig.default_cfg(), gctx, mut timings) { _pid, _ar => .None } else {
+        return true
+    }
+    let has_bc = false
+    for ni in 0..out.nodes.len() {
+        if (out.nodes[ni].flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && (out.nodes[ni].op is .ArrayBoundsCheck) {
+            has_bc = true
+        }
+    }
+    has_bc
+}
+
+test "jolt_comp_katamari_ssa_in_bounds_bce" {
+    // strict `<` + same collection -> bounds check eliminated!
+    assert !run_in_bounds_case(true, true)
+    // inclusive `<=` -> bounds check strictly preserved!
+    assert run_in_bounds_case(false, true)
+    // different collection `ys != xs` -> bounds check strictly preserved!
+    assert run_in_bounds_case(true, false)
+}
+
+// ============================================================================
+// 7. Coalton Experiment 3: Unpacked direct call (max_inline_depth = 0)
+// ============================================================================
+
+test "jolt_comp_katamari_coalton_unpacked_direct_call" {
+    let vm = jolt.vm.eval.Vm.new()
+    let kw_kind = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "kind").as_keyword_id()
+    let kw_val = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "value").as_keyword_id()
+    let kw_other = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "other").as_keyword_id()
+    let ic_kind = jolt.vm.bytecode.add_get_keyword_ic_u16(mut vm.ics, kw_kind).to_u32()
+    let ic_val = jolt.vm.bytecode.add_get_keyword_ic_u16(mut vm.ics, kw_val).to_u32()
+    let ic_other = jolt.vm.bytecode.add_get_keyword_ic_u16(mut vm.ics, kw_other).to_u32()
+
+    let prod = jolt.opt.groups.TaggedMapProducerSpec {
+        proto_id: 700u32, var_id: 77u32, var_version: 3u64
+        tag_kw_id: kw_kind, payload_kw_id: kw_val
+        payload_is_i64: true, payload_lo: 0i64, payload_hi: 1023i64
+    }
+
+    // Non-escaping consumer reading only :kind and :value (with max_inline_depth = 0).
+    let g_ok = jolt.opt.ir.Graph.empty(.Function, 701u32, 0u32, 4u16)
+    let px = add_node(mut g_ok, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact.top())
+    let call_n = add_node(mut g_ok, jolt.opt.ir.Node { op: .CallDirectNative, rep: .JVal, flags: 0u8, a: px, b: jolt.opt.ir.NO_ID, aux: 700u32 }, jolt.opt.ir.Fact.top())
+    let _k_n = add_node(mut g_ok, jolt.opt.ir.Node { op: .GetKeywordIc, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: call_n, b: jolt.opt.ir.NO_ID, aux: ic_kind }, jolt.opt.ir.Fact.top())
+    let v_n = add_node(mut g_ok, jolt.opt.ir.Node { op: .GetKeywordIc, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: call_n, b: jolt.opt.ir.NO_ID, aux: ic_val }, jolt.opt.ir.Fact.top())
+    let _ret = add_node(mut g_ok, jolt.opt.ir.Node.mk(.Return, .Void, v_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+
+    let cfg = jolt.opt.optimize.OptConfig.default_cfg()
+    cfg.max_inline_depth = 0u32
+    assert cfg.max_inline_depth == 0u32
+
+    let plan_ok = jolt.opt.groups.plan_unpacked_tagged_call(vm, g_ok, prod, 3u64)
+    assert plan_ok.uses_unpacked_entry
+    assert plan_ok.payload_rep is .I64
+    assert plan_ok.fallback_reason == jolt.opt.groups.UNPACKED_FALLBACK_OK
+    assert jolt.opt.groups.rewrite_consumer_unpacked_direct_call(mut g_ok, plan_ok, prod)
+    assert g_ok.nodes[call_n.to_u64()].rep is .I64
+    assert g_ok.facts[call_n.to_u64()].range.hi == 1023i64
+    assert g_ok.deps.len() == 1u64
+
+    // Redefined var falls back cleanly.
+    let plan_redef = jolt.opt.groups.plan_unpacked_tagged_call(vm, g_ok, prod, 4u64)
+    assert !plan_redef.uses_unpacked_entry
+    assert plan_redef.fallback_reason == jolt.opt.groups.UNPACKED_FALLBACK_REDEF
+
+    // Escaping map (returned directly) falls back cleanly.
+    let g_esc = jolt.opt.ir.Graph.empty(.Function, 702u32, 0u32, 4u16)
+    let pxe = add_node(mut g_esc, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact.top())
+    let ce = add_node(mut g_esc, jolt.opt.ir.Node { op: .CallDirectNative, rep: .JVal, flags: 0u8, a: pxe, b: jolt.opt.ir.NO_ID, aux: 700u32 }, jolt.opt.ir.Fact.top())
+    let _re = add_node(mut g_esc, jolt.opt.ir.Node.mk(.Return, .Void, ce, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let plan_esc = jolt.opt.groups.plan_unpacked_tagged_call(vm, g_esc, prod, 3u64)
+    assert !plan_esc.uses_unpacked_entry
+    assert plan_esc.fallback_reason == jolt.opt.groups.UNPACKED_FALLBACK_ESCAPES
+
+    // Unknown keyword access falls back cleanly.
+    let g_unk = jolt.opt.ir.Graph.empty(.Function, 703u32, 0u32, 4u16)
+    let pxu = add_node(mut g_unk, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact.top())
+    let cu = add_node(mut g_unk, jolt.opt.ir.Node { op: .CallDirectNative, rep: .JVal, flags: 0u8, a: pxu, b: jolt.opt.ir.NO_ID, aux: 700u32 }, jolt.opt.ir.Fact.top())
+    let _uo = add_node(mut g_unk, jolt.opt.ir.Node { op: .GetKeywordIc, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: cu, b: jolt.opt.ir.NO_ID, aux: ic_other }, jolt.opt.ir.Fact.top())
+    let plan_unk = jolt.opt.groups.plan_unpacked_tagged_call(vm, g_unk, prod, 3u64)
+    assert !plan_unk.uses_unpacked_entry
+    assert plan_unk.fallback_reason == jolt.opt.groups.UNPACKED_FALLBACK_UNKNOWN_KEY
+}
+
+// ============================================================================
+// 8. Native execution of bit-and 0..1023 -> inc & scalar replacement range check
+// ============================================================================
+
+priv fn run_native_fn_1(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    arg: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        assert false
+        return jolt.vm.value.JVal.nil()
+    }
+    let fn_val = vm.env.vars[vid.to_u64()].root
+    let proto_id = match vm.heap.objs[fn_val.as_obj_id().to_u64()].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => { assert false; return jolt.vm.value.JVal.nil() }
+    }
+    let proto = vm.protos[proto_id.to_u64()]
+    let entry_pc = proto.arities[0].entry_pc
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, fn_val)
+    jolt.vm.heap.push_root(mut vm.heap, arg)
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = [arg]
+    while regs.len() < proto.max_regs.to_u64() { regs.push(jolt.vm.value.JVal.nil()) }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id, closure_val: fn_val, pc: entry_pc, base: 0u32, ret_reg: 0u16, argc: 1u16, extent_base: 0u32, flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    let prev_cur = vm.cur_fiber_slot
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    let jit_engine = jolt.jit.runtime.JitEngine.new()
+    defer jit_engine.destroy()
+    let owned_snap = opt.owned_protos.clone()
+    let entry_keys_snap = opt.entry_keys.clone()
+    let entry_units_snap = opt.entry_units.clone()
+    let entry_kinds_snap = opt.entry_kinds.clone()
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), false) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+            let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, 1_000_000u64, ri.step)
+            let packed = match out {
+                .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                .Preempt { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+            }
+            .Return(packed)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    let res = vm.fibers[su].result
+    vm.cur_fiber_slot = prev_cur
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    res
+}
+
+test "jolt_comp_katamari_ssa_bitand_1023_native_exec" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj_res(mut vm, mut rt, "(defn bump-sample [x] (inc (bit-and (long x) 1023)))")
+        let _ = eval_clj_res(mut vm, mut rt, "(defn bump-map-sample [e] (inc (bit-and (long (:value e)) 1023)))")
+        // Warm keyword IC on bump-map-sample before compiling.
+        let kw_val = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "value")
+        let sample_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kw_val, jolt.vm.value.JVal.fixnum(1023i64))])
+        let _ = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "bump-map-sample", [sample_map])
+
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert n_comp >= 1u64
+
+        let r1 = run_native_fn_1(mut opt, mut vm, mut rt, "user", "bump-sample", jolt.vm.value.JVal.fixnum(42i64))
+        assert r1.is_fixnum() && r1.as_fixnum() == 43i64
+        let r2 = run_native_fn_1(mut opt, mut vm, mut rt, "user", "bump-sample", jolt.vm.value.JVal.fixnum(1023i64))
+        assert r2.is_fixnum() && r2.as_fixnum() == 1024i64
+        let r3 = run_native_fn_1(mut opt, mut vm, mut rt, "user", "bump-sample", jolt.vm.value.JVal.fixnum(1024i64))
+        assert r3.is_fixnum() && r3.as_fixnum() == 1i64
+        let rm = run_native_fn_1(mut opt, mut vm, mut rt, "user", "bump-map-sample", sample_map)
+        assert rm.is_fixnum() && rm.as_fixnum() == 1024i64
+        assert opt.stats.entries >= 1u64
+    }
+    }
+    }
+}
+
+test "jolt_comp_katamari_ssa_scalar_replace_preserves_range" {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let g = jolt.opt.ir.Graph.empty(.Function, 520u32, 0u32, 4u16)
+    let c_tag = add_const(mut g, jolt.vm.value.JVal.fixnum(1i64).word)
+    let tag_n = add_node(mut g, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: c_tag }, jolt.opt.ir.Fact.exact_int(1i64))
+    let c_mask = add_const(mut g, jolt.vm.value.JVal.fixnum(1023i64).word)
+    let mask_n = add_node(mut g, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: c_mask }, jolt.opt.ir.Fact.exact_int(1023i64))
+    let p_x = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let band = add_node(mut g, jolt.opt.ir.Node.mk(.DynBitAnd, .JVal, p_x, mask_n, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let op_start = g.operands.len().to_u32()
+    g.operands.push(tag_n)
+    g.operands.push(band)
+    let vec_n = add_node(mut g, jolt.opt.ir.Node { op: .MakeVec, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS | jolt.opt.ir.NODE_FLAG_PURE, a: op_start, b: 2u32, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    let c_one = add_const(mut g, jolt.vm.value.JVal.fixnum(1i64).word)
+    let one_n = add_node(mut g, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: c_one }, jolt.opt.ir.Fact.exact_int(1i64))
+    let elem = add_node(mut g, jolt.opt.ir.Node.mk(.Nth, .JVal, vec_n, one_n, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let inc_n = add_node(mut g, jolt.opt.ir.Node.mk(.DynInc, .JVal, elem, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _ret = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, inc_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 0u32, node_count: g.nodes.len().to_u32(), first_param: 0u32, param_count: 0u16, first_edge: 0u32, edge_count: 0u16, flags: 0u16, loop_depth: 0u16, idom: jolt.opt.ir.NO_ID, bc_pc: 0u32 })
+    g.block_order.push(0u32)
+
+    let timings = jolt.opt.optimize.OptPassTimings.empty()
+    let .Ok(opt_g) = jolt.opt.optimize.optimize_graph_with_inliner(m, vm, move g, jolt.opt.optimize.OptConfig.default_cfg(), mut timings) { _pid, _ar => .None } else {
+        assert false
+        return
+    }
+    let has_make_vec = false
+    let saw_unchecked_inc = false
+    for ni in 0..opt_g.nodes.len() {
+        let n = opt_g.nodes[ni]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+        if n.op is .MakeVec { has_make_vec = true }
+        if n.op is .I64Inc {
+            let f = opt_g.facts[ni]
+            if f.range.known && f.range.lo == 1i64 && f.range.hi == 1024i64 {
+                saw_unchecked_inc = true
+            }
+        }
+    }
+    assert !has_make_vec
+    assert saw_unchecked_inc
+}

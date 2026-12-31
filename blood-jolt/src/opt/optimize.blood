@@ -63,6 +63,23 @@ pub struct CallSigQuery {
     pub arg_sig_bits: u64
 }
 
+@derive(Copy, Eq, Show)
+pub struct EntryKwFactHint {
+    pub param_idx: u16
+    pub kw_id: u32
+    pub fact: jolt.opt.ir.Fact
+}
+
+@derive(Copy, Eq, Show)
+pub struct InBoundsHelperSpec {
+    pub proto_id: u32
+    pub var_id: u32
+    pub var_version: u64
+    pub coll_param: u16
+    pub idx_param: u16
+    pub strict_upper: bool
+}
+
 pub struct GroupOptContext {
     pub seeded_param_reps: Vec<jolt.opt.ir.Rep>
     pub target_return_rep: jolt.opt.ir.Rep
@@ -71,6 +88,8 @@ pub struct GroupOptContext {
     pub agreed_sigs: Map<CallSigQuery, u64>
     pub optimistic_group_protos: Set<u32>
     pub suppress_call_speculation: bool
+    pub entry_kw_facts: Vec<EntryKwFactHint> = []
+    pub in_bounds_helpers: Vec<InBoundsHelperSpec> = []
 }
 
 pub fn GroupOptContext.empty() -> GroupOptContext {
@@ -82,6 +101,8 @@ pub fn GroupOptContext.empty() -> GroupOptContext {
         agreed_sigs: Map.new()
         optimistic_group_protos: Set.new()
         suppress_call_speculation: false
+        entry_kw_facts: []
+        in_bounds_helpers: []
     }
 }
 
@@ -223,9 +244,10 @@ priv fn run_pre_rep_passes(
     // Pass 6: loop optimization (LICM & bounds-check elimination)
     let t_lp = std.perf.now_ns()
     let did_loop = pass_loop_opt(mut w, mut timings)
+    let did_ib = pass_in_bounds_pred_bce(mut w, gctx)
     ensure_apply_fwd(mut w)
     timings.loop_ns += (std.perf.now_ns() - t_lp)
-    if did_loop {
+    if did_loop || did_ib {
         ensure_cfg(mut w, mut timings)
         let t_abs2 = std.perf.now_ns()
         pass_abs_interp(m, vm, mut w, cfg, gctx)
@@ -2051,6 +2073,11 @@ priv fn ensure_keyword_get_entry(
         id1: ic_idx
         expected_type_id: jolt.opt.ir.NO_ID
     })
+    // Soundness invariant: `EntryCollectionVal` is hoisted unconditionally into
+    // block 0 (entry). It may carry ONLY unconditional compile-time constant
+    // facts (`val_opt`) or `Fact.top()` — NEVER a branch-narrowed fact from a
+    // dominated branch (branch-local facts must use `PiRefine` inside the
+    // dominated branch via `emit_branch_pi_refine`).
     let f = if val_opt is .Some(v) { fact_from_jval(vm, v) } else { jolt.opt.ir.Fact.top() }
     let enid = w_new_node(
         mut w,
@@ -2484,6 +2511,9 @@ priv fn try_lower_core_op(
         .Long | .Int => {
             if args.len() != 1u64 { return .None }
             let a0 = w_canon(w, args[0])
+            if (w.facts[a0.to_u64()].tag is .Int) || (w.nodes[a0.to_u64()].rep is .I64) {
+                return .Some(([], a0))
+            }
             if w.facts[a0.to_u64()].tag is .F64 {
                 let d = w_new_node(mut w, jolt.opt.ir.Node.mk(.ToF64Checked, .F64, a0, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_f64(), orig, snap)
                 let i = w_new_node(mut w, jolt.opt.ir.Node.mk(.F64ToI64, .I64, d, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), orig, snap)
@@ -2492,6 +2522,12 @@ priv fn try_lower_core_op(
                 emitted.push(i)
                 emitted.push(b)
                 return .Some((move emitted, b))
+            }
+            if (cop is .Long) && snap != jolt.opt.ir.NO_ID {
+                let gs = clone_snap_as_type_guard(mut w, snap)
+                let gfix = w_new_node(mut w, jolt.opt.ir.Node { op: .GuardFixnum, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: a0, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID }, fixnum_guard_fact(), orig, gs)
+                emitted.push(gfix)
+                return .Some((move emitted, gfix))
             }
             return .None
         }
@@ -4814,6 +4850,14 @@ priv fn range_mod(b: jolt.opt.ir.IntRange) -> jolt.opt.ir.IntRange {
     jolt.opt.ir.IntRange.unknown()
 }
 
+priv fn range_bit_and_const_mask(r: jolt.opt.ir.IntRange, mask: i64) -> jolt.opt.ir.IntRange {
+    if mask >= 0i64 {
+        let hi = if r.known && r.lo >= 0i64 && r.hi < mask { r.hi } else { mask }
+        return jolt.opt.ir.IntRange.from_bounds(0i64, hi)
+    }
+    jolt.opt.ir.IntRange.unknown()
+}
+
 priv fn rep_from_fact_or_node(w: WorkIr, raw_id: u32) -> jolt.opt.ir.Rep {
     let cid = w_canon(w, raw_id)
     if cid == jolt.opt.ir.NO_ID || cid.to_u64() >= w.nodes.len() {
@@ -5069,7 +5113,27 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
             }
             jolt.opt.ir.Fact.top()
         }
-        .DynQuot | .DynRem | .I64Quot | .I64Rem | .I64And | .I64Or | .I64Xor | .I64Shl | .I64Shr | .I64UShr | .DynBitAnd | .DynBitOr | .DynBitXor | .DynBitShl | .DynBitShr | .DynBitUShr => {
+        .DynBitAnd | .I64And => {
+            let fa = w.facts[n.a.to_u64()]
+            let fb = w.facts[n.b.to_u64()]
+            if fa.tag is .Int && fb.tag is .Int {
+                if const_i64_of(w, n.b) is .Some(mask) && mask >= 0i64 {
+                    return jolt.opt.ir.Fact {
+                        tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: range_bit_and_const_mask(fa.range, mask)
+                        known_const: false, const_bits: 0u64, non_nil: true
+                    }
+                }
+                if const_i64_of(w, n.a) is .Some(mask) && mask >= 0i64 {
+                    return jolt.opt.ir.Fact {
+                        tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: range_bit_and_const_mask(fb.range, mask)
+                        known_const: false, const_bits: 0u64, non_nil: true
+                    }
+                }
+                return fact_int()
+            }
+            jolt.opt.ir.Fact.top()
+        }
+        .DynQuot | .DynRem | .I64Quot | .I64Rem | .I64Or | .I64Xor | .I64Shl | .I64Shr | .I64UShr | .DynBitOr | .DynBitXor | .DynBitShl | .DynBitShr | .DynBitUShr => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
             if fa.tag is .Int && fb.tag is .Int { return fact_int() }
@@ -5223,6 +5287,39 @@ priv fn pass_abs_interp(
     }
 
     let max_iters: u32 = (w.rpo.len().to_u32() + 1u32) * (cfg.max_widening_rounds + 6u32)
+    // Inject validated Katamari entry keyword hints ONLY as guarded PiRefine nodes
+    // inside the entry block when the corresponding EntryCollectionVal matches.
+    if !gctx.entry_kw_facts.is_empty() && !w.blk_nodes.is_empty() {
+        let pending_hints: Vec<(u64, u32, jolt.opt.ir.Fact)> = []
+        for hi in 0..gctx.entry_kw_facts.len() {
+            let hint = gctx.entry_kw_facts[hi]
+            for ni in 0..w.blk_nodes[0].len() {
+                let enid = w.blk_nodes[0][ni]
+                let en = w.nodes[enid.to_u64()]
+                if (en.op is .EntryCollectionVal) && en.aux.to_u64() < w.entry_binds.len() {
+                    let eb = w.entry_binds[en.aux.to_u64()]
+                    if (eb.kind is .KeywordGet) && eb.id0 == hint.kw_id && eb.owner_bind.to_u64() < w.entry_binds.len() {
+                        let ob = w.entry_binds[eb.owner_bind.to_u64()]
+                        if (ob.kind is .VmReg) && ob.id0 == hint.param_idx.to_u32() {
+                            if hint.fact.tag is .Int && w.node_snapshot[enid.to_u64()] != jolt.opt.ir.NO_ID {
+                                pending_hints.push((ni, enid, hint.fact))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let inserted: u64 = 0u64
+        for pi in 0..pending_hints.len() {
+            let (ni, enid, hfact) = pending_hints[pi]
+            let gs = clone_snap_as_type_guard(mut w, w.node_snapshot[enid.to_u64()])
+            let gfix = w_new_node(mut w, jolt.opt.ir.Node { op: .GuardFixnum, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: enid, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID }, fixnum_guard_fact(), w.node_origin[enid.to_u64()], gs)
+            insert_at_pos(mut w, 0u64, ni + 1u64 + inserted, gfix)
+            inserted += 1u64
+            let _ = emit_branch_pi_refine(mut w, 0u32, gfix, hfact)
+            inserted += 1u64
+        }
+    }
     let iters: u32 = 0u32
     let head: u64 = 0u64
     while head < queue.len() && iters < max_iters {
@@ -5587,6 +5684,26 @@ priv fn gvn_dfs_block(
             .BoxI64Checked => {
                 if w.facts[w_canon(w, n.a).to_u64()].range.fits_fixnum() {
                     w.nodes[nid.to_u64()].op = .BoxI64Infallible
+                }
+            }
+            .I64IncChecked => {
+                let af = w.facts[w_canon(w, n.a).to_u64()]
+                if (af.tag is .Int) && af.range.known
+                    && af.range.lo >= jolt.opt.abi.JVAL_FIXNUM_MIN
+                    && af.range.hi < jolt.opt.abi.JVAL_FIXNUM_MAX {
+                    w.nodes[nid.to_u64()].op = .I64Inc
+                    w.nodes[nid.to_u64()].flags = (n.flags & (~jolt.opt.ir.NODE_FLAG_MAY_FAIL)) | jolt.opt.ir.NODE_FLAG_PURE
+                    w.facts[nid.to_u64()].range = range_add(af.range, jolt.opt.ir.IntRange.exact(1i64))
+                }
+            }
+            .I64DecChecked => {
+                let af = w.facts[w_canon(w, n.a).to_u64()]
+                if (af.tag is .Int) && af.range.known
+                    && af.range.lo > jolt.opt.abi.JVAL_FIXNUM_MIN
+                    && af.range.hi <= jolt.opt.abi.JVAL_FIXNUM_MAX {
+                    w.nodes[nid.to_u64()].op = .I64Dec
+                    w.nodes[nid.to_u64()].flags = (n.flags & (~jolt.opt.ir.NODE_FLAG_MAY_FAIL)) | jolt.opt.ir.NODE_FLAG_PURE
+                    w.facts[nid.to_u64()].range = range_sub(af.range, jolt.opt.ir.IntRange.exact(1i64))
                 }
             }
             .UnboxF64 | .ToF64Checked => {
@@ -6612,6 +6729,199 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Branch-local PiRefine helper (never leaks branch facts into entry blocks)
+// ---------------------------------------------------------------------------
+
+priv fn emit_branch_pi_refine(
+    mut w: WorkIr,
+    target_blk: u32,
+    base_nid: u32,
+    refined_fact: jolt.opt.ir.Fact
+) -> u32 {
+    let tu = target_blk.to_u64()
+    if tu >= w.blk_nodes.len() { return base_nid }
+    let lhs = w_canon(w, base_nid)
+    let pi_id = w_new_node(
+        mut w,
+        jolt.opt.ir.Node.mk(.PiRefine, w.nodes[lhs.to_u64()].rep, lhs, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID),
+        refined_fact,
+        w.node_origin[lhs.to_u64()],
+        jolt.opt.ir.NO_ID
+    )
+    insert_at_pos(mut w, tu, 0u64, pi_id)
+    for bi in 0..w.blk_nodes.len() {
+        if !dominates(w, target_blk, bi.to_u32()) { continue }
+        for ni in 0..w.blk_nodes[bi].len() {
+            let nid = w.blk_nodes[bi][ni]
+            if nid == pi_id { continue }
+            let n = w.nodes[nid.to_u64()]
+            if is_dead(n) { continue }
+            if is_varargs(n) {
+                for k in 0..n.b.to_u64() {
+                    let oi = n.a.to_u64() + k
+                    if oi < w.operands.len() && w_canon(w, w.operands[oi]) == lhs {
+                        w.operands[oi] = pi_id
+                    }
+                }
+            } else {
+                if is_node_ref_a(n.op) && n.a != jolt.opt.ir.NO_ID && w_canon(w, n.a) == lhs {
+                    w.nodes[nid.to_u64()].a = pi_id
+                }
+                if is_node_ref_b(n.op) && n.b != jolt.opt.ir.NO_ID && w_canon(w, n.b) == lhs {
+                    w.nodes[nid.to_u64()].b = pi_id
+                }
+            }
+        }
+    }
+    pi_id
+}
+
+pub fn apply_branch_pi_refine_on_graph(
+    move g: jolt.opt.ir.Graph,
+    target_blk: u32,
+    base_nid: u32,
+    refined_fact: jolt.opt.ir.Fact
+) -> jolt.opt.ir.Graph {
+    let w = work_from_graph_owned(move g)
+    let timings = OptPassTimings.empty()
+    ensure_cfg(mut w, mut timings)
+    let _ = emit_branch_pi_refine(mut w, target_blk, base_nid, refined_fact)
+    work_to_graph(move w)
+}
+
+// ---------------------------------------------------------------------------
+// `in-bounds?` helper predicate bounds-check elimination
+// ---------------------------------------------------------------------------
+
+pub fn detect_in_bounds_helper_proto(
+    vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    var_id: u32
+) -> Option<InBoundsHelperSpec> {
+    if proto_id.to_u64() >= vm.protos.len() { return .None }
+    let proto = vm.protos[proto_id.to_u64()]
+    if proto.arities.len() != 1 || proto.arities[0].is_variadic || proto.arities[0].param_count != 2u16 {
+        return .None
+    }
+    let saw_count = false
+    let saw_lower = false
+    let saw_strict_lt = false
+    let saw_inclusive_le = false
+    for ci in 0..proto.code.len() {
+        let op = jolt.vm.bytecode.dec_op(proto.code[ci])
+        if op == jolt.vm.bytecode.OP_COUNT {
+            saw_count = true
+        } else if op == jolt.vm.bytecode.OP_LE {
+            if !saw_lower {
+                saw_lower = true
+            } else {
+                saw_inclusive_le = true
+            }
+        } else if op == jolt.vm.bytecode.OP_LT {
+            saw_strict_lt = true
+        }
+    }
+    if !saw_count || !saw_lower {
+        return .None
+    }
+    if saw_strict_lt && !saw_inclusive_le {
+        return .Some(InBoundsHelperSpec {
+            proto_id
+            var_id
+            var_version: 0u64
+            coll_param: 0u16
+            idx_param: 1u16
+            strict_upper: true
+        })
+    }
+    if saw_inclusive_le {
+        return .Some(InBoundsHelperSpec {
+            proto_id
+            var_id
+            var_version: 0u64
+            coll_param: 0u16
+            idx_param: 1u16
+            strict_upper: false
+        })
+    }
+    .None
+}
+
+priv fn same_collection_len(w: WorkIr, len_nid: u32, coll_nid: u32) -> bool {
+    let ln = w.nodes[w_canon(w, len_nid).to_u64()]
+    let cc = w_canon(w, coll_nid)
+    if ln.op is .ArrayLen {
+        return w_canon(w, ln.a) == cc
+    }
+    if ln.op is .EntryArrayLen && ln.aux.to_u64() < w.entry_binds.len() {
+        let eb = w.entry_binds[ln.aux.to_u64()]
+        if w.bind_of_node.get_view(cc) is .Some(cb_opt) {
+            return eb.owner_bind == cb_opt || ln.aux == cb_opt
+        }
+        return eb.owner_bind == w_canon(w, coll_nid)
+    }
+    false
+}
+
+priv fn pass_in_bounds_pred_bce(mut w: WorkIr, gctx: GroupOptContext) -> bool {
+    if gctx.in_bounds_helpers.is_empty() { return false }
+    let did_change = false
+    for bu in 0..w.blk_nodes.len() {
+        if w.blk_nodes[bu].is_empty() || w.blk_edges[bu].len() != 2u64 { continue }
+        let term = w.nodes[w.blk_nodes[bu][w.blk_nodes[bu].len() - 1u64].to_u64()]
+        let (cond_id, true_blk) = if term.op is .Branch {
+            (term.a, w.blk_edges[bu][0].target)
+        } else if term.op is .BranchFalsy {
+            (term.a, w.blk_edges[bu][1].target)
+        } else {
+            continue
+        }
+        let cn = w.nodes[w_canon(w, cond_id).to_u64()]
+        if !(cn.op is .CallDirectNative) { continue }
+        let matched: Option<InBoundsHelperSpec> = .None
+        for hi in 0..gctx.in_bounds_helpers.len() {
+            if gctx.in_bounds_helpers[hi].proto_id == cn.aux {
+                matched = .Some(gctx.in_bounds_helpers[hi])
+                break
+            }
+        }
+        let .Some(spec) = matched else { continue }
+        // Only strict `<` proves `0 <= i < count(xs)`; inclusive `<=` MUST preserve the check!
+        if !spec.strict_upper { continue }
+        let (coll_arg, idx_arg) = if is_varargs(cn) && cn.b >= 2u32 && cn.a.to_u64() + 2u64 <= w.operands.len() {
+            (w.operands[cn.a.to_u64() + spec.coll_param.to_u64()], w.operands[cn.a.to_u64() + spec.idx_param.to_u64()])
+        } else if !is_varargs(cn) && cn.a != jolt.opt.ir.NO_ID && cn.b != jolt.opt.ir.NO_ID {
+            let a = if spec.coll_param == 0u16 { cn.a } else { cn.b }
+            let b = if spec.idx_param == 0u16 { cn.a } else { cn.b }
+            (a, b)
+        } else {
+            continue
+        }
+        let want_idx = strip_idx_wrappers(w, idx_arg)
+        for bi in 0..w.blk_nodes.len() {
+            if !dominates(w, true_blk, bi.to_u32()) { continue }
+            for ni in 0..w.blk_nodes[bi].len() {
+                let nid = w.blk_nodes[bi][ni]
+                let n = w.nodes[nid.to_u64()]
+                if is_dead(n) || !(n.op is .ArrayBoundsCheck) { continue }
+                if strip_idx_wrappers(w, n.a) == want_idx && same_collection_len(w, n.b, coll_arg) {
+                    w_add_dep_once(mut w, jolt.opt.ir.Dep {
+                        kind: .VarDep
+                        id0: spec.var_id
+                        id1: 0u32
+                        version: spec.var_version
+                        expected: 0u64
+                    })
+                    w.nodes[nid.to_u64()].flags = n.flags | jolt.opt.ir.NODE_FLAG_DEAD
+                    did_change = true
+                }
+            }
+        }
+    }
+    did_change
+}
+
+// ---------------------------------------------------------------------------
 // Pass 7: Deferred representation selection (PhiUntagging)
 // ---------------------------------------------------------------------------
 
@@ -6644,6 +6954,7 @@ priv fn is_dyn_arith(op: jolt.opt.ir.Opcode) -> bool {
         .DynAdd | .DynSub | .DynMul | .DynDiv | .DynQuot | .DynRem | .DynMod
         | .DynAddPromote | .DynSubPromote | .DynMulPromote
         | .DynUncheckedAdd | .DynUncheckedSub | .DynUncheckedMul
+        | .DynBitAnd | .DynBitOr | .DynBitXor | .DynBitShl | .DynBitShr | .DynBitUShr
         | .DynInc | .DynDec | .DynNeg
         | .DynLt | .DynLe | .DynGt | .DynGe | .DynNumEq | .DynEq => true
         _ => false
@@ -6658,15 +6969,46 @@ priv fn specialize_dyn_op(
     match n.op {
         .DynInc | .DynDec | .DynNeg => {
             if is_int_like(w, want_rep, n.a) {
+                let af = w.facts[w_canon(w, n.a).to_u64()]
                 let op: jolt.opt.ir.Opcode = match n.op {
-                    .DynInc => .I64IncChecked
-                    .DynDec => .I64DecChecked
+                    .DynInc => {
+                        if (af.tag is .Int) && af.range.known
+                            && af.range.lo >= jolt.opt.abi.JVAL_FIXNUM_MIN
+                            && af.range.hi < jolt.opt.abi.JVAL_FIXNUM_MAX {
+                            .I64Inc
+                        } else {
+                            .I64IncChecked
+                        }
+                    }
+                    .DynDec => {
+                        if (af.tag is .Int) && af.range.known
+                            && af.range.lo > jolt.opt.abi.JVAL_FIXNUM_MIN
+                            && af.range.hi <= jolt.opt.abi.JVAL_FIXNUM_MAX {
+                            .I64Dec
+                        } else {
+                            .I64DecChecked
+                        }
+                    }
                     _ => .I64NegChecked
                 }
                 return .Some((op, .I64, .I64))
             }
             if is_f64_like(w, want_rep, n.a) && n.op is .DynNeg {
                 return .Some((.F64Neg, .F64, .F64))
+            }
+            .None
+        }
+        .DynBitAnd | .DynBitOr | .DynBitXor | .DynBitShl | .DynBitShr | .DynBitUShr => {
+            if is_int_like(w, want_rep, n.a) && is_int_like(w, want_rep, n.b) {
+                let op: jolt.opt.ir.Opcode = match n.op {
+                    .DynBitAnd => .I64And
+                    .DynBitOr => .I64Or
+                    .DynBitXor => .I64Xor
+                    .DynBitShl => .I64Shl
+                    .DynBitShr => .I64Shr
+                    _ => .I64UShr
+                }
+                return .Some((op, .I64, .I64))
             }
             .None
         }

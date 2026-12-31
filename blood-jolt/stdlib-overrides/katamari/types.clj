@@ -1,0 +1,263 @@
+(ns katamari.types
+  "Versioned runtime and compile-time contract namespace for Katamari (v0.1.0).
+   Provides schema registration (`def`), runtime checking (`valid?`, `validate!`),
+   static obligations (`check`), typed holes (`hole`), and explanations (`explain`)."
+  (:refer-clojure :exclude [def]))
+
+(def version "0.1.0")
+
+(def ^:private registry* (atom {}))
+
+(defn- key-name [k]
+  (cond
+    (string? k) k
+    (keyword? k) (if-let [ns-s (namespace k)] (str ns-s "/" (name k)) (name k))
+    (symbol? k) (if-let [ns-s (namespace k)] (str ns-s "/" (name k)) (name k))
+    :else (str k)))
+
+(defn register!
+  "Register a named schema in the runtime registry."
+  [name schema]
+  (swap! registry* assoc (key-name name) schema)
+  schema)
+
+(defn lookup
+  "Look up a registered schema by symbol, keyword, or string name."
+  [name]
+  (get @registry* (key-name name)))
+
+(defmacro def
+  "Register `schema` in the katamari.types registry and bind `name` to it."
+  [name schema]
+  `(do
+     (katamari.types/register! '~name ~schema)
+     (~'def ~name ~schema)))
+
+(defn- mk-err [path schema value reason]
+  {:path path :schema schema :value value :reason reason})
+
+(defn- first-error [schema x path visited]
+  (cond
+    (or (= schema :any) (= schema :infer) (= schema 'any?))
+    nil
+
+    (or (= schema :nil) (= schema 'nil?))
+    (when-not (nil? x)
+      (mk-err path schema x "expected nil"))
+
+    (or (= schema :boolean) (= schema 'boolean?))
+    (when-not (boolean? x)
+      (mk-err path schema x "expected boolean"))
+
+    (or (= schema :int) (= schema 'int?))
+    (when-not (integer? x)
+      (mk-err path schema x "expected int"))
+
+    (or (= schema :number) (= schema 'number?))
+    (when-not (number? x)
+      (mk-err path schema x "expected number"))
+
+    (or (= schema :string) (= schema 'string?))
+    (when-not (string? x)
+      (mk-err path schema x "expected string"))
+
+    (or (= schema :keyword) (= schema 'keyword?))
+    (when-not (keyword? x)
+      (mk-err path schema x "expected keyword"))
+
+    (or (= schema :symbol) (= schema 'symbol?))
+    (when-not (symbol? x)
+      (mk-err path schema x "expected symbol"))
+
+    (vector? schema)
+    (let [head (first schema)]
+      (case head
+        :int
+        (if-not (integer? x)
+          (mk-err path schema x "expected int")
+          (let [opts (when (map? (second schema)) (second schema))
+                lo (:min opts)
+                hi (:max opts)]
+            (cond
+              (and (some? lo) (< x lo))
+              (mk-err path schema x (str "expected int >= " lo ", got " x))
+              (and (some? hi) (> x hi))
+              (mk-err path schema x (str "expected int <= " hi ", got " x))
+              :else nil)))
+
+        :map
+        (if-not (map? x)
+          (mk-err path schema x "expected map")
+          (let [has-opts? (map? (second schema))
+                opts (when has-opts? (second schema))
+                closed? (boolean (:closed opts))
+                entries (if has-opts? (subvec schema 2) (subvec schema 1))
+                allowed (when closed? (set (map first entries)))]
+            (or
+              (loop [i 0]
+                (when (< i (count entries))
+                  (let [entry (nth entries i)
+                        k (nth entry 0)
+                        fhas-opts? (and (= 3 (count entry)) (map? (nth entry 1)))
+                        fopts (when fhas-opts? (nth entry 1))
+                        opt? (boolean (:optional fopts))
+                        fschema (if fhas-opts? (nth entry 2) (nth entry 1))]
+                    (if (contains? x k)
+                      (if-let [e (first-error fschema (get x k) (conj path k) visited)]
+                        e
+                        (recur (inc i)))
+                      (if opt?
+                        (recur (inc i))
+                        (mk-err (conj path k) fschema nil (str "missing required key " k)))))))
+              (when closed?
+                (loop [ks (seq (keys x))]
+                  (when ks
+                    (let [k (first ks)]
+                      (if (contains? allowed k)
+                        (recur (next ks))
+                        (mk-err (conj path k) schema (get x k) (str "disallowed key " k " in closed map"))))))))))
+
+        :vector
+        (if-not (vector? x)
+          (mk-err path schema x "expected vector")
+          (let [has-opts? (and (= 3 (count schema)) (map? (nth schema 1)))
+                opts (when has-opts? (nth schema 1))
+                eschema (if has-opts? (nth schema 2) (nth schema 1))
+                lo (:min opts)
+                hi (:max opts)
+                n (count x)]
+            (cond
+              (and (some? lo) (< n lo))
+              (mk-err path schema x (str "expected vector length >= " lo ", got " n))
+              (and (some? hi) (> n hi))
+              (mk-err path schema x (str "expected vector length <= " hi ", got " n))
+              :else
+              (loop [i 0]
+                (when (< i n)
+                  (if-let [e (first-error eschema (nth x i) (conj path i) visited)]
+                    e
+                    (recur (inc i))))))))
+
+        :set
+        (if-not (set? x)
+          (mk-err path schema x "expected set")
+          (let [eschema (nth schema 1)]
+            (loop [xs (seq x) i 0]
+              (when xs
+                (if-let [e (first-error eschema (first xs) (conj path i) visited)]
+                  e
+                  (recur (next xs) (inc i)))))))
+
+        :sequential
+        (if-not (sequential? x)
+          (mk-err path schema x "expected sequential")
+          (let [eschema (nth schema 1)]
+            (loop [xs (seq x) i 0]
+              (when xs
+                (if-let [e (first-error eschema (first xs) (conj path i) visited)]
+                  e
+                  (recur (next xs) (inc i)))))))
+
+        :maybe
+        (when-not (nil? x)
+          (first-error (nth schema 1) x path visited))
+
+        :or
+        (let [branches (subvec schema 1)]
+          (if (some #(nil? (first-error % x path visited)) branches)
+            nil
+            (mk-err path schema x "value did not match any :or branch")))
+
+        :enum
+        (let [vals (subvec schema 1)]
+          (if (some #(= % x) vals)
+            nil
+            (mk-err path schema x (str "expected one of " (pr-str vals) ", got " (pr-str x)))))
+
+        :=
+        (let [want (nth schema 1)]
+          (when-not (= want x)
+            (mk-err path schema x (str "expected " (pr-str want) ", got " (pr-str x)))))
+
+        :ref
+        (let [ref-name (key-name (nth schema 1))]
+          (if (contains? visited ref-name)
+            nil
+            (if-let [target (lookup ref-name)]
+              (first-error target x path (conj visited ref-name))
+              (mk-err path schema x (str "unknown schema ref: " ref-name)))))
+
+        :->
+        (when-not (ifn? x)
+          (mk-err path schema x "expected function"))
+
+        (mk-err path schema x (str "unsupported schema constructor: " head))))
+
+    (symbol? schema)
+    (let [rn (key-name schema)]
+      (if (contains? visited rn)
+        nil
+        (if-let [target (lookup rn)]
+          (first-error target x path (conj visited rn))
+          (mk-err path schema x (str "unknown schema ref: " rn)))))
+
+    (fn? schema)
+    (when-not (schema x)
+      (mk-err path schema x "predicate returned false"))
+
+    :else
+    (mk-err path schema x (str "unsupported schema: " (pr-str schema)))))
+
+(defn valid?
+  "Returns true if `x` satisfies `schema`."
+  [schema x]
+  (nil? (first-error schema x [] #{})))
+
+(defn validate!
+  "Always-active boundary validation. Returns `x` if valid or throws ex-info
+   with concrete `:path`, `:schema`, `:value`, and `:reason`."
+  [schema x]
+  (if-let [err (first-error schema x [] #{})]
+    (throw (ex-info (str "katamari.types validation failed at " (:path err) ": " (:reason err)) err))
+    x))
+
+(defn check
+  "Static compile-time schema assertion. Returns `x` unchanged at runtime."
+  [_schema x]
+  x)
+
+(defmacro hole
+  "Named typed hole. Rejected at compile time with expected type and suggestions;
+   throws ex-info if ever reached at runtime."
+  [tag]
+  `(throw (ex-info (str "Unresolved katamari.types/hole: " ~tag)
+                   {:katamari/hole ~tag})))
+
+(defn- runtime-type-label [x]
+  (cond
+    (nil? x) "nil"
+    (boolean? x) "boolean"
+    (integer? x) "int"
+    (number? x) "number"
+    (string? x) "string"
+    (keyword? x) "keyword"
+    (symbol? x) "symbol"
+    (vector? x) "vector"
+    (map? x) "map"
+    (set? x) "set"
+    (fn? x) "fn"
+    :else (str (type x))))
+
+(defn explain
+  "Return a three-part Katamari explanation string for `x`."
+  [x]
+  (if-let [rep (try (jolt.comp/katamari-explain x) (catch Throwable _ nil))]
+    rep
+    (str "explain " (pr-str x) "\n"
+         "Values:\n"
+         "  type: " (runtime-type-label x) "\n"
+         "Ownership/Escape:\n"
+         "  storage: shared/escaping\n"
+         "Representation:\n"
+         "  op: dynamic\n"
+         "  remaining checks: runtime")))

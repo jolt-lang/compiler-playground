@@ -33,7 +33,8 @@ namespace jolt.comp.cache
 // Version 12 guards borrowed get calls inside loop-carried assoc updates.
 // Version 13 honors ^:once capture and dead-register clearing in lazy-seq and once fn* thunks.
 // Version 16 recompiles MissingFormatArgumentException catches previously resolved to their superclass.
-pub const CACHE_FORMAT_VERSION: u32 = 16
+// Version 17 adds resolver_profile_hash and reflection warning findings (section 6) for warm replay.
+pub const CACHE_FORMAT_VERSION: u32 = 17
 pub const HEADER_SIZE: u64 = 56
 
 // Framed section tags
@@ -42,6 +43,7 @@ const SEC_DEF_VARS: u8 = 2
 const SEC_SYMTAB: u8 = 3
 const SEC_CONST_OBJS: u8 = 4
 const SEC_PROTOS: u8 = 5
+pub const SEC_REFLECTION_FINDINGS: u8 = 6
 
 // CachedConstObj tags
 const COBJ_LONG64: u8 = 1
@@ -383,10 +385,19 @@ pub struct EncodedNsWithSummary {
     pub summary_bytes: Vec<u8>
 }
 
+@derive(Eq, Show)
+pub struct CachedReflectionFinding {
+    pub line: u32
+    pub col: u32
+    pub message: str
+    pub form_warn_mode: jolt.comp.jvm_signatures.WarnMode
+}
+
 pub struct CachedNsEntry {
     pub source_hash: u64
     pub dep_macro_hash: u64
     pub payload_checksum: u64 = 0u64
+    pub resolver_profile_hash: u64 = 0u64
     pub ns_spec: CachedNsSpec
     pub def_vars: Vec<CachedVarDecl>
     pub var_refs: Vec<(str, str)>
@@ -398,6 +409,7 @@ pub struct CachedNsEntry {
     pub const_objs: Vec<CachedConstObj>
     pub protos: Vec<jolt.vm.bytecode.FnProto>
     pub entry_proto_indices: Vec<u32>
+    pub reflection_findings: Vec<CachedReflectionFinding> = []
 }
 
 // ============================================================================
@@ -1618,6 +1630,49 @@ priv fn encode_protos(
 // Public encode API
 // ============================================================================
 
+priv fn encode_reflection_findings(
+    profile_hash: u64,
+    findings: [CachedReflectionFinding]
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(profile_hash)
+    out.push_u32_le(findings.len().to_u32())
+    for i in 0..findings.len() {
+        let f = findings[i]
+        out.push_u32_le(f.line)
+        out.push_u32_le(f.col)
+        out.push_byte(f.form_warn_mode.to_u8())
+        push_str(mut out, f.message)
+    }
+    move out
+}
+
+priv fn decode_reflection_findings(sec: [u8]) -> Result<(u64, Vec<CachedReflectionFinding>), str> {
+    let at: u64 = 0
+    let profile_hash = read_u64(sec, mut at, "reflection.profile_hash")?
+    let count = read_u32(sec, mut at, "reflection.count")?.to_u64()
+    if count > (sec.len() - at) / 13 {
+        return .Err("truncated reflection_findings")
+    }
+    let out: Vec<CachedReflectionFinding> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let line = read_u32(sec, mut at, "reflection.line")?
+        let col = read_u32(sec, mut at, "reflection.col")?
+        let mode_b = read_u8(sec, mut at, "reflection.warn_mode")?
+        let message = read_str(sec, mut at, "reflection.message")?
+        out.push(CachedReflectionFinding {
+            line
+            col
+            message: move message
+            form_warn_mode: jolt.comp.jvm_signatures.WarnMode.from_u8(mode_b)
+        })
+    }
+    if at != sec.len() {
+        return .Err("trailing bytes in reflection_findings section")
+    }
+    .Ok((profile_hash, move out))
+}
+
 priv fn encode_cached_ns_core(
     vm: jolt.vm.eval.Vm,
     ns_spec: CachedNsSpec,
@@ -1625,7 +1680,8 @@ priv fn encode_cached_ns_core(
     def_var_ids: [u32],
     source_hash: u64,
     dep_macro_hash: u64,
-    build_summary: bool
+    build_summary: bool,
+    findings: [CachedReflectionFinding]
 ) -> Result<EncodedNsWithSummary, str> {
     let (captured_pids, proto_map, entry_indices) = collect_reachable_protos(vm, entry_proto_ids)?
     let tab = EncodeSymTab.new()
@@ -1730,15 +1786,17 @@ priv fn encode_cached_ns_core(
     let sec_sym = encode_symtab(tab)
     let sec_objs = encode_const_objs(tab.const_objs)
     let (sec_protos, body_spans) = encode_protos(entry_indices, rel_protos)
+    let sec_refl = encode_reflection_findings(jolt.comp.jvm_signatures.resolver_profile_hash(), findings)
 
     let payload = std.bytes.Bytes.with_capacity(
-        sec_ns.len() + sec_vars.len() + sec_sym.len() + sec_objs.len() + sec_protos.len() + 64
+        sec_ns.len() + sec_vars.len() + sec_sym.len() + sec_objs.len() + sec_protos.len() + sec_refl.len() + 96
     )
     push_section(mut payload, SEC_NS_SPEC, sec_ns.view_of())
     push_section(mut payload, SEC_DEF_VARS, sec_vars.view_of())
     push_section(mut payload, SEC_SYMTAB, sec_sym.view_of())
     push_section(mut payload, SEC_CONST_OBJS, sec_objs.view_of())
     push_section(mut payload, SEC_PROTOS, sec_protos.view_of())
+    push_section(mut payload, SEC_REFLECTION_FINDINGS, sec_refl.view_of())
 
     let payload_bytes = payload.view_of()
     let checksum = jolt.vm.image.fnv1a_64(payload_bytes)
@@ -1795,7 +1853,20 @@ pub fn encode_cached_ns(
     source_hash: u64,
     dep_macro_hash: u64
 ) -> Result<Vec<u8>, str> {
-    let res = encode_cached_ns_core(vm, ns_spec, entry_proto_ids, def_var_ids, source_hash, dep_macro_hash, false)?
+    let res = encode_cached_ns_core(vm, ns_spec, entry_proto_ids, def_var_ids, source_hash, dep_macro_hash, false, [])?
+    .Ok(move res.artifact_bytes)
+}
+
+pub fn encode_cached_ns_with_findings(
+    vm: jolt.vm.eval.Vm,
+    ns_spec: CachedNsSpec,
+    entry_proto_ids: [u32],
+    def_var_ids: [u32],
+    source_hash: u64,
+    dep_macro_hash: u64,
+    findings: [CachedReflectionFinding]
+) -> Result<Vec<u8>, str> {
+    let res = encode_cached_ns_core(vm, ns_spec, entry_proto_ids, def_var_ids, source_hash, dep_macro_hash, false, findings)?
     .Ok(move res.artifact_bytes)
 }
 
@@ -1807,7 +1878,19 @@ pub fn encode_cached_ns_with_summary(
     source_hash: u64,
     dep_macro_hash: u64
 ) -> Result<EncodedNsWithSummary, str> {
-    encode_cached_ns_core(vm, ns_spec, entry_proto_ids, def_var_ids, source_hash, dep_macro_hash, true)
+    encode_cached_ns_core(vm, ns_spec, entry_proto_ids, def_var_ids, source_hash, dep_macro_hash, true, [])
+}
+
+pub fn encode_cached_ns_with_summary_and_findings(
+    vm: jolt.vm.eval.Vm,
+    ns_spec: CachedNsSpec,
+    entry_proto_ids: [u32],
+    def_var_ids: [u32],
+    source_hash: u64,
+    dep_macro_hash: u64,
+    findings: [CachedReflectionFinding]
+) -> Result<EncodedNsWithSummary, str> {
+    encode_cached_ns_core(vm, ns_spec, entry_proto_ids, def_var_ids, source_hash, dep_macro_hash, true, findings)
 }
 
 // ============================================================================
@@ -2546,6 +2629,20 @@ pub fn decode_cached_ns(
     expected_source_hash: Option<u64>,
     expected_dep_macro_hash: Option<u64>
 ) -> Result<CachedNsEntry, str> {
+    decode_cached_ns_with_profile(
+        bytes,
+        expected_source_hash,
+        expected_dep_macro_hash,
+        .Some(jolt.comp.jvm_signatures.resolver_profile_hash())
+    )
+}
+
+pub fn decode_cached_ns_with_profile(
+    bytes: [u8],
+    expected_source_hash: Option<u64>,
+    expected_dep_macro_hash: Option<u64>,
+    expected_profile_hash: Option<u64>
+) -> Result<CachedNsEntry, str> {
     if bytes.len() < HEADER_SIZE {
         return .Err("JBC1 entry shorter than header")
     }
@@ -2594,6 +2691,7 @@ pub fn decode_cached_ns(
     let (st_s, st_e) = next_section_slice(payload, mut pat, SEC_SYMTAB, "symtab")?
     let (co_s, co_e) = next_section_slice(payload, mut pat, SEC_CONST_OBJS, "const_objs")?
     let (pr_s, pr_e) = next_section_slice(payload, mut pat, SEC_PROTOS, "protos")?
+    let (rf_s, rf_e) = next_section_slice(payload, mut pat, SEC_REFLECTION_FINDINGS, "reflection_findings")?
     if pat != payload.len() {
         return .Err("trailing bytes after final JBC1 section")
     }
@@ -2603,6 +2701,12 @@ pub fn decode_cached_ns(
     let symtab = decode_symtab(payload[st_s..st_e])?
     let const_objs = decode_const_objs(payload[co_s..co_e])?
     let (entry_proto_indices, protos) = decode_protos(payload[pr_s..pr_e])?
+    let (resolver_profile_hash, reflection_findings) = decode_reflection_findings(payload[rf_s..rf_e])?
+    if expected_profile_hash is .Some(want_ph) {
+        if want_ph != resolver_profile_hash {
+            return .Err("JBC1 resolver_profile_hash mismatch")
+        }
+    }
 
     validate_cached_entry_parts(
         symtab.class_refs,
@@ -2621,6 +2725,7 @@ pub fn decode_cached_ns(
         source_hash
         dep_macro_hash
         payload_checksum: stored_checksum
+        resolver_profile_hash
         ns_spec: move ns_spec
         def_vars: move def_vars
         var_refs: move symtab.var_refs
@@ -2632,6 +2737,7 @@ pub fn decode_cached_ns(
         const_objs: move const_objs
         protos: move protos
         entry_proto_indices: move entry_proto_indices
+        reflection_findings: move reflection_findings
     })
 }
 
