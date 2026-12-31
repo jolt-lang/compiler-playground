@@ -94,17 +94,36 @@
                   err
                   (recur (next es)))
                 (if optional?
-                  (recur (next es))
+                  (let [v (get x k ::not-found)]
+                    (if (identical? v ::not-found)
+                      (recur (next es))
+                      (if-let [err (explain-mismatch-in reg sub-schema v (conj path k) #{})]
+                        err
+                        (recur (next es)))))
                   (mismatch (conj path k) sub-schema nil
                             (str "missing required key " (pr-str k))))))))))))
 
 (defn- explain-seq-items [reg schema elem-schema x path]
-  (loop [i 0
-         xs (seq x)]
-    (when xs
-      (if-let [err (explain-mismatch-in reg elem-schema (first xs) (conj path i) #{})]
-        err
-        (recur (inc i) (next xs))))))
+  (let [indexed? (satisfies? IIndexed x)]
+    (loop [i 0
+           xs (seq x)]
+      (when xs
+        (let [elem (first xs)]
+          (if-let [err (explain-mismatch-in reg elem-schema elem (conj path i) #{})]
+            err
+            (if indexed?
+              (let [nth-v (nth x i)]
+                (if (identical? nth-v elem)
+                  (recur (inc i) (next xs))
+                  (if-let [err (explain-mismatch-in reg elem-schema nth-v (conj path i) #{})]
+                    err
+                    (recur (inc i) (next xs)))))
+              (recur (inc i) (next xs)))))))))
+
+(defn- builtin-vector? [x]
+  (or (instance? PersistentVector x)
+      (instance? Subvec x)
+      (instance? MapEntry x)))
 
 (defn- explain-vector-schema [reg schema items x path]
   (if-not (vector? x)
@@ -116,14 +135,36 @@
           max-len (:max opts)
           len (count x)]
       (cond
+        (not (and (int? len) (>= len 0)))
+        (mismatch path schema x "vector count must be a non-negative integer")
+
         (and (number? min-len) (< len min-len))
         (mismatch path schema x (str "vector length " len " is below minimum " min-len))
 
         (and (number? max-len) (> len max-len))
         (mismatch path schema x (str "vector length " len " exceeds maximum " max-len))
 
+        (and (not (builtin-vector? x)) (satisfies? IReduce x))
+        (mismatch path schema x "custom IReduce vector not supported by :vector schema")
+
         :else
-        (explain-seq-items reg schema elem-schema x path)))))
+        (let [indexed? (satisfies? IIndexed x)]
+          (loop [i 0
+                 xs (seq x)]
+            (if xs
+              (let [elem (first xs)]
+                (if-let [err (explain-mismatch-in reg elem-schema elem (conj path i) #{})]
+                  err
+                  (if indexed?
+                    (let [nth-v (nth x i)]
+                      (if (identical? nth-v elem)
+                        (recur (inc i) (next xs))
+                        (if-let [err (explain-mismatch-in reg elem-schema nth-v (conj path i) #{})]
+                          err
+                          (recur (inc i) (next xs)))))
+                    (recur (inc i) (next xs)))))
+              (when (not= i len)
+                (mismatch path schema x (str "vector seq length " i " does not match count " len))))))))))
 
 (defn- explain-vector-form [reg schema x path expanding]
   (let [head (first schema)]

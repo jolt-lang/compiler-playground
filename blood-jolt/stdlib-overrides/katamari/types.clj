@@ -130,7 +130,12 @@
                         e
                         (recur (inc i)))
                       (if opt?
-                        (recur (inc i))
+                        (let [v (get x k ::not-found)]
+                          (if (identical? v ::not-found)
+                            (recur (inc i))
+                            (if-let [e (first-error-in reg fschema v (conj path k) #{})]
+                              e
+                              (recur (inc i)))))
                         (mk-err (conj path k) fschema nil (str "missing required key " k)))))))
               (when closed?
                 (loop [ks (seq (keys x))]
@@ -150,16 +155,27 @@
                 hi (:max opts)
                 n (count x)]
             (cond
+              (not (and (integer? n) (>= n 0)))
+              (mk-err path schema x "vector count must be a non-negative integer")
               (and (some? lo) (< n lo))
               (mk-err path schema x (str "expected vector length >= " lo ", got " n))
               (and (some? hi) (> n hi))
               (mk-err path schema x (str "expected vector length <= " hi ", got " n))
               :else
-              (loop [i 0]
-                (when (< i n)
-                  (if-let [e (first-error-in reg eschema (nth x i) (conj path i) #{})]
-                    e
-                    (recur (inc i))))))))
+              (loop [i 0
+                     xs (seq x)]
+                (if xs
+                  (let [elem (first xs)]
+                    (if-let [e (first-error-in reg eschema elem (conj path i) #{})]
+                      e
+                      (let [nth-v (nth x i)]
+                        (if (identical? nth-v elem)
+                          (recur (inc i) (next xs))
+                          (if-let [e (first-error-in reg eschema nth-v (conj path i) #{})]
+                            e
+                            (recur (inc i) (next xs)))))))
+                  (when (not= i n)
+                    (mk-err path schema x (str "vector seq length " i " does not match count " n))))))))
 
         :set
         (if-not (set? x)
