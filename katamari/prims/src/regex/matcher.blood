@@ -7,6 +7,20 @@ pub const MATCH_INVALID: i64 = 4
 pub const CHOICE_CHOICE: u8 = 0
 pub const CHOICE_POSITIVE: u8 = 1
 pub const CHOICE_NEGATIVE: u8 = 2
+priv const CHOICE_ATOMIC: u8 = 3
+priv const CHOICE_POSSESSIVE_EXIT: u8 = 4
+priv const CHOICE_BEHIND_RETRY: u8 = 5
+priv const CHOICE_BEGIN: u8 = 6
+priv const CHOICE_BEHIND: u8 = 8
+priv const CHOICE_FORWARD_BEHIND: u8 = 16
+priv const CHOICE_ASSERTION_KIND: u8 = 255 ^ (CHOICE_BEHIND | CHOICE_FORWARD_BEHIND)
+
+@derive(Copy)
+priv struct BehindCandidates {
+    end: i64
+    earliest: i64
+    supplementary: bool
+}
 
 @derive(Copy, Eq)
 pub struct Choice {
@@ -17,9 +31,16 @@ pub struct Choice {
 }
 
 @derive(Copy, Eq)
+priv enum UndoKind {
+    Group
+    GroupStart
+    Repeat
+}
+
+@derive(Copy, Eq)
 pub struct Undo {
     pub index: u32
-    pub repeat: bool
+    kind: UndoKind
     pub a: i64
     pub b: i64
 }
@@ -27,10 +48,15 @@ pub struct Undo {
 pub struct Matcher {
     pub caps: Vec<i64>
     pub reps: Vec<i64>
+    group_starts: Vec<i64>
     pub trail: Vec<Undo>
     pub stack: Vec<Choice>
     pub used: i64
     pub allowance: i64
+    pub hit_end: bool
+    pub require_end: bool
+    pub java_previous_end: Option<u64>
+    java_first: i64
 }
 
 pub fn max_match_steps() -> i64 {
@@ -38,16 +64,23 @@ pub fn max_match_steps() -> i64 {
 }
 
 pub fn Matcher.with_allowance(allowance: i64) -> Matcher {
-    Matcher { caps: [], reps: [], trail: [], stack: [], used: 0, allowance }
+    Matcher {
+        caps: [], reps: [], group_starts: [], trail: [], stack: [], used: 0, allowance,
+        hit_end: false, require_end: false, java_previous_end: .None, java_first: 0
+    }
 }
 
 pub fn Matcher.reset(mut m: Matcher, allowance: i64) {
     m.caps.clear()
     m.reps.clear()
+    m.group_starts.clear()
     m.trail.clear()
     m.stack.clear()
     m.used = 0
     m.allowance = allowance
+    m.hit_end = false
+    m.require_end = false
+    m.java_previous_end = .None
 }
 
 pub enum FastRegexPlan {
@@ -96,7 +129,7 @@ priv fn classify_class_op(
     unicode: bool
     is_plus: bool
 ) -> FastRegexPlan {
-    if (op.flags & 1) != 0 {
+    if (op.flags.to_i64() & (1 | katamari.regex.ASCII_CASE_FOLD)) != 0 {
         return .General
     }
     let negated = (op.flags & 8) != 0
@@ -222,7 +255,7 @@ pub fn analyze_fast_plan(p: katamari.regex.Pattern, ops: [katamari.regex.Pattern
         && ops[1].b == 1
         && ops[1].c == 4294967295
         && ops[1].d == 5
-        && (ops[1].flags & 16) != 0
+        && ops[1].flags == 16
         && ops[4].b == 1
         && ops[4].c == 1
     {
@@ -450,6 +483,42 @@ priv fn line_terminator(c: i64) -> bool {
     c == 10 || c == 13 || c == 8232 || c == 8233
 }
 
+priv fn java_line_terminator(c: i64, unix_lines: bool) -> bool {
+    c == 10 || (!unix_lines && (c == 0x85 || line_terminator(c)))
+}
+
+priv fn java_line_anchor(mut m: Matcher, input: [u16], op: katamari.regex.PatternOp, pos: i64, start: i64, end: i64) -> bool {
+    let anchor = op.a.to_i64()
+    let unix_lines = (op.flags.to_i64() & katamari.regex.JAVA_UNIX_LINES) != 0
+    let previous: i64 = if pos > 0 { input[(pos - 1).to_u64()].to_i64() } else { -1 }
+    let next: i64 = if pos < end { input[pos.to_u64()].to_i64() } else { -1 }
+    if anchor == 0 {
+        if pos == end {
+            m.hit_end = true
+            return false
+        }
+        return pos <= start || (java_line_terminator(previous, unix_lines)
+            && (unix_lines || previous != 13 || next != 10))
+    }
+    if anchor == katamari.regex.JAVA_STRICT_END_ASSERT {
+        if pos != end { return false }
+        m.hit_end = true
+        return true
+    }
+    if pos < end {
+        if !java_line_terminator(next, unix_lines) || (!unix_lines && previous == 13 && next == 10) {
+            return false
+        }
+        if anchor == 1 && (op.flags & 2) != 0 { return true }
+        if end - pos != 1 && !(end - pos == 2 && next == 13 && input[(pos + 1).to_u64()] == 10) {
+            return false
+        }
+    }
+    m.hit_end = true
+    m.require_end = true
+    true
+}
+
 @inline(always)
 priv fn word_unit(c: i64, folded: bool) -> bool {
     (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || (folded && (c == 383 || c == 8490))
@@ -527,8 +596,25 @@ pub fn previous_character_u8(input: [u8], i: i64, unicode: bool) -> (i64, i64) {
 }
 
 @inline(always)
+pub fn ascii_case_counterpart(c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { c ^ 32 } else { c }
+}
+
+@inline(always)
+priv fn backref_matches(actual: i64, expected: i64, flags: u8, unicode: bool) -> bool {
+    actual == expected ||
+        if (flags.to_i64() & katamari.regex.ASCII_CASE_FOLD) != 0 {
+            ascii_case_counterpart(actual) == expected
+        } else {
+            (flags & 1) != 0 && katamari.regex.case_fold.canonical(actual, unicode) == katamari.regex.case_fold.canonical(expected, unicode)
+        }
+}
+
+@inline(always)
 priv fn class_match(mut m: Matcher, ops: [katamari.regex.PatternOp], op: katamari.regex.PatternOp, c: i64, unicode: bool) -> i64 {
     let ignore_case = (op.flags & 1) != 0
+    let ascii_case = (op.flags.to_i64() & katamari.regex.ASCII_CASE_FOLD) != 0
+    let counterpart = if ascii_case { ascii_case_counterpart(c) } else { c }
     let first = op.a.to_u64()
     let count = op.b.to_u64()
     let found = false
@@ -542,7 +628,8 @@ priv fn class_match(mut m: Matcher, ops: [katamari.regex.PatternOp], op: katamar
             if ignore_case {
                 katamari.regex.case_fold.in_range(c, member.a.to_i64(), member.b.to_i64(), unicode)
             } else {
-                c >= member.a.to_i64() && c <= member.b.to_i64()
+                (c >= member.a.to_i64() && c <= member.b.to_i64()) ||
+                    (ascii_case && counterpart >= member.a.to_i64() && counterpart <= member.b.to_i64())
             }
         } else {
             class_escape(member.a.to_i64(), c, ignore_case && unicode)
@@ -554,6 +641,19 @@ priv fn class_match(mut m: Matcher, ops: [katamari.regex.PatternOp], op: katamar
     if found != ((op.flags & 8) != 0) { 1 } else { 0 }
 }
 
+// Java's BMP-only character classes do not read the second UTF-16 unit.
+priv fn java_class_reads_code_point(ops: [katamari.regex.PatternOp], op: katamari.regex.PatternOp) -> bool {
+    if (op.flags & 8) != 0 { return true }
+    let start = op.a.to_u64()
+    for i in start..start + op.b.to_u64() {
+        let member = ops[i]
+        if member.kind == 17 && ((member.a <= 0xdfff && member.b >= 0xd800) || member.b > 0xffff) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn save(mut m: Matcher, pc: i64, pos: i64, kind: u8) -> bool {
     if !spend(mut m, 1) {
         return false
@@ -562,14 +662,52 @@ pub fn save(mut m: Matcher, pc: i64, pos: i64, kind: u8) -> bool {
     true
 }
 
+// Captures whose subexpression completed are visible after backtracking
+// across a Java lookaround, atomic group, or possessive iteration.
+priv fn commit_choices(mut m: Matcher) -> i64 {
+    let saved = loop {
+        if !spend(mut m, 1) { return MATCH_LIMIT }
+        let choice = m.stack.pop() catch { std.NotFound { .. } => return MATCH_INVALID }
+        if choice.kind == CHOICE_ATOMIC || choice.kind == CHOICE_POSSESSIVE_EXIT {
+            break choice.trail.to_u64()
+        }
+        if choice.kind == CHOICE_BEGIN { m.java_first = choice.pos.to_i64() }
+    }
+    commit_captures(mut m, saved)
+}
+
+priv fn commit_captures(mut m: Matcher, saved: u64) -> i64 {
+    let end = m.trail.len()
+    if !spend(mut m, (end - saved).to_i64()) { return MATCH_LIMIT }
+    let next = saved
+    for i in saved..end {
+        let undo = m.trail[i]
+        if undo.kind != .Group {
+            m.trail[next] = undo
+            next += 1
+        }
+    }
+    while m.trail.len() > next {
+        let _ = m.trail.pop() catch { std.NotFound { .. } => break }
+    }
+    MATCH_MATCHED
+}
+
 priv fn set_group(mut m: Matcher, g: i64, start: i64, end: i64) -> bool {
     if !spend(mut m, 1) {
         return false
     }
     let idx = (2 * g).to_u64()
-    m.trail.push(Undo { index: g.to_u32(), repeat: false, a: m.caps[idx], b: m.caps[idx + 1] })
+    m.trail.push(Undo { index: g.to_u32(), kind: .Group, a: m.caps[idx], b: m.caps[idx + 1] })
     m.caps[idx] = start
     m.caps[idx + 1] = end
+    true
+}
+
+priv fn set_group_start(mut m: Matcher, g: u64, start: i64) -> bool {
+    if !spend(mut m, 1) { return false }
+    m.trail.push(Undo { index: g.to_u32(), kind: .GroupStart, a: m.group_starts[g], b: 0 })
+    m.group_starts[g] = start
     true
 }
 
@@ -578,7 +716,7 @@ priv fn set_repeat(mut m: Matcher, r: i64, count: i64, start: i64) -> bool {
         return false
     }
     let idx = (2 * r).to_u64()
-    m.trail.push(Undo { index: r.to_u32(), repeat: true, a: m.reps[idx], b: m.reps[idx + 1] })
+    m.trail.push(Undo { index: r.to_u32(), kind: .Repeat, a: m.reps[idx], b: m.reps[idx + 1] })
     m.reps[idx] = count
     m.reps[idx + 1] = start
     true
@@ -592,26 +730,30 @@ priv fn rewind(mut m: Matcher, to: i64) -> bool {
         }
         let u = m.trail.pop() catch { std.NotFound { .. } => return false }
         let idx = (2 * u.index.to_i64()).to_u64()
-        if u.repeat {
-            m.reps[idx] = u.a
-            m.reps[idx + 1] = u.b
-        } else {
-            m.caps[idx] = u.a
-            m.caps[idx + 1] = u.b
+        match u.kind {
+            .Repeat => {
+                m.reps[idx] = u.a
+                m.reps[idx + 1] = u.b
+            }
+            .Group => {
+                m.caps[idx] = u.a
+                m.caps[idx + 1] = u.b
+            }
+            .GroupStart => m.group_starts[u.index.to_u64()] = u.a
         }
     }
     true
 }
 
-priv fn reverse_read_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], op: katamari.regex.PatternOp, input: [u16], pos: i64, unicode: bool) -> (i64, i64) {
+priv fn reverse_read_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], op: katamari.regex.PatternOp, input: [u16], pos: i64, unicode: bool, lower: i64) -> (i64, i64) {
     let kind = op.kind.to_i64()
     let ok = true
     let here = pos
     match kind {
         21 | 22 | 23 => {
             ok = false
-            if here > 0 {
-                let (c, w) = previous_character_u16(input, here, unicode)
+            if here > lower {
+                let (c, w) = previous_character_u16(input[lower.to_u64()..], here - lower, unicode)
                 if kind == 21 {
                     ok = c == op.a.to_i64() || ((op.flags & 1) != 0 && katamari.regex.case_fold.canonical(c, unicode) == katamari.regex.case_fold.canonical(op.a.to_i64(), unicode))
                 } else if kind == 22 {
@@ -630,7 +772,7 @@ priv fn reverse_read_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], op: ka
         }
         25 => {
             let g = op.a.to_i64()
-            let end = m.caps[(2 * g).to_u64()]
+            let end = if m.group_starts.is_empty() { m.caps[(2 * g).to_u64()] } else { m.group_starts[g.to_u64()] }
             if end < here {
                 return (4, pos)
             }
@@ -639,7 +781,6 @@ priv fn reverse_read_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], op: ka
             }
         }
         24 => {
-            let ignore_case = (op.flags & 1) != 0
             let first = op.a.to_u64()
             let count = op.b.to_u64()
             let start: i64 = -1
@@ -660,13 +801,13 @@ priv fn reverse_read_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], op: ka
                 if !spend(mut m, 1) {
                     return (2, pos)
                 }
-                if here == 0 {
+                if here <= lower {
                     ok = false
                     break
                 }
                 let (expected, width) = previous_character_u16(input, i, unicode)
-                let (actual, actual_width) = previous_character_u16(input, here, unicode)
-                if actual != expected && (!ignore_case || katamari.regex.case_fold.canonical(actual, unicode) != katamari.regex.case_fold.canonical(expected, unicode)) {
+                let (actual, actual_width) = previous_character_u16(input[lower.to_u64()..], here - lower, unicode)
+                if !backref_matches(actual, expected, op.flags, unicode) {
                     ok = false
                     break
                 }
@@ -723,7 +864,6 @@ priv fn reverse_read_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], op: kat
             }
         }
         24 => {
-            let ignore_case = (op.flags & 1) != 0
             let first = op.a.to_u64()
             let count = op.b.to_u64()
             let start: i64 = -1
@@ -750,7 +890,7 @@ priv fn reverse_read_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], op: kat
                 }
                 let (expected, width) = previous_character_u8(input, i, unicode)
                 let (actual, actual_width) = previous_character_u8(input, here, unicode)
-                if actual != expected && (!ignore_case || katamari.regex.case_fold.canonical(actual, unicode) != katamari.regex.case_fold.canonical(expected, unicode)) {
+                if !backref_matches(actual, expected, op.flags, unicode) {
                     ok = false
                     break
                 }
@@ -772,15 +912,80 @@ priv fn advance_index_u8(input: [u8], i: i64, unicode: bool) -> i64 {
 }
 
 pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.regex.Pattern, input: [u16], from: i64) -> i64 {
+    let range = JavaRegion { start: 0, end: input.len(), transparent: false, anchoring: true }
+    search_u16_impl(mut m, ops, p, input, from, .Ecma, range)
+}
+
+@derive(Copy, Eq)
+pub enum JavaMatchMode {
+    Find
+    LookingAt
+    Matches
+}
+
+@derive(Copy)
+pub struct JavaRegion {
+    pub start: u64
+    pub end: u64
+    pub transparent: bool
+    pub anchoring: bool
+}
+
+pub fn search_java_u16(
+    mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.regex.Pattern,
+    input: [u16], from: i64, mode: JavaMatchMode, range: JavaRegion
+) -> i64 {
+    search_u16_impl(mut m, ops, p, input, from, .Java(mode), range)
+}
+
+@derive(Copy)
+priv enum SearchMode {
+    Ecma
+    Java(JavaMatchMode)
+}
+
+// Queue one earlier start at a time so retries share the match budget.
+priv fn save_behind_retry(mut m: Matcher, input: [u16], pc: i64, pos: i64, candidates: BehindCandidates) -> bool {
+    if pos <= candidates.earliest { return true }
+    let step: i64 = if candidates.supplementary {
+        let (_, width) = previous_character_u16(input, pos, true)
+        width
+    } else {
+        1
+    }
+    let earlier = pos - step
+    earlier < candidates.earliest || save(mut m, pc, earlier, CHOICE_BEHIND_RETRY)
+}
+
+priv fn search_u16_impl(
+    mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.regex.Pattern,
+    input: [u16], from: i64, mode: SearchMode, range: JavaRegion
+) -> i64 {
     let unicode = (p.flags & 96) != 0
-    let sticky = (p.flags & 128) != 0
-    let len = input.len().to_i64()
+    let java = mode is .Java(_)
+    let (min_width, root_begin) = if java && p.instructions > 0 {
+        let accept = ops[p.instructions.to_u64() - 1]
+        (accept.a.to_i64(), accept.b != 0)
+    } else {
+        (0i64, false)
+    }
+    let sticky = (p.flags & 128) != 0 || (java && (!(mode is .Java(.Find)) || root_begin))
+    let previous_end = if m.java_previous_end is .Some(end) { end.to_i64() } else { from }
+    let text_start: i64 = 0
+    let start = range.start.to_i64()
+    let len = range.end.to_i64()
+    let search_limit = if java && !sticky { len - min_width } else { len }
+    let text_end = input.len().to_i64()
+    let split_end = range.end > 0 && len < text_end
+        && lead_surrogate(input[range.end - 1].to_i64()) && trail_surrogate(input[range.end].to_i64())
     m.used = 0
+    m.hit_end = false
+    m.require_end = false
     if from > len {
         return 0
     }
     let index = from
-    if unicode && index > 0 && index < len && trail_surrogate(input[index.to_u64()].to_i64()) && lead_surrogate(input[(index - 1).to_u64()].to_i64()) {
+    if !java && unicode && index > 0 && index < len && trail_surrogate(input[index.to_u64()].to_i64()) && lead_surrogate(input[(index - 1).to_u64()].to_i64()) {
         index -= 1
     }
     let groups = p.captures.to_i64()
@@ -794,6 +999,12 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
     for _ in 0..cap_n {
         m.caps.push(-1)
     }
+    m.group_starts.clear()
+    if java {
+        if !spend(mut m, groups) { return MATCH_LIMIT }
+        m.group_starts.reserve(groups.to_u64())
+        for _ in 0..groups.to_u64() { m.group_starts.push(-1) }
+    }
     let rep_n = (2 * slots).to_u64()
     m.reps.clear()
     m.reps.reserve(rep_n)
@@ -802,6 +1013,7 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
     }
     m.trail.clear()
     m.stack.clear()
+    let behind_candidates: Vec<BehindCandidates> = []
     let prefilter_kind: u8 = 0
     let prefilter_lo: u16 = 0
     let prefilter_hi: u16 = 0
@@ -842,7 +1054,7 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                     prefilter_kind = 1
                     prefilter_lo = ch.to_u16()
                 }
-            } else if k0 == 2 && (op0.flags & 9) == 0 && op0.b == 1 {
+            } else if k0 == 2 && (op0.flags.to_i64() & (9 | katamari.regex.ASCII_CASE_FOLD)) == 0 && op0.b == 1 {
                 let mem_idx = op0.a.to_u64()
                 if mem_idx < ops_n {
                     let mem = ops[mem_idx]
@@ -865,6 +1077,7 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                 index += 1
             }
             if index >= len {
+                m.hit_end = java
                 return 0
             }
         } else if prefilter_kind == 2 {
@@ -876,8 +1089,13 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                 index += 1
             }
             if index >= len {
+                m.hit_end = java
                 return 0
             }
+        }
+        if index > search_limit {
+            m.hit_end = java
+            return MATCH_NONE
         }
         if !spend(mut m, 1) {
             return 2
@@ -885,6 +1103,10 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
         let pc: i64 = 0
         let pos = index
         let matched = false
+        let saw_begin = false
+        m.java_first = index
+        let lookahead_depth: u64 = 0
+        let lookbehind_depth: u64 = 0
         loop {
             if !spend(mut m, 1) {
                 return 2
@@ -893,12 +1115,21 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
             let kind = op.kind.to_i64()
             pc += 1
             let ok = true
+            // Transparent lookaround widens only the boundary it looks past.
+            let lower = if range.transparent && lookbehind_depth > 0 { 0 } else { start }
+            let upper = if range.transparent && lookahead_depth > 0 { text_end } else { len }
+            let split_character = java && unicode && split_end && upper == len && pos + 1 == len
+            if java && pos == upper && (kind <= 2 || kind == 26) {
+                m.hit_end = true
+            }
             match kind {
                 0 => {
                     let ignore_case = (op.flags & 1) != 0
                     ok = false
-                    if pos < len {
-                        let (c, w) = character_u16(input, pos, unicode)
+                    if split_character && !is_non_surrogate_bmp(op.a.to_i64()) {
+                        m.hit_end = true
+                    } else if pos < upper {
+                        let (c, w) = character_u16(input[..upper.to_u64()], pos, unicode)
                         if c == op.a.to_i64() || (ignore_case && katamari.regex.case_fold.canonical(c, unicode) == katamari.regex.case_fold.canonical(op.a.to_i64(), unicode)) {
                             pos += w
                             ok = true
@@ -907,9 +1138,17 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                 }
                 1 => {
                     ok = false
-                    if pos < len {
-                        let (c, w) = character_u16(input, pos, unicode)
-                        if (op.flags & 4) != 0 || !line_terminator(c) {
+                    if split_character {
+                        // Java reads the full code point before testing the region end.
+                        m.hit_end = true
+                    } else if pos < upper {
+                        let (c, w) = character_u16(input[..upper.to_u64()], pos, unicode)
+                        let terminator = if java {
+                            java_line_terminator(c, (op.flags.to_i64() & katamari.regex.JAVA_UNIX_LINES) != 0)
+                        } else {
+                            line_terminator(c)
+                        }
+                        if (op.flags & 4) != 0 || !terminator {
                             pos += w
                             ok = true
                         }
@@ -917,8 +1156,11 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                 }
                 2 => {
                     ok = false
-                    if pos < len {
-                        let (c, w) = character_u16(input, pos, unicode)
+                    if split_character {
+                        if !spend(mut m, op.b.to_i64()) { return MATCH_LIMIT }
+                        m.hit_end = m.hit_end || java_class_reads_code_point(ops, op)
+                    } else if pos < upper {
+                        let (c, w) = character_u16(input[..upper.to_u64()], pos, unicode)
                         let result = class_match(mut m, ops, op, c, unicode)
                         if result == 2 {
                             return result
@@ -929,8 +1171,12 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                         }
                     }
                 }
+                26 if split_character => {
+                    m.hit_end = true
+                    ok = false
+                }
                 26 | 27 => {
-                    let (result, next) = katamari.regex.set_match.set_match_u16(mut m, ops, op, input, pos, pc)
+                    let (result, next) = katamari.regex.set_match.set_match_u16(mut m, ops, op, input[..upper.to_u64()], pos, pc, lower)
                     if result == 2 {
                         return result
                     }
@@ -939,19 +1185,40 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                 }
                 3 => {
                     let a = op.a.to_i64()
-                    let folded = (op.flags & 1) != 0 && unicode
-                    let previous: i64 = if pos > 0 { input[(pos - 1).to_u64()].to_i64() } else { -1 }
-                    let next: i64 = if pos < len { input[pos.to_u64()].to_i64() } else { -1 }
-                    let multiline = (op.flags & 2) != 0
-                    ok = match a {
-                        0 => pos == 0 || (multiline && line_terminator(previous))
-                        1 => pos == len || (multiline && line_terminator(next))
-                        2 => word_unit(previous, folded) != word_unit(next, folded)
-                        _ => word_unit(previous, folded) == word_unit(next, folded)
+                    if java && a == katamari.regex.JAVA_PREVIOUS_END_ASSERT {
+                        ok = pos == previous_end
+                    } else if java && a != 2 && a != 3 {
+                        let (begin, end) = if range.anchoring { (lower, upper) } else { (text_start, text_end) }
+                        if a == katamari.regex.JAVA_BEGIN_ASSERT {
+                            ok = pos == begin
+                            // Begin updates the reported start when its continuation succeeds.
+                            // A normal find search sets the start to the candidate index instead.
+                            if ok && sticky {
+                                if !save(mut m, 0, pos, CHOICE_BEGIN) { return MATCH_LIMIT }
+                                saw_begin = true
+                            }
+                        } else {
+                            ok = java_line_anchor(mut m, input, op, pos, begin, end)
+                        }
+                    } else {
+                        let folded = (op.flags & 1) != 0 && unicode
+                        let (begin, end) = if range.transparent { (text_start, text_end) } else { (lower, upper) }
+                        let previous: i64 = if pos > begin { input[(pos - 1).to_u64()].to_i64() } else { -1 }
+                        let next: i64 = if pos < end { input[pos.to_u64()].to_i64() } else { -1 }
+                        let multiline = (op.flags & 2) != 0
+                        if java && pos >= end {
+                            m.hit_end = true
+                            m.require_end = true
+                        }
+                        ok = match a {
+                            0 => pos == begin || (multiline && line_terminator(previous))
+                            1 => pos == end || (multiline && line_terminator(next))
+                            2 => word_unit(previous, folded) != word_unit(next, folded)
+                            _ => word_unit(previous, folded) == word_unit(next, folded)
+                        }
                     }
                 }
                 4 => {
-                    let ignore_case = (op.flags & 1) != 0
                     let first = op.a.to_u64()
                     let count = op.b.to_u64()
                     let start: i64 = -1
@@ -968,17 +1235,19 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                         }
                     }
                     let i = start
+                    if java && start < 0 { ok = false }
                     while i < end {
                         if !spend(mut m, 1) {
                             return 2
                         }
                         let (expected, width) = character_u16(input, i, unicode)
-                        if pos >= len {
+                        if pos >= upper {
+                            m.hit_end = java
                             ok = false
                             break
                         }
-                        let (actual, actual_width) = character_u16(input, pos, unicode)
-                        if actual != expected && (!ignore_case || katamari.regex.case_fold.canonical(actual, unicode) != katamari.regex.case_fold.canonical(expected, unicode)) {
+                        let (actual, actual_width) = character_u16(input[..upper.to_u64()], pos, unicode)
+                        if !backref_matches(actual, expected, op.flags, unicode) {
                             ok = false
                             break
                         }
@@ -987,13 +1256,16 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                     }
                 }
                 5 => {
-                    if !set_group(mut m, op.a.to_i64(), pos, pos) {
-                        return 2
+                    let saved = if java {
+                        set_group_start(mut m, op.a.to_u64(), pos)
+                    } else {
+                        set_group(mut m, op.a.to_i64(), pos, pos)
                     }
+                    if !saved { return MATCH_LIMIT }
                 }
                 6 => {
                     let g = op.a.to_i64()
-                    let gs = m.caps[(2 * g).to_u64()]
+                    let gs = if java { m.group_starts[g.to_u64()] } else { m.caps[(2 * g).to_u64()] }
                     if gs < 0 || gs > pos {
                         return 4
                     }
@@ -1029,6 +1301,9 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                     let count = m.reps[(2 * slot).to_u64()]
                     if op.c != 4294967295 && count >= op.c.to_i64() {
                         pc = op.d.to_i64()
+                    } else if (op.flags.to_i64() & katamari.regex.POSSESSIVE_REPEAT) != 0 {
+                        let exit = if count < op.b.to_i64() { CHOICE_ATOMIC } else { CHOICE_POSSESSIVE_EXIT }
+                        if !save(mut m, op.d.to_i64(), pos, exit) { return MATCH_LIMIT }
                     } else if count < op.b.to_i64() {
                     } else if (op.flags & 16) != 0 {
                         if !save(mut m, op.d.to_i64(), pos, 0) {
@@ -1053,8 +1328,17 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                     let ru = (2 * slot).to_u64()
                     let count = m.reps[ru]
                     let rstart = m.reps[ru + 1]
+                    let possessive = (op.flags.to_i64() & katamari.regex.POSSESSIVE_REPEAT) != 0
+                    if possessive {
+                        let result = commit_choices(mut m)
+                        if result != MATCH_MATCHED { return result }
+                    }
                     if count >= op.b.to_i64() && rstart == pos {
-                        ok = false
+                        if possessive {
+                            pc = ops[op.c.to_u64()].d.to_i64()
+                        } else {
+                            ok = false
+                        }
                     } else {
                         if !set_repeat(mut m, slot, count + 1, rstart) {
                             return 2
@@ -1062,37 +1346,102 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                         pc = op.c.to_i64()
                     }
                 }
-                14 => {
-                    if !save(mut m, op.a.to_i64(), pos, if (op.flags & 32) != 0 { 2 } else { 1 }) {
-                        return 2
+                14 if op.b.to_i64() == katamari.regex.FORWARD_LOOKBEHIND => {
+                    let assertion = if (op.flags & 32) != 0 { CHOICE_NEGATIVE } else { CHOICE_POSITIVE }
+                    let bound = if range.transparent { 0 } else { start }
+                    let supplementary = (op.flags.to_i64() & katamari.regex.JAVA_SUPPLEMENTARY_BEHIND) != 0
+                    let min_width = op.c.to_i64()
+                    let max_width = op.d.to_i64()
+                    let nearest = pos - min_width
+                    let earliest = std.num.max(pos - max_width, bound)
+                    if supplementary {
+                        let candidate = pos
+                        let width: i64 = 0
+                        nearest = bound - 1
+                        while width < max_width && candidate > bound {
+                            if !spend(mut m, 1) { return MATCH_LIMIT }
+                            let (_, step) = previous_character_u16(input, candidate, true)
+                            candidate -= step
+                            width += 1
+                            if width == min_width { nearest = candidate }
+                        }
+                        if min_width == 0 { nearest = pos }
+                        if candidate == 0 && width < min_width { nearest = 0 }
+                        earliest = std.num.max(candidate, bound)
                     }
+                    if nearest < earliest {
+                        pc = op.a.to_i64()
+                        ok = assertion == CHOICE_NEGATIVE
+                    } else {
+                        let choice = assertion | CHOICE_BEHIND | CHOICE_FORWARD_BEHIND
+                        if !save(mut m, op.a.to_i64(), pos, choice) { return MATCH_LIMIT }
+                        lookbehind_depth += 1
+                        let candidates = BehindCandidates { end: pos, earliest, supplementary }
+                        behind_candidates.push(candidates)
+                        if !save_behind_retry(mut m, input, pc, nearest, candidates) { return MATCH_LIMIT }
+                        pos = nearest
+                    }
+                }
+                14 => {
+                    let behind = op.b != 0
+                    let assertion = if (op.flags & 32) != 0 { CHOICE_NEGATIVE } else { CHOICE_POSITIVE }
+                    let choice = assertion | (if behind { CHOICE_BEHIND } else { 0 })
+                    if !save(mut m, op.a.to_i64(), pos, choice) { return MATCH_LIMIT }
+                    if behind {
+                        lookbehind_depth += 1
+                    } else {
+                        if java && assertion == CHOICE_NEGATIVE && pos >= (if range.transparent { text_end } else { len }) {
+                            m.require_end = true
+                        }
+                        lookahead_depth += 1
+                    }
+                }
+                15 if op.b.to_i64() == katamari.regex.FORWARD_LOOKBEHIND
+                    && pos != behind_candidates[behind_candidates.len() - 1].end => {
+                    // An atomic branch may have committed before reaching the required end.
+                    ok = false
                 }
                 15 => loop {
                     if !spend(mut m, 1) {
                         return 2
                     }
                     let f = m.stack.pop() catch { std.NotFound { .. } => return 4 }
-                    if f.kind == 0 {
+                    if f.kind == CHOICE_BEGIN { m.java_first = f.pos.to_i64() }
+                    if f.kind == CHOICE_CHOICE || f.kind == CHOICE_BEHIND_RETRY || f.kind == CHOICE_BEGIN {
                         continue
                     }
                     pc = f.pc.to_i64()
                     pos = f.pos.to_i64()
-                    if f.kind == 2 {
-                        if !rewind(mut m, f.trail.to_i64()) {
-                            return 2
-                        }
+                    if (f.kind & CHOICE_FORWARD_BEHIND) != 0 {
+                        let _ = behind_candidates.pop() catch { std.NotFound { .. } => return MATCH_INVALID }
+                    }
+                    if (f.kind & CHOICE_BEHIND) != 0 { lookbehind_depth -= 1 } else { lookahead_depth -= 1 }
+                    if java {
+                        let result = commit_captures(mut m, f.trail.to_u64())
+                        if result != MATCH_MATCHED { return result }
+                    }
+                    if (f.kind & CHOICE_ASSERTION_KIND) == CHOICE_NEGATIVE {
+                        if !rewind(mut m, f.trail.to_i64()) { return MATCH_LIMIT }
                         ok = false
                     }
                     break
+                }
+                katamari.regex.ATOMIC_START => {
+                    if !save(mut m, 0, pos, CHOICE_ATOMIC) { return MATCH_LIMIT }
+                }
+                katamari.regex.ATOMIC_END => {
+                    let result = commit_choices(mut m)
+                    if result != MATCH_MATCHED { return result }
                 }
                 16 => {
                     if pos < index {
                         return 4
                     }
-                    matched = true
+                    ok = !(mode is .Java(.Matches)) || pos == len
+                    matched = ok
                 }
                 _ => {
-                    let (result, next) = reverse_read_u16(mut m, ops, op, input, pos, unicode)
+                    let (result, next) = reverse_read_u16(mut m, ops, op, input, pos, unicode, lower)
                     if result == 2 || result == 4 {
                         return result
                     }
@@ -1117,7 +1466,18 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
                 }
                 pc = f.pc.to_i64()
                 pos = f.pos.to_i64()
-                if f.kind != 1 {
+                let kind = f.kind & CHOICE_ASSERTION_KIND
+                if kind == CHOICE_BEHIND_RETRY {
+                    let candidates = behind_candidates[behind_candidates.len() - 1]
+                    if !save_behind_retry(mut m, input, pc, pos, candidates) { return MATCH_LIMIT }
+                }
+                if kind == CHOICE_POSITIVE || kind == CHOICE_NEGATIVE {
+                    if (f.kind & CHOICE_FORWARD_BEHIND) != 0 {
+                        let _ = behind_candidates.pop() catch { std.NotFound { .. } => return MATCH_INVALID }
+                    }
+                    if (f.kind & CHOICE_BEHIND) != 0 { lookbehind_depth -= 1 } else { lookahead_depth -= 1 }
+                }
+                if kind != CHOICE_POSITIVE && kind != CHOICE_ATOMIC && kind != CHOICE_BEGIN {
                     resumed = true
                     break
                 }
@@ -1133,17 +1493,30 @@ pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.r
             if (p.flags & 1) != 0 && !spend(mut m, groups * 5) {
                 return 2
             }
-            m.caps[0] = index
+            if saw_begin {
+                // Begin nodes finish inside-out. The earliest remaining node
+                // runs last and takes precedence over completed assertions.
+                for choice in m.stack {
+                    if !spend(mut m, 1) { return MATCH_LIMIT }
+                    if choice.kind == CHOICE_BEGIN {
+                        m.java_first = choice.pos.to_i64()
+                        break
+                    }
+                }
+            }
+            m.caps[0] = m.java_first
             m.caps[1] = pos
+            if java { m.java_previous_end = .Some(pos.to_u64()) }
             return 1
         }
         if !rewind(mut m, 0) {
             return 2
         }
-        if sticky || index == len {
+        if sticky || index == search_limit {
+            if java && !sticky { m.hit_end = true }
             return 0
         }
-        index = advance_index_u16(input, index, unicode)
+        index = if java { index + 1 } else { advance_index_u16(input[..range.end], index, unicode) }
     }
 }
 
@@ -1251,7 +1624,6 @@ pub fn search_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.re
                     }
                 }
                 4 => {
-                    let ignore_case = (op.flags & 1) != 0
                     let first = op.a.to_u64()
                     let count = op.b.to_u64()
                     let start: i64 = -1
@@ -1278,7 +1650,7 @@ pub fn search_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.re
                             break
                         }
                         let (actual, actual_width) = character_u8(input, pos, unicode)
-                        if actual != expected && (!ignore_case || katamari.regex.case_fold.canonical(actual, unicode) != katamari.regex.case_fold.canonical(expected, unicode)) {
+                        if !backref_matches(actual, expected, op.flags, unicode) {
                             ok = false
                             break
                         }
@@ -1329,6 +1701,9 @@ pub fn search_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.re
                     let count = m.reps[(2 * slot).to_u64()]
                     if op.c != 4294967295 && count >= op.c.to_i64() {
                         pc = op.d.to_i64()
+                    } else if (op.flags.to_i64() & katamari.regex.POSSESSIVE_REPEAT) != 0 {
+                        let exit = if count < op.b.to_i64() { CHOICE_ATOMIC } else { CHOICE_POSSESSIVE_EXIT }
+                        if !save(mut m, op.d.to_i64(), pos, exit) { return MATCH_LIMIT }
                     } else if count < op.b.to_i64() {
                     } else if (op.flags & 16) != 0 {
                         if !save(mut m, op.d.to_i64(), pos, 0) {
@@ -1353,8 +1728,17 @@ pub fn search_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.re
                     let ru = (2 * slot).to_u64()
                     let count = m.reps[ru]
                     let rstart = m.reps[ru + 1]
+                    let possessive = (op.flags.to_i64() & katamari.regex.POSSESSIVE_REPEAT) != 0
+                    if possessive {
+                        let result = commit_choices(mut m)
+                        if result != MATCH_MATCHED { return result }
+                    }
                     if count >= op.b.to_i64() && rstart == pos {
-                        ok = false
+                        if possessive {
+                            pc = ops[op.c.to_u64()].d.to_i64()
+                        } else {
+                            ok = false
+                        }
                     } else {
                         if !set_repeat(mut m, slot, count + 1, rstart) {
                             return 2
@@ -1384,6 +1768,13 @@ pub fn search_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.re
                         ok = false
                     }
                     break
+                }
+                katamari.regex.ATOMIC_START => {
+                    if !save(mut m, 0, pos, CHOICE_ATOMIC) { return MATCH_LIMIT }
+                }
+                katamari.regex.ATOMIC_END => {
+                    let result = commit_choices(mut m)
+                    if result != MATCH_MATCHED { return result }
                 }
                 16 => {
                     if pos < index {
@@ -1417,7 +1808,7 @@ pub fn search_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.re
                 }
                 pc = f.pc.to_i64()
                 pos = f.pos.to_i64()
-                if f.kind != 1 {
+                if f.kind != CHOICE_POSITIVE && f.kind != CHOICE_ATOMIC {
                     resumed = true
                     break
                 }

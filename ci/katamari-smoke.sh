@@ -12,7 +12,7 @@ check_eval() {
 }
 
 fixture=$(cat ci/katamari.cljc)
-check_eval target/blood-jolt/jolt "$fixture" '[:jolt :clj :shared :first 1 false true]'
+check_eval target/blood-jolt/jolt "$fixture" '[:jolt :clj :shared :first 2 false true]'
 check_eval light-cljs/target/light-cljs "$fixture" '[:lcljs :cljs :shared :first 2 true true]'
 
 # The incremental reader must select the same feature during parsing,

@@ -161,6 +161,7 @@ priv fn builtin_type_tag(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> str {
     if v.is_char() { return "Character" }
     if v.is_keyword() { return "Keyword" }
     if v.is_sym_spelling() { return "Symbol" }
+    if v.is_host_fn() { return "Fn" }
     if v.is_obj() {
         let u = v.as_obj_id().to_u64()
         if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
@@ -437,6 +438,44 @@ priv fn satisfies_impl(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, targe
     false
 }
 
+// The interpreter and the JIT both use protocol implementations for direct dot calls.
+pub fn register_iface_method_protocol(
+    mut vm: jolt.vm.eval.Vm, type_id: u32, iface_class: Option<u32>, pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)]
+) -> Result<(), str> {
+    let names: Vec<str> = Vec.with_capacity(pairs.len())
+    let methods: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        if pair.0.is_string() {
+            names.push(jolt.vm.intern.get_str(vm.heap.intern.strings, pair.0.as_string_id()))
+            methods.push(pair.1)
+        }
+    }
+    if names.is_empty() { return .Ok(()) }
+
+    let protocol_name = if iface_class is .Some(cid) { "__iface_${type_id}_class_$cid" } else {
+        "__iface_${type_id}_${vm.env.protocols.len()}"
+    }
+    // A reify site registers the same trampolines each time it creates an instance.
+    let ti = type_id.to_u64()
+    if iface_class.is_some() && ti < vm.env.types.len() {
+        let ids = vm.env.types[ti].proto_impls.keys_view()
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let oid = vm.env.protocols[id.to_u64()].to_u64()
+            if vm.heap.objs[oid].obj is .Protocol(protocol) {
+                if protocol.view().ns_name == "__iface" && protocol.view().name == protocol_name
+                    && protocol.view().method_names == names {
+                    let previous = vm.env.types[ti].proto_impls.get_view(id) ?? []
+                    if previous == methods { return .Ok(()) }
+                    return jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, id, type_id, methods)
+                }
+            }
+        }
+    }
+    let id = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "__iface", protocol_name, names)
+    jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, id, type_id, methods)
+}
+
 priv fn extend_proto_impl(
     mut vm: jolt.vm.eval.Vm,
     type_tag: str,
@@ -487,20 +526,8 @@ priv fn extend_proto_impl(
                 }
             }
         } else {
-            // Non-protocol JVM interface/superclass: register methods on a synthetic protocol
-            // so `(.method obj args...)` resolves them via `jolt.comp/find-type-method`.
-            let synth_names: Vec<str> = Vec.with_capacity(pairs.len())
-            let synth_fns: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
-            for p in pairs {
-                if p.0.is_string() {
-                    synth_names.push(jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id()))
-                    synth_fns.push(p.1)
-                }
-            }
-            if !synth_names.is_empty() {
-                let synth_pid = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "__iface", "__iface_${tid}_${vm.env.protocols.len()}", synth_names)
-                jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, synth_pid, tid, synth_fns)?
-            }
+            let iface_class: Option<u32> = if proto_map.is_class() { .Some(proto_map.as_class_id()) } else { .None }
+            register_iface_method_protocol(mut vm, tid, iface_class, pairs)?
         }
     }
     // Always also record in :jolt/builtin-impls when extending built-in or Object.
@@ -677,9 +704,11 @@ priv fn interop_invoke_static(mut vm: jolt.vm.eval.Vm, cls_name: str, method: st
 
 priv fn interop_invoke_method(mut vm: jolt.vm.eval.Vm, target: jolt.vm.value.JVal, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if target.is_string() {
-        let s = jolt.vm.intern.get_str(vm.heap.intern.strings, target.as_string_id())
+        let sid = target.as_string_id()
+        let s = jolt.vm.intern.get_str(vm.heap.intern.strings, sid)
+        let u16_len = jolt.vm.intern.utf16_len(vm.heap.intern.strings, sid)
         if method == "length" && args.is_empty() {
-            return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.intern.codepoint_len(vm.heap.intern.strings, target.as_string_id()).to_i64()))
+            return .Ok(jolt.vm.value.JVal.fixnum(u16_len.to_i64()))
         }
         if method == "startsWith" && args.len() == 1 {
             return .Ok(jolt.vm.value.JVal.bool_val(s.starts_with(val_to_display_str(vm.heap, args[0]))))
@@ -688,26 +717,43 @@ priv fn interop_invoke_method(mut vm: jolt.vm.eval.Vm, target: jolt.vm.value.JVa
             return .Ok(jolt.vm.value.JVal.bool_val(s.ends_with(val_to_display_str(vm.heap, args[0]))))
         }
         if method == "indexOf" && args.len() == 1 {
-            let needle = val_to_display_str(vm.heap, args[0])
-            let r = try s.find(needle)
-            return .Ok(jolt.vm.value.JVal.fixnum(match r { .Ok(pos) => pos.to_i64(), .Err(_) => -1 }))
+            let hay = jolt.vm.intern.str_to_utf16_units(s)
+            let needle = jolt.vm.intern.str_to_utf16_units(val_to_display_str(vm.heap, args[0]))
+            let hlen = hay.len()
+            let nlen = needle.len()
+            if nlen == 0 { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+            if nlen > hlen { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+            let hit: i64 = -1
+            let i: u64 = 0
+            while i + nlen <= hlen {
+                let ok = for j in 0..nlen {
+                    if hay[i + j] != needle[j] { break false }
+                } else {
+                    true
+                }
+                if ok { hit = i.to_i64(); break }
+                i += 1
+            }
+            return .Ok(jolt.vm.value.JVal.fixnum(hit))
         }
         if method == "lastIndexOf" && args.len() == 1 {
-            let needle = val_to_display_str(vm.heap, args[0])
-            if needle.is_empty() {
-                return .Ok(jolt.vm.value.JVal.fixnum(s.len().to_i64()))
-            }
+            let hay = jolt.vm.intern.str_to_utf16_units(s)
+            let needle = jolt.vm.intern.str_to_utf16_units(val_to_display_str(vm.heap, args[0]))
+            let hlen = hay.len()
+            let nlen = needle.len()
+            if nlen == 0 { return .Ok(jolt.vm.value.JVal.fixnum(hlen.to_i64())) }
+            if nlen > hlen { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
             let last_hit: i64 = -1
-            let pos: u64 = 0
-            while pos <= s.len() {
-                let r = try s.find_from(needle, pos)
-                match r {
-                    .Ok(hit) => {
-                        last_hit = hit.to_i64()
-                        pos = hit + 1
-                    }
-                    .Err(_) => break
+            let i = hlen - nlen
+            loop {
+                let ok = for j in 0..nlen {
+                    if hay[i + j] != needle[j] { break false }
+                } else {
+                    true
                 }
+                if ok { last_hit = i.to_i64(); break }
+                if i == 0 { break }
+                i -= 1
             }
             return .Ok(jolt.vm.value.JVal.fixnum(last_hit))
         }
@@ -716,9 +762,9 @@ priv fn interop_invoke_method(mut vm: jolt.vm.eval.Vm, target: jolt.vm.value.JVa
             let end = if args.len() >= 2 {
                 (jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0).to_u32()
             } else {
-                jolt.vm.intern.codepoint_len(vm.heap.intern.strings, target.as_string_id())
+                u16_len
             }
-            let sub = jolt.vm.intern.subs_codepoints(vm.heap.intern.strings, target.as_string_id(), start, end)?
+            let sub = jolt.vm.intern.subs_utf16(vm.heap.intern.strings, sid, start, end)?
             return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, sub))
         }
         if method == "toString" && args.is_empty() {
@@ -741,21 +787,28 @@ priv fn interop_invoke_method(mut vm: jolt.vm.eval.Vm, target: jolt.vm.value.JVa
                         return .Ok(target)
                     }
                     if method == "reverse" && args.is_empty() {
-                        let cps: Vec<u32> = []
-                        let clen = jolt.vm.intern.codepoint_len(vm.heap.intern.strings, sid)
-                        let i = clen
-                        while i > 0u32 {
-                            i -= 1u32
-                            if jolt.vm.intern.nth_codepoint(vm.heap.intern.strings, sid, i) is .Some(cp) {
-                                cps.push(cp)
+                        let units = jolt.vm.intern.str_to_utf16_units(cur)
+                        let n = units.len()
+                        let i: u64 = 0
+                        while i < n / 2 {
+                            let j = n - 1 - i
+                            let tmp = units[i]
+                            units[i] = units[j]
+                            units[j] = tmp
+                            i += 1
+                        }
+                        let k: u64 = 0
+                        while k + 1 < n {
+                            if jolt.vm.intern.is_low_surrogate(units[k]) && jolt.vm.intern.is_high_surrogate(units[k + 1]) {
+                                let tmp = units[k]
+                                units[k] = units[k + 1]
+                                units[k + 1] = tmp
+                                k += 2
+                            } else {
+                                k += 1
                             }
                         }
-                        let buf = std.bytes.Bytes.new()
-                        for j in 0..cps.len() {
-                            let cp = cps[j]
-                            if cp < 128u32 { buf.push_byte(cp.to_u8()) }
-                        }
-                        let rev = buf.to_str() catch { std.Malformed { .. } => cur.clone() }
+                        let rev = jolt.vm.intern.utf16_units_to_str(units)
                         let ns_v = jolt.vm.heap.alloc_string(mut vm.heap, rev)
                         vm.heap.objs[ou].obj = .MutCell { val: ns_v }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, ou.to_u32())
@@ -2412,7 +2465,7 @@ priv fn resolve_jvm_class_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) 
     if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
         if env.namespaces[cnid.to_u64()].imports.get_view(name) is .Some(cid_v) {
             let cid = cid_v
-            if cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT
+            if jolt.vm.var_ns.is_builtin_jvm_class_id(cid)
                 || (cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE)
             {
                 return .Some(cid)
@@ -2619,11 +2672,38 @@ priv fn extract_inst_literal_ms(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVa
     .None
 }
 
+priv fn extract_uuid_literal_str(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> Option<str> {
+    if !jolt.comp.form.is_list(heap, form) {
+        return .None
+    }
+    let m = jolt.vm.ops.coll_meta(heap, form)
+    if m.is_nil() {
+        return .None
+    }
+    let is_uuid = for pair in jolt.vm.ops.map_entries_raw(heap, m) {
+        if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((.Some("jolt"), "uuid-literal")) {
+            if jolt.vm.value.is_truthy(pair.1) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !is_uuid {
+        return .None
+    }
+    let items = jolt.comp.form.seq_items(heap, form)
+    if items.len() == 3 && items[2].is_string() {
+        return .Some(jolt.vm.intern.get_str(heap.intern.strings, items[2].as_string_id()))
+    }
+    .None
+}
+
 priv fn datum_has_inst_literal(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() {
         return false
     }
-    if extract_inst_literal_ms(heap, v).is_some() {
+    if extract_inst_literal_ms(heap, v).is_some() || extract_uuid_literal_str(heap, v).is_some() {
         return true
     }
     let u = v.as_obj_id().to_u64()
@@ -2687,6 +2767,23 @@ priv fn emit_inst_date_ctor(
     reset_regs_to(mut cs, saved)
 }
 
+priv fn emit_uuid_from_str(
+    mut vm: jolt.vm.eval.Vm,
+    mut cs: CompState,
+    uuid_s: str,
+    dst: u16
+) {
+    let saved = saved_regs(cs)
+    let cls_r = alloc_reg(mut cs)
+    let mem_r = alloc_reg(mut cs)
+    let arg_r = alloc_reg(mut cs)
+    emit_load_const(mut cs, cls_r, jolt.vm.heap.alloc_string(mut vm.heap, "java.util.UUID"))
+    emit_load_const(mut cs, mem_r, jolt.vm.heap.alloc_string(mut vm.heap, "fromString"))
+    emit_load_const(mut cs, arg_r, jolt.vm.heap.alloc_string(mut vm.heap, uuid_s))
+    emit_host_call(mut vm, mut cs, "clojure.core/__jvm_static", dst, [cls_r, mem_r, arg_r])
+    reset_regs_to(mut cs, saved)
+}
+
 priv fn compile_quoted_datum(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -2695,6 +2792,10 @@ priv fn compile_quoted_datum(
 ) {
     if extract_inst_literal_ms(vm.heap, datum) is .Some(ms) {
         emit_inst_date_ctor(mut vm, mut cs, ms, dst)
+        return
+    }
+    if extract_uuid_literal_str(vm.heap, datum) is .Some(us) {
+        emit_uuid_from_str(mut vm, mut cs, us, dst)
         return
     }
     if !datum_has_inst_literal(vm.heap, datum) {
@@ -2816,6 +2917,12 @@ priv fn compile_expr(
     if vm.host_fn_by_name.contains("clojure.core/__jvm_new") {
         if extract_inst_literal_ms(vm.heap, form_in) is .Some(ms) {
             emit_inst_date_ctor(mut vm, mut cs, ms, dst)
+            return .Ok(())
+        }
+    }
+    if vm.host_fn_by_name.contains("clojure.core/__jvm_static") {
+        if extract_uuid_literal_str(vm.heap, form_in) is .Some(us) {
+            emit_uuid_from_str(mut vm, mut cs, us, dst)
             return .Ok(())
         }
     }
@@ -3035,7 +3142,7 @@ priv fn compile_symbol(
     // 6. Bare or qualified class name (e.g., Exception, String, java.nio.ByteBuffer, user Record) -> ClassId.
     if ns_opt.is_none() {
         if resolve_jvm_class_id(vm.env, cs.exp.current_ns, name) is .Some(cid) {
-            let val_cid = if cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT {
+            let val_cid = if jolt.vm.var_ns.is_builtin_jvm_class_id(cid) {
                 jolt.rt.jvm_classes.from_var_ns_throwable_id(cid)
             } else {
                 cid
@@ -3651,7 +3758,7 @@ priv fn try_compile_core_intrinsic(
                 return .Ok(true)
             }
             if resolve_jvm_class_id(vm.env, cs.exp.current_ns, cname) is .Some(cid)
-                && cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT
+                && jolt.vm.var_ns.is_builtin_jvm_class_id(cid)
             {
                 let saved = saved_regs(cs)
                 let cls_r = alloc_reg(mut cs)
@@ -5892,6 +5999,14 @@ priv fn try_emit_protocol_expr(
     if jolt.comp.form.symbol_parts(vm.heap, proto_sym) is .Some((ns_o, nm)) {
         let is_loc = ns_o.is_none() && jolt.comp.expander.is_local(cs.exp, nm)
         if !is_loc && resolve_var_id(vm.env, cs.exp.current_ns, ns_o, nm).is_none() {
+            if ns_o.is_none()
+                && resolve_std_jvm_fqcn(vm.env, cs.exp.current_ns, nm) is .Some(fqcn)
+                && jolt.rt.jvm_classes.std_class_id_by_name(fqcn) is .Some(cid)
+                && jolt.rt.jvm_classes.std_class_is_interface(cid)
+            {
+                emit_load_const(mut cs, proto_r, jolt.vm.value.JVal.class_id(cid))
+                return .Ok(())
+            }
             emit_load_nil(mut cs, proto_r)
             return .Ok(())
         }
@@ -7092,7 +7207,7 @@ pub fn populate_read_ctx_imports(env: jolt.vm.var_ns.VmEnv, ns_name: str, mut rc
                 if jolt.rt.jvm_classes.std_class_fqcn_by_id(scid) is .Some(fq) {
                     rctx.class_imports.insert(move ik, move fq)
                 }
-            } else if cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT {
+            } else if jolt.vm.var_ns.is_builtin_jvm_class_id(cid) {
                 let fq = jolt.vm.var_ns.class_name(cid)
                 rctx.class_imports.insert(move ik, move fq)
             }
