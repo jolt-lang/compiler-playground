@@ -194,21 +194,149 @@ priv fn remove_held_u64_key(mut held: Vec<u64>, key: u64) {
     }
 }
 
-// C16: Release any SharedWorld monitors still held by terminated/killed fibers on this domain.
+// C16: Release any SharedWorld monitors, CHM remap reservations, or barrier actions
+// still held by terminated/killed fibers on this domain.
 pub fn reap_dead_fiber_shared_monitors(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+    let woke_juc = false
     let i: u64 = 0u64
     while i < vm.fibers.len() {
         let is_dead = !vm.fibers[i].alive || jolt.vm.fiber.is_terminal_state(vm.fibers[i].state)
-        if is_dead && !vm.fibers[i].held_shared_monitors.is_empty() {
-            let fid = vm.fibers[i].id
-            let ltid = ((h.domain_id.to_u64() + 1u64) << 32u64) | (fid & 0xffff_ffffu64)
-            let sids = std.mem.take(mut vm.fibers[i].held_shared_monitors)
-            for sid in sids {
-                let _ = jolt.vm.shared_world.shared_monitor_exit(h.world, sid, ltid)
+        if is_dead {
+            if !vm.fibers[i].held_shared_monitors.is_empty() {
+                let fid = vm.fibers[i].id
+                let ltid = ((h.domain_id.to_u64() + 1u64) << 32u64) | (fid & 0xffff_ffffu64)
+                let sids = std.mem.take(mut vm.fibers[i].held_shared_monitors)
+                for sid in sids {
+                    let _ = jolt.vm.shared_world.shared_monitor_exit(h.world, sid, ltid)
+                }
+            }
+            if !vm.fibers[i].held_shared_chm_remaps.is_empty() {
+                let remaps = std.mem.take(mut vm.fibers[i].held_shared_chm_remaps)
+                h.world.imm.with_mutex { mut st =>
+                    for p in remaps {
+                        if st.chms.remove(p.0) is .Some(m) {
+                            let _ = m.active_remaps.remove(p.1)
+                            st.chms.insert(p.0, move m)
+                        }
+                    }
+                }
+                woke_juc = true
+            }
+            if !vm.fibers[i].held_shared_barriers.is_empty() {
+                let bars = std.mem.take(mut vm.fibers[i].held_shared_barriers)
+                h.world.imm.with_mutex { mut st =>
+                    for p in bars {
+                        if st.cyclic_barriers.remove(p.0) is .Some(cb) {
+                            if cb.generation == p.1 {
+                                cb.broken = true
+                                let _ = cb.broken_gens.insert(p.1)
+                                cb.waiting = 0i32
+                                cb.action_running = false
+                            }
+                            st.cyclic_barriers.insert(p.0, move cb)
+                        }
+                    }
+                }
+                woke_juc = true
             }
         }
         i += 1u64
     }
+    if woke_juc {
+        h.world.wait_notify.with { wf => wf.notify_all() }
+    }
+}
+
+pub fn remove_held_chm_remap(mut vm: jolt.vm.eval.Vm, cell_id: u64, hash: i32) {
+    let slot = vm.cur_fiber_slot
+    if slot == jolt.vm.value.NO_ID || slot.to_u64() >= vm.fibers.len() { return }
+    let su = slot.to_u64()
+    let idx: u64 = 0u64
+    while idx < vm.fibers[su].held_shared_chm_remaps.len() {
+        let p = vm.fibers[su].held_shared_chm_remaps[idx]
+        if p.0 == cell_id && p.1 == hash {
+            let last = vm.fibers[su].held_shared_chm_remaps.len() - 1u64
+            vm.fibers[su].held_shared_chm_remaps[idx] = vm.fibers[su].held_shared_chm_remaps[last]
+            vm.fibers[su].held_shared_chm_remaps.truncate(last)
+            return
+        }
+        idx += 1u64
+    }
+}
+
+pub fn remove_held_barrier(mut vm: jolt.vm.eval.Vm, cell_id: u64, gen_v: u64) {
+    let slot = vm.cur_fiber_slot
+    if slot == jolt.vm.value.NO_ID || slot.to_u64() >= vm.fibers.len() { return }
+    let su = slot.to_u64()
+    let idx: u64 = 0u64
+    while idx < vm.fibers[su].held_shared_barriers.len() {
+        let p = vm.fibers[su].held_shared_barriers[idx]
+        if p.0 == cell_id && p.1 == gen_v {
+            let last = vm.fibers[su].held_shared_barriers.len() - 1u64
+            vm.fibers[su].held_shared_barriers[idx] = vm.fibers[su].held_shared_barriers[last]
+            vm.fibers[su].held_shared_barriers.truncate(last)
+            return
+        }
+        idx += 1u64
+    }
+}
+
+pub fn rewind_and_yield_sibling(mut vm: jolt.vm.eval.Vm) {
+    rewind_wait_pc(mut vm, vm.cur_fiber_slot)
+    jolt.vm.fiber.enqueue_ready(mut vm, vm.cur_fiber_slot)
+}
+
+pub fn cur_logical_tid(vm: jolt.vm.eval.Vm, domain_id: u32) -> u64 {
+    current_logical_tid(vm, domain_id)
+}
+
+pub fn import_pub(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, sv: jolt.vm.shared_world.SharedVal) -> jolt.vm.value.JVal {
+    import_published(mut vm, h, sv)
+}
+
+pub fn poll_promoted_pub(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+    poll_promoted_juc(mut vm, h)
+}
+
+pub fn poll_shared_waits_pub(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_epoch: u64) {
+    poll_shared_waits(mut vm, h, mut synced_epoch)
+}
+
+@derive(Copy)
+pub struct SharedWaitCtx {
+    pub can_help: bool
+    pub help_depth: u32
+    pub stepping_sibling: bool
+}
+
+pub fn wait_step_shared(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    wctx: SharedWaitCtx,
+    mut synced_epoch: u64,
+    deadline_ns: Option<u64>,
+    mut last_tick_ns: u64
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let now = std.sys.Clock.now()
+    if vm.auto_advance_manual_clock && now > last_tick_ns {
+        let elapsed = (now - last_tick_ns) / 1_000_000u64
+        if elapsed > 0u64 {
+            last_tick_ns += elapsed * 1_000_000u64
+            jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, elapsed)
+        }
+    }
+    if vm.ready_head < vm.ready_queue.len() {
+        let _ = step_one_ready_sibling_fiber(mut vm, mut rt, mut h, task_ch, wctx.can_help, wctx.help_depth, mut synced_epoch)
+    }
+    let wait_ns: u64 = if deadline_ns is .Some(dl) {
+        let now2 = std.sys.Clock.now()
+        if now2 >= dl { return }
+        let rem = dl - now2
+        if rem < 2_000_000u64 { rem } else { 2_000_000u64 }
+    } else { 2_000_000u64 }
+    let _ = h.world.wait_notify.with { wf => wf.wait_timeout(wait_ns) }
 }
 
 // Retry the interrupted guest instruction. A wide instruction's payload can
@@ -1055,25 +1183,119 @@ pub fn collect_shared_if_idle(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
 priv fn poll_promoted_juc(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
     if vm.heap.promoted_juc_waits.is_empty() { return }
     let pending = std.mem.take(mut vm.heap.promoted_juc_waits)
-    for p in pending {
+    let woke_any = false
+    for p in move pending {
         let w = p.waiter
         if !jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, w) { continue }
-        let ready = h.world.imm.with_mutex { mut st =>
-            if p.permits is .Some(n) {
-                let (cur, fair) = st.semaphores.lookup(p.cell_id) ?? (0i64, false)
-                if cur < n.to_i64() { return false }
-                st.semaphores.insert(p.cell_id, (cur - n.to_i64(), fair))
-                true
-            } else {
-                (st.latches.lookup(p.cell_id) ?? 0i64) == 0i64
+        match p.kind {
+            .Latch => {
+                let ready = h.world.imm.with_mutex { st => (st.latches.lookup(p.cell_id) ?? 0i64) == 0i64 }
+                if ready {
+                    let value = if w.flags == 1u16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+                    let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, value, w.result_reg)
+                } else {
+                    vm.heap.promoted_juc_waits.push(move p)
+                }
+            }
+            .Semaphore(n) => {
+                let ready = h.world.imm.with_mutex { mut st =>
+                    let (cur, fair) = st.semaphores.lookup(p.cell_id) ?? (0i64, false)
+                    if cur < n.to_i64() { return false }
+                    st.semaphores.insert(p.cell_id, (cur - n.to_i64(), fair))
+                    true
+                }
+                if ready {
+                    let value = if w.flags == 1u16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+                    let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, value, w.result_reg)
+                } else {
+                    vm.heap.promoted_juc_waits.push(move p)
+                }
+            }
+            .BlockingQueueTake => {
+                let popped = h.world.imm.with_mutex { mut st =>
+                    if st.blocking_queues.remove(p.cell_id) is .Some(bq) {
+                        let res = if !bq.items.is_empty() {
+                            let first = bq.items[0]
+                            let rest: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(bq.items.len() - 1)
+                            for i in 1..bq.items.len() { rest.push(bq.items[i]) }
+                            bq.items = move rest
+                            Option.Some(first)
+                        } else { Option<jolt.vm.shared_world.SharedVal>.None }
+                        st.blocking_queues.insert(p.cell_id, move bq)
+                        res
+                    } else { Option<jolt.vm.shared_world.SharedVal>.None }
+                }
+                if popped is .Some(sv) {
+                    let lv = import_published(mut vm, h, sv)
+                    let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, lv, w.result_reg)
+                    woke_any = true
+                } else {
+                    vm.heap.promoted_juc_waits.push(move p)
+                }
+            }
+            .BlockingQueuePut(psv) => {
+                let inserted = h.world.imm.with_mutex { mut st =>
+                    if st.blocking_queues.remove(p.cell_id) is .Some(bq) {
+                        let ok = if bq.items.len().to_i32() < bq.capacity {
+                            bq.items.push(psv)
+                            true
+                        } else { false }
+                        st.blocking_queues.insert(p.cell_id, move bq)
+                        ok
+                    } else { false }
+                }
+                if inserted {
+                    let value = if w.flags == 1u16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+                    let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, value, w.result_reg)
+                    woke_any = true
+                } else {
+                    vm.heap.promoted_juc_waits.push(move p)
+                }
+            }
+            .ReentrantLock { owner_tid, restore_holds } => {
+                let acq = h.world.imm.with_mutex { mut st =>
+                    if st.reentrant_locks.remove(p.cell_id) is .Some(rl0) {
+                        let rl = rl0
+                        let ok = if rl.hold_count == 0i32 {
+                            rl.owner_tid = owner_tid
+                            rl.hold_count = restore_holds
+                            true
+                        } else if rl.owner_tid == owner_tid {
+                            rl.hold_count += restore_holds
+                            true
+                        } else { false }
+                        st.reentrant_locks.insert(p.cell_id, rl)
+                        ok
+                    } else { false }
+                }
+                if acq {
+                    let value = if w.flags == 0xFFFFu16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+                    let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, value, w.result_reg)
+                } else {
+                    vm.heap.promoted_juc_waits.push(move p)
+                }
+            }
+            .CyclicBarrier { wait_gen, arrival_idx } => {
+                let state: u8 = h.world.imm.with_mutex { st =>
+                    if st.cyclic_barriers.get_view(p.cell_id) is .Some(cb) {
+                        if cb.broken_gens.contains(wait_gen) { 2u8 }
+                        else if cb.generation != wait_gen { 1u8 }
+                        else { 0u8 }
+                    } else { 2u8 }
+                }
+                if state == 1u8 {
+                    let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, jolt.vm.value.JVal.fixnum(arrival_idx.to_i64()), w.result_reg)
+                } else if state == 2u8 {
+                    let exc = mk_err(mut vm, jolt.vm.var_ns.CLASS_BROKEN_BARRIER, "BrokenBarrierException")
+                    let _ = jolt.vm.fiber.wake_fiber_with_throw(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, exc)
+                } else {
+                    vm.heap.promoted_juc_waits.push(move p)
+                }
             }
         }
-        if ready {
-            let value = if w.flags == 1u16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
-            let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, value, w.result_reg)
-        } else {
-            vm.heap.promoted_juc_waits.push(p)
-        }
+    }
+    if woke_any {
+        h.world.wait_notify.with { wf => wf.notify_all() }
     }
 }
 
@@ -1633,6 +1855,12 @@ priv fn try_intercept_multicore_host_inner(
         let _ = jolt.vm.shared_world.shared_delay_complete(h.world, cid, failed, sv)
         return .Some(if failed { .Throw(args[1]) } else { .Return(args[1]) })
     }
+    if host_fn_id == jolt.vm.eval.HFN_MC_SHARED_CHM_DONE && args.len() == 6 {
+        return .Some(jolt.rt.shared_juc.handle_shared_chm_done(mut vm, mut rt, h, args))
+    }
+    if host_fn_id == jolt.vm.eval.HFN_MC_SHARED_BARRIER_DONE && args.len() == 4 {
+        return .Some(jolt.rt.shared_juc.handle_shared_barrier_done(mut vm, h, args))
+    }
 
     if vm.heap.released_objs.len() + vm.heap.released_strs.len() >= 256u64 {
         collect_shared_if_idle(mut vm, h)
@@ -1873,6 +2101,20 @@ priv fn try_intercept_multicore_host_inner(
     // 2. Named host functions routed through ExternalHost
     let hu = host_fn_id.to_u64()
     if hu >= vm.host_fns.len() { return .None }
+    let core_coll_op: u8 = if vm.host_fns[hu].name == "clojure.core/count" { 1u8 }
+        else if vm.host_fns[hu].name == "clojure.core/seq" || vm.host_fns[hu].name == "__st/seq-ext" { 2u8 }
+        else if vm.host_fns[hu].name == "clojure.core/vec" { 3u8 }
+        else if vm.host_fns[hu].name == "clojure.core/get" || vm.host_fns[hu].name == "__st/get" { 4u8 }
+        else if vm.host_fns[hu].name == "clojure.core/contains?" || vm.host_fns[hu].name == "__st/contains?" { 5u8 }
+        else if vm.host_fns[hu].name == "clojure.core/keys" || vm.host_fns[hu].name == "__st/keys" { 6u8 }
+        else if vm.host_fns[hu].name == "clojure.core/vals" || vm.host_fns[hu].name == "__st/vals" { 7u8 }
+        else if vm.host_fns[hu].name == "__st/seq-step" { 8u8 }
+        else { 0u8 }
+    if core_coll_op != 0u8 {
+        if jolt.rt.shared_juc.try_dispatch_shared_coll_core(mut vm, mut rt, mut h, core_coll_op, args) is .Some(hs) {
+            return .Some(move hs)
+        }
+    }
     let fname: view str = vm.host_fns[hu].name
 
     // Shared Atom helpers (called only when fast path saw SLOT_FLAG_SHARED!)
@@ -2288,11 +2530,43 @@ priv fn try_intercept_multicore_host_inner(
                     || kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_REF
                     || kind == jolt.rt.jvm_nio_util.JVM_KIND_COUNT_DOWN_LATCH
                     || kind == jolt.rt.jvm_nio_util.JVM_KIND_SEMAPHORE
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_LINKED_QUEUE
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_COW_ARRAY_LIST
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_CONDITION
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_CYCLIC_BARRIER
                 {
                     if try_dispatch_shared_juc_method(
                         mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, recv, kind, mname, args
                     ) is .Some(hs) {
                         return .Some(move hs)
+                    }
+                }
+                if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHM_ENTRY && mname == "setValue" && args.len() == 3 {
+                    let eu = pidx.to_u64()
+                    if eu < rt.jvm.juc_ext.chm_entries.len() {
+                        let mv = rt.jvm.juc_ext.chm_entries[eu].map_val
+                        if mv.is_obj() && jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, mv.as_obj_id()) is .Some((_, mck, mcid))
+                            && mck == jolt.vm.shared_world.CELL_KIND_CONCURRENT_MAP
+                        {
+                            if args[2].is_nil() {
+                                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+                            }
+                            let kv = rt.jvm.juc_ext.chm_entries[eu].key
+                            let old = rt.jvm.juc_ext.chm_entries[eu].val
+                            let wctx = SharedWaitCtx { can_help, help_depth, stepping_sibling }
+                            if jolt.rt.shared_juc.shared_chm_op(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, mv, mcid, "put", [mv, args[1], kv, args[2]]) is .Some(step) {
+                                match move step {
+                                    .Return(_) => {
+                                        rt.jvm.juc_ext.chm_entries[eu].val = args[2]
+                                        return .Some(.Return(old))
+                                    }
+                                    other => return .Some(move other)
+                                }
+                            }
+                        }
                     }
                 }
                 if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD && mname == "start" && args.len() == 2 {
@@ -2732,8 +3006,30 @@ priv fn try_dispatch_shared_juc_method(
     mname: str,
     args: [jolt.vm.value.JVal]
 ) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let .Some((_, ck, cell_id)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) else {
+    let .Some((sid, ck, cell_id)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) else {
         return .None
+    }
+    let wctx = SharedWaitCtx { can_help, help_depth, stepping_sibling }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE && ck == jolt.vm.shared_world.CELL_KIND_BLOCKING_QUEUE {
+        return jolt.rt.shared_juc.shared_bq_op(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, mname, args)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_LINKED_QUEUE && ck == jolt.vm.shared_world.CELL_KIND_CONCURRENT_LINKED_QUEUE {
+        return jolt.rt.shared_juc.shared_clq_op(mut vm, mut rt, h, cell_id, mname, args)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_COW_ARRAY_LIST && ck == jolt.vm.shared_world.CELL_KIND_COW_LIST {
+        return jolt.rt.shared_juc.shared_cow_op(mut vm, mut rt, h, cell_id, mname, args)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP && ck == jolt.vm.shared_world.CELL_KIND_CONCURRENT_MAP {
+        return jolt.rt.shared_juc.shared_chm_op(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, recv, cell_id, mname, args)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK && ck == jolt.vm.shared_world.CELL_KIND_REENTRANT_LOCK {
+        return jolt.rt.shared_juc.shared_reentrant_lock_op(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, sid, cell_id, mname, args)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_CONDITION && ck == jolt.vm.shared_world.CELL_KIND_CONDITION {
+        return jolt.rt.shared_juc.shared_condition_op(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, mname, args)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_CYCLIC_BARRIER && ck == jolt.vm.shared_world.CELL_KIND_CYCLIC_BARRIER {
+        return jolt.rt.shared_juc.shared_cyclic_barrier_op(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, recv, cell_id, mname, args)
     }
     let nil_v = jolt.vm.value.JVal.nil()
     let argc = args.len() - 2

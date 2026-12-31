@@ -1,0 +1,2572 @@
+namespace jolt.rt.shared_juc
+
+// Cross-Domain SharedWorld JUC Sharing (Epic #49 §10):
+//   1. LinkedBlockingQueue, ArrayBlockingQueue, ConcurrentLinkedQueue, CopyOnWriteArrayList
+//   2. ConcurrentHashMap (including lock-released computeIfAbsent, compute, merge, forEach)
+//   3. ReentrantLock & Condition (per-(domain_id, fiber_id) ownership, 2-phase await)
+//   4. CyclicBarrier (generation counter, BrokenBarrierException, timed/untimed await, barrier action)
+
+const COND_FLAG_INTERRUPTIBLE: u64 = 1u64
+const COND_FLAG_TIMED: u64 = 2u64
+const COND_FLAG_INTERRUPTED: u64 = 4u64
+const COND_FLAG_TIMED_OUT: u64 = 8u64
+const COND_FLAG_NANOS: u64 = 16u64
+
+priv fn mk_err(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.value.JVal {
+    jolt.vm.eval.make_throwable(mut vm, class_id, msg, jolt.vm.value.JVal.nil())
+}
+
+priv fn compute_deadline(start_ns: u64, has_timeout: bool, timeout_ms: i64) -> u64 {
+    if has_timeout && timeout_ms > 0i64 {
+        start_ns + std.num.min(timeout_ms.to_u64(), (std.u64.MAX - start_ns) / 1_000_000u64) * 1_000_000u64
+    } else {
+        start_ns
+    }
+}
+
+priv fn eq_shared_and_local(
+    mut vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    h: jolt.rt.domain_pool.DomainPoolHandle,
+    cand_sv: jolt.vm.shared_world.SharedVal,
+    target_sv: jolt.vm.shared_world.SharedVal,
+    target_local: jolt.vm.value.JVal
+) -> bool {
+    let fast = h.world.imm.with_mutex { st => jolt.vm.shared_world.shared_val_fast_eq(st, cand_sv, target_sv) }
+    if fast is .Some(b) { return b }
+    let local_cand = jolt.rt.domain_pool.import_pub(mut vm, h, cand_sv)
+    jolt.rt.jvm_nio_util.jvm_obj_equals(vm.heap, rt.jvm, local_cand, target_local)
+}
+
+priv fn extract_items_any(
+    mut vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    h: jolt.rt.domain_pool.DomainPoolHandle,
+    coll: jolt.vm.value.JVal
+) -> Result<Vec<jolt.vm.value.JVal>, str> {
+    if coll.is_obj() {
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, coll.as_obj_id()) is .Some((_, ck, cid)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_BLOCKING_QUEUE {
+                let svs = h.world.imm.with_mutex { st =>
+                    let out: Vec<jolt.vm.shared_world.SharedVal> = []
+                    if st.blocking_queues.get_view(cid) is .Some(bq) { Vec.append_copy(mut out, bq.items) }
+                    move out
+                }
+                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(svs.len())
+                for sv in svs { out.push(jolt.rt.domain_pool.import_pub(mut vm, h, sv)) }
+                return .Ok(move out)
+            }
+            if ck == jolt.vm.shared_world.CELL_KIND_CONCURRENT_LINKED_QUEUE {
+                let svs = h.world.imm.with_mutex { st =>
+                    let out: Vec<jolt.vm.shared_world.SharedVal> = []
+                    if st.cl_queues.get_view(cid) is .Some(q) {
+                        for i in q.head..q.items.len() { out.push(q.items[i]) }
+                    }
+                    move out
+                }
+                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(svs.len())
+                for sv in svs { out.push(jolt.rt.domain_pool.import_pub(mut vm, h, sv)) }
+                return .Ok(move out)
+            }
+            if ck == jolt.vm.shared_world.CELL_KIND_COW_LIST {
+                let svs = h.world.imm.with_mutex { st =>
+                    let out: Vec<jolt.vm.shared_world.SharedVal> = []
+                    if st.cow_lists.get_view(cid) is .Some(xs) { Vec.append_copy(mut out, xs) }
+                    move out
+                }
+                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(svs.len())
+                for sv in svs { out.push(jolt.rt.domain_pool.import_pub(mut vm, h, sv)) }
+                return .Ok(move out)
+            }
+        }
+    }
+    jolt.rt.jvm_util_juc_ext.coll_to_items(vm.heap, rt.jvm, coll)
+}
+
+// ============================================================================
+// 1A. Shared BlockingQueue (LinkedBlockingQueue & ArrayBlockingQueue)
+// ============================================================================
+
+priv fn wait_shared_bq_put(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    wctx: jolt.rt.domain_pool.SharedWaitCtx,
+    mut synced_epoch: u64,
+    cell_id: u64,
+    val_sv: jolt.vm.shared_world.SharedVal,
+    has_timeout: bool,
+    timeout_ms: i64
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let start_ns = std.sys.Clock.now()
+    let last_tick_ns = start_ns
+    let deadline_ns = compute_deadline(start_ns, has_timeout, timeout_ms)
+    let slot = vm.cur_fiber_slot.to_u64()
+    if has_timeout && slot < vm.fibers.len() && vm.fibers[slot].shared_wait_deadline != 0u64 {
+        deadline_ns = vm.fibers[slot].shared_wait_deadline
+        vm.fibers[slot].shared_wait_deadline = 0u64
+    }
+    loop {
+        if jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "BlockingQueue put interrupted"))
+        }
+        jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, h)
+        jolt.rt.domain_pool.poll_shared_waits_pub(mut vm, h, mut synced_epoch)
+        let inserted = h.world.imm.with_mutex { mut st =>
+            if st.blocking_queues.remove(cell_id) is .Some(bq) {
+                let ok = if bq.items.len().to_i32() < bq.capacity {
+                    bq.items.push(val_sv)
+                    true
+                } else { false }
+                st.blocking_queues.insert(cell_id, move bq)
+                ok
+            } else { false }
+        }
+        if inserted {
+            jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+            return .Return(if has_timeout { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() })
+        }
+        let now = std.sys.Clock.now()
+        if has_timeout && (timeout_ms <= 0i64 || now >= deadline_ns) {
+            return .Return(jolt.vm.value.JVal.false_val())
+        }
+        if wctx.stepping_sibling {
+            if has_timeout && slot < vm.fibers.len() { vm.fibers[slot].shared_wait_deadline = deadline_ns }
+            jolt.rt.domain_pool.rewind_and_yield_sibling(mut vm)
+            return .Yielded
+        }
+        let dl_opt = if has_timeout { Option.Some(deadline_ns) } else { Option<u64>.None }
+        jolt.rt.domain_pool.wait_step_shared(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, dl_opt, mut last_tick_ns)
+    }
+}
+
+priv fn wait_shared_bq_take(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    wctx: jolt.rt.domain_pool.SharedWaitCtx,
+    mut synced_epoch: u64,
+    cell_id: u64,
+    has_timeout: bool,
+    timeout_ms: i64
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let start_ns = std.sys.Clock.now()
+    let last_tick_ns = start_ns
+    let deadline_ns = compute_deadline(start_ns, has_timeout, timeout_ms)
+    let slot = vm.cur_fiber_slot.to_u64()
+    if has_timeout && slot < vm.fibers.len() && vm.fibers[slot].shared_wait_deadline != 0u64 {
+        deadline_ns = vm.fibers[slot].shared_wait_deadline
+        vm.fibers[slot].shared_wait_deadline = 0u64
+    }
+    loop {
+        if jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "BlockingQueue take interrupted"))
+        }
+        jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, h)
+        jolt.rt.domain_pool.poll_shared_waits_pub(mut vm, h, mut synced_epoch)
+        let popped = h.world.imm.with_mutex { mut st =>
+            if st.blocking_queues.remove(cell_id) is .Some(bq) {
+                let res = if !bq.items.is_empty() {
+                    let first = bq.items[0]
+                    let rest: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(bq.items.len() - 1)
+                    for i in 1..bq.items.len() { rest.push(bq.items[i]) }
+                    bq.items = move rest
+                    Option.Some(first)
+                } else { Option<jolt.vm.shared_world.SharedVal>.None }
+                st.blocking_queues.insert(cell_id, move bq)
+                res
+            } else { Option<jolt.vm.shared_world.SharedVal>.None }
+        }
+        if popped is .Some(sv) {
+            jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+            return .Return(jolt.rt.domain_pool.import_pub(mut vm, h, sv))
+        }
+        let now = std.sys.Clock.now()
+        if has_timeout && (timeout_ms <= 0i64 || now >= deadline_ns) {
+            return .Return(jolt.vm.value.JVal.nil())
+        }
+        if wctx.stepping_sibling {
+            if has_timeout && slot < vm.fibers.len() { vm.fibers[slot].shared_wait_deadline = deadline_ns }
+            jolt.rt.domain_pool.rewind_and_yield_sibling(mut vm)
+            return .Yielded
+        }
+        let dl_opt = if has_timeout { Option.Some(deadline_ns) } else { Option<u64>.None }
+        jolt.rt.domain_pool.wait_step_shared(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, dl_opt, mut last_tick_ns)
+    }
+}
+
+pub fn shared_bq_op(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    wctx: jolt.rt.domain_pool.SharedWaitCtx,
+    mut synced_epoch: u64,
+    cell_id: u64,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+    if (mname == "put" && argc == 1) || (mname == "offer" && (argc == 1 || argc == 3)) || (mname == "add" && argc == 1) {
+        if args[2].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        if mname == "put" {
+            return .Some(wait_shared_bq_put(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, sv, false, 0i64))
+        }
+        if mname == "offer" && argc == 3 {
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, args[3]) ?? 0i64
+            let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, args[4], n)
+            return .Some(wait_shared_bq_put(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, sv, true, ms))
+        }
+        let ok = h.world.imm.with_mutex { mut st =>
+            if st.blocking_queues.remove(cell_id) is .Some(bq) {
+                let ins = if bq.items.len().to_i32() < bq.capacity {
+                    bq.items.push(sv)
+                    true
+                } else { false }
+                st.blocking_queues.insert(cell_id, move bq)
+                ins
+            } else { false }
+        }
+        if ok {
+            jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+            return .Some(.Return(jolt.vm.value.JVal.true_val()))
+        }
+        if mname == "add" {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Queue full")))
+        }
+        return .Some(.Return(jolt.vm.value.JVal.false_val()))
+    }
+    if (mname == "take" && argc == 0) || (mname == "poll" && (argc == 0 || argc == 2)) || (mname == "remove" && argc == 0) {
+        if mname == "take" {
+            return .Some(wait_shared_bq_take(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, false, 0i64))
+        }
+        if mname == "poll" && argc == 2 {
+            let n = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64
+            let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, args[3], n)
+            return .Some(wait_shared_bq_take(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, true, ms))
+        }
+        let popped = h.world.imm.with_mutex { mut st =>
+            if st.blocking_queues.remove(cell_id) is .Some(bq) {
+                let res = if !bq.items.is_empty() {
+                    let first = bq.items[0]
+                    let rest: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(bq.items.len() - 1)
+                    for i in 1..bq.items.len() { rest.push(bq.items[i]) }
+                    bq.items = move rest
+                    Option.Some(first)
+                } else { Option<jolt.vm.shared_world.SharedVal>.None }
+                st.blocking_queues.insert(cell_id, move bq)
+                res
+            } else { Option<jolt.vm.shared_world.SharedVal>.None }
+        }
+        if popped is .Some(sv) {
+            jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+            return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, sv)))
+        }
+        if mname == "remove" {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NO_SUCH_ELEMENT, "NoSuchElementException")))
+        }
+        return .Some(.Return(nil_v))
+    }
+    if (mname == "peek" || mname == "element") && argc == 0 {
+        let head_opt = h.world.imm.with_mutex { st =>
+            if st.blocking_queues.get_view(cell_id) is .Some(bq) && !bq.items.is_empty() {
+                Option.Some(bq.items[0])
+            } else { Option<jolt.vm.shared_world.SharedVal>.None }
+        }
+        if head_opt is .Some(sv) {
+            return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, sv)))
+        }
+        if mname == "element" {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NO_SUCH_ELEMENT, "NoSuchElementException")))
+        }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "remove" && argc == 1 {
+        if args[2].is_nil() { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        let target_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.blocking_queues.get_view(cell_id) is .Some(bq) { Vec.append_copy(mut out, bq.items) }
+            move out
+        }
+        let match_sv: Option<jolt.vm.shared_world.SharedVal> = .None
+        for cand in snap {
+            if eq_shared_and_local(mut vm, rt, h, cand, target_sv, args[2]) {
+                match_sv = .Some(cand)
+                break
+            }
+        }
+        let .Some(msv) = match_sv else { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        let removed = h.world.imm.with_mutex { mut st =>
+            if st.blocking_queues.remove(cell_id) is .Some(bq) {
+                let idx: i64 = -1i64
+                for i in 0..bq.items.len() {
+                    if bq.items[i] == msv { idx = i.to_i64(); break }
+                }
+                let ok = if idx >= 0i64 {
+                    let rest: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(bq.items.len() - 1)
+                    for i in 0..bq.items.len() { if i.to_i64() != idx { rest.push(bq.items[i]) } }
+                    bq.items = move rest
+                    true
+                } else { false }
+                st.blocking_queues.insert(cell_id, move bq)
+                ok
+            } else { false }
+        }
+        if removed {
+            jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(removed)))
+    }
+    if mname == "contains" && argc == 1 {
+        if args[2].is_nil() { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        let target_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.blocking_queues.get_view(cell_id) is .Some(bq) { Vec.append_copy(mut out, bq.items) }
+            move out
+        }
+        for cand in snap {
+            if eq_shared_and_local(mut vm, rt, h, cand, target_sv, args[2]) {
+                return .Some(.Return(jolt.vm.value.JVal.true_val()))
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.false_val()))
+    }
+    if mname == "size" && argc == 0 {
+        let n = h.world.imm.with_mutex { st =>
+            if st.blocking_queues.get_view(cell_id) is .Some(bq) { bq.items.len().to_i64() } else { 0i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(n)))
+    }
+    if mname == "isEmpty" && argc == 0 {
+        let e = h.world.imm.with_mutex { st =>
+            if st.blocking_queues.get_view(cell_id) is .Some(bq) { bq.items.is_empty() } else { true }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(e)))
+    }
+    if mname == "remainingCapacity" && argc == 0 {
+        let rem = h.world.imm.with_mutex { st =>
+            if st.blocking_queues.get_view(cell_id) is .Some(bq) {
+                (bq.capacity - bq.items.len().to_i32()).to_i64()
+            } else { 0i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(rem)))
+    }
+    if mname == "clear" && argc == 0 {
+        h.world.imm.with_mutex { mut st =>
+            if st.blocking_queues.remove(cell_id) is .Some(bq) {
+                bq.items.clear()
+                st.blocking_queues.insert(cell_id, move bq)
+            }
+        }
+        jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+        h.world.wait_notify.with { wf => wf.notify_all() }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "drainTo" && (argc == 1 || argc == 2) {
+        let max_n = if argc == 2 {
+            jolt.vm.ops.as_i64_exact(vm.heap, args[3]) ?? 0i64
+        } else { std.i64.MAX }
+        if max_n <= 0i64 { return .Some(.Return(jolt.vm.value.JVal.fixnum(0))) }
+        let drained = h.world.imm.with_mutex { mut st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.blocking_queues.remove(cell_id) is .Some(bq) {
+                let take_n = if max_n.to_u64() < bq.items.len() { max_n.to_u64() } else { bq.items.len() }
+                for i in 0..take_n { out.push(bq.items[i]) }
+                let rest: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(bq.items.len() - take_n)
+                for i in take_n..bq.items.len() { rest.push(bq.items[i]) }
+                bq.items = move rest
+                st.blocking_queues.insert(cell_id, move bq)
+            }
+            move out
+        }
+        if !drained.is_empty() {
+            jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+        }
+        let dst = args[2]
+        let dst_shared_cow: Option<u64> = if dst.is_obj() {
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, dst.as_obj_id()) is .Some((_, dck, dcid)) {
+                if dck == jolt.vm.shared_world.CELL_KIND_COW_LIST { .Some(dcid) } else { .None }
+            } else { .None }
+        } else { .None }
+        if dst_shared_cow is .Some(dcid) {
+            let cnt = drained.len().to_i64()
+            h.world.imm.with_mutex { mut st =>
+                if st.cow_lists.remove(dcid) is .Some(xs) {
+                    for sv in drained { xs.push(sv) }
+                    st.cow_lists.insert(dcid, move xs)
+                }
+            }
+            return .Some(.Return(jolt.vm.value.JVal.fixnum(cnt)))
+        }
+        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, dst) is .Some((_, dk, dp)) {
+            let du = dp.to_u64()
+            for sv in drained {
+                let lv = jolt.rt.domain_pool.import_pub(mut vm, h, sv)
+                if dk == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST && du < rt.jvm.array_lists.len() {
+                    rt.jvm.array_lists[du].push(lv)
+                } else if dk == jolt.rt.jvm_nio_util.JVM_KIND_LINKED_LIST && du < rt.jvm.linked_lists.len() {
+                    rt.jvm.linked_lists[du].push(lv)
+                } else if dk == jolt.rt.jvm_nio_util.JVM_KIND_COW_ARRAY_LIST && du < rt.jvm.juc_ext.cow_lists.len() {
+                    rt.jvm.juc_ext.cow_lists[du].push(lv)
+                }
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(drained.len().to_i64())))
+    }
+    if (mname == "toArray" || mname == "iterator" || mname == "toString") && argc == 0 {
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.blocking_queues.get_view(cell_id) is .Some(bq) { Vec.append_copy(mut out, bq.items) }
+            move out
+        }
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(snap.len())
+        for sv in snap { items.push(jolt.rt.domain_pool.import_pub(mut vm, h, sv)) }
+        if mname == "toArray" {
+            return .Some(.Return(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)))
+        }
+        if mname == "iterator" {
+            return .Some(.Return(jolt.rt.jvm_util_juc_ext.make_list_iter(mut vm.heap, mut rt.jvm, move items)))
+        }
+        return .Some(.Return(jolt.vm.heap.alloc_string(mut vm.heap, jolt.rt.jvm_util_juc_ext.format_jval_list(vm.heap, rt.jvm, items))))
+    }
+    .None
+}
+
+// ============================================================================
+// 1B. Shared ConcurrentLinkedQueue
+// ============================================================================
+
+pub fn shared_clq_op(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    h: jolt.rt.domain_pool.DomainPoolHandle,
+    cell_id: u64,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+    if (mname == "add" || mname == "offer") && argc == 1 {
+        if args[2].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        h.world.imm.with_mutex { mut st =>
+            if st.cl_queues.remove(cell_id) is .Some(q) {
+                q.items.push(sv)
+                st.cl_queues.insert(cell_id, move q)
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.true_val()))
+    }
+    if mname == "addAll" && argc == 1 {
+        let local_items = match extract_items_any(mut vm, rt, h, args[2]) {
+            .Ok(xs) => move xs
+            .Err(m) => return .Some(.Throw(jolt.rt.core_natives.err_from_str(mut vm, m)))
+        }
+        let svs: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(local_items.len())
+        for x in local_items {
+            if x.is_nil() { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException"))) }
+            match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, x, h.ref_type_id) {
+                .Ok(s) => svs.push(s)
+                .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+            }
+        }
+        let changed = !svs.is_empty()
+        if changed {
+            h.world.imm.with_mutex { mut st =>
+                if st.cl_queues.remove(cell_id) is .Some(q) {
+                    for s in svs { q.items.push(s) }
+                    st.cl_queues.insert(cell_id, move q)
+                }
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(changed)))
+    }
+    if (mname == "poll" || mname == "remove") && argc == 0 {
+        let popped = h.world.imm.with_mutex { mut st =>
+            if st.cl_queues.remove(cell_id) is .Some(q) {
+                let res = if q.head < q.items.len() {
+                    let v = q.items[q.head]
+                    q.items[q.head] = jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
+                    q.head += 1u64
+                    if q.head == q.items.len() {
+                        q.items.clear()
+                        q.head = 0u64
+                    } else if q.head >= 64u64 && q.head * 2u64 >= q.items.len() {
+                        let rem: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(q.items.len() - q.head)
+                        for i in q.head..q.items.len() { rem.push(q.items[i]) }
+                        q.items = move rem
+                        q.head = 0u64
+                    }
+                    Option.Some(v)
+                } else { Option<jolt.vm.shared_world.SharedVal>.None }
+                st.cl_queues.insert(cell_id, move q)
+                res
+            } else { Option<jolt.vm.shared_world.SharedVal>.None }
+        }
+        if popped is .Some(sv) { return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, sv))) }
+        if mname == "remove" {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NO_SUCH_ELEMENT, "NoSuchElementException")))
+        }
+        return .Some(.Return(nil_v))
+    }
+    if (mname == "peek" || mname == "element") && argc == 0 {
+        let head_opt = h.world.imm.with_mutex { st =>
+            if st.cl_queues.get_view(cell_id) is .Some(q) && q.head < q.items.len() {
+                Option.Some(q.items[q.head])
+            } else { Option<jolt.vm.shared_world.SharedVal>.None }
+        }
+        if head_opt is .Some(sv) { return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, sv))) }
+        if mname == "element" {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NO_SUCH_ELEMENT, "NoSuchElementException")))
+        }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "remove" && argc == 1 {
+        if args[2].is_nil() { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        let target_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.cl_queues.get_view(cell_id) is .Some(q) {
+                for i in q.head..q.items.len() { out.push(q.items[i]) }
+            }
+            move out
+        }
+        let match_sv: Option<jolt.vm.shared_world.SharedVal> = .None
+        for cand in snap {
+            if eq_shared_and_local(mut vm, rt, h, cand, target_sv, args[2]) {
+                match_sv = .Some(cand)
+                break
+            }
+        }
+        let .Some(msv) = match_sv else { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        let removed = h.world.imm.with_mutex { mut st =>
+            if st.cl_queues.remove(cell_id) is .Some(q) {
+                let idx: i64 = -1i64
+                for i in q.head..q.items.len() {
+                    if q.items[i] == msv { idx = i.to_i64(); break }
+                }
+                let ok = if idx >= 0i64 {
+                    let rem: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(q.items.len() - q.head - 1)
+                    for i in q.head..q.items.len() { if i.to_i64() != idx { rem.push(q.items[i]) } }
+                    q.items = move rem
+                    q.head = 0u64
+                    true
+                } else { false }
+                st.cl_queues.insert(cell_id, move q)
+                ok
+            } else { false }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(removed)))
+    }
+    if mname == "contains" && argc == 1 {
+        if args[2].is_nil() { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        let target_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.cl_queues.get_view(cell_id) is .Some(q) {
+                for i in q.head..q.items.len() { out.push(q.items[i]) }
+            }
+            move out
+        }
+        for cand in snap {
+            if eq_shared_and_local(mut vm, rt, h, cand, target_sv, args[2]) {
+                return .Some(.Return(jolt.vm.value.JVal.true_val()))
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.false_val()))
+    }
+    if mname == "size" && argc == 0 {
+        let n = h.world.imm.with_mutex { st =>
+            if st.cl_queues.get_view(cell_id) is .Some(q) { (q.items.len() - q.head).to_i64() } else { 0i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(n)))
+    }
+    if mname == "isEmpty" && argc == 0 {
+        let e = h.world.imm.with_mutex { st =>
+            if st.cl_queues.get_view(cell_id) is .Some(q) { q.head >= q.items.len() } else { true }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(e)))
+    }
+    if mname == "clear" && argc == 0 {
+        h.world.imm.with_mutex { mut st =>
+            if st.cl_queues.remove(cell_id) is .Some(q) {
+                q.items.clear()
+                q.head = 0u64
+                st.cl_queues.insert(cell_id, move q)
+            }
+        }
+        return .Some(.Return(nil_v))
+    }
+    if (mname == "toArray" || mname == "iterator" || mname == "toString") && argc == 0 {
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.cl_queues.get_view(cell_id) is .Some(q) {
+                for i in q.head..q.items.len() { out.push(q.items[i]) }
+            }
+            move out
+        }
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(snap.len())
+        for sv in snap { items.push(jolt.rt.domain_pool.import_pub(mut vm, h, sv)) }
+        if mname == "toArray" {
+            return .Some(.Return(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)))
+        }
+        if mname == "iterator" {
+            return .Some(.Return(jolt.rt.jvm_util_juc_ext.make_list_iter(mut vm.heap, mut rt.jvm, move items)))
+        }
+        return .Some(.Return(jolt.vm.heap.alloc_string(mut vm.heap, jolt.rt.jvm_util_juc_ext.format_jval_list(vm.heap, rt.jvm, items))))
+    }
+    .None
+}
+
+// ============================================================================
+// 1C. Shared CopyOnWriteArrayList
+// ============================================================================
+
+pub fn shared_cow_op(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    h: jolt.rt.domain_pool.DomainPoolHandle,
+    cell_id: u64,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+    if mname == "add" && argc == 1 {
+        let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        h.world.imm.with_mutex { mut st =>
+            if st.cow_lists.remove(cell_id) is .Some(xs) {
+                xs.push(sv)
+                st.cow_lists.insert(cell_id, move xs)
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.true_val()))
+    }
+    if mname == "add" && argc == 2 {
+        let .Some(idx) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer index")))
+        }
+        let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[3], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        let oob = h.world.imm.with_mutex { mut st =>
+            if st.cow_lists.remove(cell_id) is .Some(xs) {
+                let n = xs.len().to_i64()
+                if idx < 0i64 || idx > n {
+                    st.cow_lists.insert(cell_id, move xs)
+                    true
+                } else {
+                    let out: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(xs.len() + 1)
+                    for i in 0..idx.to_u64() { out.push(xs[i]) }
+                    out.push(sv)
+                    for i in idx.to_u64()..xs.len() { out.push(xs[i]) }
+                    st.cow_lists.insert(cell_id, move out)
+                    false
+                }
+            } else { true }
+        }
+        if oob { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "IndexOutOfBoundsException"))) }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "addIfAbsent" && argc == 1 {
+        let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        loop {
+            let (done_opt, snap) = h.world.imm.with_mutex { mut st =>
+                if st.cow_lists.remove(cell_id) is .Some(xs) {
+                    let slow: Vec<jolt.vm.shared_world.SharedVal> = []
+                    let found = for x in xs {
+                        match jolt.vm.shared_world.shared_val_fast_eq(st, x, sv) {
+                            .Some(true) => break true
+                            .Some(false) => ()
+                            .None => slow.push(x)
+                        }
+                    } else { false }
+                    if found {
+                        st.cow_lists.insert(cell_id, move xs)
+                        (Option.Some(false), Vec.new<jolt.vm.shared_world.SharedVal>())
+                    } else if slow.is_empty() {
+                        xs.push(sv)
+                        st.cow_lists.insert(cell_id, move xs)
+                        (Option.Some(true), Vec.new<jolt.vm.shared_world.SharedVal>())
+                    } else {
+                        st.cow_lists.insert(cell_id, move xs)
+                        (Option<bool>.None, move slow)
+                    }
+                } else { (Option.Some(false), Vec.new<jolt.vm.shared_world.SharedVal>()) }
+            }
+            if done_opt is .Some(ok) { return .Some(.Return(jolt.vm.value.JVal.bool_val(ok))) }
+            for cand in snap {
+                let lv = jolt.rt.domain_pool.import_pub(mut vm, h, cand)
+                if jolt.rt.jvm_nio_util.jvm_obj_equals(vm.heap, rt.jvm, lv, args[2]) {
+                    return .Some(.Return(jolt.vm.value.JVal.false_val()))
+                }
+            }
+            // Slow candidates did not match; append if no new slow candidates appeared.
+            let committed = h.world.imm.with_mutex { mut st =>
+                if st.cow_lists.remove(cell_id) is .Some(xs) {
+                    let ok = for x in xs {
+                        match jolt.vm.shared_world.shared_val_fast_eq(st, x, sv) {
+                            .Some(true) => break false
+                            .Some(false) => ()
+                            .None => {
+                                let in_snap = for sc in snap { if sc == x { break true } } else { false }
+                                if !in_snap { break false }
+                            }
+                        }
+                    } else { true }
+                    if ok { xs.push(sv) }
+                    st.cow_lists.insert(cell_id, move xs)
+                    ok
+                } else { false }
+            }
+            if committed { return .Some(.Return(jolt.vm.value.JVal.true_val())) }
+        }
+    }
+    if mname == "addAll" && (argc == 1 || argc == 2) {
+        let coll_arg = if argc == 2 { args[3] } else { args[2] }
+        let local_items = match extract_items_any(mut vm, rt, h, coll_arg) {
+            .Ok(xs) => move xs
+            .Err(m) => return .Some(.Throw(jolt.rt.core_natives.err_from_str(mut vm, m)))
+        }
+        let svs: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(local_items.len())
+        for x in local_items {
+            match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, x, h.ref_type_id) {
+                .Ok(s) => svs.push(s)
+                .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+            }
+        }
+        if argc == 2 {
+            let .Some(idx) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer index")))
+            }
+            let (oob, changed) = h.world.imm.with_mutex { mut st =>
+                if st.cow_lists.remove(cell_id) is .Some(xs) {
+                    let n = xs.len().to_i64()
+                    if idx < 0i64 || idx > n {
+                        st.cow_lists.insert(cell_id, move xs)
+                        (true, false)
+                    } else if svs.is_empty() {
+                        st.cow_lists.insert(cell_id, move xs)
+                        (false, false)
+                    } else {
+                        let out: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(xs.len() + svs.len())
+                        for i in 0..idx.to_u64() { out.push(xs[i]) }
+                        for s in svs { out.push(s) }
+                        for i in idx.to_u64()..xs.len() { out.push(xs[i]) }
+                        st.cow_lists.insert(cell_id, move out)
+                        (false, true)
+                    }
+                } else { (true, false) }
+            }
+            if oob { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "IndexOutOfBoundsException"))) }
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(changed)))
+        }
+        if svs.is_empty() { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        h.world.imm.with_mutex { mut st =>
+            if st.cow_lists.remove(cell_id) is .Some(xs) {
+                for s in svs { xs.push(s) }
+                st.cow_lists.insert(cell_id, move xs)
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.true_val()))
+    }
+    if mname == "addAllAbsent" && argc == 1 {
+        let local_items = match extract_items_any(mut vm, rt, h, args[2]) {
+            .Ok(xs) => move xs
+            .Err(m) => return .Some(.Throw(jolt.rt.core_natives.err_from_str(mut vm, m)))
+        }
+        let added: i64 = 0i64
+        for x in local_items {
+            if shared_cow_op(mut vm, mut rt, h, cell_id, "addIfAbsent", [args[0], args[1], x]) is .Some(step) {
+                match move step {
+                    .Return(v) => { if jolt.vm.value.is_truthy(v) { added += 1i64 } }
+                    .Throw(e) => return .Some(.Throw(e))
+                    other => return .Some(move other)
+                }
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(added)))
+    }
+    if mname == "get" && argc == 1 {
+        let .Some(idx) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer index")))
+        }
+        let sv_opt = h.world.imm.with_mutex { st =>
+            if st.cow_lists.get_view(cell_id) is .Some(xs) {
+                if idx >= 0i64 && idx < xs.len().to_i64() { Option.Some(xs[idx.to_u64()]) } else { Option<jolt.vm.shared_world.SharedVal>.None }
+            } else { Option<jolt.vm.shared_world.SharedVal>.None }
+        }
+        if sv_opt is .Some(sv) { return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, sv))) }
+        return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "IndexOutOfBoundsException")))
+    }
+    if mname == "set" && argc == 2 {
+        let .Some(idx) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer index")))
+        }
+        let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[3], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        let old_opt = h.world.imm.with_mutex { mut st =>
+            if st.cow_lists.remove(cell_id) is .Some(xs) {
+                let res = if idx >= 0i64 && idx < xs.len().to_i64() {
+                    let old = xs[idx.to_u64()]
+                    xs[idx.to_u64()] = sv
+                    Option.Some(old)
+                } else { Option<jolt.vm.shared_world.SharedVal>.None }
+                st.cow_lists.insert(cell_id, move xs)
+                res
+            } else { Option<jolt.vm.shared_world.SharedVal>.None }
+        }
+        if old_opt is .Some(old) { return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, old))) }
+        return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "IndexOutOfBoundsException")))
+    }
+    if mname == "remove" && argc == 1 {
+        if jolt.vm.ops.as_i64_exact(vm.heap, args[2]) is .Some(idx) {
+            let old_opt = h.world.imm.with_mutex { mut st =>
+                if st.cow_lists.remove(cell_id) is .Some(xs) {
+                    if idx >= 0i64 && idx < xs.len().to_i64() {
+                        let old = xs[idx.to_u64()]
+                        let out: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(xs.len() - 1)
+                        for i in 0..xs.len() { if i.to_i64() != idx { out.push(xs[i]) } }
+                        st.cow_lists.insert(cell_id, move out)
+                        Option.Some(old)
+                    } else {
+                        st.cow_lists.insert(cell_id, move xs)
+                        Option<jolt.vm.shared_world.SharedVal>.None
+                    }
+                } else { Option<jolt.vm.shared_world.SharedVal>.None }
+            }
+            if old_opt is .Some(old) { return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, old))) }
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "IndexOutOfBoundsException")))
+        }
+        let target_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.cow_lists.get_view(cell_id) is .Some(xs) { Vec.append_copy(mut out, xs) }
+            move out
+        }
+        let match_sv: Option<jolt.vm.shared_world.SharedVal> = .None
+        for cand in snap {
+            if eq_shared_and_local(mut vm, rt, h, cand, target_sv, args[2]) {
+                match_sv = .Some(cand)
+                break
+            }
+        }
+        let .Some(msv) = match_sv else { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        let removed = h.world.imm.with_mutex { mut st =>
+            if st.cow_lists.remove(cell_id) is .Some(xs) {
+                let idx: i64 = -1i64
+                for i in 0..xs.len() { if xs[i] == msv { idx = i.to_i64(); break } }
+                if idx >= 0i64 {
+                    let out: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity(xs.len() - 1)
+                    for i in 0..xs.len() { if i.to_i64() != idx { out.push(xs[i]) } }
+                    st.cow_lists.insert(cell_id, move out)
+                    true
+                } else {
+                    st.cow_lists.insert(cell_id, move xs)
+                    false
+                }
+            } else { false }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(removed)))
+    }
+    if mname == "size" && argc == 0 {
+        let n = h.world.imm.with_mutex { st =>
+            if st.cow_lists.get_view(cell_id) is .Some(xs) { xs.len().to_i64() } else { 0i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(n)))
+    }
+    if mname == "isEmpty" && argc == 0 {
+        let e = h.world.imm.with_mutex { st =>
+            if st.cow_lists.get_view(cell_id) is .Some(xs) { xs.is_empty() } else { true }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(e)))
+    }
+    if mname == "contains" && argc == 1 {
+        let target_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.cow_lists.get_view(cell_id) is .Some(xs) { Vec.append_copy(mut out, xs) }
+            move out
+        }
+        for cand in snap {
+            if eq_shared_and_local(mut vm, rt, h, cand, target_sv, args[2]) {
+                return .Some(.Return(jolt.vm.value.JVal.true_val()))
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.false_val()))
+    }
+    if mname == "indexOf" && (argc == 1 || argc == 2) {
+        let start = if argc == 2 {
+            let s = jolt.vm.ops.as_i64_exact(vm.heap, args[3]) ?? 0i64
+            if s < 0i64 { 0u64 } else { s.to_u64() }
+        } else { 0u64 }
+        let target_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.cow_lists.get_view(cell_id) is .Some(xs) { Vec.append_copy(mut out, xs) }
+            move out
+        }
+        for i in start..snap.len() {
+            if eq_shared_and_local(mut vm, rt, h, snap[i], target_sv, args[2]) {
+                return .Some(.Return(jolt.vm.value.JVal.fixnum(i.to_i64())))
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(-1)))
+    }
+    if mname == "lastIndexOf" && (argc == 1 || argc == 2) {
+        let target_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.cow_lists.get_view(cell_id) is .Some(xs) { Vec.append_copy(mut out, xs) }
+            move out
+        }
+        let n = snap.len().to_i64()
+        let start = if argc == 2 {
+            let s = jolt.vm.ops.as_i64_exact(vm.heap, args[3]) ?? 0i64
+            if s >= n { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "IndexOutOfBoundsException"))) }
+            s
+        } else { n - 1i64 }
+        let i = start
+        while i >= 0i64 {
+            if eq_shared_and_local(mut vm, rt, h, snap[i.to_u64()], target_sv, args[2]) {
+                return .Some(.Return(jolt.vm.value.JVal.fixnum(i)))
+            }
+            i -= 1i64
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(-1)))
+    }
+    if mname == "clear" && argc == 0 {
+        h.world.imm.with_mutex { mut st =>
+            if st.cow_lists.remove(cell_id) is .Some(xs) {
+                xs.clear()
+                st.cow_lists.insert(cell_id, move xs)
+            }
+        }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "subList" && argc == 2 {
+        let .Some(from) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let .Some(to) = jolt.vm.ops.as_i64_exact(vm.heap, args[3]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let snap_opt = h.world.imm.with_mutex { st =>
+            if st.cow_lists.get_view(cell_id) is .Some(xs) {
+                let n = xs.len().to_i64()
+                if from < 0i64 || to > n || from > to { return Option<Vec<jolt.vm.shared_world.SharedVal>>.None }
+                let out: Vec<jolt.vm.shared_world.SharedVal> = Vec.with_capacity((to - from).to_u64())
+                for i in from.to_u64()..to.to_u64() { out.push(xs[i]) }
+                Option.Some(move out)
+            } else { Option<Vec<jolt.vm.shared_world.SharedVal>>.None }
+        }
+        let .Some(snap) = snap_opt else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "IndexOutOfBoundsException")))
+        }
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(snap.len())
+        for sv in snap { items.push(jolt.rt.domain_pool.import_pub(mut vm, h, sv)) }
+        let sp = jolt.rt.jvm_util_juc_ext.alloc_cow_list_slot(mut rt.jvm.juc_ext, move items)
+        return .Some(.Return(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_COPY_ON_WRITE_ARRAY_LIST, jolt.rt.jvm_nio_util.JVM_KIND_COW_ARRAY_LIST, sp)))
+    }
+    if (mname == "toArray" || mname == "iterator" || mname == "clone" || mname == "toString") && argc == 0 {
+        let snap = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.cow_lists.get_view(cell_id) is .Some(xs) { Vec.append_copy(mut out, xs) }
+            move out
+        }
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(snap.len())
+        for sv in snap { items.push(jolt.rt.domain_pool.import_pub(mut vm, h, sv)) }
+        if mname == "toArray" {
+            return .Some(.Return(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)))
+        }
+        if mname == "iterator" {
+            return .Some(.Return(jolt.rt.jvm_util_juc_ext.make_list_iter(mut vm.heap, mut rt.jvm, move items)))
+        }
+        if mname == "clone" {
+            let cp = jolt.rt.jvm_util_juc_ext.alloc_cow_list_slot(mut rt.jvm.juc_ext, move items)
+            return .Some(.Return(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_COPY_ON_WRITE_ARRAY_LIST, jolt.rt.jvm_nio_util.JVM_KIND_COW_ARRAY_LIST, cp)))
+        }
+        return .Some(.Return(jolt.vm.heap.alloc_string(mut vm.heap, jolt.rt.jvm_util_juc_ext.format_jval_list(vm.heap, rt.jvm, items))))
+    }
+    .None
+}
+
+// ============================================================================
+// 2. Shared ConcurrentHashMap (lock-released callbacks + per-hash reservation)
+// ============================================================================
+
+@derive(Copy)
+priv enum ChmWaitRes {
+    Ready
+    Yielded
+    Recursive
+}
+
+priv fn chm_wait_remap(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    wctx: jolt.rt.domain_pool.SharedWaitCtx,
+    mut synced_epoch: u64,
+    cell_id: u64,
+    hash: i32,
+    check_all: bool
+) -> ChmWaitRes needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let my_tid = jolt.rt.domain_pool.cur_logical_tid(vm, h.domain_id)
+    let last_tick_ns = std.sys.Clock.now()
+    loop {
+        jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, h)
+        let st_check: u8 = h.world.imm.with_mutex { st =>
+            if st.chms.get_view(cell_id) is .Some(m) {
+                if check_all {
+                    let found_other = false
+                    let found_self = false
+                    for owner in m.active_remaps.values_view() {
+                        if owner == my_tid { found_self = true } else { found_other = true }
+                    }
+                    if found_self { 2u8 } else if found_other { 1u8 } else { 0u8 }
+                } else {
+                    if m.active_remaps.lookup(hash) is .Some(owner) {
+                        if owner == my_tid { 2u8 } else { 1u8 }
+                    } else { 0u8 }
+                }
+            } else { 0u8 }
+        }
+        if st_check == 0u8 { return .Ready }
+        if st_check == 2u8 { return .Recursive }
+        if wctx.stepping_sibling {
+            jolt.rt.domain_pool.rewind_and_yield_sibling(mut vm)
+            return .Yielded
+        }
+        jolt.rt.domain_pool.wait_step_shared(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, .None, mut last_tick_ns)
+    }
+}
+
+priv fn chm_find_in_bucket(
+    mut vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    h: jolt.rt.domain_pool.DomainPoolHandle,
+    cell_id: u64,
+    hash: i32,
+    key_local: jolt.vm.value.JVal,
+    key_sv: jolt.vm.shared_world.SharedVal
+) -> (u64, Option<(jolt.vm.shared_world.SharedVal, jolt.vm.shared_world.SharedVal)>) {
+    let (ver, fast_hit, slow_cands) = h.world.imm.with_mutex { st =>
+        let slow: Vec<(jolt.vm.shared_world.SharedVal, jolt.vm.shared_world.SharedVal)> = []
+        if st.chms.get_view(cell_id) is .Some(m) {
+            if m.buckets.get_view(hash) is .Some(b) {
+                for e in b {
+                    match jolt.vm.shared_world.shared_val_fast_eq(st, e.key, key_sv) {
+                        .Some(true) => return (m.version, Option.Some((e.key, e.val)), Vec.new<(jolt.vm.shared_world.SharedVal, jolt.vm.shared_world.SharedVal)>())
+                        .Some(false) => ()
+                        .None => slow.push((e.key, e.val))
+                    }
+                }
+            }
+            (m.version, Option<(jolt.vm.shared_world.SharedVal, jolt.vm.shared_world.SharedVal)>.None, move slow)
+        } else {
+            (0u64, Option<(jolt.vm.shared_world.SharedVal, jolt.vm.shared_world.SharedVal)>.None, move slow)
+        }
+    }
+    if fast_hit.is_some() { return (ver, fast_hit) }
+    for cand in slow_cands {
+        let lk = jolt.rt.domain_pool.import_pub(mut vm, h, cand.0)
+        if jolt.rt.jvm_nio_util.jvm_obj_equals(vm.heap, rt.jvm, lk, key_local) {
+            return (ver, .Some(cand))
+        }
+    }
+    (ver, .None)
+}
+
+priv fn chm_bucket_put_known(
+    mut m: jolt.vm.shared_world.SharedChmState,
+    hash: i32,
+    matched_key: Option<jolt.vm.shared_world.SharedVal>,
+    key_sv: jolt.vm.shared_world.SharedVal,
+    val_sv: jolt.vm.shared_world.SharedVal
+) -> Option<jolt.vm.shared_world.SharedVal> {
+    let b = m.buckets.remove(hash) ?? []
+    let old: Option<jolt.vm.shared_world.SharedVal> = .None
+    if matched_key is .Some(mk) {
+        for i in 0..b.len() {
+            if b[i].key == mk {
+                old = .Some(b[i].val)
+                b[i] = jolt.vm.shared_world.SharedChmEntry { hash, key: b[i].key, val: val_sv }
+                break
+            }
+        }
+    }
+    if old.is_none() {
+        b.push(jolt.vm.shared_world.SharedChmEntry { hash, key: key_sv, val: val_sv })
+        m.count += 1u64
+    }
+    m.buckets.insert(hash, move b)
+    m.version += 1u64
+    old
+}
+
+priv fn chm_bucket_remove_known(
+    mut m: jolt.vm.shared_world.SharedChmState,
+    hash: i32,
+    matched_key: jolt.vm.shared_world.SharedVal
+) -> Option<jolt.vm.shared_world.SharedVal> {
+    let .Some(b) = m.buckets.remove(hash) else { return .None }
+    let old: Option<jolt.vm.shared_world.SharedVal> = .None
+    let idx: i64 = -1i64
+    for i in 0..b.len() {
+        if b[i].key == matched_key {
+            old = .Some(b[i].val)
+            idx = i.to_i64()
+            break
+        }
+    }
+    if idx >= 0i64 {
+        let last = b.len() - 1
+        if idx.to_u64() != last { b[idx.to_u64()] = b[last] }
+        b.truncate(last)
+        m.count -= 1u64
+        m.version += 1u64
+    }
+    if !b.is_empty() { m.buckets.insert(hash, move b) }
+    old
+}
+
+priv fn chm_release_remap(mut vm: jolt.vm.eval.Vm, h: jolt.rt.domain_pool.DomainPoolHandle, cell_id: u64, hash: i32) {
+    jolt.rt.domain_pool.remove_held_chm_remap(mut vm, cell_id, hash)
+    h.world.imm.with_mutex { mut st =>
+        if st.chms.remove(cell_id) is .Some(m) {
+            let _ = m.active_remaps.remove(hash)
+            st.chms.insert(cell_id, move m)
+        }
+    }
+    h.world.wait_notify.with { wf => wf.notify_all() }
+}
+
+pub fn handle_shared_chm_done(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    h: jolt.rt.domain_pool.DomainPoolHandle,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    // args = [recv, key, hash_v, op_v, res_v, is_err_v]
+    let recv = args[0]
+    let key = args[1]
+    let hash = (jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64).to_i32()
+    let op = jolt.vm.ops.as_i64_exact(vm.heap, args[3]) ?? 0i64
+    let res_v = args[4]
+    let is_err = jolt.vm.value.is_truthy(args[5])
+    let .Some((_, ck, cell_id)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) else {
+        return if is_err { .Throw(res_v) } else { .Return(res_v) }
+    }
+    if ck != jolt.vm.shared_world.CELL_KIND_CONCURRENT_MAP {
+        return if is_err { .Throw(res_v) } else { .Return(res_v) }
+    }
+    if is_err {
+        chm_release_remap(mut vm, h, cell_id, hash)
+        return .Throw(res_v)
+    }
+    let key_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, key, h.ref_type_id)
+    if res_v.is_nil() {
+        if op == 1i64 || op == 2i64 {
+            // compute / merge returned nil -> remove mapping if present
+            let (_, found) = chm_find_in_bucket(mut vm, rt, h, cell_id, hash, key, key_sv)
+            h.world.imm.with_mutex { mut st =>
+                if st.chms.remove(cell_id) is .Some(m) {
+                    if found is .Some((mk, _)) {
+                        let _ = chm_bucket_remove_known(mut m, hash, mk)
+                    }
+                    let _ = m.active_remaps.remove(hash)
+                    st.chms.insert(cell_id, move m)
+                }
+            }
+            jolt.rt.domain_pool.remove_held_chm_remap(mut vm, cell_id, hash)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+        } else {
+            chm_release_remap(mut vm, h, cell_id, hash)
+        }
+        return .Return(jolt.vm.value.JVal.nil())
+    }
+    let val_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, res_v, h.ref_type_id) {
+        .Ok(x) => x
+        .Err(r) => {
+            chm_release_remap(mut vm, h, cell_id, hash)
+            return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r))
+        }
+    }
+    let (_, found) = chm_find_in_bucket(mut vm, rt, h, cell_id, hash, key, key_sv)
+    let matched_key = if found is .Some((mk, _)) { Option.Some(mk) } else { Option<jolt.vm.shared_world.SharedVal>.None }
+    h.world.imm.with_mutex { mut st =>
+        if st.chms.remove(cell_id) is .Some(m) {
+            let _ = chm_bucket_put_known(mut m, hash, matched_key, key_sv, val_sv)
+            let _ = m.active_remaps.remove(hash)
+            st.chms.insert(cell_id, move m)
+        }
+    }
+    jolt.rt.domain_pool.remove_held_chm_remap(mut vm, cell_id, hash)
+    h.world.wait_notify.with { wf => wf.notify_all() }
+    .Return(res_v)
+}
+
+pub fn shared_chm_op(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    wctx: jolt.rt.domain_pool.SharedWaitCtx,
+    mut synced_epoch: u64,
+    recv: jolt.vm.value.JVal,
+    cell_id: u64,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+
+    if mname == "size" && argc == 0 {
+        let cnt = h.world.imm.with_mutex { st =>
+            if st.chms.get_view(cell_id) is .Some(m) { m.count.to_i64() } else { 0i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(cnt)))
+    }
+    if mname == "isEmpty" && argc == 0 {
+        let emp = h.world.imm.with_mutex { st =>
+            if st.chms.get_view(cell_id) is .Some(m) { m.count == 0u64 } else { true }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(emp)))
+    }
+    if (mname == "get" && argc == 1) || (mname == "getOrDefault" && argc == 2) || (mname == "containsKey" && argc == 1) {
+        if args[2].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let hash = jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, args[2])
+        let key_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let (_, found) = chm_find_in_bucket(mut vm, rt, h, cell_id, hash, args[2], key_sv)
+        if mname == "containsKey" {
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(found.is_some())))
+        }
+        if found is .Some((_, vsv)) {
+            return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, vsv)))
+        }
+        return .Some(.Return(if mname == "getOrDefault" { args[3] } else { nil_v }))
+    }
+    if mname == "containsValue" && argc == 1 {
+        if args[2].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let val_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let (fast_found, slow_vals) = h.world.imm.with_mutex { st =>
+            let slow: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.chms.get_view(cell_id) is .Some(m) {
+                for b in m.buckets.values_view() {
+                    for e in b {
+                        match jolt.vm.shared_world.shared_val_fast_eq(st, e.val, val_sv) {
+                            .Some(true) => return (true, Vec.new<jolt.vm.shared_world.SharedVal>())
+                            .Some(false) => ()
+                            .None => slow.push(e.val)
+                        }
+                    }
+                }
+            }
+            (false, move slow)
+        }
+        if fast_found { return .Some(.Return(jolt.vm.value.JVal.true_val())) }
+        for cand in slow_vals {
+            let lv = jolt.rt.domain_pool.import_pub(mut vm, h, cand)
+            if jolt.rt.jvm_nio_util.jvm_obj_equals(vm.heap, rt.jvm, lv, args[2]) {
+                return .Some(.Return(jolt.vm.value.JVal.true_val()))
+            }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.false_val()))
+    }
+    if mname == "clear" && argc == 0 {
+        match chm_wait_remap(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, 0i32, true) {
+            .Ready => ()
+            .Yielded => return .Some(.Yielded)
+            .Recursive => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Recursive update")))
+        }
+        h.world.imm.with_mutex { mut st =>
+            if st.chms.remove(cell_id) is .Some(m) {
+                m.buckets.clear()
+                m.count = 0u64
+                m.version += 1u64
+                st.chms.insert(cell_id, move m)
+            }
+        }
+        return .Some(.Return(nil_v))
+    }
+    if (mname == "put" || mname == "putIfAbsent" || mname == "replace") && argc == 2 {
+        if args[2].is_nil() || args[3].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let hash = jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, args[2])
+        let key_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        let val_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[3], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        loop {
+            match chm_wait_remap(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, hash, false) {
+                .Ready => ()
+                .Yielded => return .Some(.Yielded)
+                .Recursive => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Recursive update")))
+            }
+            let (ver, found) = chm_find_in_bucket(mut vm, rt, h, cell_id, hash, args[2], key_sv)
+            let matched_key = if found is .Some((mk, _)) { Option.Some(mk) } else { Option<jolt.vm.shared_world.SharedVal>.None }
+            let commit_res = h.world.imm.with_mutex { mut st =>
+                if st.chms.remove(cell_id) is .Some(m) {
+                    if m.version != ver || m.active_remaps.contains(hash) {
+                        st.chms.insert(cell_id, move m)
+                        return Option<Option<jolt.vm.shared_world.SharedVal>>.None
+                    }
+                    let out: Option<jolt.vm.shared_world.SharedVal> = if mname == "put" {
+                        chm_bucket_put_known(mut m, hash, matched_key, key_sv, val_sv)
+                    } else if mname == "putIfAbsent" {
+                        if found is .Some((_, ev)) { Option.Some(ev) } else {
+                            let _ = chm_bucket_put_known(mut m, hash, .None, key_sv, val_sv)
+                            Option<jolt.vm.shared_world.SharedVal>.None
+                        }
+                    } else {
+                        // replace(k, v)
+                        if found.is_some() {
+                            chm_bucket_put_known(mut m, hash, matched_key, key_sv, val_sv)
+                        } else { Option<jolt.vm.shared_world.SharedVal>.None }
+                    }
+                    st.chms.insert(cell_id, move m)
+                    Option.Some(out)
+                } else { Option.Some(Option<jolt.vm.shared_world.SharedVal>.None) }
+            }
+            if commit_res is .Some(old_opt) {
+                if old_opt is .Some(osv) { return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, osv))) }
+                return .Some(.Return(nil_v))
+            }
+        }
+    }
+    if mname == "replace" && argc == 3 {
+        if args[2].is_nil() || args[3].is_nil() || args[4].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let hash = jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, args[2])
+        let key_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        let old_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[3], h.ref_type_id)
+        let new_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[4], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        loop {
+            match chm_wait_remap(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, hash, false) {
+                .Ready => ()
+                .Yielded => return .Some(.Yielded)
+                .Recursive => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Recursive update")))
+            }
+            let (ver, found) = chm_find_in_bucket(mut vm, rt, h, cell_id, hash, args[2], key_sv)
+            let .Some((mk, cur_vsv)) = found else { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+            let val_eq = eq_shared_and_local(mut vm, rt, h, cur_vsv, old_sv, args[3])
+            let committed = h.world.imm.with_mutex { mut st =>
+                if st.chms.remove(cell_id) is .Some(m) {
+                    if m.version != ver || m.active_remaps.contains(hash) {
+                        st.chms.insert(cell_id, move m)
+                        return Option<bool>.None
+                    }
+                    if val_eq {
+                        let _ = chm_bucket_put_known(mut m, hash, .Some(mk), key_sv, new_sv)
+                    }
+                    st.chms.insert(cell_id, move m)
+                    Option.Some(val_eq)
+                } else { Option.Some(false) }
+            }
+            if committed is .Some(ok) { return .Some(.Return(jolt.vm.value.JVal.bool_val(ok))) }
+        }
+    }
+    if mname == "remove" && (argc == 1 || argc == 2) {
+        if args[2].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        if argc == 2 && args[3].is_nil() {
+            return .Some(.Return(jolt.vm.value.JVal.false_val()))
+        }
+        let hash = jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, args[2])
+        let key_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id)
+        let exp_sv = if argc == 2 {
+            jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[3], h.ref_type_id)
+        } else { jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+        loop {
+            match chm_wait_remap(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, hash, false) {
+                .Ready => ()
+                .Yielded => return .Some(.Yielded)
+                .Recursive => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Recursive update")))
+            }
+            let (ver, found) = chm_find_in_bucket(mut vm, rt, h, cell_id, hash, args[2], key_sv)
+            let .Some((mk, cur_vsv)) = found else {
+                return .Some(.Return(if argc == 2 { jolt.vm.value.JVal.false_val() } else { nil_v }))
+            }
+            let do_rm = if argc == 2 { eq_shared_and_local(mut vm, rt, h, cur_vsv, exp_sv, args[3]) } else { true }
+            let committed = h.world.imm.with_mutex { mut st =>
+                if st.chms.remove(cell_id) is .Some(m) {
+                    if m.version != ver || m.active_remaps.contains(hash) {
+                        st.chms.insert(cell_id, move m)
+                        return Option<Option<jolt.vm.shared_world.SharedVal>>.None
+                    }
+                    let removed_v = if do_rm { chm_bucket_remove_known(mut m, hash, mk) } else { Option<jolt.vm.shared_world.SharedVal>.None }
+                    st.chms.insert(cell_id, move m)
+                    Option.Some(removed_v)
+                } else { Option.Some(Option<jolt.vm.shared_world.SharedVal>.None) }
+            }
+            if committed is .Some(rm_opt) {
+                if argc == 2 { return .Some(.Return(jolt.vm.value.JVal.bool_val(rm_opt.is_some()))) }
+                if rm_opt is .Some(rv) { return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, rv))) }
+                return .Some(.Return(nil_v))
+            }
+        }
+    }
+    if (mname == "computeIfAbsent" && argc == 2) || (mname == "compute" && argc == 2) || (mname == "merge" && argc == 3) {
+        let op_code: u64 = if mname == "computeIfAbsent" { 0u64 } else if mname == "compute" { 1u64 } else { 2u64 }
+        let fn_arg = if op_code == 2u64 { args[4] } else { args[3] }
+        if args[2].is_nil() || fn_arg.is_nil() || (op_code == 2u64 && args[3].is_nil()) {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let hash = jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, args[2])
+        let key_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+            .Ok(x) => x
+            .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+        }
+        let merge_vsv = if op_code == 2u64 {
+            match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[3], h.ref_type_id) {
+                .Ok(x) => x
+                .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+            }
+        } else { jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+        let my_tid = jolt.rt.domain_pool.cur_logical_tid(vm, h.domain_id)
+        loop {
+            match chm_wait_remap(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, hash, false) {
+                .Ready => ()
+                .Yielded => return .Some(.Yielded)
+                .Recursive => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Recursive update")))
+            }
+            let (ver, found) = chm_find_in_bucket(mut vm, rt, h, cell_id, hash, args[2], key_sv)
+            // outcome: 0 = retry, 1 = fast-return existing/inserted, 2 = reserved -> call callback
+            let (outcome, ret_sv) = h.world.imm.with_mutex { mut st =>
+                if st.chms.remove(cell_id) is .Some(m) {
+                    if m.version != ver || m.active_remaps.contains(hash) {
+                        st.chms.insert(cell_id, move m)
+                        return (0u8, jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL))
+                    }
+                    if op_code == 0u64 {
+                        if found is .Some((_, ev)) {
+                            st.chms.insert(cell_id, move m)
+                            return (1u8, ev)
+                        }
+                    } else if op_code == 2u64 {
+                        if found.is_none() {
+                            let _ = chm_bucket_put_known(mut m, hash, .None, key_sv, merge_vsv)
+                            st.chms.insert(cell_id, move m)
+                            return (1u8, merge_vsv)
+                        }
+                    }
+                    m.active_remaps.insert(hash, my_tid)
+                    st.chms.insert(cell_id, move m)
+                    let old_sv = if found is .Some((_, ev)) { ev } else { jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+                    (2u8, old_sv)
+                } else { (1u8, jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)) }
+            }
+            if outcome == 0u8 { continue }
+            if outcome == 1u8 {
+                if op_code == 2u64 { return .Some(.Return(args[3])) }
+                return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, ret_sv)))
+            }
+            // Reserved! Track on fiber so dead-fiber cleanup can release if unwound.
+            let slot = vm.cur_fiber_slot
+            if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() {
+                vm.fibers[slot.to_u64()].held_shared_chm_remaps.push((cell_id, hash))
+            }
+            let old_local = if found.is_some() { jolt.rt.domain_pool.import_pub(mut vm, h, ret_sv) } else { nil_v }
+            let cb_args: Vec<jolt.vm.value.JVal> = if op_code == 0u64 { [args[2]] }
+                else if op_code == 1u64 { [args[2], old_local] }
+                else { [old_local, args[3]] }
+            let (callee, cargs) = match jolt.rt.jvm_util_juc_ext.resolve_callable(vm, fn_arg, ["apply"], cb_args) {
+                .Ok(pair) => move pair
+                .Err(msg) => {
+                    chm_release_remap(mut vm, h, cell_id, hash)
+                    return .Some(.Throw(jolt.rt.core_natives.err_from_str(mut vm, msg)))
+                }
+            }
+            return .Some(.CallAndResume {
+                cont_kind: jolt.rt.core_natives.RT_CONT_SHARED_CHM_REMAP
+                step: 0u32
+                meta0: hash.to_u32().to_u64()
+                meta1: op_code
+                state_regs: [recv, args[2]]
+                catch_throw: true
+                has_cleanup: true
+                replay_safe: false
+                callee
+                args: move cargs
+            })
+        }
+    }
+    if mname == "forEach" && (argc == 1 || argc == 2) {
+        let bi_fn = if argc == 2 { args[3] } else { args[2] }
+        if bi_fn.is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let pairs = h.world.imm.with_mutex { st =>
+            let out: Vec<(jolt.vm.shared_world.SharedVal, jolt.vm.shared_world.SharedVal)> = []
+            if st.chms.get_view(cell_id) is .Some(m) {
+                for b in m.buckets.values_view() {
+                    for e in b { out.push((e.key, e.val)) }
+                }
+            }
+            move out
+        }
+        if pairs.is_empty() { return .Some(.Return(nil_v)) }
+        let flat: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1 + pairs.len() * 2)
+        flat.push(bi_fn)
+        for p in pairs {
+            flat.push(jolt.rt.domain_pool.import_pub(mut vm, h, p.0))
+            flat.push(jolt.rt.domain_pool.import_pub(mut vm, h, p.1))
+        }
+        let k0 = flat[1]
+        let v0 = flat[2]
+        let (callee, cargs) = match jolt.rt.jvm_util_juc_ext.resolve_callable(vm, bi_fn, ["accept", "apply"], [k0, v0]) {
+            .Ok(pair) => move pair
+            .Err(msg) => return .Some(.Throw(jolt.rt.core_natives.err_from_str(mut vm, msg)))
+        }
+        return .Some(.CallAndResume {
+            cont_kind: jolt.rt.jvm_util_juc_ext.RT_CONT_EXT_CHM_FOREACH
+            step: 0u32
+            meta0: 1u64
+            meta1: 0u64
+            state_regs: move flat
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: false
+            callee
+            args: move cargs
+        })
+    }
+    if (mname == "keySet" || mname == "values" || mname == "entrySet" || mname == "toString") && argc == 0 {
+        let pairs = h.world.imm.with_mutex { st =>
+            let out: Vec<(jolt.vm.shared_world.SharedVal, jolt.vm.shared_world.SharedVal)> = []
+            if st.chms.get_view(cell_id) is .Some(m) {
+                for b in m.buckets.values_view() {
+                    for e in b { out.push((e.key, e.val)) }
+                }
+            }
+            move out
+        }
+        if mname == "keySet" {
+            let hs = jolt.rt.jvm_nio_util.hash_set_new(mut vm.heap, mut rt.jvm)
+            for p in pairs {
+                let lk = jolt.rt.domain_pool.import_pub(mut vm, h, p.0)
+                let _ = jolt.rt.jvm_nio_util.hash_set_add(vm.heap, mut rt.jvm, hs, lk)
+            }
+            return .Some(.Return(hs))
+        }
+        if mname == "values" {
+            let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+            for p in pairs { items.push(jolt.rt.domain_pool.import_pub(mut vm, h, p.1)) }
+            let al = jolt.rt.jvm_nio_util.alloc_array_list_slot(mut rt.jvm, move items)
+            return .Some(.Return(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_ARRAY_LIST, jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST, al)))
+        }
+        if mname == "entrySet" {
+            let hs = jolt.rt.jvm_nio_util.hash_set_new(mut vm.heap, mut rt.jvm)
+            for p in pairs {
+                let lk = jolt.rt.domain_pool.import_pub(mut vm, h, p.0)
+                let lv = jolt.rt.domain_pool.import_pub(mut vm, h, p.1)
+                let ep = jolt.rt.jvm_util_juc_ext.alloc_chm_entry_slot(mut rt.jvm.juc_ext, jolt.rt.jvm_util_juc_ext.ChmEntryData {
+                    map_val: recv, key: lk, val: lv
+                })
+                let ev = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_OBJECT, jolt.rt.jvm_nio_util.JVM_KIND_CHM_ENTRY, ep)
+                let _ = jolt.rt.jvm_nio_util.hash_set_add(vm.heap, mut rt.jvm, hs, ev)
+            }
+            return .Some(.Return(hs))
+        }
+        let out = "{"
+        for i in 0..pairs.len() {
+            if i > 0 { out.push(", ") }
+            let lk = jolt.rt.domain_pool.import_pub(mut vm, h, pairs[i].0)
+            let lv = jolt.rt.domain_pool.import_pub(mut vm, h, pairs[i].1)
+            out.push(jolt.rt.jvm_nio_util.jval_to_display_str(vm.heap, rt.jvm, lk))
+            out.push("=")
+            out.push(jolt.rt.jvm_nio_util.jval_to_display_str(vm.heap, rt.jvm, lv))
+        }
+        out.push("}")
+        return .Some(.Return(jolt.vm.heap.alloc_string(mut vm.heap, out)))
+    }
+    if mname == "putAll" && argc == 1 {
+        let src = args[2]
+        if src.is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException")))
+        }
+        let src_pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+        if src.is_obj() && jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, src.as_obj_id()) is .Some((_, sck, scid)) && sck == jolt.vm.shared_world.CELL_KIND_CONCURRENT_MAP {
+            let sv_pairs = h.world.imm.with_mutex { st =>
+                let out: Vec<(jolt.vm.shared_world.SharedVal, jolt.vm.shared_world.SharedVal)> = []
+                if st.chms.get_view(scid) is .Some(m) {
+                    for b in m.buckets.values_view() {
+                        for e in b { out.push((e.key, e.val)) }
+                    }
+                }
+                move out
+            }
+            for p in sv_pairs {
+                src_pairs.push((jolt.rt.domain_pool.import_pub(mut vm, h, p.0), jolt.rt.domain_pool.import_pub(mut vm, h, p.1)))
+            }
+        } else {
+            let local_ps = jolt.rt.jvm_nio_util.collect_map_entries_any(vm.heap, rt.jvm, src)
+            for p in local_ps { src_pairs.push(p) }
+        }
+        for p in src_pairs {
+            if shared_chm_op(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, recv, cell_id, "put", [recv, args[1], p.0, p.1]) is .Some(step) {
+                match move step {
+                    .Return(_) => ()
+                    .Throw(e) => return .Some(.Throw(e))
+                    other => return .Some(move other)
+                }
+            }
+        }
+        return .Some(.Return(nil_v))
+    }
+    .None
+}
+
+// ============================================================================
+// 3. Shared ReentrantLock & Condition
+// ============================================================================
+
+priv fn wait_shared_rl_acquire(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    wctx: jolt.rt.domain_pool.SharedWaitCtx,
+    mut synced_epoch: u64,
+    cell_id: u64,
+    interruptible: bool,
+    has_timeout: bool,
+    timeout_ms: i64
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let my_tid = jolt.rt.domain_pool.cur_logical_tid(vm, h.domain_id)
+    let start_ns = std.sys.Clock.now()
+    let last_tick_ns = start_ns
+    let deadline_ns = compute_deadline(start_ns, has_timeout, timeout_ms)
+    let slot = vm.cur_fiber_slot.to_u64()
+    if has_timeout && slot < vm.fibers.len() && vm.fibers[slot].shared_wait_deadline != 0u64 {
+        deadline_ns = vm.fibers[slot].shared_wait_deadline
+        vm.fibers[slot].shared_wait_deadline = 0u64
+    }
+    let queued = false
+    loop {
+        if interruptible && jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+            if queued {
+                h.world.imm.with_mutex { mut st =>
+                    if st.reentrant_locks.remove(cell_id) is .Some(rl0) {
+                        let rl = rl0
+                        if rl.waiters_count > 0i64 { rl.waiters_count -= 1i64 }
+                        st.reentrant_locks.insert(cell_id, rl)
+                    }
+                }
+            }
+            return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "lock interrupted"))
+        }
+        jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, h)
+        jolt.rt.domain_pool.poll_shared_waits_pub(mut vm, h, mut synced_epoch)
+        let acquired = h.world.imm.with_mutex { mut st =>
+            if st.reentrant_locks.remove(cell_id) is .Some(rl0) {
+                let rl = rl0
+                let ok = if rl.hold_count == 0i32 {
+                    rl.owner_tid = my_tid
+                    rl.hold_count = 1i32
+                    true
+                } else if rl.owner_tid == my_tid {
+                    rl.hold_count += 1i32
+                    true
+                } else { false }
+                if ok && queued && rl.waiters_count > 0i64 { rl.waiters_count -= 1i64 }
+                if !ok && !queued { rl.waiters_count += 1i64 }
+                st.reentrant_locks.insert(cell_id, rl)
+                ok
+            } else { false }
+        }
+        if acquired {
+            return .Return(if has_timeout { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() })
+        }
+        queued = true
+        let now = std.sys.Clock.now()
+        if has_timeout && (timeout_ms <= 0i64 || now >= deadline_ns) {
+            h.world.imm.with_mutex { mut st =>
+                if st.reentrant_locks.remove(cell_id) is .Some(rl0) {
+                    let rl = rl0
+                    if rl.waiters_count > 0i64 { rl.waiters_count -= 1i64 }
+                    st.reentrant_locks.insert(cell_id, rl)
+                }
+            }
+            return .Return(jolt.vm.value.JVal.false_val())
+        }
+        if wctx.stepping_sibling {
+            h.world.imm.with_mutex { mut st =>
+                if st.reentrant_locks.remove(cell_id) is .Some(rl0) {
+                    let rl = rl0
+                    if rl.waiters_count > 0i64 { rl.waiters_count -= 1i64 }
+                    st.reentrant_locks.insert(cell_id, rl)
+                }
+            }
+            if has_timeout && slot < vm.fibers.len() { vm.fibers[slot].shared_wait_deadline = deadline_ns }
+            jolt.rt.domain_pool.rewind_and_yield_sibling(mut vm)
+            return .Yielded
+        }
+        let dl_opt = if has_timeout { Option.Some(deadline_ns) } else { Option<u64>.None }
+        jolt.rt.domain_pool.wait_step_shared(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, dl_opt, mut last_tick_ns)
+    }
+}
+
+pub fn shared_reentrant_lock_op(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    wctx: jolt.rt.domain_pool.SharedWaitCtx,
+    mut synced_epoch: u64,
+    lock_sid: u64,
+    cell_id: u64,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+    let my_tid = jolt.rt.domain_pool.cur_logical_tid(vm, h.domain_id)
+
+    if (mname == "lock" || mname == "lockInterruptibly") && argc == 0 {
+        return .Some(wait_shared_rl_acquire(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, mname == "lockInterruptibly", false, 0i64))
+    }
+    if mname == "tryLock" && argc == 0 {
+        let ok = h.world.imm.with_mutex { mut st =>
+            if st.reentrant_locks.remove(cell_id) is .Some(rl0) {
+                let rl = rl0
+                let acq = if rl.hold_count == 0i32 {
+                    rl.owner_tid = my_tid
+                    rl.hold_count = 1i32
+                    true
+                } else if rl.owner_tid == my_tid {
+                    rl.hold_count += 1i32
+                    true
+                } else { false }
+                st.reentrant_locks.insert(cell_id, rl)
+                acq
+            } else { false }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if mname == "tryLock" && argc == 2 {
+        let n = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64
+        let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, args[3], n)
+        return .Some(wait_shared_rl_acquire(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, cell_id, true, true, ms))
+    }
+    if mname == "unlock" && argc == 0 {
+        let (ok, released) = h.world.imm.with_mutex { mut st =>
+            if st.reentrant_locks.remove(cell_id) is .Some(rl0) {
+                let rl = rl0
+                if rl.hold_count <= 0i32 || rl.owner_tid != my_tid {
+                    st.reentrant_locks.insert(cell_id, rl)
+                    (false, false)
+                } else {
+                    rl.hold_count -= 1i32
+                    let full = rl.hold_count == 0i32
+                    if full { rl.owner_tid = 0u64 }
+                    st.reentrant_locks.insert(cell_id, rl)
+                    (true, full)
+                }
+            } else { (false, false) }
+        }
+        if !ok {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "IllegalMonitorStateException")))
+        }
+        if released {
+            jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+        }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "newCondition" && argc == 0 {
+        return .Some(.Return(jolt.vm.shared_world.alloc_shared_condition(mut vm.heap, h.world, lock_sid, cell_id)))
+    }
+    if mname == "isLocked" && argc == 0 {
+        let locked = h.world.imm.with_mutex { st =>
+            if st.reentrant_locks.get_view(cell_id) is .Some(rl) { rl.hold_count > 0i32 } else { false }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(locked)))
+    }
+    if mname == "isHeldByCurrentThread" && argc == 0 {
+        let held = h.world.imm.with_mutex { st =>
+            if st.reentrant_locks.get_view(cell_id) is .Some(rl) { rl.hold_count > 0i32 && rl.owner_tid == my_tid } else { false }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(held)))
+    }
+    if mname == "getHoldCount" && argc == 0 {
+        let hc = h.world.imm.with_mutex { st =>
+            if st.reentrant_locks.get_view(cell_id) is .Some(rl) && rl.owner_tid == my_tid { rl.hold_count.to_i64() } else { 0i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(hc)))
+    }
+    if mname == "isFair" && argc == 0 {
+        let fair = h.world.imm.with_mutex { st =>
+            if st.reentrant_locks.get_view(cell_id) is .Some(rl) { rl.fair } else { false }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(fair)))
+    }
+    if (mname == "hasQueuedThreads" || mname == "getQueueLength") && argc == 0 {
+        let cnt = h.world.imm.with_mutex { st =>
+            if st.reentrant_locks.get_view(cell_id) is .Some(rl) { rl.waiters_count } else { 0i64 }
+        }
+        for p in vm.heap.promoted_juc_waits {
+            if p.cell_id == cell_id && jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, p.waiter) { cnt += 1i64 }
+        }
+        if mname == "hasQueuedThreads" {
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(cnt > 0i64)))
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(cnt)))
+    }
+    .None
+}
+
+priv fn cond_finish(mut vm: jolt.vm.eval.Vm, flags: u64, deadline_ns: u64) -> jolt.vm.eval.HostStepResult needs { std.sys.Clock } {
+    if (flags & COND_FLAG_INTERRUPTED) != 0u64 {
+        return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "Condition.await interrupted"))
+    }
+    if (flags & COND_FLAG_NANOS) != 0u64 {
+        if (flags & COND_FLAG_TIMED_OUT) != 0u64 { return .Return(jolt.vm.value.JVal.fixnum(0)) }
+        let now = std.sys.Clock.now()
+        let rem = if deadline_ns > now { (deadline_ns - now).to_i64() } else { 0i64 }
+        return .Return(jolt.vm.ops.make_long(mut vm.heap, rem))
+    }
+    if (flags & COND_FLAG_TIMED) != 0u64 {
+        return .Return(jolt.vm.value.JVal.bool_val((flags & COND_FLAG_TIMED_OUT) == 0u64))
+    }
+    .Return(jolt.vm.value.JVal.nil())
+}
+
+pub fn shared_condition_op(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    wctx: jolt.rt.domain_pool.SharedWaitCtx,
+    mut synced_epoch: u64,
+    cell_id: u64,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+    let my_tid = jolt.rt.domain_pool.cur_logical_tid(vm, h.domain_id)
+
+    if (mname == "signal" || mname == "signalAll") && argc == 0 {
+        let is_all = mname == "signalAll"
+        let (ok, woke) = h.world.imm.with_mutex { mut st =>
+            let .Some(cond) = st.conditions.remove(cell_id) else { return (false, false) }
+            let is_owner = if st.reentrant_locks.get_view(cond.lock_cell_id) is .Some(rl) {
+                rl.hold_count > 0i32 && rl.owner_tid == my_tid
+            } else { false }
+            if !is_owner {
+                st.conditions.insert(cell_id, move cond)
+                return (false, false)
+            }
+            let did_wake = false
+            if is_all {
+                for wid in cond.waiters {
+                    let _ = cond.signalled.insert(wid)
+                    did_wake = true
+                }
+                cond.waiters.clear()
+            } else if !cond.waiters.is_empty() {
+                let wid = cond.waiters[0]
+                let rem: Vec<u64> = Vec.with_capacity(cond.waiters.len() - 1)
+                for i in 1..cond.waiters.len() { rem.push(cond.waiters[i]) }
+                cond.waiters = move rem
+                let _ = cond.signalled.insert(wid)
+                did_wake = true
+            }
+            st.conditions.insert(cell_id, move cond)
+            (true, did_wake)
+        }
+        if !ok {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "IllegalMonitorStateException")))
+        }
+        if woke {
+            h.world.wait_notify.with { wf => wf.notify_all() }
+        }
+        return .Some(.Return(nil_v))
+    }
+
+    if (mname == "await" && (argc == 0 || argc == 2))
+        || (mname == "awaitUninterruptibly" && argc == 0)
+        || (mname == "awaitNanos" && argc == 1)
+    {
+        let slot = vm.cur_fiber_slot.to_u64()
+        let resumed: Option<jolt.vm.stack.SharedCondWaitState> = if slot < vm.fibers.len() {
+            if vm.fibers[slot].shared_cond_wait is .Some(sw) && sw.cell_id == cell_id {
+                vm.fibers[slot].shared_cond_wait = .None
+                .Some(sw)
+            } else { .None }
+        } else { .None }
+
+        let lock_cell_id: u64 = 0u64
+        let phase: u8 = 1u8
+        let wid: u64 = 0u64
+        let saved_holds: i32 = 1i32
+        let flags: u64 = 0u64
+        let deadline_ns: u64 = 0u64
+
+        if resumed is .Some(sw) {
+            lock_cell_id = sw.lock_cell_id
+            phase = sw.phase
+            wid = sw.waiter_id
+            saved_holds = sw.saved_holds
+            flags = sw.flags
+            deadline_ns = sw.deadline_ns
+        } else {
+            let interruptible = mname != "awaitUninterruptibly"
+            let is_timed = (mname == "await" && argc == 2) || mname == "awaitNanos"
+            let is_nanos = mname == "awaitNanos"
+            if interruptible && jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "Condition.await interrupted")))
+            }
+            let start_ns = std.sys.Clock.now()
+            let immediate_timeout = false
+            if mname == "await" && argc == 2 {
+                let n = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64
+                let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, args[3], n)
+                if ms <= 0i64 { immediate_timeout = true } else { deadline_ns = compute_deadline(start_ns, true, ms) }
+            } else if is_nanos {
+                let ns = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64
+                if ns <= 0i64 {
+                    immediate_timeout = true
+                } else {
+                    let add_ns = std.num.min(ns.to_u64(), std.u64.MAX - start_ns)
+                    deadline_ns = start_ns + add_ns
+                }
+            }
+            flags = (if interruptible { COND_FLAG_INTERRUPTIBLE } else { 0u64 })
+                | (if is_timed { COND_FLAG_TIMED } else { 0u64 })
+                | (if is_nanos { COND_FLAG_NANOS } else { 0u64 })
+
+            // Atomic lock release + condition queue enqueue under ONE mutex lock!
+            let init_res = h.world.imm.with_mutex { mut st =>
+                let .Some(cond) = st.conditions.remove(cell_id) else { return Option<(u64, i32, u64)>.None }
+                let lcid = cond.lock_cell_id
+                let .Some(rl0) = st.reentrant_locks.remove(lcid) else {
+                    st.conditions.insert(cell_id, move cond)
+                    return Option<(u64, i32, u64)>.None
+                }
+                let rl = rl0
+                if rl.hold_count <= 0i32 || rl.owner_tid != my_tid {
+                    st.reentrant_locks.insert(lcid, rl)
+                    st.conditions.insert(cell_id, move cond)
+                    return Option<(u64, i32, u64)>.None
+                }
+                let sh = rl.hold_count
+                rl.hold_count = 0i32
+                rl.owner_tid = 0u64
+                st.reentrant_locks.insert(lcid, rl)
+                let allocated_wid = if immediate_timeout { 0u64 } else {
+                    let id = cond.next_waiter_id
+                    cond.next_waiter_id += 1u64
+                    cond.waiters.push(id)
+                    id
+                }
+                st.conditions.insert(cell_id, move cond)
+                Option.Some((lcid, sh, allocated_wid))
+            }
+            let .Some((lcid, sh, allocated_wid)) = init_res else {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "IllegalMonitorStateException")))
+            }
+            jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+            lock_cell_id = lcid
+            saved_holds = sh
+            wid = allocated_wid
+            if immediate_timeout {
+                flags = flags | COND_FLAG_TIMED_OUT
+                phase = 2u8
+            }
+        }
+
+        let interruptible = (flags & COND_FLAG_INTERRUPTIBLE) != 0u64
+        let is_timed = (flags & COND_FLAG_TIMED) != 0u64
+        let last_tick_ns = std.sys.Clock.now()
+
+        // Phase 1: Wait on condition queue until signalled, interrupted, or timed out.
+        if phase == 1u8 {
+            loop {
+                jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, h)
+                jolt.rt.domain_pool.poll_shared_waits_pub(mut vm, h, mut synced_epoch)
+                let was_sig = h.world.imm.with_mutex { mut st =>
+                    if st.conditions.remove(cell_id) is .Some(cond) {
+                        let s = cond.signalled.remove(wid)
+                        st.conditions.insert(cell_id, move cond)
+                        s
+                    } else { true }
+                }
+                if was_sig {
+                    phase = 2u8
+                    break
+                }
+                if interruptible && jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+                    let forward_sig = h.world.imm.with_mutex { mut st =>
+                        if st.conditions.remove(cell_id) is .Some(cond) {
+                            let already_sig = cond.signalled.remove(wid)
+                            let rem: Vec<u64> = Vec.with_capacity(cond.waiters.len())
+                            for w in cond.waiters { if w != wid { rem.push(w) } }
+                            cond.waiters = move rem
+                            if already_sig && !cond.waiters.is_empty() {
+                                let nxt = cond.waiters[0]
+                                let rem2: Vec<u64> = Vec.with_capacity(cond.waiters.len() - 1)
+                                for i in 1..cond.waiters.len() { rem2.push(cond.waiters[i]) }
+                                cond.waiters = move rem2
+                                let _ = cond.signalled.insert(nxt)
+                            }
+                            st.conditions.insert(cell_id, move cond)
+                            already_sig
+                        } else { false }
+                    }
+                    if forward_sig { h.world.wait_notify.with { wf => wf.notify_all() } }
+                    flags = flags | COND_FLAG_INTERRUPTED
+                    phase = 2u8
+                    break
+                }
+                let now = std.sys.Clock.now()
+                if is_timed && now >= deadline_ns {
+                    let got_sig = h.world.imm.with_mutex { mut st =>
+                        if st.conditions.remove(cell_id) is .Some(cond) {
+                            let s = cond.signalled.remove(wid)
+                            if !s {
+                                let rem: Vec<u64> = Vec.with_capacity(cond.waiters.len())
+                                for w in cond.waiters { if w != wid { rem.push(w) } }
+                                cond.waiters = move rem
+                            }
+                            st.conditions.insert(cell_id, move cond)
+                            s
+                        } else { false }
+                    }
+                    if !got_sig { flags = flags | COND_FLAG_TIMED_OUT }
+                    phase = 2u8
+                    break
+                }
+                if wctx.stepping_sibling {
+                    if slot < vm.fibers.len() {
+                        vm.fibers[slot].shared_cond_wait = .Some(jolt.vm.stack.SharedCondWaitState {
+                            cell_id, lock_cell_id, phase: 1u8, waiter_id: wid, saved_holds, flags, deadline_ns
+                        })
+                    }
+                    jolt.rt.domain_pool.rewind_and_yield_sibling(mut vm)
+                    return .Some(.Yielded)
+                }
+                let dl_opt = if is_timed { Option.Some(deadline_ns) } else { Option<u64>.None }
+                jolt.rt.domain_pool.wait_step_shared(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, dl_opt, mut last_tick_ns)
+            }
+        }
+
+        // Phase 2: Uninterruptible lock reacquisition restoring saved_holds.
+        loop {
+            jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, h)
+            jolt.rt.domain_pool.poll_shared_waits_pub(mut vm, h, mut synced_epoch)
+            let reacq = h.world.imm.with_mutex { mut st =>
+                if st.reentrant_locks.remove(lock_cell_id) is .Some(rl0) {
+                    let rl = rl0
+                    let ok = if rl.hold_count == 0i32 {
+                        rl.owner_tid = my_tid
+                        rl.hold_count = saved_holds
+                        true
+                    } else if rl.owner_tid == my_tid {
+                        rl.hold_count += saved_holds
+                        true
+                    } else { false }
+                    st.reentrant_locks.insert(lock_cell_id, rl)
+                    ok
+                } else { true }
+            }
+            if reacq {
+                return .Some(cond_finish(mut vm, flags, deadline_ns))
+            }
+            if wctx.stepping_sibling {
+                if slot < vm.fibers.len() {
+                    vm.fibers[slot].shared_cond_wait = .Some(jolt.vm.stack.SharedCondWaitState {
+                        cell_id, lock_cell_id, phase: 2u8, waiter_id: wid, saved_holds, flags, deadline_ns
+                    })
+                }
+                jolt.rt.domain_pool.rewind_and_yield_sibling(mut vm)
+                return .Some(.Yielded)
+            }
+            jolt.rt.domain_pool.wait_step_shared(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, .None, mut last_tick_ns)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 4. Shared CyclicBarrier (generation counter, BrokenBarrierException, action)
+// ============================================================================
+
+priv fn break_shared_barrier_gen(h: jolt.rt.domain_pool.DomainPoolHandle, cell_id: u64, gen_v: u64) {
+    h.world.imm.with_mutex { mut st =>
+        if st.cyclic_barriers.remove(cell_id) is .Some(cb) {
+            if cb.generation == gen_v {
+                cb.broken = true
+                let _ = cb.broken_gens.insert(gen_v)
+                cb.waiting = 0i32
+                cb.action_running = false
+            }
+            st.cyclic_barriers.insert(cell_id, move cb)
+        }
+    }
+    h.world.wait_notify.with { wf => wf.notify_all() }
+}
+
+pub fn handle_shared_barrier_done(
+    mut vm: jolt.vm.eval.Vm,
+    h: jolt.rt.domain_pool.DomainPoolHandle,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    // args = [recv, gen_v, res_v, is_err_v]
+    let recv = args[0]
+    let my_gen = (jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0i64).to_u64()
+    let res_v = args[2]
+    let is_err = jolt.vm.value.is_truthy(args[3])
+    let .Some((_, ck, cell_id)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) else {
+        return if is_err { .Throw(res_v) } else { .Return(jolt.vm.value.JVal.fixnum(0)) }
+    }
+    if ck != jolt.vm.shared_world.CELL_KIND_CYCLIC_BARRIER {
+        return if is_err { .Throw(res_v) } else { .Return(jolt.vm.value.JVal.fixnum(0)) }
+    }
+    jolt.rt.domain_pool.remove_held_barrier(mut vm, cell_id, my_gen)
+    h.world.imm.with_mutex { mut st =>
+        if st.cyclic_barriers.remove(cell_id) is .Some(cb) {
+            if cb.generation == my_gen {
+                if is_err {
+                    cb.broken = true
+                    let _ = cb.broken_gens.insert(my_gen)
+                    cb.waiting = 0i32
+                    cb.action_running = false
+                } else if !cb.broken {
+                    cb.waiting = 0i32
+                    cb.action_running = false
+                    cb.generation += 1u64
+                }
+            }
+            st.cyclic_barriers.insert(cell_id, move cb)
+        }
+    }
+    jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+    h.world.wait_notify.with { wf => wf.notify_all() }
+    if is_err { .Throw(res_v) } else { .Return(jolt.vm.value.JVal.fixnum(0)) }
+}
+
+pub fn shared_cyclic_barrier_op(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    wctx: jolt.rt.domain_pool.SharedWaitCtx,
+    mut synced_epoch: u64,
+    recv: jolt.vm.value.JVal,
+    cell_id: u64,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+
+    if mname == "getParties" && argc == 0 {
+        let p = h.world.imm.with_mutex { st =>
+            if st.cyclic_barriers.get_view(cell_id) is .Some(cb) { cb.parties.to_i64() } else { 0i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(p)))
+    }
+    if mname == "getNumberWaiting" && argc == 0 {
+        let w = h.world.imm.with_mutex { st =>
+            if st.cyclic_barriers.get_view(cell_id) is .Some(cb) { cb.waiting.to_i64() } else { 0i64 }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(w)))
+    }
+    if mname == "isBroken" && argc == 0 {
+        let b = h.world.imm.with_mutex { st =>
+            if st.cyclic_barriers.get_view(cell_id) is .Some(cb) { cb.broken } else { false }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(b)))
+    }
+    if mname == "reset" && argc == 0 {
+        h.world.imm.with_mutex { mut st =>
+            if st.cyclic_barriers.remove(cell_id) is .Some(cb) {
+                if cb.waiting > 0i32 || cb.action_running {
+                    let _ = cb.broken_gens.insert(cb.generation)
+                }
+                cb.waiting = 0i32
+                cb.broken = false
+                cb.action_running = false
+                cb.generation += 1u64
+                st.cyclic_barriers.insert(cell_id, move cb)
+            }
+        }
+        jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+        h.world.wait_notify.with { wf => wf.notify_all() }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "await" && (argc == 0 || argc == 2) {
+        let slot = vm.cur_fiber_slot.to_u64()
+        let resumed: Option<jolt.vm.stack.SharedBarrierWaitState> = if slot < vm.fibers.len() {
+            if vm.fibers[slot].shared_barrier_wait is .Some(bw) && bw.cell_id == cell_id {
+                vm.fibers[slot].shared_barrier_wait = .None
+                .Some(bw)
+            } else { .None }
+        } else { .None }
+
+        let my_gen: u64 = 0u64
+        let arrival_idx: i32 = 0i32
+        let has_timeout = argc == 2
+        let deadline_ns: u64 = 0u64
+        let immediate_timeout = false
+
+        if resumed is .Some(bw) {
+            my_gen = bw.wait_gen
+            arrival_idx = bw.arrival_idx
+            has_timeout = bw.has_timeout
+            deadline_ns = bw.deadline_ns
+        } else {
+            if jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+                h.world.imm.with_mutex { mut st =>
+                    if st.cyclic_barriers.remove(cell_id) is .Some(cb) {
+                        cb.broken = true
+                        let _ = cb.broken_gens.insert(cb.generation)
+                        cb.waiting = 0i32
+                        cb.action_running = false
+                        st.cyclic_barriers.insert(cell_id, move cb)
+                    }
+                }
+                jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+                h.world.wait_notify.with { wf => wf.notify_all() }
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "CyclicBarrier.await interrupted")))
+            }
+            let start_ns = std.sys.Clock.now()
+            if has_timeout {
+                let n = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64
+                let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, args[3], n)
+                if ms <= 0i64 { immediate_timeout = true } else { deadline_ns = compute_deadline(start_ns, true, ms) }
+            }
+            // Arrive under mutex:
+            // status: 0 = broken, 1 = tripped (no action), 2 = tripped (run action), 3 = wait
+            let (status, gen_out, aidx_out, act_sv) = h.world.imm.with_mutex { mut st =>
+                let nil_sv = jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
+                let .Some(cb) = st.cyclic_barriers.remove(cell_id) else { return (0u8, 0u64, 0i32, nil_sv) }
+                let g = cb.generation
+                if cb.broken {
+                    st.cyclic_barriers.insert(cell_id, move cb)
+                    return (0u8, g, 0i32, nil_sv)
+                }
+                let idx = cb.parties - 1i32 - cb.waiting
+                cb.waiting += 1i32
+                if idx <= 0i32 {
+                    let has_act = !(cb.action is .Imm(w) && w == jolt.vm.value.VAL_NIL)
+                    if !has_act {
+                        cb.waiting = 0i32
+                        cb.generation += 1u64
+                        st.cyclic_barriers.insert(cell_id, move cb)
+                        return (1u8, g, 0i32, nil_sv)
+                    }
+                    cb.action_running = true
+                    let a = cb.action
+                    st.cyclic_barriers.insert(cell_id, move cb)
+                    return (2u8, g, 0i32, a)
+                }
+                st.cyclic_barriers.insert(cell_id, move cb)
+                (3u8, g, idx, nil_sv)
+            }
+            if status == 0u8 {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_BROKEN_BARRIER, "BrokenBarrierException")))
+            }
+            if status == 1u8 {
+                jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+                h.world.wait_notify.with { wf => wf.notify_all() }
+                return .Some(.Return(jolt.vm.value.JVal.fixnum(0)))
+            }
+            if status == 2u8 {
+                if slot < vm.fibers.len() {
+                    vm.fibers[slot].held_shared_barriers.push((cell_id, gen_out))
+                }
+                let act_v = jolt.rt.domain_pool.import_pub(mut vm, h, act_sv)
+                let (callee, cargs) = match jolt.rt.jvm_util_juc_ext.resolve_callable(vm, act_v, ["run"], []) {
+                    .Ok(pair) => move pair
+                    .Err(msg) => {
+                        jolt.rt.domain_pool.remove_held_barrier(mut vm, cell_id, gen_out)
+                        break_shared_barrier_gen(h, cell_id, gen_out)
+                        jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+                        return .Some(.Throw(jolt.rt.core_natives.err_from_str(mut vm, msg)))
+                    }
+                }
+                return .Some(.CallAndResume {
+                    cont_kind: jolt.rt.core_natives.RT_CONT_SHARED_BARRIER_ACTION
+                    step: 0u32
+                    meta0: gen_out
+                    meta1: 0u64
+                    state_regs: [recv]
+                    catch_throw: true
+                    has_cleanup: true
+                    replay_safe: false
+                    callee
+                    args: move cargs
+                })
+            }
+            my_gen = gen_out
+            arrival_idx = aidx_out
+        }
+
+        let last_tick_ns = std.sys.Clock.now()
+        loop {
+            jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, h)
+            jolt.rt.domain_pool.poll_shared_waits_pub(mut vm, h, mut synced_epoch)
+            // state: 0 = still waiting, 1 = tripped cleanly, 2 = broken
+            let gen_state: u8 = h.world.imm.with_mutex { st =>
+                if st.cyclic_barriers.get_view(cell_id) is .Some(cb) {
+                    if cb.broken_gens.contains(my_gen) { 2u8 }
+                    else if cb.generation != my_gen { 1u8 }
+                    else { 0u8 }
+                } else { 2u8 }
+            }
+            if gen_state == 1u8 {
+                return .Some(.Return(jolt.vm.value.JVal.fixnum(arrival_idx.to_i64())))
+            }
+            if gen_state == 2u8 {
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_BROKEN_BARRIER, "BrokenBarrierException")))
+            }
+            if jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+                break_shared_barrier_gen(h, cell_id, my_gen)
+                jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "CyclicBarrier.await interrupted")))
+            }
+            let now = std.sys.Clock.now()
+            if has_timeout && (immediate_timeout || now >= deadline_ns) {
+                let to_res: u8 = h.world.imm.with_mutex { mut st =>
+                    if st.cyclic_barriers.remove(cell_id) is .Some(cb) {
+                        let res = if cb.broken_gens.contains(my_gen) { 2u8 }
+                            else if cb.generation != my_gen { 1u8 }
+                            else {
+                                cb.broken = true
+                                let _ = cb.broken_gens.insert(my_gen)
+                                cb.waiting = 0i32
+                                cb.action_running = false
+                                3u8
+                            }
+                        st.cyclic_barriers.insert(cell_id, move cb)
+                        res
+                    } else { 2u8 }
+                }
+                if to_res == 1u8 { return .Some(.Return(jolt.vm.value.JVal.fixnum(arrival_idx.to_i64()))) }
+                if to_res == 2u8 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_BROKEN_BARRIER, "BrokenBarrierException"))) }
+                jolt.rt.domain_pool.poll_promoted_pub(mut vm, h)
+                h.world.wait_notify.with { wf => wf.notify_all() }
+                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "CyclicBarrier.await timed out")))
+            }
+            if wctx.stepping_sibling {
+                if slot < vm.fibers.len() {
+                    vm.fibers[slot].shared_barrier_wait = .Some(jolt.vm.stack.SharedBarrierWaitState {
+                        cell_id, wait_gen: my_gen, arrival_idx, has_timeout, deadline_ns
+                    })
+                }
+                jolt.rt.domain_pool.rewind_and_yield_sibling(mut vm)
+                return .Some(.Yielded)
+            }
+            let dl_opt = if has_timeout { Option.Some(deadline_ns) } else { Option<u64>.None }
+            jolt.rt.domain_pool.wait_step_shared(mut vm, mut rt, mut h, task_ch, wctx, mut synced_epoch, dl_opt, mut last_tick_ns)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 5. Clojure Core Collection Interop for Shared JUC Collections
+// ============================================================================
+
+pub fn try_dispatch_shared_coll_core(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: jolt.rt.domain_pool.DomainPoolHandle,
+    core_op: u8,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    if args.is_empty() || !args[0].is_obj() { return .None }
+    let .Some((_, ck, cid)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) else {
+        return .None
+    }
+    let is_bq = ck == jolt.vm.shared_world.CELL_KIND_BLOCKING_QUEUE
+    let is_clq = ck == jolt.vm.shared_world.CELL_KIND_CONCURRENT_LINKED_QUEUE
+    let is_cow = ck == jolt.vm.shared_world.CELL_KIND_COW_LIST
+    let is_chm = ck == jolt.vm.shared_world.CELL_KIND_CONCURRENT_MAP
+    if !is_bq && !is_clq && !is_cow && !is_chm { return .None }
+
+    if core_op == 1u8 && args.len() == 1 {
+        let cnt = h.world.imm.with_mutex { st =>
+            if is_bq { if st.blocking_queues.get_view(cid) is .Some(q) { q.items.len().to_i64() } else { 0i64 } }
+            else if is_clq { if st.cl_queues.get_view(cid) is .Some(q) { (q.items.len() - q.head).to_i64() } else { 0i64 } }
+            else if is_cow { if st.cow_lists.get_view(cid) is .Some(xs) { xs.len().to_i64() } else { 0i64 } }
+            else { if st.chms.get_view(cid) is .Some(m) { m.count.to_i64() } else { 0i64 } }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(cnt)))
+    }
+    if (core_op == 2u8 || core_op == 3u8 || core_op == 8u8) && args.len() == 1 {
+        if is_chm {
+            let pairs = h.world.imm.with_mutex { st =>
+                let out: Vec<(jolt.vm.shared_world.SharedVal, jolt.vm.shared_world.SharedVal)> = []
+                if st.chms.get_view(cid) is .Some(m) {
+                    for b in m.buckets.values_view() {
+                        for e in b { out.push((e.key, e.val)) }
+                    }
+                }
+                move out
+            }
+            if pairs.is_empty() {
+                return .Some(.Return(if core_op == 3u8 { vm.heap.empty_vec_val } else { jolt.vm.value.JVal.nil() }))
+            }
+            let entries: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pairs.len())
+            for p in pairs {
+                let lk = jolt.rt.domain_pool.import_pub(mut vm, h, p.0)
+                let lv = jolt.rt.domain_pool.import_pub(mut vm, h, p.1)
+                entries.push(jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: lk, val: lv }))
+            }
+            if core_op == 3u8 {
+                return .Some(.Return(jolt.vm.ops.vec_from_slice(mut vm.heap, entries)))
+            }
+            let lst = jolt.vm.ops.list_from_slice(mut vm.heap, entries)
+            if core_op == 8u8 {
+                let f = entries[0]
+                let r = match vm.heap.objs[lst.as_obj_id().to_u64()].obj {
+                    .List { rest, .. } => if jolt.vm.ops.coll_count(vm.heap, rest) == 0u32 { jolt.vm.value.JVal.nil() } else { rest }
+                    _ => jolt.vm.value.JVal.nil()
+                }
+                return .Some(.Return(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])))
+            }
+            return .Some(.Return(lst))
+        }
+        let svs = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if is_bq { if st.blocking_queues.get_view(cid) is .Some(q) { Vec.append_copy(mut out, q.items) } }
+            else if is_clq {
+                if st.cl_queues.get_view(cid) is .Some(q) {
+                    for i in q.head..q.items.len() { out.push(q.items[i]) }
+                }
+            } else {
+                if st.cow_lists.get_view(cid) is .Some(xs) { Vec.append_copy(mut out, xs) }
+            }
+            move out
+        }
+        if svs.is_empty() {
+            return .Some(.Return(if core_op == 3u8 { vm.heap.empty_vec_val } else { jolt.vm.value.JVal.nil() }))
+        }
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(svs.len())
+        for sv in svs { items.push(jolt.rt.domain_pool.import_pub(mut vm, h, sv)) }
+        if core_op == 3u8 {
+            return .Some(.Return(jolt.vm.ops.vec_from_slice(mut vm.heap, items)))
+        }
+        let lst = jolt.vm.ops.list_from_slice(mut vm.heap, items)
+        if core_op == 8u8 {
+            let f = items[0]
+            let r = match vm.heap.objs[lst.as_obj_id().to_u64()].obj {
+                .List { rest, .. } => if jolt.vm.ops.coll_count(vm.heap, rest) == 0u32 { jolt.vm.value.JVal.nil() } else { rest }
+                _ => jolt.vm.value.JVal.nil()
+            }
+            return .Some(.Return(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r])))
+        }
+        return .Some(.Return(lst))
+    }
+    if core_op == 4u8 && (args.len() == 2 || args.len() == 3) {
+        let nf = if args.len() == 3 { args[2] } else { jolt.vm.value.JVal.nil() }
+        if is_chm {
+            if args[1].is_nil() { return .Some(.Return(nf)) }
+            let hash = jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, args[1])
+            let key_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id)
+            let (_, found) = chm_find_in_bucket(mut vm, rt, h, cid, hash, args[1], key_sv)
+            if found is .Some((_, vsv)) { return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, vsv))) }
+            return .Some(.Return(nf))
+        }
+        if is_cow {
+            if jolt.vm.ops.as_i64_exact(vm.heap, args[1]) is .Some(idx) {
+                let sv_opt = h.world.imm.with_mutex { st =>
+                    if st.cow_lists.get_view(cid) is .Some(xs) && idx >= 0i64 && idx < xs.len().to_i64() {
+                        Option.Some(xs[idx.to_u64()])
+                    } else { Option<jolt.vm.shared_world.SharedVal>.None }
+                }
+                if sv_opt is .Some(sv) { return .Some(.Return(jolt.rt.domain_pool.import_pub(mut vm, h, sv))) }
+            }
+            return .Some(.Return(nf))
+        }
+    }
+    if core_op == 5u8 && args.len() == 2 {
+        if is_chm {
+            if args[1].is_nil() { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+            let hash = jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, args[1])
+            let key_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id)
+            let (_, found) = chm_find_in_bucket(mut vm, rt, h, cid, hash, args[1], key_sv)
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(found.is_some())))
+        }
+        if is_cow {
+            let ok = if jolt.vm.ops.as_i64_exact(vm.heap, args[1]) is .Some(idx) {
+                h.world.imm.with_mutex { st =>
+                    if st.cow_lists.get_view(cid) is .Some(xs) { idx >= 0i64 && idx < xs.len().to_i64() } else { false }
+                }
+            } else { false }
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+        }
+    }
+    if is_chm && (core_op == 6u8 || core_op == 7u8) && args.len() == 1 {
+        let want_vals = core_op == 7u8
+        let svs = h.world.imm.with_mutex { st =>
+            let out: Vec<jolt.vm.shared_world.SharedVal> = []
+            if st.chms.get_view(cid) is .Some(m) {
+                for b in m.buckets.values_view() {
+                    for e in b { out.push(if want_vals { e.val } else { e.key }) }
+                }
+            }
+            move out
+        }
+        if svs.is_empty() { return .Some(.Return(jolt.vm.value.JVal.nil())) }
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(svs.len())
+        for sv in svs { items.push(jolt.rt.domain_pool.import_pub(mut vm, h, sv)) }
+        return .Some(.Return(jolt.vm.ops.list_from_slice(mut vm.heap, items)))
+    }
+    .None
+}
