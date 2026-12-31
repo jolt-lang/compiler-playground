@@ -22,7 +22,7 @@ namespace jolt.rt.domain_pool
 
 pub enum DomainTaskKind {
     FutureTask { cell_id: u64 }
-    ThreadTask { done_cell_id: u64, thread_name: str }
+    ThreadTask { done_cell_id: u64, thread_name: str, thread_id: i64, is_virtual: bool }
     ExecSubmitTask { cell_id: u64, has_fixed_res: bool, fixed_res: jolt.vm.shared_world.SharedVal, exec_id: u64, max_conc: u32 }
     ExecRunTask { done_cell_id: u64, exec_id: u64, max_conc: u32 }
 }
@@ -516,9 +516,9 @@ pub fn submit_shared_thread(
     h: DomainPoolHandle,
     thread_val: jolt.vm.value.JVal,
     pidx: u32
-) {
+) -> Result<(), jolt.vm.value.JVal> {
     let tu = pidx.to_u64()
-    if tu >= rt.jvm.threads.len() { return }
+    if tu >= rt.jvm.threads.len() { return .Ok(()) }
     rt.jvm.threads[tu].started = true
     rt.jvm.threads[tu].alive = true
     rt.jvm.threads[tu].state = 1u8
@@ -528,10 +528,13 @@ pub fn submit_shared_thread(
     let cell_id = jolt.vm.shared_world.shared_future_alloc(h.world)
     let _ = jolt.vm.shared_world.register_local_shared_future(mut vm.heap, h.world, thread_val.as_obj_id(), cell_id)
     let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, target, h.ref_type_id)
-    if reject_unsupported_task(mut vm, mut rt, h, cell_id, thunk_sv) {
+    if jolt.vm.shared_world.shared_val_unsupported_reason(h.world, thunk_sv) is .Some(reason) {
+        let err = mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "Cannot share $reason across domains")
+        let payload = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err, h.ref_type_id)
+        jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, payload)
         rt.jvm.threads[tu].alive = false
         rt.jvm.threads[tu].state = 5u8
-        return
+        return .Err(err)
     }
     let ns_id = if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
         vm.fibers[vm.cur_fiber_slot.to_u64()].current_ns_id
@@ -540,7 +543,10 @@ pub fn submit_shared_thread(
     }
     // Java Thread.start / startVirtualThread does NOT inherit dynamic bindings or *txn*.
     let task = DomainTask {
-        kind: .ThreadTask { done_cell_id: cell_id, thread_name: move tname }
+        kind: .ThreadTask {
+            done_cell_id: cell_id, thread_name: move tname
+            thread_id: rt.jvm.threads[tu].id, is_virtual: rt.jvm.threads[tu].is_virtual
+        }
         thunk: thunk_sv
         conveyed_bindings: []
         ns_id
@@ -556,6 +562,7 @@ pub fn submit_shared_thread(
         let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
         h.world.wait_notify.with { wf => wf.notify_all() }
     }
+    .Ok(())
 }
 
 // ============================================================================
@@ -802,7 +809,7 @@ priv fn wait_shared_future(
     }
     loop {
         reap_dead_fiber_shared_monitors(mut vm, h)
-        poll_promises(mut vm, h, mut synced_epoch)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
         if jolt.vm.shared_world.shared_future_poll(h.world, cell_id) is .Some((cancelled, is_err, val_sv, err_sv)) {
             if cancelled {
                 return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "future was cancelled"))
@@ -928,7 +935,7 @@ priv fn wait_shared_promise(
     }
     loop {
         reap_dead_fiber_shared_monitors(mut vm, h)
-        poll_promises(mut vm, h, mut synced_epoch)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
         if jolt.vm.shared_world.shared_promise_poll(h.world, cell_id) is .Some(val_sv) {
             sync_worker_if_needed(mut vm, h, mut synced_epoch)
             let v = import_published(mut vm, h, val_sv)
@@ -1045,7 +1052,33 @@ pub fn collect_shared_if_idle(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
     }
 }
 
-pub fn poll_promises(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_epoch: u64) {
+priv fn poll_promoted_juc(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+    if vm.heap.promoted_juc_waits.is_empty() { return }
+    let pending = std.mem.take(mut vm.heap.promoted_juc_waits)
+    for p in pending {
+        let w = p.waiter
+        if !jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, w) { continue }
+        let ready = h.world.imm.with_mutex { mut st =>
+            if p.permits is .Some(n) {
+                let (cur, fair) = st.semaphores.lookup(p.cell_id) ?? (0i64, false)
+                if cur < n.to_i64() { return false }
+                st.semaphores.insert(p.cell_id, (cur - n.to_i64(), fair))
+                true
+            } else {
+                (st.latches.lookup(p.cell_id) ?? 0i64) == 0i64
+            }
+        }
+        if ready {
+            let value = if w.flags == 1u16 { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() }
+            let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, value, w.result_reg)
+        } else {
+            vm.heap.promoted_juc_waits.push(p)
+        }
+    }
+}
+
+priv fn poll_shared_waits(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_epoch: u64) {
+    poll_promoted_juc(mut vm, h)
     if vm.heap.parked_promises.is_empty() { return }
     let parked = std.mem.take(mut vm.heap.parked_promises)
     for p in parked {
@@ -1063,16 +1096,33 @@ pub fn poll_promises(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_ep
 
 pub fn wait_events(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_epoch: u64) -> jolt.vm.eval.HostStepResult {
     reap_dead_fiber_shared_monitors(mut vm, h)
-    poll_promises(mut vm, h, mut synced_epoch)
+    poll_shared_waits(mut vm, h, mut synced_epoch)
     if vm.ready_head < vm.ready_queue.len() { return .Yielded }
+    if !vm.heap.promoted_juc_waits.is_empty() {
+        let completed = h.tasks_completed.with { a => a.load(.Acquire) }
+        if completed < (h.tasks_submitted.with { a => a.load(.Acquire) }) {
+            // Avoid jumping the manual clock to a timeout while a domain can release the wait.
+            let before = std.perf.now_ns()
+            let _ = h.world.wait_notify.with { wf => wf.wait_timeout(1_000_000u64) }
+            poll_shared_waits(mut vm, h, mut synced_epoch)
+            let elapsed = (std.perf.now_ns() - before) / 1_000_000u64
+            if vm.auto_advance_manual_clock && elapsed > 0u64 {
+                jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, elapsed)
+            }
+            return .Yielded
+        }
+        // The last worker may have published the release before the acquire load above.
+        poll_promoted_juc(mut vm, h)
+        if vm.ready_head < vm.ready_queue.len() { return .Yielded }
+    }
     let result = jolt.rt.core_natives.handle_manual_wait_events(mut vm)
     if !vm.heap.parked_promises.is_empty() && (h.tasks_completed.with { a => a.load(.Acquire) }) < (h.tasks_submitted.with { a => a.load(.Acquire) }) {
         let _ = h.world.wait_notify.with { wf => wf.wait_timeout(1_000_000u64) }
-        poll_promises(mut vm, h, mut synced_epoch)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
         return .Yielded
     }
     // The last worker may have delivered between the first poll and the acquire.
-    poll_promises(mut vm, h, mut synced_epoch)
+    poll_shared_waits(mut vm, h, mut synced_epoch)
     if vm.ready_head < vm.ready_queue.len() { return .Yielded }
     move result
 }
@@ -2139,20 +2189,11 @@ priv fn try_intercept_multicore_host_inner(
                 DomainPoolHandle.ensure_workers_started(h)
                 let tv = jolt.rt.jvm_util_conc.alloc_thread(mut vm.heap, mut rt.jvm, "", args[2], true)
                 if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, tv) is .Some((_, _, tp)) {
-                    submit_shared_thread(mut vm, mut rt, h, tv, tp)
-                }
-                return .Some(.Return(tv))
-            }
-            if (cname == "Thread" || cname == "java.lang.Thread") && member == "sleep" && args.len() >= 3 {
-                let workers_active = h.is_worker || h.tasks_submitted.with { a => a.load(.Acquire) } > 0u64
-                if workers_active && vm.live_fiber_slots.len() <= 1u64 {
-                    if jolt.vm.ops.as_i64_exact(vm.heap, args[2]) is .Some(ms) {
-                        if ms > 0i64 {
-                            std.sys.Clock.sleep(std.time.millis(ms))
-                            return .Some(.Return(nil_v))
-                        }
+                    if submit_shared_thread(mut vm, mut rt, h, tv, tp) is .Err(e) {
+                        return .Some(.Throw(e))
                     }
                 }
+                return .Some(.Return(tv))
             }
         }
         return .None
@@ -2241,11 +2282,26 @@ priv fn try_intercept_multicore_host_inner(
                         }
                     }
                 }
+                if kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_LONG
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_INT
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_BOOL
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_REF
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_COUNT_DOWN_LATCH
+                    || kind == jolt.rt.jvm_nio_util.JVM_KIND_SEMAPHORE
+                {
+                    if try_dispatch_shared_juc_method(
+                        mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, recv, kind, mname, args
+                    ) is .Some(hs) {
+                        return .Some(move hs)
+                    }
+                }
                 if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD && mname == "start" && args.len() == 2 {
                     let u = pidx.to_u64()
                     if u < rt.jvm.threads.len() && !rt.jvm.threads[u].started {
                         DomainPoolHandle.ensure_workers_started(h)
-                        submit_shared_thread(mut vm, mut rt, h, recv, pidx)
+                        if submit_shared_thread(mut vm, mut rt, h, recv, pidx) is .Err(e) {
+                            return .Some(.Throw(e))
+                        }
                         return .Some(.Return(nil_v))
                     }
                 }
@@ -2347,8 +2403,554 @@ priv fn try_intercept_multicore_host_inner(
 }
 
 // ============================================================================
+// Cross-Domain JUC Primitives (Atomic*, CountDownLatch, Semaphore)
+// ============================================================================
+
+@overflow(wrap)
+priv fn shared_atomic_long_op(
+    mut vm: jolt.vm.eval.Vm,
+    h: DomainPoolHandle,
+    cell_id: u64,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+    if mname == "get" && argc == 0 {
+        let v = h.world.imm.with_mutex { st => st.atomic_longs.lookup(cell_id) ?? 0i64 }
+        return .Some(.Return(jolt.vm.ops.make_long(mut vm.heap, v)))
+    }
+    if mname == "set" && argc == 1 {
+        let .Some(nv) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        h.world.imm.with_mutex { mut st => st.atomic_longs.insert(cell_id, nv) }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "getAndSet" && argc == 1 {
+        let .Some(nv) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let prev = h.world.imm.with_mutex { mut st =>
+            let p = st.atomic_longs.lookup(cell_id) ?? 0i64
+            st.atomic_longs.insert(cell_id, nv)
+            p
+        }
+        return .Some(.Return(jolt.vm.ops.make_long(mut vm.heap, prev)))
+    }
+    if mname == "compareAndSet" && argc == 2 {
+        let .Some(exp) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let .Some(upd) = jolt.vm.ops.as_i64_exact(vm.heap, args[3]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let ok = h.world.imm.with_mutex { mut st =>
+            let cur = st.atomic_longs.lookup(cell_id) ?? 0i64
+            if cur == exp { st.atomic_longs.insert(cell_id, upd); true } else { false }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if (mname == "incrementAndGet" || mname == "decrementAndGet" || mname == "getAndIncrement" || mname == "getAndDecrement") && argc == 0 {
+        let delta: i64 = if mname == "incrementAndGet" || mname == "getAndIncrement" { 1i64 } else { -1i64 }
+        let ret_prev = mname == "getAndIncrement" || mname == "getAndDecrement"
+        let res = h.world.imm.with_mutex { mut st =>
+            let cur = st.atomic_longs.lookup(cell_id) ?? 0i64
+            let nxt = cur + delta
+            st.atomic_longs.insert(cell_id, nxt)
+            if ret_prev { cur } else { nxt }
+        }
+        return .Some(.Return(jolt.vm.ops.make_long(mut vm.heap, res)))
+    }
+    if (mname == "addAndGet" || mname == "getAndAdd") && argc == 1 {
+        let .Some(delta) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let ret_prev = mname == "getAndAdd"
+        let res = h.world.imm.with_mutex { mut st =>
+            let cur = st.atomic_longs.lookup(cell_id) ?? 0i64
+            let nxt = cur + delta
+            st.atomic_longs.insert(cell_id, nxt)
+            if ret_prev { cur } else { nxt }
+        }
+        return .Some(.Return(jolt.vm.ops.make_long(mut vm.heap, res)))
+    }
+    if (mname == "longValue" || mname == "intValue" || mname == "doubleValue" || mname == "floatValue" || mname == "toString") && argc == 0 {
+        let v = h.world.imm.with_mutex { st => st.atomic_longs.lookup(cell_id) ?? 0i64 }
+        if mname == "longValue" { return .Some(.Return(jolt.vm.ops.make_long(mut vm.heap, v))) }
+        if mname == "intValue" { return .Some(.Return(jolt.vm.value.JVal.fixnum(v.to_i32().to_i64()))) }
+        if mname == "doubleValue" { return .Some(.Return(jolt.vm.ops.make_double(mut vm.heap, v.to_f64()))) }
+        if mname == "floatValue" { return .Some(.Return(jolt.vm.value.JVal.float32(v.to_f64().to_f32()))) }
+        return .Some(.Return(jolt.vm.heap.alloc_string(mut vm.heap, "$v")))
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn shared_atomic_int_op(
+    mut vm: jolt.vm.eval.Vm,
+    h: DomainPoolHandle,
+    cell_id: u64,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+    if mname == "get" && argc == 0 {
+        let v = h.world.imm.with_mutex { st => st.atomic_ints.lookup(cell_id) ?? 0i32 }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(v.to_i64())))
+    }
+    if mname == "set" && argc == 1 {
+        let .Some(nv) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        h.world.imm.with_mutex { mut st => st.atomic_ints.insert(cell_id, nv.to_i32()) }
+        return .Some(.Return(nil_v))
+    }
+    if mname == "getAndSet" && argc == 1 {
+        let .Some(nv) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let prev = h.world.imm.with_mutex { mut st =>
+            let p = st.atomic_ints.lookup(cell_id) ?? 0i32
+            st.atomic_ints.insert(cell_id, nv.to_i32())
+            p
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(prev.to_i64())))
+    }
+    if mname == "compareAndSet" && argc == 2 {
+        let .Some(exp) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let .Some(upd) = jolt.vm.ops.as_i64_exact(vm.heap, args[3]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let ok = h.world.imm.with_mutex { mut st =>
+            let cur = st.atomic_ints.lookup(cell_id) ?? 0i32
+            if cur == exp.to_i32() { st.atomic_ints.insert(cell_id, upd.to_i32()); true } else { false }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+    }
+    if (mname == "incrementAndGet" || mname == "decrementAndGet" || mname == "getAndIncrement" || mname == "getAndDecrement") && argc == 0 {
+        let delta: i32 = if mname == "incrementAndGet" || mname == "getAndIncrement" { 1i32 } else { -1i32 }
+        let ret_prev = mname == "getAndIncrement" || mname == "getAndDecrement"
+        let res = h.world.imm.with_mutex { mut st =>
+            let cur = st.atomic_ints.lookup(cell_id) ?? 0i32
+            let nxt = cur + delta
+            st.atomic_ints.insert(cell_id, nxt)
+            if ret_prev { cur } else { nxt }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(res.to_i64())))
+    }
+    if (mname == "addAndGet" || mname == "getAndAdd") && argc == 1 {
+        let .Some(delta) = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) else {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer")))
+        }
+        let ret_prev = mname == "getAndAdd"
+        let res = h.world.imm.with_mutex { mut st =>
+            let cur = st.atomic_ints.lookup(cell_id) ?? 0i32
+            let nxt = cur + delta.to_i32()
+            st.atomic_ints.insert(cell_id, nxt)
+            if ret_prev { cur } else { nxt }
+        }
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(res.to_i64())))
+    }
+    if (mname == "intValue" || mname == "longValue" || mname == "doubleValue" || mname == "floatValue" || mname == "toString") && argc == 0 {
+        let v = h.world.imm.with_mutex { st => st.atomic_ints.lookup(cell_id) ?? 0i32 }
+        if mname == "intValue" { return .Some(.Return(jolt.vm.value.JVal.fixnum(v.to_i64()))) }
+        if mname == "longValue" { return .Some(.Return(jolt.vm.ops.make_long(mut vm.heap, v.to_i64()))) }
+        if mname == "doubleValue" { return .Some(.Return(jolt.vm.ops.make_double(mut vm.heap, v.to_i64().to_f64()))) }
+        if mname == "floatValue" { return .Some(.Return(jolt.vm.value.JVal.float32(v.to_i64().to_f64().to_f32()))) }
+        return .Some(.Return(jolt.vm.heap.alloc_string(mut vm.heap, "$v")))
+    }
+    .None
+}
+
+priv fn wait_shared_latch(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    can_help: bool,
+    help_depth: u32,
+    mut synced_epoch: u64,
+    stepping_sibling: bool,
+    cell_id: u64,
+    has_timeout: bool,
+    timeout_ms: i64
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let start_ns = std.sys.Clock.now()
+    let last_tick_ns = start_ns
+    let deadline_ns: u64 = if has_timeout && timeout_ms > 0i64 {
+        start_ns + std.num.min(timeout_ms.to_u64(), (std.u64.MAX - start_ns) / 1_000_000u64) * 1_000_000u64
+    } else {
+        start_ns
+    }
+    let slot = vm.cur_fiber_slot.to_u64()
+    if has_timeout && slot < vm.fibers.len() && vm.fibers[slot].shared_wait_deadline != 0u64 {
+        deadline_ns = vm.fibers[slot].shared_wait_deadline
+        vm.fibers[slot].shared_wait_deadline = 0u64
+    }
+    loop {
+        if jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "CountDownLatch.await interrupted"))
+        }
+        reap_dead_fiber_shared_monitors(mut vm, h)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
+        let cnt = h.world.imm.with_mutex { st => st.latches.lookup(cell_id) ?? 0i64 }
+        if cnt <= 0i64 {
+            return .Return(if has_timeout { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() })
+        }
+        let now = std.sys.Clock.now()
+        if has_timeout && (timeout_ms <= 0i64 || now >= deadline_ns) {
+            return .Return(jolt.vm.value.JVal.false_val())
+        }
+        if stepping_sibling {
+            if has_timeout { vm.fibers[slot].shared_wait_deadline = deadline_ns }
+            rewind_wait_pc(mut vm, vm.cur_fiber_slot)
+            jolt.vm.fiber.enqueue_ready(mut vm, vm.cur_fiber_slot)
+            return .Yielded
+        }
+        if vm.auto_advance_manual_clock && now > last_tick_ns {
+            let elapsed = (now - last_tick_ns) / 1_000_000u64
+            if elapsed > 0u64 {
+                last_tick_ns += elapsed * 1_000_000u64
+                jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, elapsed)
+            }
+        }
+        if vm.ready_head < vm.ready_queue.len() {
+            let _ = step_one_ready_sibling_fiber(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch)
+        }
+        let allow_steal = !has_timeout && can_help && help_depth < MAX_HELP_DEPTH
+        if allow_steal {
+            if task_ch.try_recv() is .Ok(sub_task) {
+                execute_helped_domain_task(mut vm, mut rt, mut h, task_ch, mut synced_epoch, help_depth + 1u32, sub_task)
+            }
+        }
+        let wait_ns: u64 = if has_timeout {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns { continue }
+            let rem = deadline_ns - now
+            if rem < 2_000_000u64 { rem } else { 2_000_000u64 }
+        } else { 2_000_000u64 }
+        let _ = h.world.wait_notify.with { wf => wf.wait_timeout(wait_ns) }
+    }
+}
+
+priv fn wait_shared_semaphore(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    can_help: bool,
+    help_depth: u32,
+    mut synced_epoch: u64,
+    stepping_sibling: bool,
+    cell_id: u64,
+    permits: i64,
+    interruptible: bool,
+    has_timeout: bool,
+    timeout_ms: i64
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let start_ns = std.sys.Clock.now()
+    let last_tick_ns = start_ns
+    let deadline_ns: u64 = if has_timeout && timeout_ms > 0i64 {
+        start_ns + std.num.min(timeout_ms.to_u64(), (std.u64.MAX - start_ns) / 1_000_000u64) * 1_000_000u64
+    } else {
+        start_ns
+    }
+    let slot = vm.cur_fiber_slot.to_u64()
+    if has_timeout && slot < vm.fibers.len() && vm.fibers[slot].shared_wait_deadline != 0u64 {
+        deadline_ns = vm.fibers[slot].shared_wait_deadline
+        vm.fibers[slot].shared_wait_deadline = 0u64
+    }
+    loop {
+        if interruptible && jolt.rt.juc_blocking.check_and_clear_cur_interrupted(mut vm, mut rt) {
+            return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_INTERRUPTED, "Semaphore acquire interrupted"))
+        }
+        reap_dead_fiber_shared_monitors(mut vm, h)
+        poll_shared_waits(mut vm, h, mut synced_epoch)
+        let acquired = h.world.imm.with_mutex { mut st =>
+            let (cur, fair) = st.semaphores.lookup(cell_id) ?? (0i64, false)
+            if cur >= permits {
+                st.semaphores.insert(cell_id, (cur - permits, fair))
+                true
+            } else {
+                false
+            }
+        }
+        if acquired {
+            return .Return(if has_timeout { jolt.vm.value.JVal.true_val() } else { jolt.vm.value.JVal.nil() })
+        }
+        let now = std.sys.Clock.now()
+        if has_timeout && (timeout_ms <= 0i64 || now >= deadline_ns) {
+            return .Return(jolt.vm.value.JVal.false_val())
+        }
+        if stepping_sibling {
+            if has_timeout { vm.fibers[slot].shared_wait_deadline = deadline_ns }
+            rewind_wait_pc(mut vm, vm.cur_fiber_slot)
+            jolt.vm.fiber.enqueue_ready(mut vm, vm.cur_fiber_slot)
+            return .Yielded
+        }
+        if vm.auto_advance_manual_clock && now > last_tick_ns {
+            let elapsed = (now - last_tick_ns) / 1_000_000u64
+            if elapsed > 0u64 {
+                last_tick_ns += elapsed * 1_000_000u64
+                jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, elapsed)
+            }
+        }
+        if vm.ready_head < vm.ready_queue.len() {
+            let _ = step_one_ready_sibling_fiber(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch)
+        }
+        let allow_steal = !has_timeout && can_help && help_depth < MAX_HELP_DEPTH
+        if allow_steal {
+            if task_ch.try_recv() is .Ok(sub_task) {
+                execute_helped_domain_task(mut vm, mut rt, mut h, task_ch, mut synced_epoch, help_depth + 1u32, sub_task)
+            }
+        }
+        let wait_ns: u64 = if has_timeout {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns { continue }
+            let rem = deadline_ns - now
+            if rem < 2_000_000u64 { rem } else { 2_000_000u64 }
+        } else { 2_000_000u64 }
+        let _ = h.world.wait_notify.with { wf => wf.wait_timeout(wait_ns) }
+    }
+}
+
+priv fn try_dispatch_shared_juc_method(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    can_help: bool,
+    help_depth: u32,
+    mut synced_epoch: u64,
+    stepping_sibling: bool,
+    recv: jolt.vm.value.JVal,
+    kind: u32,
+    mname: str,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let .Some((_, ck, cell_id)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) else {
+        return .None
+    }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let argc = args.len() - 2
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_LONG && ck == jolt.vm.shared_world.CELL_KIND_ATOMIC_LONG {
+        return shared_atomic_long_op(mut vm, h, cell_id, mname, args)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_INT && ck == jolt.vm.shared_world.CELL_KIND_ATOMIC_INT {
+        return shared_atomic_int_op(mut vm, h, cell_id, mname, args)
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_BOOL && ck == jolt.vm.shared_world.CELL_KIND_ATOMIC_BOOL {
+        if mname == "get" && argc == 0 {
+            let v = h.world.imm.with_mutex { st => st.atomic_bools.lookup(cell_id) ?? false }
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(v)))
+        }
+        if mname == "set" && argc == 1 {
+            let nv = jolt.vm.value.is_truthy(args[2])
+            h.world.imm.with_mutex { mut st => st.atomic_bools.insert(cell_id, nv) }
+            return .Some(.Return(nil_v))
+        }
+        if mname == "getAndSet" && argc == 1 {
+            let nv = jolt.vm.value.is_truthy(args[2])
+            let prev = h.world.imm.with_mutex { mut st =>
+                let p = st.atomic_bools.lookup(cell_id) ?? false
+                st.atomic_bools.insert(cell_id, nv)
+                p
+            }
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(prev)))
+        }
+        if mname == "compareAndSet" && argc == 2 {
+            let exp = jolt.vm.value.is_truthy(args[2])
+            let upd = jolt.vm.value.is_truthy(args[3])
+            let ok = h.world.imm.with_mutex { mut st =>
+                let cur = st.atomic_bools.lookup(cell_id) ?? false
+                if cur == exp { st.atomic_bools.insert(cell_id, upd); true } else { false }
+            }
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+        }
+        if mname == "toString" && argc == 0 {
+            let v = h.world.imm.with_mutex { st => st.atomic_bools.lookup(cell_id) ?? false }
+            return .Some(.Return(jolt.vm.heap.alloc_string(mut vm.heap, if v { "true" } else { "false" })))
+        }
+        return .None
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_ATOMIC_REF && ck == jolt.vm.shared_world.CELL_KIND_ATOMIC_REF {
+        if mname == "get" && argc == 0 {
+            sync_worker_if_needed(mut vm, h, mut synced_epoch)
+            let sv = h.world.imm.with_mutex { st => st.atomic_refs.lookup(cell_id) ?? jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+            return .Some(.Return(import_published(mut vm, h, sv)))
+        }
+        if mname == "set" && argc == 1 {
+            let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+                .Ok(x) => x
+                .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+            }
+            h.world.imm.with_mutex { mut st => st.atomic_refs.insert(cell_id, sv) }
+            return .Some(.Return(nil_v))
+        }
+        if mname == "getAndSet" && argc == 1 {
+            let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+                .Ok(x) => x
+                .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+            }
+            let prev_sv = h.world.imm.with_mutex { mut st =>
+                let p = st.atomic_refs.lookup(cell_id) ?? jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
+                st.atomic_refs.insert(cell_id, sv)
+                p
+            }
+            sync_worker_if_needed(mut vm, h, mut synced_epoch)
+            return .Some(.Return(import_published(mut vm, h, prev_sv)))
+        }
+        if mname == "compareAndSet" && argc == 2 {
+            let exp_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
+                .Ok(x) => x
+                .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+            }
+            let upd_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[3], h.ref_type_id) {
+                .Ok(x) => x
+                .Err(r) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, r)))
+            }
+            let ok = h.world.imm.with_mutex { mut st =>
+                let cur = st.atomic_refs.lookup(cell_id) ?? jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
+                if cur == exp_sv { st.atomic_refs.insert(cell_id, upd_sv); true } else { false }
+            }
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+        }
+        return .None
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_COUNT_DOWN_LATCH && ck == jolt.vm.shared_world.CELL_KIND_COUNT_DOWN_LATCH {
+        if mname == "getCount" && argc == 0 {
+            let cnt = h.world.imm.with_mutex { st => st.latches.lookup(cell_id) ?? 0i64 }
+            return .Some(.Return(jolt.vm.ops.make_long(mut vm.heap, cnt)))
+        }
+        if mname == "countDown" && argc == 0 {
+            let hit_zero = h.world.imm.with_mutex { mut st =>
+                let cur = st.latches.lookup(cell_id) ?? 0i64
+                if cur > 0i64 {
+                    let nxt = cur - 1i64
+                    st.latches.insert(cell_id, nxt)
+                    nxt == 0i64
+                } else { false }
+            }
+            if hit_zero {
+                poll_promoted_juc(mut vm, h)
+                h.world.wait_notify.with { wf => wf.notify_all() }
+            }
+            return .Some(.Return(nil_v))
+        }
+        if mname == "await" && (argc == 0 || argc == 2) {
+            let has_to = argc == 2
+            let ms = if has_to {
+                let n = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64
+                jolt.rt.juc_blocking.unit_to_ms(vm.heap, args[3], n)
+            } else { 0i64 }
+            return .Some(wait_shared_latch(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, has_to, ms))
+        }
+        return .None
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_SEMAPHORE && ck == jolt.vm.shared_world.CELL_KIND_SEMAPHORE {
+        if mname == "availablePermits" && argc == 0 {
+            let (cur, _) = h.world.imm.with_mutex { st => st.semaphores.lookup(cell_id) ?? (0i64, false) }
+            return .Some(.Return(jolt.vm.value.JVal.fixnum(cur)))
+        }
+        if (mname == "hasQueuedThreads" || mname == "getQueueLength") && argc == 0 {
+            let count: i64 = 0i64
+            for p in vm.heap.promoted_juc_waits {
+                if p.cell_id == cell_id && jolt.vm.fiber.is_fiber_waiter_live(vm.fibers, p.waiter) { count += 1i64 }
+            }
+            let value = if mname == "hasQueuedThreads" {
+                jolt.vm.value.JVal.bool_val(count > 0i64)
+            } else {
+                jolt.vm.value.JVal.fixnum(count)
+            }
+            return .Some(.Return(value))
+        }
+        if mname == "isFair" && argc == 0 {
+            let (_, fair) = h.world.imm.with_mutex { st => st.semaphores.lookup(cell_id) ?? (0i64, false) }
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(fair)))
+        }
+        if mname == "drainPermits" && argc == 0 {
+            let drained = h.world.imm.with_mutex { mut st =>
+                let (cur, fair) = st.semaphores.lookup(cell_id) ?? (0i64, false)
+                if cur > 0i64 { st.semaphores.insert(cell_id, (0i64, fair)); cur } else { 0i64 }
+            }
+            return .Some(.Return(jolt.vm.value.JVal.fixnum(drained)))
+        }
+        if mname == "release" && (argc == 0 || argc == 1) {
+            let n: i64 = if argc == 1 { jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 1i64 } else { 1i64 }
+            if n < 0i64 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "permits < 0"))) }
+            h.world.imm.with_mutex { mut st =>
+                let (cur, fair) = st.semaphores.lookup(cell_id) ?? (0i64, false)
+                st.semaphores.insert(cell_id, (cur + n, fair))
+            }
+            poll_promoted_juc(mut vm, h)
+            h.world.wait_notify.with { wf => wf.notify_all() }
+            return .Some(.Return(nil_v))
+        }
+        if mname == "tryAcquire" && (argc == 0 || argc == 1) {
+            let n: i64 = if argc == 1 { jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 1i64 } else { 1i64 }
+            if n < 0i64 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "permits < 0"))) }
+            let ok = h.world.imm.with_mutex { mut st =>
+                let (cur, fair) = st.semaphores.lookup(cell_id) ?? (0i64, false)
+                if cur >= n { st.semaphores.insert(cell_id, (cur - n, fair)); true } else { false }
+            }
+            return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+        }
+        if mname == "tryAcquire" && (argc == 2 || argc == 3) {
+            let (n, to_n, to_u) = if argc == 3 {
+                (jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 1i64, jolt.vm.ops.as_i64_exact(vm.heap, args[3]) ?? 0i64, args[4])
+            } else {
+                (1i64, jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64, args[3])
+            }
+            if n < 0i64 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "permits < 0"))) }
+            let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, to_u, to_n)
+            return .Some(wait_shared_semaphore(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, n, true, true, ms))
+        }
+        if (mname == "acquire" || mname == "acquireUninterruptibly") && (argc == 0 || argc == 1) {
+            let n: i64 = if argc == 1 { jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 1i64 } else { 1i64 }
+            if n < 0i64 { return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "permits < 0"))) }
+            return .Some(wait_shared_semaphore(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, n, mname == "acquire", false, 0i64))
+        }
+        return .None
+    }
+    .None
+}
+
+// ============================================================================
 // Persistent Worker Domain Loop (Private Vm + Right-Sized Sparkplug + Layer-1 Arena)
 // ============================================================================
+
+priv fn task_thread_name(kind: DomainTaskKind, domain_id: u32) -> str {
+    match kind {
+        .ThreadTask { thread_name, .. } => thread_name.clone()
+        .FutureTask { .. } => "clojure-agent-send-off-pool-$domain_id"
+        .ExecSubmitTask { exec_id, .. } => "pool-$exec_id-thread-$domain_id"
+        .ExecRunTask { exec_id, .. } => "pool-$exec_id-thread-$domain_id"
+    }
+}
+
+priv fn alloc_worker_thread_obj(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, kind: DomainTaskKind, domain_id: u32, slot: u32, fiber_id: u64) -> jolt.vm.value.JVal {
+    let name = task_thread_name(kind, domain_id)
+    let (is_virtual, thread_id): (bool, Option<i64>) = if kind is .ThreadTask { thread_id, is_virtual, .. } {
+        (is_virtual, .Some(thread_id))
+    } else {
+        (false, .None)
+    }
+    let tv = jolt.rt.jvm_util_conc.alloc_thread(mut vm.heap, mut rt.jvm, name, jolt.vm.value.JVal.nil(), is_virtual)
+    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, tv) is .Some((_, _, tp)) {
+        let tu = tp.to_u64()
+        if thread_id is .Some(id) { rt.jvm.threads[tu].id = id }
+        rt.jvm.threads[tu].started = true
+        rt.jvm.threads[tu].alive = true
+        rt.jvm.threads[tu].state = 1u8
+        rt.jvm.threads[tu].fiber_slot = slot
+        rt.jvm.threads[tu].fiber_id = fiber_id
+    }
+    tv
+}
 
 priv fn unpack_task_meta(kind: DomainTaskKind) -> (u64, bool, jolt.vm.shared_world.SharedVal, u64, u32) {
     match kind {
@@ -2409,6 +3011,7 @@ priv fn finalize_domain_task_slot(
     vm.fibers[su].frames.clear()
     vm.fibers[su].result = jolt.vm.value.JVal.nil()
     vm.fibers[su].error = jolt.vm.value.JVal.nil()
+    vm.fibers[su].thread_obj = jolt.vm.value.JVal.nil()
     vm.fibers[su].alive = false
     jolt.vm.intern.bit_clear(mut vm.fiber_alive_bits, su)
     vm.free_fiber_slots.push(slot)
@@ -2498,9 +3101,12 @@ priv fn execute_helped_domain_task(
     jolt.vm.heap.push_root(mut vm.heap, thunk_v)
 
     let ns_id = if task.ns_id.to_u64() < vm.env.namespaces.len() { task.ns_id } else { vm.env.user_ns_id }
-    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let (slot, fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
     jolt.vm.heap.push_root(mut vm.heap, hval)
     let su = slot.to_u64()
+    let worker_tv = alloc_worker_thread_obj(mut vm, mut rt, task.kind, h.domain_id, slot, fid)
+    jolt.vm.heap.push_root(mut vm.heap, worker_tv)
+    vm.fibers[su].thread_obj = worker_tv
 
     if !task.conveyed_bindings.is_empty() {
         let bpairs: Vec<(u32, jolt.vm.value.JVal)> = Vec.with_capacity(task.conveyed_bindings.len())
@@ -2610,9 +3216,12 @@ priv fn execute_one_domain_task(
     jolt.vm.heap.push_root(mut vm.heap, thunk_v)
 
     let ns_id = if task.ns_id.to_u64() < vm.env.namespaces.len() { task.ns_id } else { vm.env.user_ns_id }
-    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let (slot, fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
     jolt.vm.heap.push_root(mut vm.heap, hval)
     let su = slot.to_u64()
+    let worker_tv = alloc_worker_thread_obj(mut vm, mut rt, task.kind, h.domain_id, slot, fid)
+    jolt.vm.heap.push_root(mut vm.heap, worker_tv)
+    vm.fibers[su].thread_obj = worker_tv
 
     // Install conveyed dynamic bindings (already stripped of *txn*).
     if !task.conveyed_bindings.is_empty() {

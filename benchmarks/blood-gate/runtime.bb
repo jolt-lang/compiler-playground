@@ -10,7 +10,7 @@
 (def source "blood-jolt")
 (def candidate-packages [source "katamari/prims" "katamari/syntax"])
 (def candidate-sources
-  (into ["package.lock" (str source "/native/ffi.c")]
+  (into ["package.lock" (str source "/native")]
         (for [pkg candidate-packages file ["package.blood" "src"]] (str pkg "/" file))))
 (def candidate-inputs (into ["workspace.blood"] candidate-sources))
 (def flags ["build" "jolt.cli.main" "--opt" "3" "--lto" "thin"])
