@@ -8,6 +8,7 @@ priv struct EmitFrame {
     exits: i64
     started: bool
     reverse: bool
+    forward_behind: bool
     close_kind: katamari.regex.parser.Atom
     close_id: i64
     repeat_head: i64
@@ -161,9 +162,86 @@ priv fn emit_leaf_atom(mut p: katamari.regex.parser.Parser, term_idx: i64, rever
     }
 }
 
+priv const MAX_LOOKBEHIND_WIDTH: i64 = 2147483647
+
+@derive(Copy, Eq)
+priv struct WidthFrame {
+    branch: i64
+    term: i64
+    branch_min: i64
+    branch_max: i64
+    min_width: i64
+    max_width: i64
+}
+
+priv fn width_frame(p: katamari.regex.parser.Parser, branch: i64) -> WidthFrame {
+    WidthFrame { branch, term: p.terms[branch.to_u64()].a, branch_min: 0, branch_max: 0,
+        min_width: MAX_LOOKBEHIND_WIDTH, max_width: 0 }
+}
+
+// Limit forward evaluation to atomic lookbehind bodies with finite literal
+// widths. Nested assertions consume nothing and choose their own direction.
+priv fn atomic_lookbehind_width(mut p: katamari.regex.parser.Parser, first: i64) -> Option<(i64, i64)> {
+    let stack: Vec<WidthFrame> = [width_frame(p, first)]
+    let atomic = false
+    let child: Option<(i64, i64)> = .None
+    while katamari.regex.parser.spend(mut p, 1) {
+        let top = stack.len() - 1
+        let f = stack[top]
+        if f.term == 0 {
+            let min_width = std.num.min(f.min_width, f.branch_min)
+            let max_width = std.num.max(f.max_width, f.branch_max)
+            let next = p.terms[f.branch.to_u64()].next
+            if next != 0 {
+                let frame = width_frame(p, next)
+                frame.min_width = min_width
+                frame.max_width = max_width
+                stack[top] = frame
+            } else {
+                let _ = stack.pop() catch { std.NotFound { .. } => return .None }
+                if stack.is_empty() {
+                    return if atomic { .Some((min_width, max_width)) } else { .None }
+                }
+                child = .Some((min_width, max_width))
+            }
+            continue
+        }
+        let term = f.term.to_u64()
+        let kind = p.terms[term].kind
+        let (min_width, max_width) = if child is .Some(width) {
+            child = .None
+            width
+        } else {
+            match kind {
+                .Group | .Atomic => {
+                    atomic = atomic || kind == .Atomic
+                    stack.push(width_frame(p, p.terms[term].a))
+                    continue
+                }
+                .Char => {
+                    let width: i64 = if p.terms[term].a <= 65535 { 1 } else { 2 }
+                    (width, width)
+                }
+                .Look | .Behind | .Assert => (0i64, 0i64)
+                _ => return .None
+            }
+        }
+        let min_count = p.terms[term].min_count
+        let max_count: i64 = if min_count < 0 { 1 } else { p.terms[term].max_count }
+        let branch_max = f.branch_max + max_width * max_count
+        if branch_max > MAX_LOOKBEHIND_WIDTH || (max_width != 0 && max_count == 4294967295) {
+            return .None
+        }
+        let branch_min = f.branch_min + min_width * (if min_count < 0 { 1 } else { min_count })
+        stack[top] = WidthFrame { branch: f.branch, term: p.terms[term].next, branch_min,
+            branch_max, min_width: f.min_width, max_width: f.max_width }
+    }
+    .None
+}
+
 priv fn emit_branches(mut p: katamari.regex.parser.Parser, first: i64, reverse: bool) {
     let stack: Vec<EmitFrame> = [
-        EmitFrame { branch: first, term: 0, split: -1, exits: -1, started: false, reverse, close_kind: .Alternative, close_id: 0, repeat_head: -1 }
+        EmitFrame { branch: first, term: 0, split: -1, exits: -1, started: false, reverse, forward_behind: false, close_kind: .Alternative, close_id: 0, repeat_head: -1 }
     ]
     while stack.len() > 0 && p.failure == 0 {
         if !katamari.regex.parser.spend(mut p, 1) {
@@ -192,7 +270,7 @@ priv fn emit_branches(mut p: katamari.regex.parser.Parser, first: i64, reverse: 
             } else if f.close_kind == .Atomic {
                 let _ = instruction(mut p, ATOMIC_END, 0, 0, 0, 0, 0)
             } else if f.close_kind == .Look || f.close_kind == .Behind {
-                let _ = instruction(mut p, 15, 0, 0, 0, 0, 0)
+                let _ = instruction(mut p, 15, 0, if f.forward_behind { FORWARD_LOOKBEHIND } else { 0 }, 0, 0, 0)
                 if p.failure == 0 {
                     p.ops[f.close_id.to_u64()].a = p.ops.len().to_i64()
                 }
@@ -252,6 +330,7 @@ priv fn emit_branches(mut p: katamari.regex.parser.Parser, first: i64, reverse: 
         if item_kind == .Group || item_kind == .Atomic || item_kind == .Look || item_kind == .Behind {
             let close_id: i64 = 0
             let child_reverse = rev
+            let forward_behind = false
             if item_kind == .Group {
                 close_id = item_b
                 if item_b > 0 {
@@ -260,8 +339,20 @@ priv fn emit_branches(mut p: katamari.regex.parser.Parser, first: i64, reverse: 
             } else if item_kind == .Atomic {
                 let _ = instruction(mut p, ATOMIC_START, 0, 0, 0, 0, 0)
             } else {
-                close_id = instruction(mut p, 14, 0, if p.java && item_kind == .Behind { 1 } else { 0 }, 0, 0, item_flags)
                 child_reverse = item_kind == .Behind
+                let java_behind = p.java && child_reverse
+                let width: Option<(i64, i64)> = if java_behind {
+                    atomic_lookbehind_width(mut p, item_a)
+                } else {
+                    .None
+                }
+                if width is .Some((min_width, max_width)) {
+                    close_id = instruction(mut p, 14, 0, FORWARD_LOOKBEHIND, min_width, max_width, item_flags)
+                    child_reverse = false
+                    forward_behind = true
+                } else {
+                    close_id = instruction(mut p, 14, 0, if java_behind { 1 } else { 0 }, 0, 0, item_flags)
+                }
             }
             if p.failure != 0 {
                 break
@@ -273,6 +364,7 @@ priv fn emit_branches(mut p: katamari.regex.parser.Parser, first: i64, reverse: 
                 exits: -1
                 started: false
                 reverse: child_reverse
+                forward_behind
                 close_kind: item_kind
                 close_id
                 repeat_head: head
