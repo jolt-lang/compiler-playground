@@ -48,6 +48,42 @@ priv fn diagnostic_type_name(kind: u8) -> str {
     }
 }
 
+priv fn hint_to_diag_type(tag: str) -> u8 {
+    match tag {
+        "string" | "String" | "js/String" | "str" => diag_string()
+        "number" | "Number" | "js/Number" | "int" | "long" | "double" | "float" => diag_number()
+        "boolean" | "Boolean" | "js/Boolean" | "bool" => diag_boolean()
+        "array" | "Array" | "js/Array" => diag_array()
+        "object" | "Object" | "js/Object" | "js" => diag_object()
+        "nil" => diag_nil()
+        _ => diag_any()
+    }
+}
+
+priv fn method_return_diag_type(recv_ty: u8, method: str) -> u8 {
+    if (recv_ty & diag_string()) != 0 && (recv_ty & diag_any()) == 0 {
+        return match method {
+            "trim" | "trimStart" | "trimEnd" | "toLowerCase" | "toUpperCase"
+            | "slice" | "substring" | "substr" | "replace" | "replaceAll"
+            | "charAt" | "concat" | "repeat" | "padStart" | "padEnd" => diag_string()
+            "split" => diag_array()
+            "indexOf" | "lastIndexOf" | "charCodeAt" | "localeCompare" => diag_number()
+            "startsWith" | "endsWith" | "includes" => diag_boolean()
+            _ => diag_any()
+        }
+    }
+    if (recv_ty & diag_array()) != 0 && (recv_ty & diag_any()) == 0 {
+        return match method {
+            "join" => diag_string()
+            "indexOf" | "lastIndexOf" | "push" | "unshift" => diag_number()
+            "includes" | "every" | "some" => diag_boolean()
+            "slice" | "concat" | "map" | "filter" | "reverse" => diag_array()
+            _ => diag_any()
+        }
+    }
+    diag_any()
+}
+
 priv fn diagnostic_type(
     program: light_cljs.ir.Program,
     id: light_cljs.ir.ExprId,
@@ -57,6 +93,10 @@ priv fn diagnostic_type(
     if depth > 128 {
         return diag_any()
     }
+    if program.expr_type_hints.get_view(id) is .Some(hint) {
+        let ht = hint_to_diag_type(hint)
+        if ht != diag_any() { return ht }
+    }
     match program.exprs[id.index].kind {
         .Number(_) => diag_number()
         .String(_) => diag_string()
@@ -64,6 +104,20 @@ priv fn diagnostic_type(
         .Nil => diag_nil()
         .Local(local) => locals.get_cloned(local) ?? diag_any()
         .WithMeta { value, .. } => diagnostic_type(program, value, locals, depth + 1)
+        .Property { receiver, property } => {
+            let pname = program.extra_str(property)
+            let rt = diagnostic_type(program, receiver, locals, depth + 1)
+            if pname == "length" && (rt == diag_string() || rt == diag_array()) {
+                diag_number()
+            } else {
+                diag_any()
+            }
+        }
+        .MethodCall { receiver, method, .. } => {
+            let mname = program.extra_str(method)
+            let rt = diagnostic_type(program, receiver, locals, depth + 1)
+            method_return_diag_type(rt, mname)
+        }
         .Let { body, .. } | .LetFn { body, .. } | .Loop { body, .. } | .ThisAs { body, .. } => {
             diagnostic_type(program, body, locals, depth + 1)
         }
@@ -175,7 +229,6 @@ priv fn record_local_kind(
         }
     }
 }
-
 @derive(Eq, Hash)
 priv struct ArrayWarnKey {
     compile_half: bool
@@ -219,12 +272,23 @@ priv fn expression_warnings(
     declarations: [ExprRange],
     source_index: u64,
     checked: Set<light_cljs.ir.ExprId>,
+    warn_on_infer: Set<light_cljs.ir.ExprId>,
     mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>,
     mut warnings: Vec<light_cljs.ir.AnalysisWarning>,
     prior_warnings: u64,
     dedup_from: u64
 ) {
     let locals: Map<light_cljs.ir.LocalId, u8> = Map.new()
+    let hint_keys = program.local_type_hints.keys_view()
+    for hi in 0..hint_keys.len() {
+        let lid = hint_keys[hi]
+        if program.local_type_hints.get_view(lid) is .Some(tag) {
+            let kind = hint_to_diag_type(tag)
+            if kind != diag_any() {
+                locals.insert(lid, kind)
+            }
+        }
+    }
     let max_iters = program.locals.len() * 8 + 1
     for _ in 0..max_iters {
         let changed = false
@@ -494,6 +558,410 @@ priv fn expression_warnings(
                 }
             }
         }
+    }
+    if !warn_on_infer.is_empty() {
+        collect_infer_warnings(program, ranges, source_index, warn_on_infer, locals, mut warnings)
+    }
+}
+
+priv fn clone_u8_map(src: Map<light_cljs.ir.LocalId, u8>) -> Map<light_cljs.ir.LocalId, u8> {
+    let out: Map<light_cljs.ir.LocalId, u8> = Map.new()
+    let ks = src.keys_view()
+    for i in 0..ks.len() {
+        if src.get_cloned(ks[i]) is .Some(v) {
+            out.insert(ks[i], v)
+        }
+    }
+    out
+}
+
+priv fn extract_infer_narrowing(
+    program: light_cljs.ir.Program,
+    test_expr: light_cljs.ir.ExprId
+) -> (Vec<(light_cljs.ir.LocalId, u8)>, Vec<(light_cljs.ir.LocalId, u8)>) {
+    let yes: Vec<(light_cljs.ir.LocalId, u8)> = []
+    let no: Vec<(light_cljs.ir.LocalId, u8)> = []
+    match program.exprs[test_expr.index].kind {
+        .BooleanHint(inner) => return extract_infer_narrowing(program, inner)
+        .Let { bindings, body } => {
+            if light_cljs.inference_types.short_circuit(program, program.local_init_slice(bindings), body) is .Some((_, init, other, true)) {
+                let (y1, _) = extract_infer_narrowing(program, init)
+                let (y2, _) = extract_infer_narrowing(program, other)
+                for p in y1 { yes.push(p) }
+                for p in y2 { yes.push(p) }
+                return (yes, no)
+            }
+        }
+        .InstanceOf { class, value } => {
+            if program.exprs[value.index].kind is .Local(lid) {
+                if program.exprs[class.index].kind is .JsGlobal(jg) {
+                    let path = program.js_globals[jg.index].path
+                    if path.len() == 1 && path[0] == "String" { yes.push((lid, diag_string())) }
+                    else if path.len() == 1 && path[0] == "Array" { yes.push((lid, diag_array())) }
+                    else if path.len() == 1 && path[0] == "Number" { yes.push((lid, diag_number())) }
+                    else if path.len() == 1 && path[0] == "Object" { yes.push((lid, diag_object())) }
+                }
+            }
+        }
+        .Call { callee, args } => {
+            let arg_s = program.expr_slice(args)
+            match program.exprs[callee.index].kind {
+                .CoreFn(core) => {
+                    if core == .Not && arg_s.len() == 1 {
+                        let (iy, ino) = extract_infer_narrowing(program, arg_s[0])
+                        return (ino, iy)
+                    }
+                    if arg_s.len() == 1 {
+                        if program.exprs[arg_s[0].index].kind is .Local(lid) {
+                            match core {
+                                .IsString => yes.push((lid, diag_string()))
+                                .IsNumber | .IsInt => yes.push((lid, diag_number()))
+                                .IsBoolean => yes.push((lid, diag_boolean()))
+                                .IsArray => yes.push((lid, diag_array()))
+                                .IsObject => yes.push((lid, diag_object()))
+                                .IsNil => yes.push((lid, diag_nil()))
+                                _ => ()
+                            }
+                        }
+                    }
+                }
+                .Global(g) => {
+                    let gb = program.globals[g.index]
+                    if gb.ns == "katamari.types" && gb.name == "valid?" && arg_s.len() == 2 {
+                        if program.exprs[arg_s[1].index].kind is .Local(lid) {
+                            if program.exprs[arg_s[0].index].kind is .Keyword(kid) {
+                                let nl = program.named_literals[kid.index]
+                                if nl.ns.is_none() {
+                                    let kn = light_cljs.compiler_data.utf16_to_utf8_lossy(nl.name)
+                                    let dt = match kn {
+                                        "string" => diag_string()
+                                        "int" | "number" => diag_number()
+                                        "boolean" => diag_boolean()
+                                        "nil" => diag_nil()
+                                        _ => diag_any()
+                                    }
+                                    if dt != diag_any() { yes.push((lid, dt)) }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+    (yes, no)
+}
+
+priv fn format_interop_expr_label(program: light_cljs.ir.Program, id: light_cljs.ir.ExprId, depth: u64) -> str {
+    if depth > 6 { return "..." }
+    match program.exprs[id.index].kind {
+        .Local(lid) => program.locals[lid.index].name.clone()
+        .Global(gid) => program.globals[gid.index].name.clone()
+        .Property { receiver, property } => {
+            let p = program.extra_str(property)
+            "(.-$p ${format_interop_expr_label(program, receiver, depth + 1)})"
+        }
+        .MethodCall { receiver, method, .. } => {
+            let m = program.extra_str(method)
+            "(.$m ${format_interop_expr_label(program, receiver, depth + 1)})"
+        }
+        _ => "<expr>"
+    }
+}
+
+priv fn root_binding_name(program: light_cljs.ir.Program, id: light_cljs.ir.ExprId, depth: u64) -> str {
+    if depth > 16 { return "<expr>" }
+    match program.exprs[id.index].kind {
+        .Local(lid) => program.locals[lid.index].name.clone()
+        .Global(gid) => program.globals[gid.index].name.clone()
+        .Property { receiver, .. } | .MethodCall { receiver, .. } | .WithMeta { value: receiver, .. } => {
+            root_binding_name(program, receiver, depth + 1)
+        }
+        _ => "<expr>"
+    }
+}
+
+priv fn is_known_interop_receiver(
+    program: light_cljs.ir.Program,
+    recv: light_cljs.ir.ExprId,
+    narrowed: Map<light_cljs.ir.LocalId, u8>
+) -> bool {
+    match program.exprs[recv.index].kind {
+        .JsGlobal(_) | .Construct { .. } | .JsTemplate(_) | .String(_) | .Number(_) | .Bool(_) | .Vector(_) => return true
+        _ => ()
+    }
+    let dt = diagnostic_type(program, recv, narrowed, 0)
+    dt != 0 && (dt & diag_any()) == 0
+}
+
+priv fn interop_unknown_root(
+    program: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId,
+    warn_on_infer: Set<light_cljs.ir.ExprId>,
+    narrowed: Map<light_cljs.ir.LocalId, u8>
+) -> Option<light_cljs.ir.ExprId> {
+    let cur = id
+    let root: Option<light_cljs.ir.ExprId> = .None
+    let steps: u64 = 0
+    while steps < 32 {
+        steps += 1
+        match program.exprs[cur.index].kind {
+            .Property { receiver, .. } | .MethodCall { receiver, .. } => {
+                if warn_on_infer.contains(cur) && !is_known_interop_receiver(program, receiver, narrowed) {
+                    root = .Some(cur)
+                    cur = receiver
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    root
+}
+
+priv fn walk_infer_warnings(
+    program: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId,
+    source_index: u64,
+    warn_on_infer: Set<light_cljs.ir.ExprId>,
+    narrowed: Map<light_cljs.ir.LocalId, u8>,
+    mut root_order: Vec<light_cljs.ir.ExprId>,
+    mut root_seen: Set<light_cljs.ir.ExprId>,
+    mut root_chains: Map<light_cljs.ir.ExprId, Vec<str>>,
+    depth: u64
+) {
+    if depth > 128 { return }
+    let expr = program.exprs[id.index]
+    match expr.kind {
+        .Property { receiver, .. } => {
+            if expr.source_index == source_index && warn_on_infer.contains(id) && !is_known_interop_receiver(program, receiver, narrowed) {
+                if interop_unknown_root(program, id, warn_on_infer, narrowed) is .Some(root_id) {
+                    if root_seen.insert(root_id) {
+                        root_order.push(root_id)
+                    }
+                    if root_id != id {
+                        let label = format_interop_expr_label(program, id, 0)
+                        let existing = root_chains.remove(root_id) ?? []
+                        if !existing.contains(label) { existing.push(move label) }
+                        root_chains.insert(root_id, move existing)
+                    }
+                }
+            }
+            walk_infer_warnings(program, receiver, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+        }
+        .MethodCall { receiver, args, .. } => {
+            if expr.source_index == source_index && warn_on_infer.contains(id) && !is_known_interop_receiver(program, receiver, narrowed) {
+                if interop_unknown_root(program, id, warn_on_infer, narrowed) is .Some(root_id) {
+                    if root_seen.insert(root_id) {
+                        root_order.push(root_id)
+                    }
+                    if root_id != id {
+                        let label = format_interop_expr_label(program, id, 0)
+                        let existing = root_chains.remove(root_id) ?? []
+                        if !existing.contains(label) { existing.push(move label) }
+                        root_chains.insert(root_id, move existing)
+                    }
+                }
+            }
+            walk_infer_warnings(program, receiver, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            let arg_s = program.expr_slice(args)
+            for i in 0..arg_s.len() {
+                walk_infer_warnings(program, arg_s[i], source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .If { test_expr, yes, no } => {
+            walk_infer_warnings(program, test_expr, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            let (yes_n, no_n) = extract_infer_narrowing(program, test_expr)
+            let yn = if yes_n.is_empty() { clone_u8_map(narrowed) } else {
+                let m = clone_u8_map(narrowed)
+                for p in yes_n { m.insert(p.0, p.1) }
+                m
+            }
+            let nn = if no_n.is_empty() { clone_u8_map(narrowed) } else {
+                let m = clone_u8_map(narrowed)
+                for p in no_n { m.insert(p.0, p.1) }
+                m
+            }
+            walk_infer_warnings(program, yes, source_index, warn_on_infer, yn, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            walk_infer_warnings(program, no, source_index, warn_on_infer, nn, mut root_order, mut root_seen, mut root_chains, depth + 1)
+        }
+        .Let { bindings, body } | .Loop { bindings, body, .. } | .LetFn { bindings, body } => {
+            let local_env = clone_u8_map(narrowed)
+            let b_s = program.local_init_slice(bindings)
+            for i in 0..b_s.len() {
+                walk_infer_warnings(program, b_s[i].init, source_index, warn_on_infer, local_env, mut root_order, mut root_seen, mut root_chains, depth + 1)
+                let dt = diagnostic_type(program, b_s[i].init, local_env, 0)
+                if dt != 0 && (dt & diag_any()) == 0 {
+                    local_env.insert(b_s[i].local, dt)
+                }
+            }
+            walk_infer_warnings(program, body, source_index, warn_on_infer, local_env, mut root_order, mut root_seen, mut root_chains, depth + 1)
+        }
+        .Fn(fid) => {
+            let methods = program.fn_data(fid).methods.view_of()
+            for mi in 0..methods.len() {
+                walk_infer_warnings(program, methods[mi].body, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .Def { init, .. } => {
+            if init.to_opt() is .Some(init_id) {
+                walk_infer_warnings(program, init_id, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .Do(items) | .Vector(items) | .List(items) | .Map(items) | .LiteralMap(items) | .Set(items) | .LiteralSet(items) => {
+            let xs = program.expr_slice(items)
+            for i in 0..xs.len() {
+                walk_infer_warnings(program, xs[i], source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .Call { callee, args } => {
+            walk_infer_warnings(program, callee, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            let arg_s = program.expr_slice(args)
+            for i in 0..arg_s.len() {
+                walk_infer_warnings(program, arg_s[i], source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .Construct { callee, args } => {
+            walk_infer_warnings(program, callee, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            let arg_s = program.expr_slice(args)
+            for i in 0..arg_s.len() {
+                walk_infer_warnings(program, arg_s[i], source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            walk_infer_warnings(program, test_expr, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            let bs = program.expr_pair_slice(branches)
+            for i in 0..bs.len() {
+                walk_infer_warnings(program, bs[i].second, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+            if default_branch.to_opt() is .Some(db) {
+                walk_infer_warnings(program, db, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .Try(tid) => {
+            let td = program.try_data(tid)
+            walk_infer_warnings(program, td.body, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            for i in 0..td.catches.len() {
+                walk_infer_warnings(program, td.catches[i].body, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+            if td.finally_expr is .Some(fe) {
+                walk_infer_warnings(program, fe, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .WithMeta { value, .. } | .BooleanHint(value) | .Throw(value) | .Await(value) | .ThisAs { body: value, .. } | .NamespaceView { value, .. } | .DefinitionTest { value, .. } | .Var { value, .. } => {
+            walk_infer_warnings(program, value, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+        }
+        .SetGlobal { target, value } => {
+            walk_infer_warnings(program, target, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            walk_infer_warnings(program, value, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+        }
+        .Recur { args, .. } => {
+            let xs = program.expr_slice(args)
+            for i in 0..xs.len() {
+                walk_infer_warnings(program, xs[i], source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .JsIndex { receiver, indices } => {
+            walk_infer_warnings(program, receiver, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            let xs = program.expr_slice(indices)
+            for i in 0..xs.len() {
+                walk_infer_warnings(program, xs[i], source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .JsTemplate(tid) => {
+            let xs = program.expr_slice(program.js_template_data(tid).args)
+            for i in 0..xs.len() {
+                walk_infer_warnings(program, xs[i], source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        .Assert { test_expr, message, .. } => {
+            walk_infer_warnings(program, test_expr, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            if message.to_opt() is .Some(m) {
+                walk_infer_warnings(program, m, source_index, warn_on_infer, narrowed, mut root_order, mut root_seen, mut root_chains, depth + 1)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_infer_warnings(
+    program: light_cljs.ir.Program,
+    ranges: [ExprRange],
+    source_index: u64,
+    warn_on_infer: Set<light_cljs.ir.ExprId>,
+    base_locals: Map<light_cljs.ir.LocalId, u8>,
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>
+) {
+    let has_child: Set<u64> = Set.new()
+    let pending: Vec<light_cljs.ir.ExprId> = []
+    for ri in 0..ranges.len() {
+        let r = ranges[ri]
+        for ei in r.start..r.end {
+            pending.clear()
+            light_cljs.program_fragment.push_children_fast(program, program.exprs[ei].kind, mut pending)
+            for pi in 0..pending.len() {
+                let _ = has_child.insert(pending[pi].index)
+            }
+        }
+    }
+    let root_order: Vec<light_cljs.ir.ExprId> = []
+    let root_seen: Set<light_cljs.ir.ExprId> = Set.new()
+    let root_chains: Map<light_cljs.ir.ExprId, Vec<str>> = Map.new()
+    for ri in 0..ranges.len() {
+        let r = ranges[ri]
+        for ei in r.start..r.end {
+            if !has_child.contains(ei) {
+                walk_infer_warnings(
+                    program,
+                    light_cljs.ir.ExprId { index: ei },
+                    source_index,
+                    warn_on_infer,
+                    base_locals,
+                    mut root_order,
+                    mut root_seen,
+                    mut root_chains,
+                    0
+                )
+            }
+        }
+    }
+    for i in 0..root_order.len() {
+        let rid = root_order[i]
+        let expr = program.exprs[rid.index]
+        let recv_name = match expr.kind {
+            .Property { receiver, .. } | .MethodCall { receiver, .. } => root_binding_name(program, receiver, 0)
+            _ => "<expr>"
+        }
+        let chained = root_chains.remove(rid) ?? []
+        let diag = katamari.types.explain.InteropChainDiag {
+            root_binding: recv_name.clone()
+            root_expr: format_interop_expr_label(program, rid, 0)
+            root_reason: "unknown receiver type"
+            root_span: katamari.types.domain.SourceSpan {
+                file: ""
+                start: expr.span.start
+                end: expr.span.end
+                line: 1
+                col: 1
+                label: recv_name.clone()
+            }
+            chained_exprs: move chained
+            narrowing_hint: .Some("add a type hint (^string $recv_name) or guard with (when (string? $recv_name) ...)")
+        }
+        warnings.push(light_cljs.ir.AnalysisWarning {
+            kind: "infer-warning",
+            message: katamari.types.explain.format_interop_chain(diag),
+            span: expr.span,
+            source_index: expr.source_index,
+            file: .None,
+            line: 0,
+            col: 0,
+            has_line_col: false,
+            compile_half: expr.compile_half
+        })
     }
 }
 

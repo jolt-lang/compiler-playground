@@ -1,0 +1,839 @@
+namespace light_cljs.katamari_types_tests
+
+// End-to-end and unit tests for Wave 2 Katamari integration in light-cljs:
+// - Flagship correlated map inference (event / label? / label-lengths)
+// - case narrowing, aliases, destructuring, arbitrary callers, escaping vectors
+// - Helper projection summaries (`payload`)
+// - Jolt IR visitor workload & annotation-free producer+consumer mismatches
+// - Broken sample ("71" JS coercion) diagnostic
+// - Optional katamari.types contracts (`def`, `::t/sig`, `check`, `valid?`,
+//   `validate!`, `hole`, `::t/warn-on`)
+// - Malli importer (`katamari.types.malli`) runtime tests
+// - Negative/soundness cases, private-buffer exception order, `in-bounds?`
+// - `*warn-on-infer*` scoping, grouped interop chains, and byte-identical JS
+
+priv fn compile_prepared(
+    src: str,
+    level: light_cljs.opt_level.OptimizationLevel,
+    pseudo_names: bool,
+    no_katamari_opt: bool,
+    export_names: [str]
+) -> (light_cljs.application.PreparedApplication, str) {
+    let .Ok(tree) = try light_cljs.parser.parse(src) else {
+        assert false
+        let empty = light_cljs.ir.Program.new()
+        let opts = light_cljs.application.ApplicationOptions.new(level)
+        let ctx = light_cljs.application.PrepareContext.for_level(level, false)
+        return (light_cljs.application.prepare_owned_application_ctx(move empty, opts, ctx), "")
+    }
+    let .Ok(prog) = try light_cljs.analyzer.analyze(src, tree) else {
+        assert false
+        let empty = light_cljs.ir.Program.new()
+        let opts = light_cljs.application.ApplicationOptions.new(level)
+        let ctx = light_cljs.application.PrepareContext.for_level(level, false)
+        return (light_cljs.application.prepare_owned_application_ctx(move empty, opts, ctx), "")
+    }
+    let opts = light_cljs.application.ApplicationOptions.new(level)
+    opts.pseudo_names = pseudo_names
+    opts.no_katamari_opt = no_katamari_opt
+    for en in export_names {
+        for gi in 0..prog.globals.len() {
+            if prog.globals[gi].name == en {
+                opts.exports.push(light_cljs.ir.GlobalId { index: gi })
+            }
+        }
+    }
+    let ctx = light_cljs.application.PrepareContext.for_level(level, false)
+    let prepared = light_cljs.application.prepare_owned_application_ctx(move prog, opts, ctx)
+    let js = prepared.emit_js_ctx(ctx)
+    (move prepared, move js)
+}
+
+priv fn compile_ns_prepared(
+    files: [(str, str)],
+    entry: str,
+    level: light_cljs.opt_level.OptimizationLevel,
+    pseudo_names: bool,
+    no_katamari_opt: bool,
+    assertions_enabled: bool,
+    export_names: [str]
+) -> (light_cljs.application.PreparedApplication, str, Vec<light_cljs.ir.AnalysisWarning>) needs { std.sys.Fs } {
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled
+        scope_override: .None
+        trace_enabled: false
+        macro_memory_limit: .None
+    }
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let compiled = provide { std.tasks.Tasks.Deterministic } {
+        light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg) catch {
+            err => {
+                dbg(err.format())
+                assert false
+                let empty = light_cljs.ir.Program.new()
+                let opts = light_cljs.application.ApplicationOptions.new(level)
+                let ctx = light_cljs.application.PrepareContext.for_level(level, false)
+                return (light_cljs.application.prepare_owned_application_ctx(move empty, opts, ctx), "", [])
+            }
+        }
+    }
+    let warnings = compiled.warnings
+    let opts = light_cljs.application.ApplicationOptions.new(level)
+    opts.pseudo_names = pseudo_names
+    opts.no_katamari_opt = no_katamari_opt
+    for en in export_names {
+        for gi in 0..compiled.program.globals.len() {
+            if compiled.program.globals[gi].name == en {
+                opts.exports.push(light_cljs.ir.GlobalId { index: gi })
+            }
+        }
+    }
+    let ctx = light_cljs.application.PrepareContext.for_level(level, false)
+    let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, opts, ctx)
+    let js = prepared.emit_js_ctx(ctx)
+    (move prepared, move js, move warnings)
+}
+
+priv fn analyze_warnings_single(src: str) -> Vec<light_cljs.ir.AnalysisWarning> {
+    let .Ok(tree) = try light_cljs.parser.parse(src) else { assert false; return [] }
+    let aopts = light_cljs.analyzer.default_options()
+    let .Ok(res) = try light_cljs.analyzer.analyze_named_with_warnings("<infer-test>.cljs", src, tree, aopts, .None, true) else {
+        assert false
+        return []
+    }
+    res.warnings
+}
+
+priv fn analyze_warnings_ns(files: [(str, str)], entry: str) -> Vec<light_cljs.ir.AnalysisWarning> needs { std.sys.Fs } {
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: true
+        scope_override: .None
+        trace_enabled: false
+        macro_memory_limit: .None
+    }
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let compiled = provide { std.tasks.Tasks.Deterministic } {
+        light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg) catch {
+            err => {
+                dbg(err.format())
+                assert false
+                return []
+            }
+        }
+    }
+    compiled.warnings
+}
+
+priv fn run_node(label: str, js: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tmp = std.r#test.TempDir.with_prefix("katamari-cljs-") catch {
+        std.sys.IoError { kind, .. } => {
+            dbg(kind.message())
+            assert false
+            return ""
+        }
+    }
+    let script_path = "${tmp.path()}/run.js"
+    try {
+        std.sys.write_text(script_path, js)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            tmp.close_quiet()
+            dbg(kind.message())
+            assert false
+            return ""
+        }
+    }
+    let cmd = std.sys.command("node")
+    cmd.timeout_ns = 15_000_000_000
+    std.sys.arg(mut cmd, script_path)
+    let out = std.sys.run_bytes(cmd, 131072) catch {
+        std.sys.IoError { kind, .. } => {
+            tmp.close_quiet()
+            dbg(kind.message())
+            assert false
+            return ""
+        }
+    }
+    tmp.close_quiet()
+    if out.spawn is .Some(err) {
+        dbg(err.kind.message())
+        assert false
+        return ""
+    }
+    if out.timed_out {
+        dbg("node timed out")
+        assert false
+        return ""
+    }
+    let stderr = std.text.from_utf8_slice(out.stderr.view_of()) ?? ""
+    let stdout = std.text.from_utf8_slice(out.stdout.view_of()) ?? ""
+    if !(out.status is .Code { code } && code == 0) {
+        dbg(label.clone())
+        dbg(stderr)
+        dbg(stdout)
+        assert false
+        return ""
+    }
+    stdout.trim()
+}
+
+priv fn has_diag_kind(r: light_cljs.katamari_infer.KatamariReport, kind: light_cljs.katamari_infer.KatamariDiagKind) -> bool {
+    for d in r.diagnostics {
+        if d.kind == kind { return true }
+    }
+    false
+}
+
+priv fn count_infer_warnings(ws: [light_cljs.ir.AnalysisWarning]) -> u64 {
+    let n: u64 = 0
+    for w in ws {
+        if w.kind == "infer-warning" { n += 1 }
+    }
+    n
+}
+
+priv fn global_return_text(r: light_cljs.katamari_infer.KatamariReport, prog: light_cljs.ir.Program, name: str) -> str {
+    match r.return_val_of_global_name(prog, name) {
+        .Some(v) => katamari.types.domain.format(r.arena, v)
+        .None => ""
+    }
+}
+
+priv fn global_val_text(r: light_cljs.katamari_infer.KatamariReport, prog: light_cljs.ir.Program, name: str) -> str {
+    match r.val_of_global_name(prog, name) {
+        .Some(v) => katamari.types.domain.format(r.arena, v)
+        .None => ""
+    }
+}
+
+// =============================================================================
+// 1. Flagship event / label? / label-lengths pipeline
+// =============================================================================
+
+test "katamari flagship event label-lengths infers maps lowers length and private buffer" {
+    provide { std.sys.Host } {
+    let src = "
+(defn event [i]
+  (if (even? i)
+    {:kind :label :value (nth [\"one\" \"\" \"hi\"] (mod i 3))}
+    {:kind :sample :value (bit-and (long i) 1023)}))
+(defn label? [e] (= :label (:kind e)))
+(defn label-lengths [n]
+  (mapv (fn [e] (count (:value e)))
+        (filterv label?
+                 (mapv event (range n)))))
+(js/console.log (pr-str (label-lengths 6)))
+"
+    let (prepared, js) = compile_prepared(src, .Advanced, true, false, [])
+    assert js.contains(".length")
+    assert js.contains("bufToVector")
+    assert js.contains("bufFiltervInPlace")
+    assert js.contains("bufMapv")
+    assert !js.contains("countSite")
+    let out = run_node("flagship-label-lengths", js)
+    assert out == "[3 2 0]"
+
+    // Check inferred return types and explain report.
+    let ev_ret = global_return_text(prepared.katamari, prepared.program, "event")
+    assert ev_ret.contains(":label")
+    assert ev_ret.contains(":sample")
+    assert ev_ret.contains("0..1023")
+    let ll_ret = global_return_text(prepared.katamari, prepared.program, "label-lengths")
+    assert ll_ret.contains("vector")
+    assert ll_ret.contains("0..")
+    let explain = prepared.katamari.format_explain()
+    assert explain.contains("label-lengths")
+    assert explain.contains("bufToVector")
+
+    // --no-katamari-opt runs inference & explain while disabling Katamari codegen rewrites.
+    let (prep_no_opt, js_no_opt) = compile_prepared(src, .Advanced, true, true, [])
+    assert !js_no_opt.contains("bufToVector")
+    assert !js_no_opt.contains("bufFiltervInPlace")
+    assert prep_no_opt.katamari.format_explain().contains("label-lengths")
+    assert run_node("flagship-no-opt", js_no_opt) == "[3 2 0]"
+    }
+}
+
+// =============================================================================
+// 2. case narrowing, aliases, destructuring, arbitrary caller, escaping vector
+// =============================================================================
+
+test "katamari case narrowing aliases destructuring arbitrary caller and escaping vector" {
+    provide { std.sys.Host } {
+    let src_direct = "
+(defn event [i]
+  (if (even? i)
+    {:kind :label :value \"abc\"}
+    {:kind :sample :value (bit-and (long i) 1023)}))
+(defn describe-direct [e]
+  (case (:kind e)
+    :label (count (:value e))
+    :sample (inc (:value e))
+    0))
+(def r1 (describe-direct (event 0)))
+(def r2 (describe-direct (event 1)))
+(js/console.log (pr-str [r1 r2]))
+"
+    let (p_direct, js_direct) = compile_prepared(src_direct, .Advanced, true, false, [])
+    assert run_node("case-direct", js_direct) == "[3 2]"
+    assert global_val_text(p_direct.katamari, p_direct.program, "r1").contains("int")
+    assert global_val_text(p_direct.katamari, p_direct.program, "r2").contains("int")
+
+    let src_alias = "
+(defn event [i]
+  (if (even? i)
+    {:kind :label :value \"hello\"}
+    {:kind :sample :value (bit-and (long i) 1023)}))
+(defn describe-alias [e]
+  (let [k (:kind e)]
+    (case k
+      :label (count (:value e))
+      :sample (inc (:value e))
+      0)))
+(def r1 (describe-alias (event 0)))
+(def r2 (describe-alias (event 1)))
+(js/console.log (pr-str [r1 r2]))
+"
+    let (p_alias, js_alias) = compile_prepared(src_alias, .Advanced, true, false, [])
+    assert run_node("case-alias", js_alias) == "[5 2]"
+    assert global_val_text(p_alias.katamari, p_alias.program, "r1").contains("int")
+    assert global_val_text(p_alias.katamari, p_alias.program, "r2").contains("int")
+
+    let src_destruct = "
+(defn event [i]
+  (if (even? i)
+    {:kind :label :value \"xy\"}
+    {:kind :sample :value (bit-and (long i) 1023)}))
+(defn describe-d [e]
+  (let [{:keys [kind value]} e]
+    (case kind
+      :label (count value)
+      :sample (inc value)
+      0)))
+(js/console.log (pr-str [(describe-d (event 0)) (describe-d (event 1))]))
+"
+    let (_, js_destruct) = compile_prepared(src_destruct, .Advanced, true, false, [])
+    assert run_node("case-destruct", js_destruct) == "[2 2]"
+
+    // Arbitrary caller `{:kind :label :value [1 2]}` passes label? and counts to 2.
+    let src_arb = "
+(defn label? [e] (= :label (:kind e)))
+(defn count-labels [xs] (mapv (fn [e] (count (:value e))) (filterv label? xs)))
+(js/console.log (pr-str (count-labels [{:kind :label :value [1 2]} {:kind :other :value \"no\"}])))
+"
+    let (_, js_arb) = compile_prepared(src_arb, .Advanced, true, false, ["count-labels"])
+    assert run_node("arbitrary-caller", js_arb) == "[2]"
+
+    // Escaping vector between separately exported producer and consumer keeps sound generic count.
+    let src_esc = "
+(defn make-events [n]
+  (mapv (fn [i] (if (even? i) {:kind :label :value \"ok\"} {:kind :sample :value 1})) (range n)))
+(defn count-vals [xs]
+  (mapv (fn [e] (count (:value e))) (filterv (fn [e] (= :label (:kind e))) xs)))
+(js/console.log (pr-str (count-vals (conj (make-events 2) {:kind :label :value [1 2 3]}))))
+"
+    let (_, js_esc) = compile_prepared(src_esc, .Advanced, true, false, ["make-events", "count-vals"])
+    assert js_esc.contains("countSite")
+    assert run_node("escaping-vector", js_esc) == "[2 3]"
+    }
+}
+
+// =============================================================================
+// 3. Helper projection summary `payload`
+// =============================================================================
+
+test "katamari helper projection summary payload specializes per call site" {
+    provide { std.sys.Host } {
+    let src = "
+(defn payload [e] (:value e))
+(def s-val (payload {:kind :label :value \"hi\"}))
+(def n-val (payload {:kind :sample :value (bit-and (long 7) 1023)}))
+(def nil-val (payload {}))
+(js/console.log (pr-str [s-val n-val nil-val]))
+"
+    let (prepared, js) = compile_prepared(src, .Advanced, true, false, [])
+    assert run_node("payload-helper", js) == "[\"hi\" 7 nil]"
+    let s_txt = global_val_text(prepared.katamari, prepared.program, "s-val")
+    assert s_txt.contains("hi") || s_txt.contains("string")
+    let n_txt = global_val_text(prepared.katamari, prepared.program, "n-val")
+    assert n_txt.contains("int<7>")
+    let nil_txt = global_val_text(prepared.katamari, prepared.program, "nil-val")
+    assert nil_txt.contains("nil")
+    }
+}
+
+// =============================================================================
+// 4. Jolt IR visitor workload + `:argv` rename + broken sample "71" diag
+// =============================================================================
+
+test "katamari jolt ir visitor detects renamed key and allows extra fields" {
+    provide { std.sys.Host } {
+    let src_ok = "
+(defn make-node [k]
+  (if (= k 0)
+    {:op :invoke :args [\"a\" \"b\"] :meta-extra 99}
+    {:op :const :val 42 :extra true}))
+(defn visit-node [n]
+  (case (:op n)
+    :invoke (count (:args n))
+    :const (:val n)
+    0))
+(js/console.log (pr-str [(visit-node (make-node 0)) (visit-node (make-node 1))]))
+"
+    let (p_ok, js_ok) = compile_prepared(src_ok, .Advanced, true, false, [])
+    assert !has_diag_kind(p_ok.katamari, .ProducerConsumerMismatch)
+    assert run_node("jolt-ir-ok", js_ok) == "[2 42]"
+
+    let src_bad = "
+(defn make-invoke [] {:op :invoke :argv [\"a\" \"b\"]})
+(defn read-args [n]
+  (if (= :invoke (:op n))
+    (count (:args n))
+    0))
+(js/console.log (pr-str (read-args (make-invoke))))
+"
+    let (p_bad, _) = compile_prepared(src_bad, .Advanced, true, false, [])
+    let found_argv = false
+    for d in p_bad.katamari.diagnostics {
+        if d.kind == .ProducerConsumerMismatch
+            && d.message.contains(":args")
+            && d.message.contains("make-invoke")
+            && d.message.contains("read-args") {
+            found_argv = true
+        }
+    }
+    assert found_argv
+    }
+}
+
+test "katamari broken sample string value into inc reports 71 coercion" {
+    provide { std.sys.Host } {
+    let src = "
+(defn make-sample [] {:kind :sample :value \"7\"})
+(defn bump [e]
+  (if (= :sample (:kind e))
+    (inc (:value e))
+    0))
+(js/console.log (pr-str (bump (make-sample))))
+"
+    let (prepared, js) = compile_prepared(src, .Advanced, true, false, [])
+    assert run_node("broken-sample-71", js) == "\"71\""
+    let found = false
+    for d in prepared.katamari.diagnostics {
+        if d.kind == .ProducerConsumerMismatch
+            && d.message.contains("light-cljs returns \"71\" via JS + coercion")
+            && d.message.contains("make-sample")
+            && d.message.contains("bump") {
+            found = true
+        }
+    }
+    assert found
+    }
+}
+
+// =============================================================================
+// 5. Optional katamari.types contracts, t/check, t/valid?, t/validate!, t/hole, ::t/warn-on
+// =============================================================================
+
+test "katamari optional contracts check skus first-sku t-check and t-hole" {
+    provide { std.sys.Host } {
+    // Valid contracts: Line, Order, NonEmptyOrder, skus (:infer & explicit), first-sku with :min 1.
+    let src_ok = "
+(ns app.orders
+  (:require [katamari.types :as t]))
+
+(t/def Line [:map [:sku :string] [:qty [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector Line]]])
+(t/def NonEmptyOrder [:map [:id :int] [:items [:vector {:min 1} Line]]])
+
+(defn ^{::t/sig [:-> Order :infer]} skus-infer [order]
+  (mapv :sku (:items order)))
+
+(defn ^{::t/sig [:-> Order [:vector :string]]} skus [order]
+  (mapv :sku (:items order)))
+
+(defn ^{::t/sig [:-> NonEmptyOrder :string]} first-sku [order]
+  (t/check :string (:sku (first (:items order)))))
+
+(def sample-order {:id 1 :items [{:sku \"A1\" :qty 2} {:sku \"B2\" :qty 1}]})
+(js/console.log (pr-str [(skus-infer sample-order) (skus sample-order) (first-sku sample-order)]))
+"
+    let (p_ok, js_ok, _) = compile_ns_prepared([("app/orders.cljs", src_ok)], "app.orders", .Advanced, true, false, false, [])
+    assert !p_ok.katamari.has_errors()
+    assert run_node("orders-ok", js_ok) == "[[\"A1\" \"B2\"] [\"A1\" \"B2\"] \"A1\"]"
+
+    // first-sku without :min 1 fails with concrete {:id 1 :items []} counterexample.
+    let src_bad_first = "
+(ns app.orders-bad
+  (:require [katamari.types :as t]))
+
+(t/def Line [:map [:sku :string] [:qty [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector Line]]])
+
+(defn ^{::t/sig [:-> Order :string]} first-sku [order]
+  (:sku (first (:items order))))
+"
+    let (p_bad_first, _, _) = compile_ns_prepared([("app/orders_bad.cljs", src_bad_first)], "app.orders-bad", .Advanced, true, false, false, [])
+    assert p_bad_first.katamari.has_errors()
+    let has_ce = false
+    for d in p_bad_first.katamari.diagnostics {
+        if d.kind == .ContractMismatch && d.counterexample.contains("{:id 1 :items []}") {
+            has_ce = true
+        }
+    }
+    assert has_ce
+
+    // Unproved t/check fails compilation.
+    let src_bad_check = "
+(ns app.check-bad
+  (:require [katamari.types :as t]))
+
+(defn f [x] (t/check :string x))
+(js/console.log (f 42))
+"
+    let (p_bad_check, _, _) = compile_ns_prepared([("app/check_bad.cljs", src_bad_check)], "app.check-bad", .Advanced, true, false, false, [])
+    assert p_bad_check.katamari.has_errors()
+    assert has_diag_kind(p_bad_check.katamari, .CheckFailed)
+
+    // t/hole :project reports Line -> string and suggests :sku; stops compilation.
+    let src_hole = "
+(ns app.hole-test
+  (:require [katamari.types :as t]))
+
+(t/def Line [:map [:sku :string] [:qty [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector Line]]])
+
+(defn ^{::t/sig [:-> Order [:vector :string]]} skus [order]
+  (mapv (t/hole :project) (:items order)))
+"
+    let (p_hole, _, _) = compile_ns_prepared([("app/hole_test.cljs", src_hole)], "app.hole-test", .Advanced, true, false, false, [])
+    assert p_hole.katamari.has_errors()
+    let found_hole = false
+    for d in p_hole.katamari.diagnostics {
+        if d.kind == .UnresolvedHole && d.message.contains("Line") && d.message.contains("string") && d.message.contains(":sku") {
+            found_hole = true
+        }
+    }
+    assert found_hole
+
+    // t/hole with :infer leaves return open.
+    let src_hole_open = "
+(ns app.hole-open
+  (:require [katamari.types :as t]))
+
+(t/def Line [:map [:sku :string] [:qty [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector Line]]])
+
+(defn ^{::t/sig [:-> Order :infer]} skus [order]
+  (mapv (t/hole :project) (:items order)))
+"
+    let (p_hole_open, _, _) = compile_ns_prepared([("app/hole_open.cljs", src_hole_open)], "app.hole-open", .Advanced, true, false, false, [])
+    assert p_hole_open.katamari.has_errors()
+    let found_open = false
+    for d in p_hole_open.katamari.diagnostics {
+        if d.kind == .UnresolvedHole {
+            if d.hole_solution is .Some(sol) && sol.is_open {
+                found_open = true
+            }
+        }
+    }
+    assert found_open
+    }
+}
+
+test "katamari validate! stays active in release builds and elides proven internal callers" {
+    provide { std.sys.Host } {
+    let src = "
+(ns app.release-val
+  (:require [katamari.types :as t]))
+
+(t/def Line [:map [:sku :string] [:qty [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector {:min 1} Line]]])
+
+(defn ^{::t/sig [:-> Order :string]} first-sku [order]
+  (:sku (first (:items order))))
+
+(def proven-res (first-sku {:id 1 :items [{:sku \"OK\" :qty 1}]}))
+(def bad-caught
+  (try
+    (t/validate! Order {:id 1 :items [{:sku \"OK\" :qty 0}]})
+    :no-throw
+    (catch :default e
+      (str (:reason (ex-data e))))))
+(def valid-ok (t/valid? Order {:id 1 :items [{:sku \"OK\" :qty 1}]}))
+(def valid-bad (t/valid? Order {:id 1 :items []}))
+(def wrapper-caught
+  (try
+    (first-sku (js/JSON.parse \"{\\\"id\\\":1}\"))
+    :no-throw
+    (catch :default e
+      \"wrapped-throw\")))
+(js/console.log (pr-str [proven-res (boolean (re-find #\"minimum 1\" bad-caught)) valid-ok valid-bad wrapper-caught]))
+"
+    let (_, js, _) = compile_ns_prepared(
+        [("app/release_val.cljs", src)],
+        "app.release-val",
+        .Advanced,
+        true,
+        false,
+        false,
+        ["first-sku"]
+    )
+    assert js.contains("unchecked")
+    let out = run_node("validate-release", js)
+    assert out == "[\"OK\" true true false \"wrapped-throw\"]"
+    }
+}
+
+test "katamari warn-on emits focused interop and generic dispatch diagnostics" {
+    provide { std.sys.Host } {
+    let src = "
+(ns app.warn-on
+  (:require [katamari.types :as t]))
+
+(defn ^{::t/warn-on #{:dynamic-interop :generic-dispatch}} noisy [x]
+  (+ (.-length x) (count x)))
+(defn quiet [x]
+  (count x))
+(js/console.log (pr-str [(noisy \"abc\") (quiet \"ab\")]))
+"
+    let (prepared, js, _) = compile_ns_prepared([("app/warn_on.cljs", src)], "app.warn-on", .Advanced, true, false, false, ["noisy", "quiet"])
+    assert has_diag_kind(prepared.katamari, .WarnDynamicInterop)
+    assert has_diag_kind(prepared.katamari, .WarnGenericDispatch)
+    assert run_node("warn-on", js) == "[6 2]"
+    }
+}
+
+// =============================================================================
+// 6. Malli importer runtime tests
+// =============================================================================
+
+test "katamari malli importer handles orders and logseq patterns and reports unsupported paths" {
+    provide { std.sys.Host } {
+    let src = "
+(ns app.malli-test
+  (:require [katamari.types.malli :as m]))
+
+(def orders-src \"(def Order [:map {:closed true} [:id :int] [:items [:vector {:min 1} [:map [:sku string?] [:qty [:int {:min 1}]]]]]])\")
+(def orders-res (m/import-source orders-src))
+
+(def logseq-src \"(def Block [:map [:uuid string?] [:tag [:re #\\\"[a-z]+\\\"]] [:age (m/decoder :int mt/string-transformer)] [:check (fn [x] (pos? x))]])\")
+(def logseq-res (m/import-source logseq-src))
+
+(js/console.log (pr-str {:orders-ok (and (not (nil? (:emitted-source orders-res))) (empty? (:findings orders-res)))
+                         :orders-has-closed (boolean (re-find #\":closed true\" (:emitted-source orders-res)))
+                         :logseq-finding-count (count (:findings logseq-res))
+                         :has-re (boolean (some #(= (:kind %) :unsupported-predicate) (:findings logseq-res)))
+                         :has-dec (boolean (some #(= (:kind %) :unsupported-decoder) (:findings logseq-res)))
+                         :has-age-path (boolean (some #(re-find #\":age\" (:path %)) (:findings logseq-res)))}))
+"
+    let (_, js, _) = compile_ns_prepared([("app/malli_test.cljs", src)], "app.malli-test", .Prepare, true, true, true, [])
+    let out = run_node("malli-importer", js)
+    assert out == "{:orders-ok true, :orders-has-closed true, :logseq-finding-count 4, :has-re true, :has-dec true, :has-age-path true}"
+    }
+}
+
+// =============================================================================
+// 7. Negative / soundness cases, exception order, and in-bounds?
+// =============================================================================
+
+test "katamari soundness permission predicate assoc dissoc redefinition and saved intermediate" {
+    provide { std.sys.Host } {
+    // Permission-guarded `and` predicate keeps exact_neg=false so labels are not dropped on false branch.
+    let src_perm = "
+(defn allowed? [e] (= 0 (mod (count (:value e)) 2)))
+(defn permitted-label? [e] (and (= :label (:kind e)) (allowed? e)))
+(defn event [i]
+  (if (even? i)
+    {:kind :label :value \"ab\"}
+    {:kind :sample :value 5}))
+(defn pick [e]
+  (if (permitted-label? e)
+    (:value e)
+    (:value e)))
+(def res (pick (event 0)))
+(js/console.log (pr-str res))
+"
+    let (p_perm, js_perm) = compile_prepared(src_perm, .Advanced, true, false, [])
+    assert run_node("perm-pred", js_perm) == "\"ab\""
+    let res_txt = global_val_text(p_perm.katamari, p_perm.program, "res")
+    assert res_txt.contains("ab") || res_txt.contains("string")
+
+    // assoc/dissoc recompute keys; absent vs nil vs false remain distinct.
+    let src_assoc = "
+(def base {:kind :label :value \"hi\" :flag false})
+(def rewritten (assoc (dissoc base :value) :kind :sample :value 9))
+(js/console.log (pr-str [(:kind rewritten) (:value rewritten) (:missing rewritten) (:flag rewritten)]))
+"
+    let (p_assoc, js_assoc) = compile_prepared(src_assoc, .Advanced, true, false, [])
+    assert run_node("assoc-dissoc", js_assoc) == "[:sample 9 nil false]"
+    assert global_val_text(p_assoc.katamari, p_assoc.program, "rewritten").contains(":sample")
+
+    // Redefined predicate invalidates summary and keeps generic path.
+    let src_redef = "
+(defn label? [e] (= :label (:kind e)))
+(set! label? (fn [e] true))
+(defn go [xs] (mapv (fn [e] (count (:value e))) (filterv label? xs)))
+(js/console.log (pr-str (go [{:kind :label :value \"ab\"} {:kind :other :value [1 2 3]}])))
+"
+    let (_, js_redef) = compile_prepared(src_redef, .Advanced, true, false, ["go"])
+    assert js_redef.contains("countSite")
+    assert run_node("redefined-pred", js_redef) == "[2 3]"
+
+    // Saved intermediate disables private-buffer reuse.
+    let src_saved = "
+(defn run-saved [xs]
+  (let [s1 (mapv inc xs)
+        s2 (filterv even? s1)]
+    [(count s1) (mapv str s2)]))
+(js/console.log (pr-str (run-saved [1 2 3 4])))
+"
+    let (_, js_saved) = compile_prepared(src_saved, .Advanced, true, false, ["run-saved"])
+    assert !js_saved.contains("bufFiltervInPlace")
+    assert run_node("saved-intermediate", js_saved) == "[4 [\"2\" \"4\"]]"
+    }
+}
+
+test "katamari private buffer preserves callback order and first exception across stages" {
+    provide { std.sys.Host } {
+    let make_src: fn(u64) -> str = { fail_stage =>
+        "
+(def log (atom []))
+(defn s1 [x]
+  (swap! log conj [:s1 x])
+  (if (and (= $fail_stage 1) (= x 2)) (throw (js/Error. \"boom-1\")) (inc x)))
+(defn s2 [x]
+  (swap! log conj [:s2 x])
+  (if (and (= $fail_stage 2) (= x 3)) (throw (js/Error. \"boom-2\")) (even? x)))
+(defn s3 [x]
+  (swap! log conj [:s3 x])
+  (if (and (= $fail_stage 3) (= x 2)) (throw (js/Error. \"boom-3\")) (* x 10)))
+(def res
+  (try
+    (mapv s3 (filterv s2 (mapv s1 [0 1 2 3])))
+    (catch :default e
+      (.-message e))))
+(js/console.log (pr-str [res @log]))
+"
+    }
+    for stage in 0..4 {
+        let src = make_src(stage)
+        let (_, js_opt) = compile_prepared(src, .Advanced, true, false, [])
+        let (_, js_stock) = compile_prepared(src, .Advanced, true, true, [])
+        assert js_opt.contains("bufToVector")
+        assert !js_stock.contains("bufToVector")
+        let out_opt = run_node("buf-exc-opt-$stage", js_opt)
+        let out_stock = run_node("buf-exc-stock-$stage", js_stock)
+        assert out_opt == out_stock
+    }
+    }
+}
+
+test "katamari in-bounds? eliminates check only for strict < on same vector" {
+    provide { std.sys.Host } {
+    let src_strict = "
+(defn in-bounds? [xs i] (and (<= 0 i) (< i (count xs))))
+(defn safe-get [i]
+  (let [xs [10 20 30]]
+    (if (in-bounds? xs i) (nth xs i) -1)))
+(js/console.log (pr-str [(safe-get 1) (safe-get 3) (safe-get -1)]))
+"
+    let (_, js_strict) = compile_prepared(src_strict, .Advanced, true, false, [])
+    assert js_strict.contains("vectorNthUnchecked")
+    assert run_node("in-bounds-strict", js_strict) == "[20 -1 -1]"
+
+    let src_le = "
+(defn bad-bounds? [xs i] (and (<= 0 i) (<= i (count xs))))
+(defn le-get [i]
+  (let [xs [10 20 30]]
+    (if (bad-bounds? xs i) (nth xs i :oob) -1)))
+(js/console.log (pr-str [(le-get 1) (le-get 3)]))
+"
+    let (_, js_le) = compile_prepared(src_le, .Advanced, true, false, [])
+    assert !js_le.contains("vectorNthUnchecked")
+    assert run_node("in-bounds-le", js_le) == "[20 :oob]"
+
+    let src_diff = "
+(defn in-bounds? [xs i] (and (<= 0 i) (< i (count xs))))
+(defn diff-get [i]
+  (let [a [10 20 30]
+        b [99]]
+    (if (in-bounds? a i) (nth b i) -1)))
+(js/console.log (pr-str (diff-get 0)))
+"
+    let (_, js_diff) = compile_prepared(src_diff, .Advanced, true, false, [])
+    assert !js_diff.contains("vectorNthUnchecked")
+    assert run_node("in-bounds-diff-vec", js_diff) == "99"
+    }
+}
+
+// =============================================================================
+// 8. *warn-on-infer* scoping, grouping, suppression, and byte-identical JS
+// =============================================================================
+
+test "warn-on-infer scopes off-on-off groups chained interop and preserves byte-identical JS" {
+    provide { std.sys.Host } {
+    let src_off = "
+(defn a [s] (.-length (.trim s)))
+(defn b [s] (.-length (.trim s)))
+(defn c [s] (.-length (.trim s)))
+(defn d [s] (if (string? s) (.-length (.trim s)) 0))
+(defn e [^string s] (.-length (.trim s)))
+(js/console.log (pr-str [(a \" hi \") (b \" x \") (c \"  \") (d \"ok\") (e \"yo\")]))
+"
+    let src_on_off = "
+(defn a [s] (.-length (.trim s)))
+(set! *warn-on-infer* true)
+(defn b [s] (.-length (.trim s)))
+(set! *warn-on-infer* false)
+(defn c [s] (.-length (.trim s)))
+(set! *warn-on-infer* true)
+(defn d [s] (if (string? s) (.-length (.trim s)) 0))
+(defn e [^string s] (.-length (.trim s)))
+(set! *warn-on-infer* false)
+(js/console.log (pr-str [(a \" hi \") (b \" x \") (c \"  \") (d \"ok\") (e \"yo\")]))
+"
+    let ws_off = analyze_warnings_single(src_off)
+    assert count_infer_warnings(ws_off) == 0
+
+    let ws_on = analyze_warnings_single(src_on_off)
+    // Only `b` should warn; `a`, `c` are off; `d` is string?-guarded; `e` is ^string-hinted.
+    assert count_infer_warnings(ws_on) == 1
+    let found_grouped = false
+    for w in ws_on {
+        if w.kind == "infer-warning" {
+            assert w.message.contains("s")
+            assert w.message.contains("trim")
+            assert w.message.contains("length")
+            found_grouped = true
+        }
+    }
+    assert found_grouped
+
+    // Byte-for-byte identical JS and runtime values across off vs on/off!
+    let (_, js_off) = compile_prepared(src_off, .Advanced, true, false, [])
+    let (_, js_on_off) = compile_prepared(src_on_off, .Advanced, true, false, [])
+    assert js_off == js_on_off
+    assert run_node("woi-off", js_off) == "[2 1 0 2 2]"
+    assert run_node("woi-on-off", js_on_off) == "[2 1 0 2 2]"
+
+    // File and nested require isolation.
+    let child_src = "
+(ns app.woi-child)
+(defn child-fn [x] (.-length x))
+"
+    let parent_src = "
+(ns app.woi-parent
+  (:require [app.woi-child :as ch]))
+(set! *warn-on-infer* true)
+(defn parent-fn [y] (.-length y))
+(js/console.log (pr-str [(parent-fn \"ab\") (ch/child-fn \"xyz\")]))
+"
+    let ws_ns = analyze_warnings_ns([("app/woi_parent.cljs", parent_src), ("app/woi_child.cljs", child_src)], "app.woi-parent")
+    assert count_infer_warnings(ws_ns) == 1
+    }
+}

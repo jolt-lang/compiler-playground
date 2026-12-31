@@ -6383,6 +6383,16 @@
     return notFound;
   }
 
+  //@unit vectorNthUnchecked requires: vectorTailOffset
+  function vectorNthUnchecked(store, index) {
+    const tail = store.tail$LKEY;
+    if (tail === undefined && store.sub$LKEY !== undefined) return vectorNthUnchecked(store.sub$LKEY, store.begin$LKEY + index);
+    if (index >= vectorTailOffset(store.cnt$LKEY)) return tail[index & 31];
+    let node = store.root$LKEY;
+    for (let level = store.shift$LKEY; level > 0; level -= 5) node = node[(index >>> level) & 31];
+    return node[index & 31];
+  }
+
   //@unit nth requires: nthOf, slotFirst
   // One function per arity, each under the 100 bytes of bytecode that V8's
   // Maglev inlines (light-cljs-1033): `nth` 52, `nth2` 80 and `nth3` 92.
@@ -16688,6 +16698,45 @@
     step.cljs$core$IFn$_invoke$arity$2 = step;
     return persistentBang(reduce(step, transient(vector()), coll));
   }
+  //@unit bufMapv requires: fixedFn1, reduce
+  function bufMapv(fn, coll) {
+    const f1 = fixedFn1(fn), out = [];
+    const step = (_, x) => { out.push(f1 ? f1(x) : fn.call(null, x)); return null; };
+    step.cljs$core$IFn$_invoke$arity$2 = step;
+    reduce(step, null, coll);
+    return out;
+  }
+  //@unit bufFilterv requires: fixedFn1, reduce, truth
+  function bufFilterv(fn, coll) {
+    const f1 = fixedFn1(fn), out = [];
+    const step = (_, x) => { if (truth(f1 ? f1(x) : fn.call(null, x))) out.push(x); return null; };
+    step.cljs$core$IFn$_invoke$arity$2 = step;
+    reduce(step, null, coll);
+    return out;
+  }
+  //@unit bufFiltervInPlace requires: fixedFn1, truth
+  function bufFiltervInPlace(fn, buf) {
+    const f1 = fixedFn1(fn), len = buf.length;
+    let write = 0;
+    for (let i = 0; i < len; i++) {
+      const x = buf[i];
+      if (truth(f1 ? f1(x) : fn.call(null, x))) buf[write++] = x;
+    }
+    buf.length = write;
+    return buf;
+  }
+  //@unit bufMapvInPlace requires: fixedFn1
+  function bufMapvInPlace(fn, buf) {
+    const f1 = fixedFn1(fn), len = buf.length;
+    for (let i = 0; i < len; i++) {
+      buf[i] = f1 ? f1(buf[i]) : fn.call(null, buf[i]);
+    }
+    return buf;
+  }
+  //@unit bufToVector requires: vectorFromArray
+  function bufToVector(buf) {
+    return vectorFromArray(buf);
+  }
   //@unit cat requires: fixedFn2, isReduced, reduce, reduced, reducingFunction
   function cat(rf) {
     const r2 = fixedFn2(rf);
@@ -18704,7 +18753,7 @@
   // through a cell so `set!` reaches it. The `core` hub extends this object.
   const coreCells = {
     replOne: null, replTwo: null, replThree: null, replError: null, sourceFile: null,
-    uncheckedArrays: false, commandLineArgs: null, printFn: null, printErrFn: null, printNewline: true,
+    uncheckedArrays: false, warnOnInfer: false, commandLineArgs: null, printFn: null, printErrFn: null, printNewline: true,
     printReadably: true, printLength: null, printLevel: null, printNamespaceMaps: false,
     printMeta: false, printDup: false, flushOnNewline: true, printFnBodies: false,
     readerCurrentInputValue: null, currentNs: null, assertions: true,
