@@ -116,13 +116,19 @@ pub struct UrlConnData {
     pub resp_in_stream: jolt.vm.value.JVal
 }
 
+@derive(Copy)
+pub enum ZipEntryTime {
+    EpochMillis(i64)
+    LocalSeconds(i64)
+}
+
 pub struct ZipFileEntryRec {
     pub name: str
     pub method: i32
     pub crc: u32
     pub size: u64
     pub csize: u64
-    pub time: i64
+    pub time: ZipEntryTime
     pub comment: str
     pub data: Vec<u8>
 }
@@ -809,7 +815,7 @@ priv fn close_input_stream_ext_io(heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
     }
 }
 
-priv fn push_utf16_units(mut out: Vec<u32>, cp: u32) {
+pub fn push_utf16_units(mut out: Vec<u32>, cp: u32) {
     if cp > 0xffffu32 {
         let v = cp - 0x10000u32
         out.push(0xd800u32 + (v >> 10u32))
@@ -826,17 +832,15 @@ priv fn read_reader_chunk_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm
             if store.string_readers[u].closed { return .Err("IOException: Stream closed") }
             let start = store.string_readers[u].pos.to_u64()
             let end = std.num.min(start + limit, store.string_readers[u].chars.len())
-            let out: Vec<u32> = Vec.with_capacity(end - start)
-            for i in start..end { push_utf16_units(mut out, store.string_readers[u].chars[i]) }
             store.string_readers[u].pos = end.to_u32()
-            return .Ok(move out)
+            return .Ok(store.string_readers[u].chars.slice(start, end))
         }
         if k == jolt.rt.jvm_nio_util.JVM_KIND_PUSHBACK_READER && u < store.pushback_readers.len() {
             if store.pushback_readers[u].closed { return .Err("IOException: Stream closed") }
             let out: Vec<u32> = []
             while out.len() < limit {
                 if (try store.pushback_readers[u].pushback.pop()) is .Ok(cp) {
-                    push_utf16_units(mut out, cp)
+                    out.push(cp)
                 } else {
                     break
                 }
@@ -845,7 +849,7 @@ priv fn read_reader_chunk_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm
                 if store.pushback_readers[u].loaded {
                     let start = store.pushback_readers[u].pos
                     let end = std.num.min(start + limit - out.len(), store.pushback_readers[u].chars.len())
-                    for i in start..end { push_utf16_units(mut out, store.pushback_readers[u].chars[i]) }
+                    for i in start..end { out.push(store.pushback_readers[u].chars[i]) }
                     store.pushback_readers[u].pos = end
                 } else {
                     let src = store.pushback_readers[u].src_val
@@ -1408,18 +1412,34 @@ priv fn dispatch_isr_method_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.j
 priv fn reader_ready(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, pidx: u32, kind: u32) -> bool {
     let u = pidx.to_u64()
     let src = if kind == JVM_KIND_BUFFERED_READER {
+        if store.ext.buffered_readers[u].closed { return false }
         if store.ext.buffered_readers[u].pos < store.ext.buffered_readers[u].chars.len() { return true }
         store.ext.buffered_readers[u].src_val
     } else {
+        if store.ext.input_stream_readers[u].closed { return false }
         if store.ext.input_stream_readers[u].pos < store.ext.input_stream_readers[u].chars.len() { return true }
         if store.ext.input_stream_readers[u].eof { return false }
         store.ext.input_stream_readers[u].src_val
     }
+    source_ready(heap, store, src)
+}
+
+priv fn source_ready(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, src: jolt.vm.value.JVal) -> bool {
     let .Some((_, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, src) else { return false }
     let i = p.to_u64()
     if k == jolt.rt.jvm_nio_util.JVM_KIND_STRING_READER { return !store.string_readers[i].closed }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_PUSHBACK_READER {
+        let reader = store.pushback_readers[i]
+        if reader.closed { return false }
+        if !reader.pushback.is_empty() || reader.pos < reader.chars.len() { return true }
+        return !reader.loaded && source_ready(heap, store, reader.src_val)
+    }
     if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM { return store.bais_list[i].pos < store.bais_list[i].count }
     if k == jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM { return !store.fis_list[i].closed }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM || k == jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM {
+        let stream = store.inflater_streams[i]
+        return !stream.closed && jolt.rt.jvm_io_zip_net.inflater_stream_available(stream)
+    }
     if k == JVM_KIND_BUFFERED_READER || k == JVM_KIND_INPUT_STREAM_READER || k == JVM_KIND_FILE_READER {
         return reader_ready(heap, store, p, k)
     }
@@ -1450,7 +1470,13 @@ pub fn buffered_reader_read_line_io(mut heap: jolt.vm.heap.Heap, mut store: jolt
     .Ok(.Some(str_from_reader_units(units)))
 }
 
-priv fn str_from_reader_units(units: [u32]) -> str {
+pub fn reader_unit_count(text: str) -> u64 {
+    let count = 0u64
+    for cp in text.chars() { count += if cp > 0xffffu32 { 2 } else { 1 } }
+    count
+}
+
+pub fn str_from_reader_units(units: [u32]) -> str {
     let text = ""
     let i = 0u64
     while i < units.len() {
@@ -3616,7 +3642,7 @@ priv fn rd_u32_le(bs: [u8], off: u64) -> u32 {
         | (bs[off + 3].to_u32() << 24u32)
 }
 
-priv fn zip_entry_time(dos_time: u16, dos_date: u16, extra: [u8]) -> i64 {
+priv fn zip_entry_time(dos_time: u16, dos_date: u16, extra: [u8]) -> ZipEntryTime {
     let at = 0u64
     while at + 4 <= extra.len() {
         let tag = rd_u16_le(extra, at)
@@ -3624,13 +3650,13 @@ priv fn zip_entry_time(dos_time: u16, dos_date: u16, extra: [u8]) -> i64 {
         let body = at + 4
         if body + len > extra.len() { break }
         if tag == 0x5455u16 && len >= 5 && (extra[body] & 1u8) != 0 {
-            return rd_u32_le(extra, body + 1).to_i32().to_i64() * 1000
+            return .EpochMillis(rd_u32_le(extra, body + 1).to_i32().to_i64() * 1000)
         }
         if tag == 0x000au16 && len >= 32 && rd_u16_le(extra, body + 4) == 1u16
             && rd_u16_le(extra, body + 6) == 24u16
         {
             let ticks = rd_u32_le(extra, body + 8).to_u64() | (rd_u32_le(extra, body + 12).to_u64() << 32u64)
-            if ticks <= std.i64.MAX.to_u64() { return (ticks / 10000).to_i64() - 11644473600000 }
+            if ticks <= std.i64.MAX.to_u64() { return .EpochMillis((ticks / 10000).to_i64() - 11644473600000) }
         }
         at = body + len
     }
@@ -3645,7 +3671,8 @@ priv fn zip_entry_time(dos_time: u16, dos_date: u16, extra: [u8]) -> i64 {
     let hour = (dos_time >> 11u16).to_i64()
     let minute = ((dos_time >> 5u16) & 63u16).to_i64()
     let second = (dos_time & 31u16).to_i64() * 2
-    (((first + day - 1) * 24 + hour) * 3600 + minute * 60 + second) * 1000
+    let wall_seconds = ((first + day - 1) * 24 + hour) * 3600 + minute * 60 + second
+    .LocalSeconds(wall_seconds)
 }
 
 priv fn parse_zip_file_records(data: [u8], charset: str) -> Result<(Vec<ZipFileEntryRec>, str), str> {
@@ -3747,13 +3774,23 @@ priv fn read_zip_file_io(path: str, delete: bool) -> Result<Vec<u8>, str> needs 
     if !delete { return jolt.rt.babashka_fs.read_bytes(path) }
     // As on Unix OpenJDK, unlink while opening. Later close never resolves this path again.
     try {
-        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        let original = std.sys.Fs.lstat(path)?
+        let link = original.kind is .Symlink
+        let fd = std.sys.Fs.open(path, if link { .ReadNonBlock } else { .ReadNonBlockNoFollow })?
         defer { std.sys.Fs.close_quiet(move fd) }
-        let meta = std.sys.Fs.stat_fd(fd)?
-        if !(meta.kind is .File) {
+        let opened = std.sys.Fs.stat_fd(fd)?
+        if !(opened.kind is .File) {
             return .Err("ZipException: expected regular file")
         }
-        unlink_open_file_io(path, fd)?
+        // A symlink's directory entry and the opened archive have different identities.
+        let target = if link { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } else { original }
+        let current = std.sys.Fs.lstat(path)?
+        if original.file_id().is_none() || opened.file_id().is_none()
+            || original.file_id() != current.file_id() || opened.file_id() != target.file_id()
+        {
+            return .Err("IOException: archive path changed while opening $path")
+        }
+        std.sys.Fs.remove(path)?
         let bytes = std.bytes.Bytes.new()
         loop {
             if std.sys.Fs.read_some(fd, mut bytes)? == 0 { break }
@@ -3764,7 +3801,7 @@ priv fn read_zip_file_io(path: str, delete: bool) -> Result<Vec<u8>, str> needs 
     }
 }
 
-pub fn zip_file_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs } {
+pub fn zip_file_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs, bbp.host.sys.BbpHostSys } {
     if args.is_empty() || args.len() > 3 {
         return .Err("ArityException: ZipFile expects 1..3 args")
     }
@@ -3790,6 +3827,9 @@ pub fn zip_file_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
     let index_by_name: Map<str, u64> = Map.new()
     for i in 0..entries.len() {
         index_by_name.insert(entries[i].name.clone(), i)
+        if entries[i].time is .LocalSeconds(seconds) {
+            entries[i].time = .EpochMillis(bbp.host.sys.BbpHostSys.zip_local_epoch_seconds(seconds) * 1000)
+        }
     }
     let idx = alloc_ext_slot(mut store.ext.zip_files, mut store.ext.free_slots, JVM_KIND_ZIP_FILE, ZipFileData {
         path, comment: move comment, entries: move entries, index_by_name: move index_by_name,
@@ -3799,8 +3839,12 @@ pub fn zip_file_new_io(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_u
 }
 
 priv fn alloc_zip_entry_from_rec(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, rec: ZipFileEntryRec) -> jolt.vm.value.JVal {
+    let time = match rec.time {
+        .EpochMillis(ms) => ms
+        .LocalSeconds(_) => -1
+    }
     let ep = jolt.rt.jvm_nio_util.alloc_zip_entry_slot(mut store, jolt.rt.jvm_nio_util.ZipEntryData {
-        name: rec.name.clone(), method: rec.method, crc: rec.crc, size: rec.size, csize: rec.csize, time: rec.time, comment: rec.comment.clone()
+        name: rec.name.clone(), method: rec.method, crc: rec.crc, size: rec.size, csize: rec.csize, time, comment: rec.comment.clone()
     })
     jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ZIP_ENTRY, jolt.rt.jvm_nio_util.JVM_KIND_ZIP_ENTRY, ep)
 }
@@ -4370,7 +4414,7 @@ pub fn try_dispatch_new_io(
     mut store: jolt.rt.jvm_nio_util.JvmStore,
     cid: u32,
     args: [jolt.vm.value.JVal]
-) -> Option<Result<jolt.vm.value.JVal, str>> needs { std.sys.Fs } {
+) -> Option<Result<jolt.vm.value.JVal, str>> needs { std.sys.Fs, bbp.host.sys.BbpHostSys } {
     if cid == jolt.rt.jvm_classes.CLS_FILE_READER {
         return .Some(file_reader_new_io(mut heap, mut store, args))
     }
