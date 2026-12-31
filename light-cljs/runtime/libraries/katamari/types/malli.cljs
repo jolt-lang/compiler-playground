@@ -272,10 +272,15 @@
           n (count items)]
       (case head
         ":int"
-        (if (= n 2)
+        (cond
+          (= n 1) ":int"
+          (and (= n 2) (= (:kind (strip-meta (nth items 1))) :map))
           (let [opts (translate-opts-map (nth items 1) path #{":min" ":max"} findings-atom ":int")]
             (if (empty? opts) ":int" (str "[:int {" (str/join " " opts) "}]")))
-          ":int")
+          :else
+          (do
+            (swap! findings-atom conj (finding path :parse-error "malformed :int schema"))
+            ":any"))
 
         ":map"
         (translate-map-schema items path findings-atom)
@@ -327,11 +332,22 @@
             (swap! findings-atom conj (finding path :parse-error "malformed :or schema"))
             ":any"))
 
-        (":enum" ":=")
-        (if (or (and (= head ":enum") (>= n 2)) (and (= head ":=") (= n 2)))
-          (str "[" head " " (str/join " " (map node-raw (rest items))) "]")
+        ":enum"
+        (let [has-opts (and (>= n 2) (= (:kind (strip-meta (nth items 1))) :map))
+              start-idx (if has-opts 2 1)
+              _ (when has-opts
+                  (translate-opts-map (nth items 1) path #{} findings-atom ":enum"))]
+          (if (< start-idx n)
+            (str "[:enum " (str/join " " (map node-raw (subvec items start-idx))) "]")
+            (do
+              (swap! findings-atom conj (finding path :parse-error "malformed :enum schema"))
+              ":any")))
+
+        ":="
+        (if (= n 2)
+          (str "[:= " (node-raw (nth items 1)) "]")
           (do
-            (swap! findings-atom conj (finding path :parse-error (str "malformed " head " schema")))
+            (swap! findings-atom conj (finding path :parse-error "malformed := schema"))
             ":any"))
 
         ":=>"

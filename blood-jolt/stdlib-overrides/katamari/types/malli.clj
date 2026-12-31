@@ -102,11 +102,16 @@
     (let [head (first schema)]
       (case head
         :int
-        (if (and (= 2 (count schema)) (map? (second schema)))
+        (cond
+          (= 1 (count schema)) ":int"
+          (and (= 2 (count schema)) (map? (second schema)))
           (if-let [os (format-opts (second schema) path findings)]
             (str "[:int " os "]")
             ":int")
-          ":int")
+          :else
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed :int schema"})
+            ":any"))
 
         :map
         (let [has-opts? (map? (second schema))
@@ -212,11 +217,22 @@
             ":any"))
 
         :enum
-        (if (>= (count schema) 2)
-          (str "[:enum " (str/join " " (map pr-str (subvec schema 1))) "]")
-          (do
-            (swap! findings conj {:path path :kind :parse-error :message "malformed :enum schema"})
-            ":any"))
+        (let [has-opts? (and (>= (count schema) 2) (map? (second schema)))
+              vals (if has-opts? (subvec schema 2) (subvec schema 1))]
+          (when has-opts?
+            (doseq [[k _] (second schema)]
+              (if (and (keyword? k) (or (= (namespace k) "decode") (= (namespace k) "encode")))
+                (swap! findings conj {:path (push-path path (pr-str k))
+                                      :kind :unsupported-decoder
+                                      :message (str "decoder/encoder property " k " is not part of katamari.types")})
+                (swap! findings conj {:path (push-path path (pr-str k))
+                                      :kind :lossy-conversion
+                                      :message (str "dropped unsupported :enum option " k)}))))
+          (if (seq vals)
+            (str "[:enum " (str/join " " (map pr-str vals)) "]")
+            (do
+              (swap! findings conj {:path path :kind :parse-error :message "malformed :enum schema"})
+              ":any")))
 
         :=
         (if (= 2 (count schema))

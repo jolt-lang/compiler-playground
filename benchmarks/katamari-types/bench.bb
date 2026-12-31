@@ -172,51 +172,75 @@
   (set! js/__ktOut (pr-str (label-lengths sample-in)))
   (set! js/__ktBench (fn [] (count (label-lengths bench-in)))))")
 
+(def dispatch-only-src
+  (str/replace pipeline-src "(count (:value e))" "(.-length (:value e))"))
+
 (defn run-light-cljs-matrix []
   (println "\n=== 3. light-cljs Pipeline Comparison Matrix ===")
   (let [tmp (str (fs/create-temp-dir {:prefix "kt-lcljs-bench-"}))
         src-file (str (fs/path tmp "pipe.cljs"))
+        disp-src-file (str (fs/path tmp "pipe_disp.cljs"))
         stock-js (str (fs/path tmp "stock.js"))
+        disp-js  (str (fs/path tmp "disp.js"))
         opt-js   (str (fs/path tmp "opt.js"))
         driver-js (str (fs/path tmp "driver.mjs"))]
     (try
       (spit src-file pipeline-src)
+      (spit disp-src-file dispatch-only-src)
       (let [stock-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file)
+            disp-c  (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" disp-src-file)
             opt-c   (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" src-file)
             stock-pseudo (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" "--no-katamari-opt" src-file)
+            disp-pseudo  (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" "--no-katamari-opt" disp-src-file)
             opt-pseudo   (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" src-file)
             stock-txt (if (zero? (:exit stock-c)) (:out stock-c) "")
+            disp-txt  (if (zero? (:exit disp-c)) (:out disp-c) "")
             opt-txt   (if (zero? (:exit opt-c)) (:out opt-c) "")
             stock-pseudo-txt (if (zero? (:exit stock-pseudo)) (:out stock-pseudo) "")
+            disp-pseudo-txt  (if (zero? (:exit disp-pseudo)) (:out disp-pseudo) "")
             opt-pseudo-txt   (if (zero? (:exit opt-pseudo)) (:out opt-pseudo) "")]
         (check! (zero? (:exit stock-c)) (str "stock compile failed: " (:err stock-c)))
+        (check! (zero? (:exit disp-c)) (str "dispatch-only compile failed: " (:err disp-c)))
         (check! (zero? (:exit opt-c)) (str "opt compile failed: " (:err opt-c)))
         (check! (zero? (:exit stock-pseudo)) (str "stock pseudo-names compile failed: " (:err stock-pseudo)))
+        (check! (zero? (:exit disp-pseudo)) (str "dispatch-only pseudo-names compile failed: " (:err disp-pseudo)))
         (check! (zero? (:exit opt-pseudo)) (str "opt pseudo-names compile failed: " (:err opt-pseudo)))
         (when (zero? (:exit stock-c)) (spit stock-js stock-txt))
+        (when (zero? (:exit disp-c)) (spit disp-js disp-txt))
         (when (zero? (:exit opt-c)) (spit opt-js opt-txt))
-        (println (format "  stock (--no-katamari-opt): exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
+        (println (format "  stock (--no-katamari-opt):         exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
                          (:exit stock-c) (:ms stock-c) (count stock-txt)
                          (strip-fn-defs stock-pseudo-txt "countSite")
                          (strip-fn-defs stock-pseudo-txt "bufToVector")
                          (strip-fn-defs stock-pseudo-txt "bufFiltervInPlace")
                          (strip-fn-defs stock-pseudo-txt "bufMapv")
                          (count-matches stock-txt #"\.length")))
-        (println (format "  katamari opt:              exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
+        (println (format "  dispatch-only (.-length, no-opt):  exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
+                         (:exit disp-c) (:ms disp-c) (count disp-txt)
+                         (strip-fn-defs disp-pseudo-txt "countSite")
+                         (strip-fn-defs disp-pseudo-txt "bufToVector")
+                         (strip-fn-defs disp-pseudo-txt "bufFiltervInPlace")
+                         (strip-fn-defs disp-pseudo-txt "bufMapv")
+                         (count-matches disp-txt #"\.length")))
+        (println (format "  katamari opt:                      exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
                          (:exit opt-c) (:ms opt-c) (count opt-txt)
                          (strip-fn-defs opt-pseudo-txt "countSite")
                          (strip-fn-defs opt-pseudo-txt "bufToVector")
                          (strip-fn-defs opt-pseudo-txt "bufFiltervInPlace")
                          (strip-fn-defs opt-pseudo-txt "bufMapv")
                          (count-matches opt-txt #"\.length")))
-        (when (and (zero? (:exit stock-pseudo)) (zero? (:exit opt-pseudo)))
+        (when (and (zero? (:exit stock-pseudo)) (zero? (:exit disp-pseudo)) (zero? (:exit opt-pseudo)))
           (check! (>= (strip-fn-defs stock-pseudo-txt "countSite") 1) "Expected rt$countSite call site >= 1 in stock pseudo-names JS")
           (check! (zero? (strip-fn-defs stock-pseudo-txt "bufToVector")) "Expected rt$bufToVector call site == 0 in stock pseudo-names JS")
+          (check! (zero? (strip-fn-defs disp-pseudo-txt "bufToVector")) "Expected rt$bufToVector call site == 0 in dispatch-only pseudo-names JS")
+          (check! (zero? (strip-fn-defs disp-pseudo-txt "bufFiltervInPlace")) "Expected rt$bufFiltervInPlace call site == 0 in dispatch-only pseudo-names JS")
+          (check! (< (strip-fn-defs disp-pseudo-txt "countSite") (strip-fn-defs stock-pseudo-txt "countSite"))
+                  "Expected dispatch-only (.-length) to eliminate at least one rt$countSite call site vs stock")
           (check! (zero? (strip-fn-defs opt-pseudo-txt "countSite")) "Expected rt$countSite call site == 0 in katamari opt pseudo-names JS")
           (check! (>= (strip-fn-defs opt-pseudo-txt "bufToVector") 1) "Expected rt$bufToVector call site >= 1 in katamari opt pseudo-names JS")
           (check! (>= (strip-fn-defs opt-pseudo-txt "bufFiltervInPlace") 1) "Expected rt$bufFiltervInPlace call site >= 1 in katamari opt pseudo-names JS")
           (check! (>= (strip-fn-defs opt-pseudo-txt "bufMapv") 1) "Expected rt$bufMapv call site >= 1 in katamari opt pseudo-names JS"))
-        (when (and (zero? (:exit stock-c)) (zero? (:exit opt-c)))
+        (when (and (zero? (:exit stock-c)) (zero? (:exit disp-c)) (zero? (:exit opt-c)))
           (spit driver-js
                 "import fs from 'node:fs';
 import { performance } from 'node:perf_hooks';
@@ -243,14 +267,31 @@ for (let r = 0; r < 7; r++) {
   for (let it = 0; it < 2000; it++) { sink += globalThis.__ktBench(); }
   times.push(performance.now() - t0);
 }
+const allocPerCall = [];
+for (let r = 0; r < 5; r++) {
+  globalThis.gc();
+  const h0 = process.memoryUsage().heapUsed;
+  for (let it = 0; it < 200; it++) { sink += globalThis.__ktBench(); }
+  allocPerCall.push((process.memoryUsage().heapUsed - h0) / 200);
+}
 times.sort((a, b) => a - b);
-console.log(JSON.stringify({ out: globalThis.__ktOut, bench: benchOut, median_ms: Number(times[Math.floor(times.length / 2)].toFixed(3)), sink }));")
-          (let [s-run (sh-ms "node" driver-js stock-js)
-                o-run (sh-ms "node" driver-js opt-js)]
-            (println (format "  Node 32-elem (2000x): stock=%s (exit %d) | opt=%s (exit %d)"
+allocPerCall.sort((a, b) => a - b);
+console.log(JSON.stringify({
+  out: globalThis.__ktOut,
+  bench: benchOut,
+  median_ms: Number(times[Math.floor(times.length / 2)].toFixed(3)),
+  alloc_b_per_call: Math.round(allocPerCall[Math.floor(allocPerCall.length / 2)]),
+  sink
+}));")
+          (let [s-run (sh-ms "node" "--expose-gc" driver-js stock-js)
+                d-run (sh-ms "node" "--expose-gc" driver-js disp-js)
+                o-run (sh-ms "node" "--expose-gc" driver-js opt-js)]
+            (println (format "  Node 32-elem (2000x): stock=%s (exit %d) | dispatch-only=%s (exit %d) | opt=%s (exit %d)"
                              (str/trim (:out s-run)) (:exit s-run)
+                             (str/trim (:out d-run)) (:exit d-run)
                              (str/trim (:out o-run)) (:exit o-run)))
             (check! (zero? (:exit s-run)) (str "stock Node run failed: " (:err s-run)))
+            (check! (zero? (:exit d-run)) (str "dispatch-only Node run failed: " (:err d-run)))
             (check! (zero? (:exit o-run)) (str "opt Node run failed: " (:err o-run))))))
       (finally
         (fs/delete-tree tmp)))))
