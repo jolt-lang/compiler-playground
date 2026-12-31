@@ -468,6 +468,183 @@ On macOS ARM64, `make bloodlint` reported zero findings, `make bloodtest` passed
 
 A separate run installed a validator after warming up nested bindings, checked rejection and restoration, and traced 5,000 mixed arrays across three collections. Both builds produced the same output. A further 160 conditional edit combinations matched sequential updates in result, metadata and key order, including identity checks for unchanged maps. After warming up scalar `str` and Class interop, both builds also agreed on class, interface, primitive and exception names. These local runs did not exercise the x86-64 probe on native hardware.
 
+## 4.8 First calls and steady execution after the interop changes
+
+These measurements compare the branch with `main` at `aee6d202c2` on macOS
+15.7.3 ARM64 (Apple M3 Ultra VM, Blood 0.0.26, Chez Jolt 0.8.34).
+Both Blood binaries used `--opt 3 --lto thin`. The baseline includes
+threading, GC and allocation changes from #42 and #44 and the interop
+work from #50. This branch also includes the scalar power changes
+from #41, which landed on the roadmap branch after that branch had
+merged into `main`. Sections 4.2–4.7 use earlier baselines.
+
+### What changed
+
+A warm disk cache restores eligible namespaces. Blood still emits native
+code on first execution. Sparkplug reuses verification of immutable
+functions, computes block boundaries once, shares ARM64 slow paths and
+reuses bounded assembler buffers. Both backends index resume addresses
+by bytecode position. An operand inside a wide instruction has no entry.
+The lazy optimizer can reject ineligible loops and small arithmetic
+functions before building a module index. A bounded check of the
+first straight-line call can rule out unsupported host calls before a
+full scan. ARM64 compares two signed fixnums in the shared host stub
+and falls back on other types.
+
+The runtime batches guarded integer folds and map/filter transducers,
+stages short private prefixes of partitions and keeps dynamic bindings
+in the VM's existing cells. A guarded native entry handles small arithmetic
+functions with one or two fixed arities. Guard misses take the ordinary
+VM path. Single-character lookups reuse the character window
+from #44. Namespace cache format 18 and core image key `blood-jolt-core-v48`
+invalidate stale expansions and helper IDs.
+
+The compiler dispatches each expanded form once and checks date and UUID
+metadata only for candidate literals. On parallel cold loads, the loader
+can write bytecode and an earlier namespace's summary while encoding
+the next entry. It waits for bytecode to succeed before publishing that
+entry's summary and drains both writes before executing more code or
+reporting failure. A local trace can reuse its Var guards only on
+consecutive visits in one native burst while the Var epoch is unchanged.
+
+### Workload timing
+
+The comparisons below alternate process order. Each runtime warmed its
+own cache before sampling. The roadmap cases used `--summary --tier2`
+on Blood and `JOLT_AOT_CACHE=1` on both sides. All times are medians.
+
+| Partial workload (µs) | Main | This branch | Chez |
+|---|---:|---:|---:|
+| `run-basic`, first call | 666.60 | 239.10 | 99.00 |
+| `run-basic`, steady | 81.40 | 66.98 | 73.94 |
+| Optional, first resolution and call | 732.44 | 434.77 | 2,063.50 |
+| Optional, second resolution and call | 97.00 | 35.62 | 47.00 |
+| Optional body alone, first call | 341.25 | 99.50 | 78.00 |
+| Optional body alone, second call | 99.42 | 35.25 | 45.00 |
+| Cached `requiring-resolve` per lookup | 0.988 | 0.178 | 0.216 |
+
+The unmodified optional command ran in 100 fresh processes per runtime.
+It times the first basic call after loading and both optional calls,
+each including resolution and invocation. The separate `resolve.clj`
+probe timed the optional body after resolution in 51 processes, each
+with a loop of 100,000 cached lookups. Steady basic timings used 21
+persistent processes, 100 warmups, a GC and five batches of 200 iterations.
+
+For each stage below, a separate copy of the optional fixture timed one
+binding with its arguments ready. Each copy ran in 100 fresh processes
+per runtime and printed the elapsed time after both digests. These clocks
+perturb the enclosing call, so the individual medians cannot be added.
+
+| Stage (µs) | Main first | Branch first | Chez first | Main second | Branch second | Chez second |
+|---|---:|---:|---:|---:|---:|---:|
+| Generate records | 96.00 | 37.52 | 18.00 | 20.88 | 13.50 | 14.00 |
+| Index by category | 37.58 | 4.50 | 30.00 | 39.33 | 1.58 | 9.00 |
+| Rank categories | 169.40 | 34.19 | 13.00 | 29.96 | 7.79 | 10.00 |
+| Digest ranking | 18.58 | 7.06 | 4.00 | 5.83 | 2.88 | 3.00 |
+| Rolling window | 25.23 | 10.88 | 9.00 | 10.83 | 6.83 | 9.00 |
+
+The calibrated `50k` project used seed 7 and 19 fresh processes per runtime.
+After `workload-ready`, each process ran two single iterations with seed 42,
+a GC, five ten-iteration batches, then three pairs of ten worker iterations
+and five pipeline iterations. All runtimes returned the same checksums.
+
+| Calibrated 50k (ms per iteration) | Main | This branch | Chez |
+|---|---:|---:|---:|
+| First execution after load | 32.55 | 12.82 | 7.58 |
+| Second execution | 5.59 | 4.93 | 4.36 |
+| Steady overall | 5.11 | 4.17 | 4.16 |
+| Workers | 4.01 | 3.14 | 2.77 |
+| Pipelines | 1.10 | 0.98 | 1.20 |
+
+### Remaining costs and checks
+
+The profile counters cover the entire command. In 79 separately
+instrumented pairs of the partial command (basic and both optional
+calls), the JIT timer fell from 544 to 175 µs. Median promotion attempts
+fell from 8 to 0 and JIT bailouts from 37 to 4.
+
+In 19 separately profiled 50k pairs, the JIT timer fell from
+22.31 to 7.27 ms and promotion screening from 3.83 to 0.59 ms
+across loading and two calls. Separate processes stopped after load,
+after one call and after two calls. Both Blood builds reported 8 cache
+hits and 118 misses on the warmed project. The branch compiled 2,355
+additional functions on the first call and none on the second. The
+first-call run recorded 3,254 JIT bailouts on main and zero here.
+Raising the compilation threshold slowed later calls.
+
+The first basic call, first optional body, several individual stages
+and first 50k execution still cost more than Chez. Worker traces also
+showed repeated calls back to the VM for captured writes, delays and
+lazy sequences. In the paired measurements, workers took 1.141× as long
+as Chez. The median paired ratio for steady 50k overall was 1.008×, with
+a nominal 95% interval of 0.974–1.024×. These intervals use order
+statistics and assume independent groups. Scheduling and shared hardware
+can correlate samples. Overall steady performance varied across runs.
+
+In the strict 10-process, five-batch runs, steady partial took 66.4 vs
+74.9 µs per iteration and 50k took 4.21 vs 4.20 ms. Cold and warm 50k
+loads took 88.9 and 85.8 ms vs 9,155.7 and 943.8 ms. In a separate check of
+101 alternating pairs, median wall time for `partial.main basic 42` on
+Blood fell from 6.62 to 6.11 ms with an empty cache and from 5.01 to
+4.54 ms with a warm cache. The timer covered process launch through exit.
+
+A separate driver timed the first basic request to an already running
+process in 51 groups. Including pipe I/O and command parsing, the median
+fell from 924 to 353 µs on Blood. Chez took 2,307 µs. The workload's
+internal timer measured 574, 203 and 105 µs respectively.
+
+| Operation (ms) | Main | This branch | Chez |
+|---|---:|---:|---:|
+| Cons chain including GC | 9.32 | 9.31 | 12.28 |
+| Vector sort including GC | 2.60 | 2.25 | 2.89 |
+| Double-array gamma, 64k | 0.928 | 0.565 | 0.696 |
+| Transducer pipeline, 200k | 7.69 | 1.50 | 6.74 |
+| Dynamic binding, 50k | 4.58 | 4.13 | 4.37 |
+| Conditional edits with `update`, 100k | 10.87 | 8.44 | 10.14 |
+| Live object arrays, 100k | 3.30 | 3.46 | 8.12 |
+
+The first three rows used 13 process groups and the remaining rows used
+15. A separate 81-pair repeat of the cons chain measured 9.35 ms on
+main and 9.32 ms on the branch, a median paired ratio of 0.997×.
+
+In a separate 61-pair repeat of the live-array test, the medians
+were 3.35 ms on main and 3.32 ms here. The median paired
+ratio was 1.001× (nominal 95% interval 0.981–1.012×).
+The 15-group Chez measurement was 8.12 ms.
+
+The threaded comparison already favored Blood after #42. Five fresh
+processes per mode measured 161,338 vs 37,883 requests/s without arenas.
+The separate latency run measured p99 of 0.052 vs 0.328 ms.
+
+### Verification
+
+All 1,090 tests passed on macOS ARM64 and Debian x86-64, including
+loader and CLI tests.
+The full `chez-gaps` suite agreed on checksums with and without JIT. The
+14-seed partial check matched both optional results and verified exactly
+one initialization per namespace. Seven cache upgrade tests rebuilt all
+three cached namespaces on the first launch and hit all three on the next.
+The serial and parallel loader builds produced identical bytes for 310
+cache files. On Debian, 72 simultaneous cold starts in 12 groups of six
+returned the expected results, and all 24 warm checks hit every eligible
+cache entry.
+
+The quick and full performance gates passed all 94 and 250 rows, with
+six and eleven warnings respectively. Repeating the flagged rows against
+current main showed a 6–24% improvement for project timings. Three
+microbenchmarks and one memory measurement were within 1.3% of main
+by median paired ratio.
+
+The optional stress run stopped after four of the 32 project profiles.
+Of 80 rows measured, 76 passed, three cleared on recheck and one failed.
+Starting the 50k `macro-hater` watch session took 1.35× as long as the
+gate's pin (`07ab72049c`, Blood 0.0.22), then 1.18× on recheck. Both
+exceeded the 1.15× limit. In 17 additional groups with the same watch
+runner, median startup was 104.1 ms on the pin, 158.6 ms on current
+main and 118.7 ms on this branch. The branch beat main in all 17 groups.
+The gate failure remains in the partial report. The 200k cases were
+not run.
+
 ---
 
 ## 5. Reproduction Commands
@@ -503,12 +680,16 @@ bb benchmarks/opt-roadmap/bench.bb --case partial --runs 3 --out /tmp/partial-sm
 # Full Wave 1 protocol (partial, 10 runs, 5 persistent batches):
 bb benchmarks/opt-roadmap/bench.bb --case partial --runs 10 --batches 5 --out /tmp/partial-baseline.edn
 
-# Strict single run for the optional workload in sections 4.2 through 4.4
+# Strict partial comparison used in sections 4.2–4.4 and 4.8
 bb benchmarks/opt-roadmap/bench.bb --case partial --runs 10 --batches 5 \
   --strict-flags --strict-init --summary --tier2 --out /tmp/partial-strict.edn
 
 # Full Wave 1 protocol (50k generated project, 10 runs, 5 persistent batches):
 bb benchmarks/opt-roadmap/bench.bb --case 50k --runs 10 --batches 5 --out /tmp/50k-baseline.edn
+
+# Strict calibrated comparison used in section 4.8
+bb benchmarks/opt-roadmap/bench.bb --case 50k --runs 10 --batches 5 \
+  --strict-flags --summary --tier2 --out /tmp/50k-strict.edn
 
 # Combined full suite:
 bb benchmarks/opt-roadmap/bench.bb --case all --runs 10 --batches 5 --out /tmp/opt-roadmap-all.edn
