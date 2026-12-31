@@ -68,6 +68,65 @@
           (= ch "\"") [{:kind :regex :raw (subs src start (inc pos))} (inc pos)]
           :else (recur (inc pos)))))))
 
+(defn- digit-in-base? [ch base]
+  (let [code (.charCodeAt ch 0)
+        v (cond
+            (and (>= code 48) (<= code 57)) (- code 48)
+            (and (>= code 65) (<= code 90)) (+ 10 (- code 65))
+            (and (>= code 97) (<= code 122)) (+ 10 (- code 97))
+            :else -1)]
+    (and (>= v 0) (< v base))))
+
+(defn- int-body? [body]
+  (let [n (count body)]
+    (cond
+      (= n 0) false
+      (= body "0") true
+      (re-matches #"^[1-9][0-9]*$" body) true
+      (re-matches #"^0[0-7]+$" body) true
+      (re-matches #"^0[xX][0-9a-fA-F]+$" body) true
+      :else
+      (if-let [m (re-matches #"^([1-9][0-9]?)[rR]([0-9a-zA-Z]+)$" body)]
+        (let [base (js/parseInt (nth m 1) 10)
+              digits (nth m 2)]
+          (and (>= base 2)
+               (<= base 36)
+               (loop [i 0]
+                 (if (>= i (count digits))
+                   true
+                   (if (digit-in-base? (subs digits i (inc i)) base)
+                     (recur (inc i))
+                     false)))))
+        false))))
+
+(defn- strip-sign [raw]
+  (if (and (> (count raw) 0)
+           (let [c (subs raw 0 1)]
+             (or (= c "+") (= c "-"))))
+    (subs raw 1)
+    raw))
+
+(defn- int-literal? [raw]
+  (int-body? (strip-sign raw)))
+
+(defn- number-literal? [raw]
+  (let [body (strip-sign raw)
+        n (count body)]
+    (cond
+      (= n 0) false
+      (int-body? body) true
+      (and (not (str/includes? body "r"))
+           (not (str/includes? body "R"))
+           (str/ends-with? body "N"))
+      (int-body? (subs body 0 (dec n)))
+      (re-matches #"^[0-9]+/[0-9]+$" body)
+      (let [den (second (str/split body #"/"))]
+        (boolean (re-find #"[1-9]" den)))
+      (and (re-matches #"^[0-9]+(\.[0-9]*)?([eE][+-]?[0-9]+)?M?$" body)
+           (boolean (re-find #"[.eEM]" body)))
+      true
+      :else false)))
+
 (defn- read-atom-tok [src start n]
   (loop [pos start]
     (if (or (>= pos n) (delim? (subs src pos (inc pos))))
@@ -76,7 +135,7 @@
           (str/starts-with? raw ":") [{:kind :keyword :raw raw} pos]
           (= raw "nil") [{:kind :nil :raw raw} pos]
           (or (= raw "true") (= raw "false")) [{:kind :boolean :raw raw} pos]
-          (re-matches #"^[+-]?([0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?[MN]?|[0-9]+/[0-9]+|0[xX][0-9a-fA-F]+N?|[0-9]+[rR][0-9a-zA-Z]+)$" raw) [{:kind :number :raw raw} pos]
+          (number-literal? raw) [{:kind :number :raw raw} pos]
           :else [{:kind :symbol :raw raw} pos]))
       (recur (inc pos)))))
 
@@ -349,7 +408,7 @@
                                              (= mk :keyword)
                                              (= mk :string)
                                              (= mk :symbol)
-                                             (and (= mk :number) (re-matches #"^-?[0-9]+$" mraw)))]
+                                             (and (= mk :number) (int-literal? mraw)))]
                              (if scalar?
                                (recur (inc i) (conj acc (node-raw (nth items i))))
                                (do
