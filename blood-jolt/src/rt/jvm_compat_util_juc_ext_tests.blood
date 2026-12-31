@@ -358,6 +358,196 @@ test "jvm_compat_ext_future_dependent_lifetime" {
     assert got == "[false nil 42 \"boom\"]"
 }
 
+test "jvm_compat_ext_future_custom_executor" {
+    let got = eval_clj_str("""
+        (import '[java.util.concurrent CompletableFuture Executor])
+        (let [events (atom [])
+              inline (reify Executor
+                       (execute [_ task]
+                         (swap! events conj :submit)
+                         (.run task)
+                         (swap! events conj :returned)))
+              supply (CompletableFuture/supplyAsync (fn [] (swap! events conj :supply) 21) inline)
+              run (CompletableFuture/runAsync (fn [] (swap! events conj :run)) inline)
+              tasks (atom [])
+              queued (reify Executor (execute [_ task] (swap! tasks conj task)))
+              mapped (.thenApplyAsync supply (fn [n] (* n 2)) queued)
+              inner (CompletableFuture.)
+              composed (.thenComposeAsync mapped (fn [n] (swap! events conj n) inner) queued)
+              accepted (.thenAcceptAsync composed (fn [n] (swap! events conj n)) inline)
+              finished (.thenRunAsync accepted (fn [] (swap! events conj :finished)) inline)
+              before [(count @tasks) (.isDone mapped) (.isDone composed) (instance? Runnable (first @tasks))]
+              _ (.run ^Runnable (first @tasks))
+              _ (System/gc)
+              _ (.run ^Runnable (second @tasks))
+              waiting [(.join mapped) (.isDone composed) (.isDone finished)]
+              _ (.complete inner :inner)
+              _ (.run ^Runnable (second @tasks))
+              threaded (reify java.util.concurrent.Executor
+                         (execute [_ task] (.start (Thread. ^Runnable task))))
+              threaded-result (CompletableFuture/supplyAsync (fn [] :threaded) threaded)]
+          [before waiting (.join run) (.join composed) (.join finished) (.join threaded-result) @events])
+    """)
+    assert got == "[[1 false false true] [42 false false] nil :inner nil :threaded [:submit :supply :returned :submit :run :returned 42 :submit :inner :submit :finished :returned :returned]]"
+}
+
+test "jvm_compat_ext_future_executor_rejection" {
+    let got = eval_clj_str("""
+        (import '[java.util.concurrent CompletableFuture CompletionException ExecutionException
+                  Executor Executors RejectedExecutionException])
+        (let [submissions (atom 0)
+              callbacks (atom 0)
+              reject (reify Executor
+                       (execute [_ _]
+                         (swap! submissions inc)
+                         (throw (RejectedExecutionException. "custom rejection"))))
+              service (Executors/newSingleThreadExecutor)
+              supplier (fn [] (swap! callbacks inc))
+              stage-fn (fn [_] (swap! callbacks inc))
+              stages [(fn [cf e] (.thenApplyAsync cf stage-fn e))
+                      (fn [cf e] (.thenComposeAsync cf stage-fn e))
+                      (fn [cf e] (.thenAcceptAsync cf stage-fn e))
+                      (fn [cf e] (.thenRunAsync cf supplier e))]
+              rejected? (fn [f] (try (f) false (catch RejectedExecutionException _ true)))
+              cause (fn [cf]
+                      [(try (.get cf) false
+                            (catch ExecutionException e (instance? RejectedExecutionException (.getCause e))))
+                       (try (.join cf) false
+                            (catch CompletionException e (instance? RejectedExecutionException (.getCause e))))])
+              done (CompletableFuture/completedFuture :done)
+              source (CompletableFuture.)
+              pending (mapv (fn [stage] (stage source reject)) stages)
+              stopped (mapv (fn [stage] (stage source service)) stages)
+              cancelled (.thenRunAsync source supplier reject)
+              _ (.cancel cancelled false)
+              _ (.shutdown service)
+              pre-complete [(every? (fn [cf] (not (.isDone cf))) (into pending stopped)) @submissions]
+              direct (mapv (fn [e]
+                             [(rejected? (fn [] (CompletableFuture/supplyAsync supplier e)))
+                              (rejected? (fn [] (CompletableFuture/runAsync supplier e)))])
+                           [reject service])
+              immediate (mapv (fn [stage] [(cause (stage done reject)) (cause (stage done service))]) stages)
+              failed (doto (CompletableFuture.) (.completeExceptionally (IllegalStateException. "upstream")))
+              recovered (.exceptionally (.thenApplyAsync failed stage-fn reject) (fn [e] (.getMessage (.getCause e))))
+              _ (.complete source :ready)
+              reason (try (.join (first pending))
+                          (catch CompletionException e (.getMessage (.getCause e))))]
+          [pre-complete direct immediate (mapv cause pending) (mapv cause stopped) (.join recovered)
+           reason @submissions @callbacks])
+    """)
+    assert got == "[[true 0] [[true true] [true true]] [[[true true] [true true]] [[true true] [true true]] [[true true] [true true]] [[true true] [true true]]] [[true true] [true true] [true true] [true true]] [[true true] [true true] [true true] [true true]] \"upstream\" \"custom rejection\" 10 0]"
+}
+
+test "jvm_compat_ext_future_executor_service_and_combinators" {
+    let got = eval_clj_str("""
+        (import '[java.util.concurrent CompletableFuture CompletionException CountDownLatch
+                  ExecutionException Executors TimeUnit])
+        (let [exec (Executors/newSingleThreadExecutor)
+              release (CountDownLatch. 1)]
+          (try
+            (let [source (CompletableFuture/supplyAsync (fn [] (.await release) 20) exec)
+                  mapped (.thenApply source (fn [n] (+ n 22)))
+                  inputs (into-array CompletableFuture [mapped])
+                  any (CompletableFuture/anyOf inputs)
+                  all (.thenApply (CompletableFuture/allOf inputs) (fn [_] (.join mapped)))
+                  failure (.thenApplyAsync (CompletableFuture/completedFuture 1)
+                                           (fn [_] (throw (IllegalStateException. "callback failure"))) exec)
+                  _ (.shutdown exec)
+                  before [(.isDone source) (.isTerminated exec)]
+                  _ (.countDown release)]
+              [before (.get any) (.join all)
+               (try (.get failure) (catch ExecutionException e (.getMessage (.getCause e))))
+               (try (.join failure) (catch CompletionException e (.getName (class (.getCause e)))))
+               (.awaitTermination exec 5 TimeUnit/SECONDS)])
+            (finally (.countDown release) (.shutdownNow exec))))
+    """)
+    assert got == "[[false false] 42 42 \"callback failure\" \"java.lang.IllegalStateException\" true]"
+}
+
+test "jvm_compat_ext_future_executor_owner_domain" {
+    let src = """
+        (import '[java.util.concurrent CompletableFuture Executor Executors TimeUnit])
+        (let [exec (Executors/newSingleThreadExecutor)
+              threaded (reify Executor
+                         (execute [_ task] (.start (Thread. ^Runnable task))))]
+          (try
+            (let [pooled (CompletableFuture/supplyAsync (fn [] :pooled) exec)
+                  on-thread (CompletableFuture/supplyAsync (fn [] :threaded) threaded)]
+              (.shutdown exec)
+              [(.get pooled 2 TimeUnit/SECONDS)
+               (.get on-thread 2 TimeUnit/SECONDS)
+               (.awaitTermination exec 2 TimeUnit/SECONDS)])
+            (finally (.shutdownNow exec))))
+    """
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        for use_jit in [false, true] {
+            match jolt.rt.domain_pool.eval_multicore_source(src, use_jit) {
+                .Ok(r) => assert r.value_str == "[:pooled :threaded true]"
+                .Err(msg) => {
+                    dbg(msg)
+                    assert false
+                }
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jvm_compat_ext_future_then_compose_async_cancelled_inner" {
+    let got = eval_clj_str("""
+        (import '[java.util.concurrent CancellationException CompletableFuture CompletionException
+                  ExecutionException Executor])
+        (let [exec (reify Executor (execute [_ task] (.run ^Runnable task)))
+              source (CompletableFuture/completedFuture :source)
+              check (fn [cf]
+                      [(.isDone cf) (.isCancelled cf) (.isCompletedExceptionally cf)
+                       (try (.get cf) false
+                            (catch ExecutionException e (instance? CancellationException (.getCause e))))
+                       (try (.join cf) false
+                            (catch CompletionException e (instance? CancellationException (.getCause e))))])]
+          (mapv (fn [cancel-first]
+                  (let [inner (CompletableFuture.)
+                        _ (when cancel-first (.cancel inner false))
+                        outer (.thenComposeAsync source (fn [_] inner) exec)
+                        before (.isDone outer)
+                        _ (when-not cancel-first (.cancel inner false))]
+                    [before (check outer)]))
+                [true false]))
+    """)
+    assert got == "[[true [true false true true true]] [false [true false true true true]]]"
+}
+
+test "jvm_compat_ext_future_any_of_cancelled_supply" {
+    let got = eval_clj_str("""
+        (import '[java.util.concurrent CancellationException CompletableFuture CompletionException
+                  ExecutionException Executor])
+        (let [tasks (atom [])
+              calls (atom 0)
+              exec (reify Executor (execute [_ task] (swap! tasks conj task)))
+              source (CompletableFuture/supplyAsync (fn [] (swap! calls inc)) exec)
+              inputs (into-array CompletableFuture [source (CompletableFuture.)])
+              before (CompletableFuture/anyOf inputs)
+              was-pending (not (.isDone before))
+              cancelled (.cancel source false)
+              after (CompletableFuture/anyOf inputs)
+              check (fn [cf]
+                      [(.isDone cf) (.isCancelled cf) (.isCompletedExceptionally cf)
+                       (try (.get cf) false
+                            (catch ExecutionException e (instance? CancellationException (.getCause e))))
+                       (try (.join cf) false
+                            (catch CompletionException e (instance? CancellationException (.getCause e))))
+                       (.join (.exceptionally cf
+                                (fn [e] (and (instance? CompletionException e)
+                                             (instance? CancellationException (.getCause e))))))])]
+          (.run ^Runnable (first @tasks))
+          [was-pending cancelled (.isCancelled source) (check before) (check after) @calls])
+    """)
+    assert got == "[true true true [true false true true true true] [true false true true true true] 0]"
+}
+
 test "jvm_compat_ext_queue_removal_and_priority_mutations" {
     let got = eval_clj_str("""
         (import '[java.util ArrayList Collections HashSet]
