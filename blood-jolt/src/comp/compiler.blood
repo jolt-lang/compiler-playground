@@ -2158,6 +2158,10 @@ priv struct CompState {
     expand_replaying: bool
     expand_replay_idx: u64
     enclosing_def_name: Option<str>
+    active_redefined_vars: Vec<str>
+    all_vars_redefined: bool
+    sig_param_schemas: Vec<(str, str)>
+    pending_fn_sig_params: Option<Vec<(str, str)>>
 }
 
 priv fn refine_loop_slot_type(
@@ -2738,6 +2742,32 @@ priv fn peek_expr_jvm_type_rec(
                 }
                 if ns_o.is_none() && nm == "do" && items.len() >= 2 {
                     return peek_expr_jvm_type_rec(mut vm, cs, items[items.len() - 1], extra_locals, depth + 1u32)
+                }
+                if ns_o.is_none() && nm == "case*" && items.len() >= 3 && jolt.comp.form.is_vector(vm.heap, items[2]) {
+                    let cvec = jolt.comp.form.seq_items(vm.heap, items[2])
+                    let joined: jolt.comp.jvm_signatures.JvmType = .Unknown
+                    let have = false
+                    let ci: u64 = 0
+                    while ci + 1 < cvec.len() {
+                        let br = peek_expr_jvm_type_rec(mut vm, cs, cvec[ci + 1], extra_locals, depth + 1u32)
+                        if have {
+                            joined = join_branch_jvm_type(joined, br)
+                        } else {
+                            joined = br
+                            have = true
+                        }
+                        ci += 2
+                    }
+                    if items.len() >= 4 {
+                        let dj = peek_expr_jvm_type_rec(mut vm, cs, items[3], extra_locals, depth + 1u32)
+                        if have {
+                            joined = join_branch_jvm_type(joined, dj)
+                        } else {
+                            joined = dj
+                            have = true
+                        }
+                    }
+                    return if have { joined } else { .Unknown }
                 }
                 if ns_o.is_none() && nm == "reify" && items.len() >= 2 {
                     return reify_static_jvm_type(mut vm, cs.exp.current_ns, items[1..items.len()])
@@ -3965,7 +3995,18 @@ priv fn form_contains_jval_word(
     depth: u32
 ) -> bool {
     if depth >= 32u32 { return false }
-    if jolt.comp.form.is_list(heap, container) || jolt.comp.form.is_vector(heap, container) || jolt.comp.form.is_set(heap, container) {
+    if jolt.comp.form.is_list(heap, container) {
+        let items = jolt.comp.form.seq_items(heap, container)
+        if !items.is_empty() && jolt.comp.form.symbol_parts(heap, items[0]) == .Some((.None, "quote")) {
+            return false
+        }
+        for it in items {
+            if it.word == target_word { return true }
+            if form_contains_jval_word(heap, it, target_word, depth + 1u32) { return true }
+        }
+        return false
+    }
+    if jolt.comp.form.is_vector(heap, container) || jolt.comp.form.is_set(heap, container) {
         for it in jolt.comp.form.seq_items(heap, container) {
             if it.word == target_word { return true }
             if form_contains_jval_word(heap, it, target_word, depth + 1u32) { return true }
@@ -4013,6 +4054,61 @@ priv fn push_pattern_names_to_exp(
     }
 }
 
+priv fn drop_shadowed_sig_params(mut params: Vec<(str, str)>, name: str) {
+    let out: Vec<(str, str)> = []
+    for p in params {
+        if p.0 != name {
+            out.push((p.0.clone(), p.1.clone()))
+        }
+    }
+    params = move out
+}
+
+priv fn push_redef_var_form(env: jolt.vm.var_ns.VmEnv, heap: jolt.vm.heap.Heap, mut cs: CompState, target: jolt.vm.value.JVal) {
+    if jolt.comp.form.is_list(heap, target) {
+        let vitems = jolt.comp.form.seq_items(heap, target)
+        if vitems.len() == 2 {
+            if jolt.comp.form.symbol_parts(heap, vitems[0]) is .Some((vns, vnm))
+                && (vns.is_none() || vns == .Some("clojure.core"))
+                && vnm == "var"
+            {
+                if jolt.comp.form.symbol_parts(heap, vitems[1]) is .Some((sns, snm)) {
+                    let full = match sns {
+                        .Some(ns_s) => "$ns_s/$snm"
+                        .None => {
+                            if is_unshadowed_in_cur_ns_cached(env, cs.cur_ns_id, snm) {
+                                "clojure.core/$snm"
+                            } else {
+                                "${cs.exp.current_ns}/$snm"
+                            }
+                        }
+                    }
+                    cs.active_redefined_vars.push(full)
+                    cs.active_redefined_vars.push(snm.clone())
+                    if sns == .Some("clojure.core") || sns.is_none() {
+                        cs.active_redefined_vars.push("clojure.core/$snm")
+                    }
+                    return
+                }
+            }
+        }
+    }
+    cs.all_vars_redefined = true
+}
+
+priv fn record_redef_in_cs(env: jolt.vm.var_ns.VmEnv, heap: jolt.vm.heap.Heap, mut cs: CompState, form: jolt.vm.value.JVal) {
+    if !jolt.comp.form.is_list(heap, form) { return }
+    let items = jolt.comp.form.seq_items(heap, form)
+    if items.is_empty() { return }
+    if jolt.comp.form.symbol_parts(heap, items[0]) is .Some((hns, hnm)) {
+        if (hns.is_none() || hns == .Some("clojure.core")) && hnm == "alter-var-root" && items.len() >= 2 {
+            push_redef_var_form(env, heap, mut cs, items[1])
+        } else if (hns.is_none() || hns == .Some("clojure.core")) && hnm == "with-redefs-fn" {
+            cs.all_vars_redefined = true
+        }
+    }
+}
+
 priv fn pre_expand_interop_arg(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -4034,7 +4130,7 @@ priv fn pre_expand_interop_arg(
                 && !form_contains_jval_word(vm.heap, form_in, form.word, 0u32)
             {
                 let vis_locals = collect_visible_local_names(cs)
-                jolt.comp.katamari_check.check_expanded_nested_form(mut vm, cs.exp.current_ns, cs.file, form, vis_locals.view_of(), cs.enclosing_def_name)?
+                jolt.comp.katamari_check.check_expanded_nested_form(mut vm, cs.exp.current_ns, cs.file, form, vis_locals.view_of(), cs.enclosing_def_name, cs.active_redefined_vars.view_of(), cs.all_vars_redefined, cs.sig_param_schemas.view_of())?
             }
         }
     }
@@ -4072,6 +4168,39 @@ priv fn pre_expand_interop_arg(
                         let next_items: Vec<jolt.vm.value.JVal> = []
                         for ii in 0..last_i { next_items.push(items[ii]) }
                         next_items.push(l_exp)
+                        let nl = jolt.vm.ops.list_from_slice(mut vm.heap, next_items.view_of())
+                        let rm = if !fmeta.is_nil() { fmeta } else { orig_meta }
+                        if !rm.is_nil() {
+                            if jolt.vm.ops.coll_with_meta(mut vm.heap, nl, rm) is .Ok(wm) {
+                                return .Ok(wm)
+                            }
+                        }
+                        return .Ok(nl)
+                    }
+                } else if hnm == "case*" && items.len() >= 3 && jolt.comp.form.is_vector(vm.heap, items[2]) {
+                    let cvec = jolt.comp.form.seq_items(vm.heap, items[2])
+                    let new_cvec: Vec<jolt.vm.value.JVal> = []
+                    let changed = false
+                    let ci: u64 = 0
+                    while ci + 1 < cvec.len() {
+                        let te = pre_expand_interop_arg(mut vm, mut cs, host_dispatch, cvec[ci + 1], depth + 1u32)?
+                        if te.word != cvec[ci + 1].word { changed = true }
+                        new_cvec.push(cvec[ci])
+                        new_cvec.push(te)
+                        ci += 2
+                    }
+                    if ci < cvec.len() { new_cvec.push(cvec[ci]) }
+                    let def_exp: Option<jolt.vm.value.JVal> = if items.len() >= 4 {
+                        let de = pre_expand_interop_arg(mut vm, mut cs, host_dispatch, items[3], depth + 1u32)?
+                        if de.word != items[3].word { changed = true }
+                        .Some(de)
+                    } else {
+                        .None
+                    }
+                    if changed {
+                        let cv = jolt.vm.ops.vec_from_slice(mut vm.heap, new_cvec.view_of())
+                        let next_items: Vec<jolt.vm.value.JVal> = [items[0], items[1], cv]
+                        if def_exp is .Some(de) { next_items.push(de) }
                         let nl = jolt.vm.ops.list_from_slice(mut vm.heap, next_items.view_of())
                         let rm = if !fmeta.is_nil() { fmeta } else { orig_meta }
                         if !rm.is_nil() {
@@ -4164,7 +4293,7 @@ priv fn compile_expr_inner(
                 && !form_contains_jval_word(vm.heap, form_in, form.word, 0u32)
             {
                 let vis_locals = collect_visible_local_names(cs)
-                jolt.comp.katamari_check.check_expanded_nested_form(mut vm, cs.exp.current_ns, cs.file, form, vis_locals.view_of(), cs.enclosing_def_name)?
+                jolt.comp.katamari_check.check_expanded_nested_form(mut vm, cs.exp.current_ns, cs.file, form, vis_locals.view_of(), cs.enclosing_def_name, cs.active_redefined_vars.view_of(), cs.all_vars_redefined, cs.sig_param_schemas.view_of())?
             }
         }
     }
@@ -4586,6 +4715,7 @@ priv fn compile_do_body(
     let last = body.len() - 1
     for i in 0..last {
         compile_expr(mut vm, mut cs, host_dispatch, body[i], dst, false, false)?
+        record_redef_in_cs(vm.env, vm.heap, mut cs, body[i])
     }
     compile_expr(mut vm, mut cs, host_dispatch, body[last], dst, in_tail, in_recur_tail)
 }
@@ -5428,11 +5558,36 @@ priv fn compile_call(
     let base = alloc_reg_block(mut cs, (args.len() + 1).to_u16())
     let head_pc = cur_pc(cs)
     compile_expr(mut vm, mut cs, host_dispatch, head, base, false, false)?
+    let prev_redef_len = cs.active_redefined_vars.len()
+    let prev_all_redef = cs.all_vars_redefined
+    let is_with_redefs_fn = match jolt.comp.form.symbol_parts(vm.heap, head) {
+        .Some((hns, hnm)) => {
+            let is_loc = hns.is_none() && jolt.comp.expander.is_local(cs.exp, hnm)
+            !is_loc && (hns.is_none() || hns == .Some("clojure.core")) && hnm == "with-redefs-fn"
+        }
+        .None => false
+    }
+    if is_with_redefs_fn {
+        if !args.is_empty() && jolt.comp.form.is_map(vm.heap, args[0]) {
+            for pair in jolt.vm.ops.map_entries_raw(vm.heap, args[0]) {
+                push_redef_var_form(vm.env, vm.heap, mut cs, pair.0)
+            }
+        } else {
+            cs.all_vars_redefined = true
+        }
+    }
     let arg_jts: Vec<jolt.comp.jvm_signatures.JvmType> = Vec.with_capacity(args.len())
     for i in 0..args.len() {
-        compile_expr(mut vm, mut cs, host_dispatch, args[i], base + 1u16 + i.to_u16(), false, false)?
+        let cr = compile_expr(mut vm, mut cs, host_dispatch, args[i], base + 1u16 + i.to_u16(), false, false)
+        if cr is .Err(e) {
+            cs.active_redefined_vars.truncate(prev_redef_len)
+            cs.all_vars_redefined = prev_all_redef
+            return .Err(e)
+        }
         arg_jts.push(cs.last_jvm_type)
     }
+    cs.active_redefined_vars.truncate(prev_redef_len)
+    cs.all_vars_redefined = prev_all_redef
     if args.len() != 1 || !try_inline_escape(vm, mut cs, head_pc, base, dst, do_tail) {
         emit_call(mut cs, dst, base, args.len().to_u16(), do_tail)
     }
@@ -5723,6 +5878,8 @@ priv fn compile_let_star(
         return .Err(mk_diag_from_form(vm.heap, form, cs.file, "let* binding vector requires even forms"))
     }
     let saved_locals_len = cs.frames[cur_top(cs)].locals.len()
+    let saved_sig_params_outer: Vec<(str, str)> = []
+    for sp in cs.sig_param_schemas { saved_sig_params_outer.push((sp.0.clone(), sp.1.clone())) }
     let undo_list: Vec<(str, Option<bool>)> = []
     let last = 0u16
     let start = 0u64
@@ -5730,6 +5887,7 @@ priv fn compile_let_star(
     while i < binds.len() {
         let sym = binds[i]
         let .Some(nm) = jolt.comp.form.symbol_name(vm.heap, sym) else {
+            cs.sig_param_schemas = saved_sig_params_outer
             return .Err(mk_diag_from_form(vm.heap, form, cs.file, "let* binding target must be a symbol"))
         }
         let r = alloc_reg(mut cs)
@@ -5739,7 +5897,24 @@ priv fn compile_let_star(
         }
         let init_et = infer_expr_type(vm, cs, binds[i + 1])
         let bind_jt = extract_jvm_tag_hint(vm, cs, sym)
-        compile_expr(mut vm, mut cs, host_dispatch, binds[i + 1], r, false, false)?
+        let saved_pending_fn_sig: Option<Option<Vec<(str, str)>>> = .None
+        if vm.load_state.katamari_pending_impl_params is .Some((imp_nm, imp_params)) {
+            if imp_nm == nm {
+                let copy_imp: Vec<(str, str)> = []
+                for p in imp_params { copy_imp.push((p.0.clone(), p.1.clone())) }
+                saved_pending_fn_sig = .Some(std.mem.replace(mut cs.pending_fn_sig_params, .Some(move copy_imp)))
+                vm.load_state.katamari_pending_impl_params = .None
+            }
+        }
+        let cr = compile_expr(mut vm, mut cs, host_dispatch, binds[i + 1], r, false, false)
+        if saved_pending_fn_sig is .Some(prev_pend) {
+            cs.pending_fn_sig_params = prev_pend
+        }
+        if cr is .Err(e) {
+            cs.sig_param_schemas = saved_sig_params_outer
+            return .Err(e)
+        }
+        drop_shadowed_sig_params(mut cs.sig_param_schemas, nm)
         let final_jt = if !(bind_jt is .Unknown) { bind_jt } else { cs.last_jvm_type }
         push_local_slot(mut cs, nm, LocalSlot {
             reg: r
@@ -5759,6 +5934,7 @@ priv fn compile_let_star(
     let body_pc = cur_pc(cs).to_u64()
     let res = compile_do_body(mut vm, mut cs, host_dispatch, body, dst, in_tail, in_recur_tail)
     if res is .Ok(_) && !binds.is_empty() { lower_for_sort(vm, mut cs, start, body_pc, last) }
+    cs.sig_param_schemas = saved_sig_params_outer
     jolt.comp.expander.pop_locals(mut cs.exp, undo_list)
     cs.frames[cur_top(cs)].locals.truncate(saved_locals_len)
     res
@@ -6491,6 +6667,8 @@ priv fn compile_fn_star_with_fields(
         undo_self = jolt.comp.expander.push_locals(mut cs.exp, [sn.clone()])
     }
 
+    let own_sig_params = std.mem.replace(mut cs.pending_fn_sig_params, .None)
+
     for ci in 0..clauses.len() {
         let citems = jolt.comp.form.seq_items(vm.heap, clauses[ci])
         let pitems = jolt.comp.form.seq_items(vm.heap, citems[0])
@@ -6635,7 +6813,25 @@ priv fn compile_fn_star_with_fields(
             .Long | .Double => false
             _ => true
         }
+        let saved_fn_sig_params: Vec<(str, str)> = []
+        for sp in cs.sig_param_schemas { saved_fn_sig_params.push((sp.0.clone(), sp.1.clone())) }
+        let saved_fn_redef_len = cs.active_redefined_vars.len()
+        let saved_fn_all_redef = cs.all_vars_redefined
+        for fnm in fixed_names {
+            drop_shadowed_sig_params(mut cs.sig_param_schemas, fnm)
+        }
+        if rest_name is .Some(rn) {
+            drop_shadowed_sig_params(mut cs.sig_param_schemas, rn)
+        }
+        if own_sig_params is .Some(osp) {
+            for p in osp {
+                cs.sig_param_schemas.push((p.0.clone(), p.1.clone()))
+            }
+        }
         let bres = compile_do_body(mut vm, mut cs, host_dispatch, body, ret_r, allow_tail, true)
+        cs.sig_param_schemas = saved_fn_sig_params
+        cs.active_redefined_vars.truncate(saved_fn_redef_len)
+        cs.all_vars_redefined = saved_fn_all_redef
         if bres is .Err(e) {
             jolt.comp.expander.pop_locals(mut cs.exp, undo_params)
             jolt.comp.expander.pop_locals(mut cs.exp, undo_self)
@@ -6803,9 +6999,13 @@ priv fn compile_try(
 
     let has_catch = !catch_clauses.is_empty()
     let has_finally = !finally_exprs.is_empty()
+    let prev_try_redef_len = cs.active_redefined_vars.len()
+    let prev_try_all_redef = cs.all_vars_redefined
     if !has_catch && !has_finally {
         cs.frames[cur_top(cs)].extent_depth += 1u32
         let res = compile_do_body(mut vm, mut cs, host_dispatch, body_exprs, dst, false, in_recur_tail)
+        cs.active_redefined_vars.truncate(prev_try_redef_len)
+        cs.all_vars_redefined = prev_try_all_redef
         cs.frames[cur_top(cs)].extent_depth -= 1u32
         cs.last_jvm_type = .Unknown
         return res
@@ -6824,7 +7024,12 @@ priv fn compile_try(
     let exc_reg = alloc_reg(mut cs)
     emit_abx_or_wide(mut cs, jolt.vm.bytecode.OP_PUSH_HANDLER, 0u16, h_idx.to_u32())
     cs.frames[cur_top(cs)].extent_depth += 1u32
-    compile_do_body(mut vm, mut cs, host_dispatch, body_exprs, dst, false, in_recur_tail)?
+    let tb_res = compile_do_body(mut vm, mut cs, host_dispatch, body_exprs, dst, false, in_recur_tail)
+    if tb_res is .Err(e) {
+        cs.active_redefined_vars.truncate(prev_try_redef_len)
+        cs.all_vars_redefined = prev_try_all_redef
+        return .Err(e)
+    }
     cs.frames[cur_top(cs)].code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8))
     let j_after_try = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16)
 
@@ -6873,7 +7078,11 @@ priv fn compile_try(
             let cb_res = compile_do_body(mut vm, mut cs, host_dispatch, cbody, dst, false, false)
             jolt.comp.expander.pop_locals(mut cs.exp, undo)
             cs.frames[cur_top(cs)].locals.truncate(saved_loc_len)
-            cb_res?
+            if cb_res is .Err(e) {
+                cs.active_redefined_vars.truncate(prev_try_redef_len)
+                cs.all_vars_redefined = prev_try_all_redef
+                return .Err(e)
+            }
             cs.frames[cur_top(cs)].code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8))
             end_jumps.push(emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16))
             patch_jump(mut cs, j_next, cur_pc(cs))
@@ -6890,6 +7099,8 @@ priv fn compile_try(
             patch_jump(mut cs, end_jumps[ji], after_catches)
         }
     }
+    cs.active_redefined_vars.truncate(prev_try_redef_len)
+    cs.all_vars_redefined = prev_try_all_redef
 
     let finally_pc: u32 = 0
     if has_finally {
@@ -7988,7 +8199,7 @@ priv fn compile_reify(
             let max_ac: u16 = 1
             let t_arities: Vec<jolt.vm.bytecode.FnArity> = []
             let t_code: Vec<u32> = []
-            for ci in 0..clauses.len() {
+    for ci in 0..clauses.len() {
                 let citems = jolt.comp.form.seq_items(vm.heap, clauses[ci])
                 let ac = jolt.comp.form.seq_items(vm.heap, citems[0]).len().to_u16()
                 if ac > max_ac { max_ac = ac }
@@ -8001,7 +8212,7 @@ priv fn compile_reify(
                 t_consts.push(jolt.vm.heap.alloc_string(mut vm.heap, "__methods"))
                 get_field_hid = reg_host(mut vm, "jolt.comp/deftype-get-field")
             }
-            for ci in 0..clauses.len() {
+    for ci in 0..clauses.len() {
                 let citems = jolt.comp.form.seq_items(vm.heap, clauses[ci])
                 let ac = jolt.comp.form.seq_items(vm.heap, citems[0]).len().to_u16()
                 let entry_pc = t_code.len().to_u32()
@@ -8240,7 +8451,7 @@ priv fn compile_proxy(
             let max_ac: u16 = 1
             let t_arities: Vec<jolt.vm.bytecode.FnArity> = []
             let t_code: Vec<u32> = []
-            for ci in 0..clauses.len() {
+    for ci in 0..clauses.len() {
                 let citems = jolt.comp.form.seq_items(vm.heap, clauses[ci])
                 let ac = jolt.comp.form.seq_items(vm.heap, citems[0]).len().to_u16()
                 if ac > max_ac { max_ac = ac }
@@ -8253,7 +8464,7 @@ priv fn compile_proxy(
                 t_consts.push(jolt.vm.heap.alloc_string(mut vm.heap, "__methods"))
                 get_field_hid = reg_host(mut vm, "jolt.comp/deftype-get-field")
             }
-            for ci in 0..clauses.len() {
+    for ci in 0..clauses.len() {
                 let citems = jolt.comp.form.seq_items(vm.heap, clauses[ci])
                 let ac = jolt.comp.form.seq_items(vm.heap, citems[0]).len().to_u16()
                 let entry_pc = t_code.len().to_u32()
@@ -8886,6 +9097,10 @@ priv fn compile_proto_inner_body(
             expand_replaying: false
             expand_replay_idx: 0u64
             enclosing_def_name: .None
+            active_redefined_vars: []
+            all_vars_redefined: false
+            sig_param_schemas: []
+            pending_fn_sig_params: .None
         }
         let dst = alloc_reg(mut cs)
         compile_expr(mut vm, mut cs, host_dispatch, form, dst, true, false)?

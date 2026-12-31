@@ -410,7 +410,10 @@
                                              (= mk :symbol)
                                              (and (= mk :number) (int-literal? mraw)))]
                              (if scalar?
-                               (recur (inc i) (conj acc (node-raw (nth items i))))
+                               (let [tok (if (= mk :symbol)
+                                           (str "'" mraw)
+                                           (node-raw (nth items i)))]
+                                 (recur (inc i) (conj acc tok)))
                                (do
                                  (swap! findings-atom conj (finding (push-path path (str i))
                                                                     :lossy-conversion
@@ -427,7 +430,11 @@
 
         ":="
         (if (= n 2)
-          (str "[:= " (node-raw (nth items 1)) "]")
+          (let [mnode (strip-meta (nth items 1))
+                tok (if (= (:kind mnode) :symbol)
+                      (str "'" (:raw mnode))
+                      (node-raw (nth items 1)))]
+            (str "[:= " tok "]"))
           (do
             (swap! findings-atom conj (finding path :parse-error "malformed := schema"))
             ":any"))
@@ -463,7 +470,11 @@
 
         ":ref"
         (if (= n 2)
-          (str "[:ref " (node-raw (nth items 1)) "]")
+          (let [mnode (strip-meta (nth items 1))
+                tok (if (= (:kind mnode) :symbol)
+                      (pr-str (:raw mnode))
+                      (node-raw (nth items 1)))]
+            (str "[:ref " tok "]"))
           (do
             (swap! findings-atom conj (finding path :parse-error "malformed :ref schema"))
             ":any"))

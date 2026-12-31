@@ -90,9 +90,13 @@
                   sub-schema (if has-opts (nth entry 2) (nth entry 1))
                   optional? (true? (:optional opts))]
               (if (contains? x k)
-                (if-let [err (explain-mismatch-in reg sub-schema (get x k) (conj path k) #{})]
-                  err
-                  (recur (next es)))
+                (let [v2 (get x k)
+                      v3 (get x k ::not-found)]
+                  (if-let [err (or (explain-mismatch-in reg sub-schema v2 (conj path k) #{})
+                                   (when-not (identical? v3 v2)
+                                     (explain-mismatch-in reg sub-schema v3 (conj path k) #{})))]
+                    err
+                    (recur (next es))))
                 (if optional?
                   (let [v (get x k ::not-found)]
                     (if (identical? v ::not-found)
@@ -104,21 +108,28 @@
                             (str "missing required key " (pr-str k))))))))))))
 
 (defn- explain-seq-items [reg schema elem-schema x path]
-  (let [indexed? (satisfies? IIndexed x)]
-    (loop [i 0
-           xs (seq x)]
-      (when xs
-        (let [elem (first xs)]
-          (if-let [err (explain-mismatch-in reg elem-schema elem (conj path i) #{})]
-            err
-            (if indexed?
-              (let [nth-v (nth x i)]
-                (if (identical? nth-v elem)
-                  (recur (inc i) (next xs))
-                  (if-let [err (explain-mismatch-in reg elem-schema nth-v (conj path i) #{})]
-                    err
-                    (recur (inc i) (next xs)))))
-              (recur (inc i) (next xs)))))))))
+  (let [indexed? (satisfies? IIndexed x)
+        first-err (when (satisfies? ISeq x)
+                    (let [xs0 (seq x)
+                          fv (first x)]
+                      (when (or xs0 (some? fv))
+                        (when-not (and xs0 (identical? fv (first xs0)))
+                          (explain-mismatch-in reg elem-schema fv (conj path 0) #{})))))]
+    (or first-err
+        (loop [i 0
+               xs (seq x)]
+          (when xs
+            (let [elem (first xs)]
+              (if-let [err (explain-mismatch-in reg elem-schema elem (conj path i) #{})]
+                err
+                (if indexed?
+                  (let [nth-v (nth x i)]
+                    (if (identical? nth-v elem)
+                      (recur (inc i) (next xs))
+                      (if-let [err (explain-mismatch-in reg elem-schema nth-v (conj path i) #{})]
+                        err
+                        (recur (inc i) (next xs)))))
+                  (recur (inc i) (next xs))))))))))
 
 (defn- builtin-vector? [x]
   (or (instance? PersistentVector x)
@@ -144,8 +155,11 @@
         (and (number? max-len) (> len max-len))
         (mismatch path schema x (str "vector length " len " exceeds maximum " max-len))
 
-        (and (not (builtin-vector? x)) (satisfies? IReduce x))
-        (mismatch path schema x "custom IReduce vector not supported by :vector schema")
+        (and (not (builtin-vector? x))
+             (or (satisfies? IReduce x)
+                 (satisfies? IIterable x)
+                 (satisfies? ISeq x)))
+        (mismatch path schema x "custom IReduce/IIterable/ISeq vector not supported by :vector schema")
 
         :else
         (let [indexed? (satisfies? IIndexed x)]
@@ -267,9 +281,13 @@
         (when es
           (let [[k sub-schema] (first es)]
             (if (contains? x k)
-              (if-let [err (explain-mismatch-in reg sub-schema (get x k) (conj path k) #{})]
-                err
-                (recur (next es)))
+              (let [v2 (get x k)
+                    v3 (get x k ::not-found)]
+                (if-let [err (or (explain-mismatch-in reg sub-schema v2 (conj path k) #{})
+                                 (when-not (identical? v3 v2)
+                                   (explain-mismatch-in reg sub-schema v3 (conj path k) #{})))]
+                  err
+                  (recur (next es))))
               (mismatch (conj path k) sub-schema nil
                         (str "missing required key " (pr-str k))))))))))
 

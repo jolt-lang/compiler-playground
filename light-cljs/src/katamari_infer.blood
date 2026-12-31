@@ -440,8 +440,27 @@ priv fn is_register_runtime_intact(ctx: AnalysisCtx) -> bool {
 // Schema parsing directly from IR datum expressions
 // =============================================================================
 
-priv fn ir_parse_atom_lit(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> Option<katamari.types.schema.AtomLit> {
+priv fn unwrap_ir_quote_sym(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> Option<str> {
     let cur = unwrap_meta_do(prog, id)
+    let .List(lsp) = prog.exprs[cur.index].kind else { return .None }
+    let items = prog.expr_slice(lsp)
+    if items.len() != 2 { return .None }
+    let h = unwrap_meta_do(prog, items[0])
+    let .Symbol(qsid) = prog.exprs[h.index].kind else { return .None }
+    let qnl = prog.named_literals[qsid.index]
+    if qnl.ns.is_some() || light_cljs.compiler_data.utf16_to_utf8_lossy(qnl.name) != "quote" {
+        return .None
+    }
+    let inner = unwrap_meta_do(prog, items[1])
+    let .Symbol(sid) = prog.exprs[inner.index].kind else { return .None }
+    .Some(named_literal_str(prog, sid, false))
+}
+
+priv fn ir_parse_atom_lit(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId, allow_bare_sym: bool) -> Option<katamari.types.schema.AtomLit> {
+    let cur = unwrap_meta_do(prog, id)
+    if unwrap_ir_quote_sym(prog, cur) is .Some(qsym) {
+        return .Some(.Symbol(qsym))
+    }
     match prog.exprs[cur.index].kind {
         .Nil => .Some(.Nil)
         .Bool(b) => .Some(.Bool(b))
@@ -450,7 +469,13 @@ priv fn ir_parse_atom_lit(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId)
             .None => .None
         }
         .Keyword(kid) => .Some(.Keyword(named_literal_str(prog, kid, true)))
-        .Symbol(sid) => .Some(.Symbol(named_literal_str(prog, sid, false)))
+        .Symbol(sid) => {
+            if allow_bare_sym {
+                .Some(.Symbol(named_literal_str(prog, sid, false)))
+            } else {
+                .None
+            }
+        }
         .String(sid) => match utf16_to_exact_str(prog.strings[sid.index]) {
             .Some(s) => .Some(.String(s))
             .None => .None
@@ -835,6 +860,20 @@ priv fn ir_parse_schema(
                 _ => .None
             }
         }
+        .List(_) => {
+            if unwrap_ir_quote_sym(prog, cur) is .Some(sym) {
+                if katamari.types.schema.builtin_pred_schema_opt(sym) is .Some(bs) {
+                    if core_fn_for_schema_name(sym) is .Some(cf) && is_core_pred_mutated(prog, mutated_globals, mutated_core_fns, cf) {
+                        return .None
+                    }
+                    if find_global_by_ns_name(prog, "cljs.core", sym) is .Some(cg) && mutated_globals.contains(cg) { return .None }
+                    if find_global_by_ns_name(prog, "clojure.core", sym) is .Some(cg) && mutated_globals.contains(cg) { return .None }
+                    return .Some(move bs)
+                }
+                return .Some(.Ref(sym))
+            }
+            .None
+        }
         .Symbol(sid) => {
             let nl = prog.named_literals[sid.index]
             let raw = named_literal_str(prog, sid, false)
@@ -1056,25 +1095,28 @@ priv fn ir_parse_schema(
             if head == ":enum" && items.len() >= 2 {
                 let lits: Vec<katamari.types.schema.AtomLit> = []
                 for i in 1..items.len() {
-                    let .Some(lit) = ir_parse_atom_lit(prog, items[i]) else { return .None }
+                    let .Some(lit) = ir_parse_atom_lit(prog, items[i], !symbols_as_vars) else { return .None }
                     lits.push(lit)
                 }
                 return .Some(.Enum(lits))
             }
             if head == ":=" && items.len() == 2 {
-                let .Some(lit) = ir_parse_atom_lit(prog, items[1]) else { return .None }
+                let .Some(lit) = ir_parse_atom_lit(prog, items[1], !symbols_as_vars) else { return .None }
                 return .Some(.Eq(move lit))
             }
             if head == ":ref" && items.len() == 2 {
                 let ref_cur = unwrap_meta_do(prog, items[1])
-                let nm: str = match prog.exprs[ref_cur.index].kind {
-                    .Symbol(sid) => named_literal_str(prog, sid, false)
-                    .Keyword(kid) => named_literal_str(prog, kid, false)
-                    .String(sid) => match utf16_to_exact_str(prog.strings[sid.index]) {
-                        .Some(s) => s
-                        .None => return .None
+                let nm: str = match unwrap_ir_quote_sym(prog, ref_cur) {
+                    .Some(s) => s
+                    .None => match prog.exprs[ref_cur.index].kind {
+                        .Symbol(sid) if !symbols_as_vars => named_literal_str(prog, sid, false)
+                        .Keyword(kid) => named_literal_str(prog, kid, false)
+                        .String(sid) => match utf16_to_exact_str(prog.strings[sid.index]) {
+                            .Some(s) => s
+                            .None => return .None
+                        }
+                        _ => return .None
                     }
-                    _ => return .None
                 }
                 return .Some(.Ref(move nm))
             }
@@ -1209,7 +1251,7 @@ pub fn has_katamari_annotations(prog: light_cljs.ir.Program) -> bool {
             }
             .Global(g) => {
                 let gb = prog.globals[g.index]
-                if gb.ns == "katamari.types" && (gb.name == "register!" || gb.name == "register-schema!") {
+                if gb.ns == "katamari.types" && (gb.name == "register!" || gb.name == "register-schema!" || gb.name == "check" || gb.name == "hole" || gb.name == "hole-runtime") {
                     return true
                 }
             }
@@ -1239,6 +1281,11 @@ pub fn collect_contract_retain_exports(prog: light_cljs.ir.Program, mut exports:
                         .Global(sg) => {
                             exports.push(sg)
                             let _ = schema_names.insert(prog.globals[sg.index].name.clone())
+                        }
+                        .List(_) => {
+                            if unwrap_ir_quote_sym(prog, cur) is .Some(sym) {
+                                let _ = schema_names.insert(sym)
+                            }
                         }
                         .Symbol(sid) => {
                             let _ = schema_names.insert(named_literal_str(prog, sid, false))
@@ -1678,7 +1725,15 @@ priv fn extract_key_eq_expr(
                 if is_katamari_types_global(prog, cg, "valid?") && arg_s.len() == 2 {
                     if matches_local(prog, aliases, arg_s[1], param0) {
                         let sn = match prog.exprs[unwrap_meta_do(prog, arg_s[0]).index].kind {
-                            .Symbol(sid) => "ref:${named_literal_str(prog, sid, false)}"
+                            .Symbol(sid) => {
+                                let nl = prog.named_literals[sid.index]
+                                let raw = named_literal_str(prog, sid, false)
+                                if nl.ns.is_none() && katamari.types.schema.builtin_pred_schema_opt(raw).is_some() {
+                                    "builtin:$raw"
+                                } else {
+                                    "ref:$raw"
+                                }
+                            }
                             .Global(sg) => {
                                 let gb = prog.globals[sg.index]
                                 "var:${gb.ns}/${gb.name}"
@@ -2343,6 +2398,12 @@ priv fn apply_schema_pred(
                 .None => .None
             }
         }
+    } else if schema_name.starts_with("builtin:") {
+        let bn = schema_name[8..schema_name.len()].clone()
+        match core_fn_for_schema_name(bn) {
+            .Some(cf) if is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, cf) => .None
+            _ => katamari.types.schema.builtin_pred_schema_opt(bn)
+        }
     } else if schema_name.starts_with("ref:") {
         ctx.registry.resolve_ref(schema_name[4..schema_name.len()].clone())
     } else {
@@ -2366,6 +2427,8 @@ priv fn apply_schema_pred(
                 let fq = schema_name[4..schema_name.len()].clone()
                 let fmt = katamari.types.schema.format_schema(sch)
                 record_assumption(mut ctx, "var:$fq", fmt)
+            } else if schema_name.starts_with("builtin:") {
+                ()
             } else if schema_name.starts_with("ref:") {
                 let rn = schema_name[4..schema_name.len()].clone()
                 let rdeps: Vec<(str, str)> = []
@@ -3017,6 +3080,11 @@ priv fn collect_check_var_deps(
                 push_dep_unique(mut out, "core:$nm", "intact")
             }
         }
+        .List(_) => {
+            if unwrap_ir_quote_sym(prog, cur) is .Some(sym) && katamari.types.schema.builtin_pred_schema_opt(sym).is_some() {
+                push_dep_unique(mut out, "core:$sym", "intact")
+            }
+        }
         .Symbol(sid) => {
             let nl = prog.named_literals[sid.index]
             let raw = named_literal_str(prog, sid, false)
@@ -3175,6 +3243,11 @@ priv fn collect_schema_expr_deps(
             has_dep = true
             if !dep_globals.contains(sg) { dep_globals.push(sg) }
         }
+        .List(_) => {
+            if unwrap_ir_quote_sym(prog, cur) is .Some(sym) && katamari.types.schema.builtin_pred_schema_opt(sym).is_none() {
+                has_dep = true
+            }
+        }
         .Symbol(sid) => {
             let nl = prog.named_literals[sid.index]
             let raw = named_literal_str(prog, sid, false)
@@ -3275,6 +3348,30 @@ priv fn build_live_sig_ir_expr(
             let vsp = prog.push_expr2(h, ns)
             push_ir_expr(mut prog, .Vector(vsp), sp, src_idx, ch)
         }
+        .List(lsp) => {
+            if unwrap_ir_quote_sym(prog, cur) is .Some(qsym) {
+                match qsym {
+                    "any?" => { let k = intern_ir_kw(mut prog, ":any"); return push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch) }
+                    "nil?" => { let k = intern_ir_kw(mut prog, ":nil"); return push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch) }
+                    "boolean?" => { let k = intern_ir_kw(mut prog, ":boolean"); return push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch) }
+                    "int?" => { let k = intern_ir_kw(mut prog, ":int"); return push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch) }
+                    "number?" => { let k = intern_ir_kw(mut prog, ":number"); return push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch) }
+                    "string?" => { let k = intern_ir_kw(mut prog, ":string"); return push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch) }
+                    "keyword?" => { let k = intern_ir_kw(mut prog, ":keyword"); return push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch) }
+                    "symbol?" => { let k = intern_ir_kw(mut prog, ":symbol"); return push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch) }
+                    _ => ()
+                }
+                let hk = intern_ir_kw(mut prog, ":ref")
+                let h = push_ir_expr(mut prog, .Keyword(hk), sp, src_idx, ch)
+                let nsid = intern_ir_str(mut prog, qsym)
+                let ns = push_ir_expr(mut prog, .String(nsid), sp, src_idx, ch)
+                let rsp = prog.push_expr2(h, ns)
+                return push_ir_expr(mut prog, .Vector(rsp), sp, src_idx, ch)
+            }
+            let _ = lsp
+            let k = intern_ir_kw(mut prog, ":any")
+            push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch)
+        }
         .Vector(vsp) => {
             let orig_items: Vec<light_cljs.ir.ExprId> = []
             let sl = prog.expr_slice(vsp)
@@ -3282,11 +3379,13 @@ priv fn build_live_sig_ir_expr(
             let head = if !orig_items.is_empty() { expr_keyword_text(prog, orig_items[0]) ?? "" } else { "" }
             if head == ":ref" && orig_items.len() == 2 {
                 let ref_cur = unwrap_meta_do(prog, orig_items[1])
-                let rnm = match prog.exprs[ref_cur.index].kind {
-                    .Symbol(rsid) => named_literal_str(prog, rsid, false)
-                    .Keyword(rkid) => named_literal_str(prog, rkid, false)
-                    .String(rsid) => utf16_to_exact_str(prog.strings[rsid.index]) ?? ""
-                    _ => ""
+                let rnm = match unwrap_ir_quote_sym(prog, ref_cur) {
+                    .Some(s) => s
+                    .None => match prog.exprs[ref_cur.index].kind {
+                        .Keyword(rkid) => named_literal_str(prog, rkid, false)
+                        .String(rsid) => utf16_to_exact_str(prog.strings[rsid.index]) ?? ""
+                        _ => ""
+                    }
                 }
                 if !rnm.is_empty() {
                     let hk = intern_ir_kw(mut prog, ":ref")
@@ -3302,7 +3401,20 @@ priv fn build_live_sig_ir_expr(
                 out_items.push(push_ir_expr(mut prog, prog.exprs[unwrap_meta_do(prog, orig_items[0]).index].kind, sp, src_idx, ch))
                 for i in 1..orig_items.len() {
                     let ic = unwrap_meta_do(prog, orig_items[i])
-                    out_items.push(push_ir_expr(mut prog, prog.exprs[ic.index].kind, sp, src_idx, ch))
+                    if prog.exprs[ic.index].kind is .List(qlsp) {
+                        let qitems = prog.expr_slice(qlsp)
+                        if qitems.len() == 2 && unwrap_ir_quote_sym(prog, ic).is_some() {
+                            let inner_sym = unwrap_meta_do(prog, qitems[1])
+                            out_items.push(push_ir_expr(mut prog, prog.exprs[inner_sym.index].kind, sp, src_idx, ch))
+                            continue
+                        }
+                    }
+                    if prog.exprs[ic.index].kind is .Symbol(_) {
+                        let k = intern_ir_kw(mut prog, ":any")
+                        out_items.push(push_ir_expr(mut prog, .Keyword(k), sp, src_idx, ch))
+                    } else {
+                        out_items.push(push_ir_expr(mut prog, prog.exprs[ic.index].kind, sp, src_idx, ch))
+                    }
                 }
                 let osp = prog.push_expr_slice(out_items.view_of())
                 return push_ir_expr(mut prog, .Vector(osp), sp, src_idx, ch)
@@ -3379,6 +3491,19 @@ priv fn eval_expr(
             } else if !enc_in_kt && is_katamari_types_global(ctx.prog, g, "registry") {
                 ctx.register_escaped = true
                 local_invalidate_all_schemas(mut ctx)
+            } else if !enc_in_kt && is_katamari_types_global(ctx.prog, g, "check") {
+                if ctx.final_pass {
+                    push_diag_unique(mut ctx, KatamariDiagnostic {
+                        kind: .CheckFailed,
+                        is_error: true,
+                        message: "first-class or indirect reference to katamari.types/check is not supported",
+                        span: expr.span,
+                        source_index: expr.source_index,
+                        counterexample: "",
+                        hole_solution: .None,
+                        producer_consumer: .None
+                    })
+                }
             }
             let gb = ctx.prog.globals[g.index]
             let fq = "${gb.ns}/${gb.name}"
@@ -4029,9 +4154,15 @@ priv fn eval_expr(
             ctx.arena.any_id
         }
         .SetGlobal { target, value } => {
-            let _ = eval_expr(mut ctx, mut env, target)
-            let _ = eval_expr(mut ctx, mut env, value)
             let tgt_cur = unwrap_meta_do(ctx.prog, target)
+            let is_check_tgt = match ctx.prog.exprs[tgt_cur.index].kind {
+                .Global(g) => is_katamari_types_global(ctx.prog, g, "check")
+                _ => false
+            }
+            if !is_check_tgt {
+                let _ = eval_expr(mut ctx, mut env, target)
+            }
+            let _ = eval_expr(mut ctx, mut env, value)
             if ctx.prog.exprs[tgt_cur.index].kind is .Global(g) {
                 let _ = ctx.flow_mutated_globals.insert(g)
                 let _ = ctx.invalidated_globals.insert(g)
@@ -4204,13 +4335,15 @@ priv fn eval_call(
                         let vv = eval_expr(mut ctx, mut env, args[i + 1])
                         let cv = ctx.arena.nodes[cur.index.to_u64()].clone_val()
                         if cv.bits.bits == katamari.types.domain.BIT_MAP {
-                            if expr_keyword_text(ctx.prog, args[i]) is .Some(k) && cv.maps is .Some(md) {
+                            if !cv.builtin_coll {
+                                cur = ctx.arena.bits_val(katamari.types.domain.TypeBits.map())
+                            } else if expr_keyword_text(ctx.prog, args[i]) is .Some(k) && cv.maps is .Some(md) {
                                 let updated = katamari.types.domain.map_assoc(mut ctx.arena, md, k, vv)
                                 let raw = ctx.arena.map_val(updated)
-                                cur = if cv.builtin_coll { ctx.arena.mark_builtin_coll(raw) } else { raw }
+                                cur = ctx.arena.mark_builtin_coll(raw)
                             } else {
                                 let raw = ctx.arena.bits_val(katamari.types.domain.TypeBits.map())
-                                cur = if cv.builtin_coll { ctx.arena.mark_builtin_coll(raw) } else { raw }
+                                cur = ctx.arena.mark_builtin_coll(raw)
                             }
                         } else if cv.bits.bits == katamari.types.domain.BIT_NIL
                             || cv.bits.bits == (katamari.types.domain.BIT_MAP | katamari.types.domain.BIT_NIL) {
@@ -4249,7 +4382,9 @@ priv fn eval_call(
                         if cv.bits.bits == katamari.types.domain.BIT_NIL {
                             cur = ctx.arena.nil_id
                         } else if cv.bits.bits == katamari.types.domain.BIT_MAP {
-                            if expr_keyword_text(ctx.prog, args[i]) is .Some(k) {
+                            if !cv.builtin_coll {
+                                cur = ctx.arena.bits_val(katamari.types.domain.TypeBits.map())
+                            } else if expr_keyword_text(ctx.prog, args[i]) is .Some(k) {
                                 if cv.maps is .Some(md) {
                                     let updated = katamari.types.domain.map_dissoc(md, k)
                                     let raw = ctx.arena.map_val(updated)
@@ -4341,12 +4476,14 @@ priv fn eval_call(
                     if b == katamari.types.domain.BIT_NIL {
                         return ctx.arena.nil_id
                     }
-                    if node.coll is .Some(cd) {
-                        let from_c = katamari.types.domain.coll_first(mut ctx.arena, cd)
-                        if (b & katamari.types.domain.BIT_NIL) != 0 {
-                            return katamari.types.domain.join(mut ctx.arena, from_c, ctx.arena.nil_id)
+                    if facts.core_protocols_intact() && (node.builtin_coll || node.validated_reduce || node.validated_sequential) {
+                        if node.coll is .Some(cd) {
+                            let from_c = katamari.types.domain.coll_first(mut ctx.arena, cd)
+                            if (b & katamari.types.domain.BIT_NIL) != 0 {
+                                return katamari.types.domain.join(mut ctx.arena, from_c, ctx.arena.nil_id)
+                            }
+                            return from_c
                         }
-                        return from_c
                     }
                     return ctx.arena.any_id
                 }

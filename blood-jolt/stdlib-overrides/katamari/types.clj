@@ -126,9 +126,13 @@
                         opt? (boolean (:optional fopts))
                         fschema (if fhas-opts? (nth entry 2) (nth entry 1))]
                     (if (contains? x k)
-                      (if-let [e (first-error-in reg fschema (get x k) (conj path k) #{})]
-                        e
-                        (recur (inc i)))
+                      (let [v2 (get x k)
+                            v3 (get x k ::not-found)]
+                        (if-let [e (or (first-error-in reg fschema v2 (conj path k) #{})
+                                       (when-not (identical? v3 v2)
+                                         (first-error-in reg fschema v3 (conj path k) #{})))]
+                          e
+                          (recur (inc i))))
                       (if opt?
                         (let [v (get x k ::not-found)]
                           (if (identical? v ::not-found)
@@ -162,20 +166,27 @@
               (and (some? hi) (> n hi))
               (mk-err path schema x (str "expected vector length <= " hi ", got " n))
               :else
-              (loop [i 0
-                     xs (seq x)]
-                (if xs
-                  (let [elem (first xs)]
-                    (if-let [e (first-error-in reg eschema elem (conj path i) #{})]
-                      e
-                      (let [nth-v (nth x i)]
-                        (if (identical? nth-v elem)
-                          (recur (inc i) (next xs))
-                          (if-let [e (first-error-in reg eschema nth-v (conj path i) #{})]
+              (let [iseq-err (when (instance? clojure.lang.ISeq x)
+                               (let [xs0 (seq x)
+                                     fv (first x)]
+                                 (when (or xs0 (some? fv))
+                                   (when-not (and xs0 (identical? fv (first xs0)))
+                                     (first-error-in reg eschema fv (conj path 0) #{})))))]
+                (or iseq-err
+                    (loop [i 0
+                           xs (seq x)]
+                      (if xs
+                        (let [elem (first xs)]
+                          (if-let [e (first-error-in reg eschema elem (conj path i) #{})]
                             e
-                            (recur (inc i) (next xs)))))))
-                  (when (not= i n)
-                    (mk-err path schema x (str "vector seq length " i " does not match count " n))))))))
+                            (let [nth-v (nth x i)]
+                              (if (identical? nth-v elem)
+                                (recur (inc i) (next xs))
+                                (if-let [e (first-error-in reg eschema nth-v (conj path i) #{})]
+                                  e
+                                  (recur (inc i) (next xs)))))))
+                        (when (not= i n)
+                          (mk-err path schema x (str "vector seq length " i " does not match count " n))))))))))
 
         :set
         (if-not (set? x)
@@ -190,12 +201,19 @@
         :sequential
         (if-not (sequential? x)
           (mk-err path schema x "expected sequential")
-          (let [eschema (nth schema 1)]
-            (loop [xs (seq x) i 0]
-              (when xs
-                (if-let [e (first-error-in reg eschema (first xs) (conj path i) #{})]
-                  e
-                  (recur (next xs) (inc i)))))))
+          (let [eschema (nth schema 1)
+                iseq-err (when (instance? clojure.lang.ISeq x)
+                           (let [xs0 (seq x)
+                                 fv (first x)]
+                             (when (or xs0 (some? fv))
+                               (when-not (and xs0 (identical? fv (first xs0)))
+                                 (first-error-in reg eschema fv (conj path 0) #{})))))]
+            (or iseq-err
+                (loop [xs (seq x) i 0]
+                  (when xs
+                    (if-let [e (first-error-in reg eschema (first xs) (conj path i) #{})]
+                      e
+                      (recur (next xs) (inc i))))))))
 
         :maybe
         (when-not (nil? x)
