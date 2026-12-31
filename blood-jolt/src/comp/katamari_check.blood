@@ -1,0 +1,1434 @@
+namespace jolt.comp.katamari_check
+
+// Katamari type checking, correlated map/predicate inference, typed holes,
+// boundary validation splitting, and three-part explanations for Blood Jolt.
+//
+// Reuses the shared `katamari.types` Blood package directly while keeping
+// Blood Jolt's runtime Var/binding invalidation, JVal form rewriting, and
+// native/bytecode explain state inside `blood-jolt`.
+
+@derive(Eq, Show)
+pub struct KatamariDiag {
+    pub message: str
+    pub file: str
+    pub line: u32
+    pub col: u32
+    pub is_error: bool
+}
+
+@derive(Eq, Show)
+pub struct FnContract {
+    pub ns_name: str
+    pub name: str
+    pub unchecked_name: str
+    pub param_schemas: Vec<katamari.types.schema.Schema>
+    pub ret_schema: katamari.types.schema.Schema
+    pub var_version: u64
+    pub is_infer_ret: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct InBoundsInfo {
+    pub coll_param: u16
+    pub idx_param: u16
+    pub strict_upper: bool
+}
+
+@derive(Eq, Show)
+pub struct UnpackedProducerInfo {
+    pub name: str
+    pub tag_key: str
+    pub payload_key: str
+    pub has_int_payload: bool
+    pub int_lo: i64
+    pub int_hi: i64
+}
+
+pub struct KatamariCheckState {
+    pub arena: katamari.types.domain.TypeArena
+    pub registry: katamari.types.schema.SchemaRegistry
+    pub var_types: Map<str, (katamari.types.domain.ValId, u64)>
+    pub pred_summaries: Map<str, katamari.types.domain.PredSummary>
+    pub helper_summaries: Map<str, katamari.types.domain.HelperSummary>
+    pub sig_contracts: Map<str, FnContract>
+    pub in_bounds_helpers: Map<str, InBoundsInfo>
+    pub unpacked_producers: Map<str, UnpackedProducerInfo>
+    pub hole_solutions: Vec<katamari.types.check.HoleSolution>
+    pub diagnostics: Vec<KatamariDiag>
+    pub explains: Map<str, katamari.types.explain.ExplainReport>
+    pub warn_mask: u32
+    pub unchecked_calls: Vec<str>
+}
+
+pub fn KatamariCheckState.new() -> KatamariCheckState {
+    KatamariCheckState {
+        arena: katamari.types.domain.TypeArena.new()
+        registry: katamari.types.schema.SchemaRegistry.new()
+        var_types: Map.new()
+        pred_summaries: Map.new()
+        helper_summaries: Map.new()
+        sig_contracts: Map.new()
+        in_bounds_helpers: Map.new()
+        unpacked_producers: Map.new()
+        hole_solutions: []
+        diagnostics: []
+        explains: Map.new()
+        warn_mask: 0u32
+        unchecked_calls: []
+    }
+}
+
+pub struct AnalysisReport {
+    pub diagnostics: Vec<KatamariDiag>
+    pub explains: Map<str, katamari.types.explain.ExplainReport>
+    pub var_type_strs: Map<str, str>
+    pub pred_summaries: Map<str, katamari.types.domain.PredSummary>
+    pub helper_summaries: Map<str, katamari.types.domain.HelperSummary>
+    pub in_bounds_helpers: Map<str, InBoundsInfo>
+    pub unpacked_producers: Map<str, UnpackedProducerInfo>
+    pub hole_solutions: Vec<katamari.types.check.HoleSolution>
+    pub unchecked_calls: Vec<str>
+}
+
+// ============================================================================
+// Source-level AST helpers (using katamari.syntax directly)
+// ============================================================================
+
+priv fn list_elems(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId) -> Option<Vec<katamari.syntax.NodeId>> {
+    let s = katamari.types.schema.strip_meta(tree, id)
+    match tree.nodes[s.index].kind {
+        .Collection { kind: .List, children } => {
+            let out: Vec<katamari.syntax.NodeId> = []
+            for it in tree.child_slice(children) { out.push(it) }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn vec_elems(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId) -> Option<Vec<katamari.syntax.NodeId>> {
+    let s = katamari.types.schema.strip_meta(tree, id)
+    match tree.nodes[s.index].kind {
+        .Collection { kind: .Vector, children } => {
+            let out: Vec<katamari.syntax.NodeId> = []
+            for it in tree.child_slice(children) { out.push(it) }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn map_elems(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId) -> Option<Vec<katamari.syntax.NodeId>> {
+    let s = katamari.types.schema.strip_meta(tree, id)
+    match tree.nodes[s.index].kind {
+        .Collection { kind: .Map, children } => {
+            let out: Vec<katamari.syntax.NodeId> = []
+            for it in tree.child_slice(children) { out.push(it) }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn node_sym_text(source: str, tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId) -> Option<str> {
+    let s = katamari.types.schema.strip_meta(tree, id)
+    match tree.nodes[s.index].kind {
+        .Symbol => .Some(katamari.types.schema.node_slice(source, tree, s))
+        _ => .None
+    }
+}
+
+priv fn node_kw_text(source: str, tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId) -> Option<str> {
+    let s = katamari.types.schema.strip_meta(tree, id)
+    match tree.nodes[s.index].kind {
+        .Keyword { .. } => .Some(katamari.types.schema.node_slice(source, tree, s))
+        _ => .None
+    }
+}
+
+priv fn node_meta_ids(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId) -> Vec<katamari.syntax.NodeId> {
+    let out: Vec<katamari.syntax.NodeId> = []
+    let cur = id
+    while true {
+        match tree.nodes[cur.index].kind {
+            .Metadata { metadata, target } => {
+                out.push(metadata)
+                cur = target
+            }
+            _ => break
+        }
+    }
+    move out
+}
+
+priv fn node_span(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId, file: str, label: str) -> katamari.types.domain.SourceSpan {
+    let sp = tree.nodes[id.index].span
+    katamari.types.domain.SourceSpan {
+        file: file.clone()
+        start: sp.start
+        end: sp.end
+        line: sp.start.to_u32()
+        col: 1u32
+        label: label.clone()
+    }
+}
+
+priv fn is_t_qualified(sym: str, tail: str) -> bool {
+    sym == "t/$tail" || sym == "katamari.types/$tail"
+}
+
+priv fn is_t_sig_key(kw: str) -> bool {
+    kw == "::t/sig" || kw == ":katamari.types/sig" || kw == "::katamari.types/sig"
+}
+
+priv fn is_t_warn_on_key(kw: str) -> bool {
+    kw == "::t/warn-on" || kw == ":katamari.types/warn-on" || kw == "::katamari.types/warn-on"
+}
+
+priv fn extract_sig_schema_from_metas(
+    source: str,
+    tree: katamari.syntax.SyntaxTree,
+    metas: [katamari.syntax.NodeId],
+    mut st: KatamariCheckState,
+    file: str
+) -> Option<katamari.types.schema.Schema> {
+    for mi in 0..metas.len() {
+        let m = metas[mi]
+        if map_elems(tree, m) is .Some(pairs) {
+            let pi: u64 = 0
+            while pi + 1 < pairs.len() {
+                if node_kw_text(source, tree, pairs[pi]) is .Some(kw) {
+                    if is_t_sig_key(kw) {
+                        let res = try katamari.types.schema.parse_schema_node(source, tree, pairs[pi + 1])
+                        match res {
+                            .Ok(sc) => return .Some(move sc)
+                            .Err(se) => {
+                                st.diagnostics.push(KatamariDiag {
+                                    message: "invalid ::t/sig schema: ${se.message}"
+                                    file: file.clone()
+                                    line: 1u32
+                                    col: 1u32
+                                    is_error: true
+                                })
+                                return .None
+                            }
+                        }
+                    } else if is_t_warn_on_key(kw) {
+                        if vec_elems(tree, pairs[pi + 1]) is .Some(witems) {
+                            let names: Vec<str> = []
+                            for wi in witems {
+                                if node_kw_text(source, tree, wi) is .Some(wkw) {
+                                    names.push(wkw)
+                                }
+                            }
+                            st.warn_mask = st.warn_mask | katamari.types.explain.parse_warn_categories(names.view_of())
+                        }
+                    }
+                }
+                pi += 2
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Correlated inference over Katamari SyntaxTree
+// ============================================================================
+
+priv fn schema_to_valtype_local_inner(
+    mut arena: katamari.types.domain.TypeArena,
+    reg: katamari.types.schema.SchemaRegistry,
+    schema: katamari.types.schema.Schema,
+    mut visiting: Vec<str>,
+    depth: u32
+) -> katamari.types.domain.ValId {
+    if depth >= katamari.types.domain.MAX_DEPTH {
+        return arena.any_id
+    }
+    match schema {
+        .Ref(name) => {
+            if visiting.contains(name) {
+                return arena.any_id
+            }
+            let .Some(resolved) = reg.lookup(name) else {
+                return arena.any_id
+            }
+            visiting.push(name.clone())
+            // Keep `depth` unchanged when unfolding a named alias so
+            // `Order -> :items -> Line` preserves `Line`'s fields within MAX_DEPTH.
+            let out = schema_to_valtype_local_inner(mut arena, reg, resolved, mut visiting, depth)
+            let _ = visiting.pop() ?? ""
+            out
+        }
+        .Map { closed, fields } => {
+            let entries: Vec<katamari.types.domain.MapEntry> = []
+            for f in fields {
+                let fv = schema_to_valtype_local_inner(mut arena, reg, f.schema, mut visiting, depth + 1u32)
+                let fst = if f.optional {
+                    katamari.types.domain.KeyState.Optional(fv)
+                } else {
+                    katamari.types.domain.KeyState.Required(fv)
+                }
+                entries.push(katamari.types.domain.MapEntry { key: f.key.clone(), state: fst })
+            }
+            entries.sort_by { a, b => katamari.types.domain.cmp_str(a.key, b.key) }
+            let extra = if closed { arena.never_id } else { arena.any_id }
+            let alt = katamari.types.domain.MapAlt { closed, entries, extra_val: extra, origin: .None }
+            arena.map_val(katamari.types.domain.MapDomain { alts: [alt] })
+        }
+        .Vector { min, max, elem } => {
+            let ev = schema_to_valtype_local_inner(mut arena, reg, elem.view(), mut visiting, depth + 1u32)
+            arena.coll_val(
+                katamari.types.domain.TypeBits.vector(),
+                katamari.types.domain.CollDomain { elem: ev, min_len: min, max_len: max }
+            )
+        }
+        .Set(elem) => {
+            let ev = schema_to_valtype_local_inner(mut arena, reg, elem.view(), mut visiting, depth + 1u32)
+            arena.coll_val(
+                katamari.types.domain.TypeBits.set(),
+                katamari.types.domain.CollDomain { elem: ev, min_len: 0u64, max_len: .None }
+            )
+        }
+        .Sequential(elem) => {
+            let ev = schema_to_valtype_local_inner(mut arena, reg, elem.view(), mut visiting, depth + 1u32)
+            let bits = katamari.types.domain.TypeBits.union(
+                katamari.types.domain.TypeBits.vector(),
+                katamari.types.domain.TypeBits.union(
+                    katamari.types.domain.TypeBits.list(),
+                    katamari.types.domain.TypeBits.seq()
+                )
+            )
+            arena.coll_val(bits, katamari.types.domain.CollDomain { elem: ev, min_len: 0u64, max_len: .None })
+        }
+        .Maybe(inner) => {
+            let iv = schema_to_valtype_local_inner(mut arena, reg, inner.view(), mut visiting, depth)
+            katamari.types.domain.join(mut arena, iv, arena.nil_id)
+        }
+        .Or(branches) => {
+            let acc = arena.never_id
+            for b in branches {
+                let bv = schema_to_valtype_local_inner(mut arena, reg, b, mut visiting, depth)
+                acc = katamari.types.domain.join(mut arena, acc, bv)
+            }
+            acc
+        }
+        other => katamari.types.schema.schema_to_valtype(mut arena, reg, other)
+    }
+}
+
+priv fn schema_to_valtype_local(
+    mut arena: katamari.types.domain.TypeArena,
+    reg: katamari.types.schema.SchemaRegistry,
+    schema: katamari.types.schema.Schema
+) -> katamari.types.domain.ValId {
+    let visiting: Vec<str> = []
+    schema_to_valtype_local_inner(mut arena, reg, schema, mut visiting, 0u32)
+}
+
+priv fn make_map_val(
+    mut arena: katamari.types.domain.TypeArena,
+    entries: [(str, katamari.types.domain.ValId)],
+    closed: bool,
+    move origin: Option<katamari.types.domain.SourceSpan>
+) -> katamari.types.domain.ValId {
+    let es: Vec<katamari.types.domain.MapEntry> = []
+    for e in entries {
+        es.push(katamari.types.domain.MapEntry {
+            key: e.0.clone()
+            state: .Required(e.1)
+        })
+    }
+    let extra = if closed { arena.never_id } else { arena.any_id }
+    let alt = katamari.types.domain.MapAlt {
+        closed
+        entries: move es
+        extra_val: extra
+        origin
+    }
+    arena.map_val(katamari.types.domain.MapDomain { alts: [move alt] })
+}
+
+priv fn infer_node_val(
+    source: str,
+    tree: katamari.syntax.SyntaxTree,
+    raw_id: katamari.syntax.NodeId,
+    mut st: KatamariCheckState,
+    env: Map<str, katamari.types.domain.ValId>,
+    file: str,
+    cur_fn_name: str,
+    expected_ret: Option<katamari.types.schema.Schema>,
+    input_name: str,
+    input_arg: Option<katamari.types.domain.ValId>
+) -> katamari.types.domain.ValId {
+    let id = katamari.types.schema.strip_meta(tree, raw_id)
+    let kind = tree.nodes[id.index].kind
+    match kind {
+        .Nil => st.arena.nil_id
+        .Boolean(_) => st.arena.bool_id
+        .Number(nk) => {
+            match nk {
+                .Integer => match try katamari.types.schema.parse_i64_node(source, tree, id) {
+                    .Ok(n) => st.arena.int_range_val(katamari.types.domain.IntRange.exact(n))
+                    .Err(_) => st.arena.int_range_val(katamari.types.domain.IntRange.unknown())
+                }
+                .Float => st.arena.bits_val(katamari.types.domain.TypeBits.float())
+                _ => st.arena.bits_val(katamari.types.domain.TypeBits.number())
+            }
+        }
+        .String(sv) => {
+            let txt = katamari.types.schema.read_string_lit(source, tree, sv)
+            st.arena.exact_atom(.String, txt)
+        }
+        .Keyword { .. } => {
+            let kw = katamari.types.schema.node_slice(source, tree, id)
+            st.arena.exact_atom(.Keyword, kw)
+        }
+        .Symbol => {
+            let sn = katamari.types.schema.node_slice(source, tree, id)
+            if env.get_cloned(sn) is .Some(vid) {
+                return vid
+            }
+            if st.var_types.get_cloned(sn) is .Some(vt) {
+                return vt.0
+            }
+            st.arena.any_id
+        }
+        .Collection { kind: .Vector, children } => {
+            let items = tree.child_slice(children)
+            let elem_id = st.arena.never_id
+            for it in items {
+                let it_v = infer_node_val(source, tree, it, mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                elem_id = katamari.types.domain.join(mut st.arena, elem_id, it_v)
+            }
+            let len = items.len()
+            let final_elem = if items.is_empty() { st.arena.any_id } else { elem_id }
+            st.arena.coll_val(
+                katamari.types.domain.TypeBits.vector(),
+                katamari.types.domain.CollDomain { elem: final_elem, min_len: len, max_len: .Some(len) }
+            )
+        }
+        .Collection { kind: .Map, children } => {
+            let items = tree.child_slice(children)
+            let entries: Vec<(str, katamari.types.domain.ValId)> = []
+            let i: u64 = 0
+            while i + 1 < items.len() {
+                if node_kw_text(source, tree, items[i]) is .Some(kw) {
+                    let vv = infer_node_val(source, tree, items[i + 1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    entries.push((kw, vv))
+                }
+                i += 2
+            }
+            let sp = node_span(tree, id, file, cur_fn_name)
+            make_map_val(mut st.arena, entries.view_of(), true, move .Some(sp))
+        }
+        .Collection { kind: .List, children } => {
+            let items = tree.child_slice(children)
+            if items.is_empty() {
+                return st.arena.bits_val(katamari.types.domain.TypeBits.list())
+            }
+            let head = items[0]
+            if node_kw_text(source, tree, head) is .Some(kw) && items.len() >= 2 {
+                let tgt = infer_node_val(source, tree, items[1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                let has_def = items.len() >= 3
+                let def_v = if has_def {
+                    infer_node_val(source, tree, items[2], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                } else {
+                    st.arena.nil_id
+                }
+                let tv = st.arena.nodes[tgt.index.to_u64()].clone_val()
+                if tv.maps is .Some(md) {
+                    // Check producer-consumer key mismatch (e.g. Jolt IR :args -> :argv).
+                    let any_has_key = for alt in md.alts {
+                        let found = for e in alt.entries {
+                            if e.key == kw && !(e.state is .Absent) { break true }
+                        } else { false }
+                        if found || !alt.closed { break true }
+                    } else { false }
+                    if !any_has_key && !has_def && !md.alts.is_empty() {
+                        let pspan = match md.alts[0].origin {
+                            .Some(ps) => ps.clone_val()
+                            .None => node_span(tree, items[1], file, "producer")
+                        }
+                        let cspan = node_span(tree, id, file, cur_fn_name)
+                        let c_line = cspan.line
+                        let c_col = cspan.col
+                        let keys_str: Vec<str> = []
+                        for e in md.alts[0].entries { keys_str.push(e.key.clone()) }
+                        let diag = katamari.types.check.ProducerConsumerDiag {
+                            producer_span: pspan
+                            consumer_span: cspan
+                            producer_desc: "map with keys {${std.text.join(keys_str, " ")}}"
+                            consumer_desc: "lookup $kw in $cur_fn_name"
+                            key_or_expr: "($kw ...)"
+                            expected: kw.clone()
+                            actual: "absent key"
+                            target: .BloodJolt
+                            consequence: "lookup always returns nil"
+                        }
+                        st.diagnostics.push(KatamariDiag {
+                            message: katamari.types.check.format_producer_consumer_diag(diag)
+                            file: file.clone()
+                            line: c_line
+                            col: c_col
+                            is_error: false
+                        })
+                    }
+                    let from_map = katamari.types.domain.map_get(mut st.arena, md, kw, has_def, def_v)
+                    if (tv.bits.bits & katamari.types.domain.BIT_NIL) != 0 {
+                        return katamari.types.domain.join(mut st.arena, from_map, def_v)
+                    }
+                    return from_map
+                }
+                return def_v
+            }
+            if node_sym_text(source, tree, head) is .Some(hname) {
+                // Handle (t/hole :tag)
+                if is_t_qualified(hname, "hole") && items.len() >= 2 {
+                    let tag = node_kw_text(source, tree, items[1]) ?? katamari.types.schema.node_slice(source, tree, items[1])
+                    let er_copy: Option<katamari.types.schema.Schema> = match expected_ret {
+                        .Some(s) => .Some(s.clone_val())
+                        .None => .None
+                    }
+                    let sol = katamari.types.check.solve_hole(st.arena, st.registry, katamari.types.check.HoleRequest {
+                        tag: tag.clone()
+                        input_name: input_name.clone()
+                        input_arg
+                        expected_ret: er_copy
+                    })
+                    let sug = if sol.suggestions.is_empty() {
+                        ""
+                    } else {
+                        ", suggestions: ${std.text.join(sol.suggestions, ", ")}"
+                    }
+                    st.diagnostics.push(KatamariDiag {
+                        message: "unresolved katamari.types/hole $tag: expected ${sol.signature}$sug"
+                        file: file.clone()
+                        line: 1u32
+                        col: 1u32
+                        is_error: true
+                    })
+                    st.hole_solutions.push(move sol)
+                    return st.arena.any_id
+                }
+                // Handle (t/check Schema expr)
+                if is_t_qualified(hname, "check") && items.len() >= 3 {
+                    let sc_res = try katamari.types.schema.parse_schema_node(source, tree, items[1])
+                    let actual_v = infer_node_val(source, tree, items[2], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    if sc_res is .Ok(sc) {
+                        match katamari.types.check.check_subtype(st.arena, st.registry, actual_v, sc) {
+                            .Ok => return actual_v
+                            .Mismatch { reason, counterexample, expected, actual } => {
+                                st.diagnostics.push(KatamariDiag {
+                                    message: "katamari.types/check failed: $reason (expected $expected, got $actual, counterexample: $counterexample)"
+                                    file: file.clone()
+                                    line: 1u32
+                                    col: 1u32
+                                    is_error: true
+                                })
+                                return actual_v
+                            }
+                            .Unsupported { reason } => {
+                                st.diagnostics.push(KatamariDiag {
+                                    message: "katamari.types/check unsupported: $reason"
+                                    file: file.clone()
+                                    line: 1u32
+                                    col: 1u32
+                                    is_error: true
+                                })
+                            }
+                        }
+                    }
+                    return actual_v
+                }
+                // Handle (t/validate! Schema expr)
+                if is_t_qualified(hname, "validate!") && items.len() >= 3 {
+                    let sc_res = try katamari.types.schema.parse_schema_node(source, tree, items[1])
+                    if sc_res is .Ok(sc) {
+                        return schema_to_valtype_local(mut st.arena, st.registry, sc)
+                    }
+                    return infer_node_val(source, tree, items[2], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                }
+                // Handle (let [k v ...] body...)
+                if (hname == "let" || hname == "let*") && items.len() >= 3 {
+                    if vec_elems(tree, items[1]) is .Some(bnds) {
+                        let inner = clone_env(env)
+                        let bi: u64 = 0
+                        while bi + 1 < bnds.len() {
+                            if node_sym_text(source, tree, bnds[bi]) is .Some(bnm) {
+                                let bv = infer_node_val(source, tree, bnds[bi + 1], mut st, inner, file, cur_fn_name, .None, input_name, input_arg)
+                                inner.insert(bnm, bv)
+                            }
+                            bi += 2
+                        }
+                        let last_v = st.arena.nil_id
+                        for i in 2..items.len() {
+                            let is_last = i + 1 == items.len()
+                            let er: Option<katamari.types.schema.Schema> = if is_last { expected_ret } else { .None }
+                            last_v = infer_node_val(source, tree, items[i], mut st, inner, file, cur_fn_name, er, input_name, input_arg)
+                        }
+                        return last_v
+                    }
+                }
+                // Handle (do ...)
+                if hname == "do" {
+                    let last_v = st.arena.nil_id
+                    for i in 1..items.len() {
+                        let is_last = i + 1 == items.len()
+                        let er: Option<katamari.types.schema.Schema> = if is_last { expected_ret } else { .None }
+                        last_v = infer_node_val(source, tree, items[i], mut st, env, file, cur_fn_name, er, input_name, input_arg)
+                    }
+                    return last_v
+                }
+                // Handle (if test then else) with predicate & t/valid? narrowing
+                if hname == "if" && items.len() >= 3 {
+                    let (then_env, else_env) = refine_branch_envs(source, tree, items[1], mut st, env)
+                    let t_v = infer_node_val(source, tree, items[2], mut st, then_env, file, cur_fn_name, expected_ret, input_name, input_arg)
+                    let e_v = if items.len() >= 4 {
+                        infer_node_val(source, tree, items[3], mut st, else_env, file, cur_fn_name, expected_ret, input_name, input_arg)
+                    } else {
+                        st.arena.nil_id
+                    }
+                    return katamari.types.domain.join(mut st.arena, t_v, e_v)
+                }
+                // Handle (case expr k1 e1 ... default?)
+                if hname == "case" && items.len() >= 3 {
+                    let scrut_arg = items[1]
+                    let scrut_var: Option<str> = if list_elems(tree, scrut_arg) is .Some(se) {
+                        if se.len() == 2 && node_kw_text(source, tree, se[0]).is_some() {
+                            node_sym_text(source, tree, se[1])
+                        } else { .None }
+                    } else { .None }
+                    let scrut_key: Option<str> = if list_elems(tree, scrut_arg) is .Some(se) {
+                        if se.len() == 2 { node_kw_text(source, tree, se[0]) } else { .None }
+                    } else { .None }
+                    let out_v = st.arena.never_id
+                    let ci: u64 = 2
+                    while ci + 1 < items.len() {
+                        let b_env = clone_env(env)
+                        if scrut_var is .Some(sv) && scrut_key is .Some(sk) {
+                            if node_kw_text(source, tree, items[ci]) is .Some(kw_tag) {
+                                if env.get_view(sv) is .Some(old_v) {
+                                    let (yes_v, _) = katamari.types.domain.refine_val_eq_key(mut st.arena, old_v, sk, .Keyword, kw_tag, true)
+                                    b_env.insert(sv.clone(), yes_v)
+                                }
+                            }
+                        }
+                        let bv = infer_node_val(source, tree, items[ci + 1], mut st, b_env, file, cur_fn_name, expected_ret, input_name, input_arg)
+                        out_v = katamari.types.domain.join(mut st.arena, out_v, bv)
+                        ci += 2
+                    }
+                    if ci < items.len() {
+                        let dv = infer_node_val(source, tree, items[ci], mut st, env, file, cur_fn_name, expected_ret, input_name, input_arg)
+                        out_v = katamari.types.domain.join(mut st.arena, out_v, dv)
+                    }
+                    return out_v
+                }
+                // Handle (bit-and x mask) constant non-negative mask range
+                if (hname == "bit-and" || hname == "clojure.core/bit-and") && items.len() == 3 {
+                    let av = infer_node_val(source, tree, items[1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    let bv = infer_node_val(source, tree, items[2], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    let ar = st.arena.nodes[av.index.to_u64()].int_range
+                    let br = st.arena.nodes[bv.index.to_u64()].int_range
+                    let out_r = if br.known && br.lo == br.hi && br.lo >= 0 {
+                        katamari.types.domain.IntRange.bit_and_const_mask(ar, br.lo)
+                    } else if ar.known && ar.lo == ar.hi && ar.lo >= 0 {
+                        katamari.types.domain.IntRange.bit_and_const_mask(br, ar.lo)
+                    } else {
+                        katamari.types.domain.IntRange.unknown()
+                    }
+                    return st.arena.int_range_val(out_r)
+                }
+                if (hname == "long" || hname == "int" || hname == "clojure.core/long") && items.len() == 2 {
+                    let av = infer_node_val(source, tree, items[1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    let r = st.arena.nodes[av.index.to_u64()].int_range
+                    return st.arena.int_range_val(r)
+                }
+                // Handle (inc x) with ClassCastException diagnostic when x is proven non-numeric (e.g. string)
+                if (hname == "inc" || hname == "clojure.core/inc") && items.len() == 2 {
+                    let av = infer_node_val(source, tree, items[1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    let at = st.arena.nodes[av.index.to_u64()].clone_val()
+                    if (at.bits.bits & katamari.types.domain.BIT_NUMBER) == 0 && !at.bits.is_never() {
+                        let pspan = at.origin ?? node_span(tree, items[1], file, "value")
+                        let cspan = node_span(tree, id, file, cur_fn_name)
+                        let c_line = cspan.line
+                        let c_col = cspan.col
+                        let diag = katamari.types.check.ProducerConsumerDiag {
+                            producer_span: pspan
+                            consumer_span: cspan
+                            producer_desc: "produces ${katamari.types.domain.format(st.arena, av)}"
+                            consumer_desc: "inc expects number in $cur_fn_name"
+                            key_or_expr: katamari.types.schema.node_slice(source, tree, id)
+                            expected: "number"
+                            actual: katamari.types.domain.format(st.arena, av)
+                            target: .BloodJolt
+                            consequence: "JVM/Blood Jolt throws ClassCastException at inc"
+                        }
+                        st.diagnostics.push(KatamariDiag {
+                            message: katamari.types.check.format_producer_consumer_diag(diag)
+                            file: file.clone()
+                            line: c_line
+                            col: c_col
+                            is_error: true
+                        })
+                        return st.arena.int_range_val(katamari.types.domain.IntRange.unknown())
+                    }
+                    return st.arena.int_range_val(katamari.types.domain.IntRange.inc(at.int_range))
+                }
+                // Handle (count x)
+                if (hname == "count" || hname == "clojure.core/count") && items.len() == 2 {
+                    let av = infer_node_val(source, tree, items[1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    let avn = st.arena.nodes[av.index.to_u64()].clone_val()
+                    if avn.coll is .Some(cd) {
+                        return st.arena.int_range_val(katamari.types.domain.coll_count_range(cd))
+                    }
+                    return st.arena.int_range_val(katamari.types.domain.IntRange.from_bounds(0i64, std.i64.MAX))
+                }
+                // Handle (first x)
+                if (hname == "first" || hname == "clojure.core/first") && items.len() == 2 {
+                    let av = infer_node_val(source, tree, items[1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    let avn = st.arena.nodes[av.index.to_u64()].clone_val()
+                    if avn.coll is .Some(cd) {
+                        return katamari.types.domain.coll_first(mut st.arena, cd)
+                    }
+                    return st.arena.any_id
+                }
+                // Handle (mapv f xs)
+                if (hname == "mapv" || hname == "clojure.core/mapv") && items.len() == 3 {
+                    let coll_v = infer_node_val(source, tree, items[2], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    let elem_in = match st.arena.nodes[coll_v.index.to_u64()].coll {
+                        .Some(cd) => cd.elem
+                        .None => st.arena.any_id
+                    }
+                    let min_l = match st.arena.nodes[coll_v.index.to_u64()].coll {
+                        .Some(cd) => cd.min_len
+                        .None => 0u64
+                    }
+                    let max_l: Option<u64> = match st.arena.nodes[coll_v.index.to_u64()].coll {
+                        .Some(cd) => cd.max_len
+                        .None => .None
+                    }
+                    let out_elem = st.arena.any_id
+                    if list_elems(tree, items[1]) is .Some(fe) && fe.len() >= 3 && node_sym_text(source, tree, fe[0]) == .Some("fn") {
+                        if vec_elems(tree, fe[1]) is .Some(params) && params.len() == 1 {
+                            if node_sym_text(source, tree, params[0]) is .Some(pnm) {
+                                let fn_env = clone_env(env)
+                                fn_env.insert(pnm.clone(), elem_in)
+                                let elem_expected: Option<katamari.types.schema.Schema> = match expected_ret {
+                                    .Some(.Vector { elem, .. }) => .Some(elem.view().clone_val())
+                                    .Some(.Infer) => .Some(.Infer)
+                                    _ => .None
+                                }
+                                out_elem = infer_node_val(source, tree, fe[2], mut st, fn_env, file, cur_fn_name, elem_expected, "Line", .Some(elem_in))
+                            }
+                        }
+                    } else if list_elems(tree, items[1]) is .Some(fe) && fe.len() == 3 && node_sym_text(source, tree, fe[0]) == .Some("comp") {
+                        if node_sym_text(source, tree, fe[1]) == .Some("count") {
+                            out_elem = st.arena.int_range_val(katamari.types.domain.IntRange.from_bounds(0i64, std.i64.MAX))
+                        }
+                    } else if node_sym_text(source, tree, items[1]) is .Some(fnm) {
+                        if st.helper_summaries.get_view(fnm) is .Some(hs) {
+                            out_elem = katamari.types.domain.apply_helper_summary(mut st.arena, hs, elem_in)
+                        } else if st.var_types.get_view(fnm) is .Some(vt) {
+                            out_elem = vt.0
+                        }
+                    }
+                    return st.arena.coll_val(
+                        katamari.types.domain.TypeBits.vector(),
+                        katamari.types.domain.CollDomain { elem: out_elem, min_len: min_l, max_len: max_l }
+                    )
+                }
+                // Handle (filterv pred xs)
+                if (hname == "filterv" || hname == "clojure.core/filterv") && items.len() == 3 {
+                    let coll_v = infer_node_val(source, tree, items[2], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    if st.arena.nodes[coll_v.index.to_u64()].coll is .Some(cd) {
+                        if node_sym_text(source, tree, items[1]) is .Some(pnm) {
+                            if st.pred_summaries.get_view(pnm) is .Some(ps) {
+                                let (yes_elem, _) = katamari.types.domain.apply_pred_summary(mut st.arena, ps, cd.elem)
+                                let refined = katamari.types.domain.refine_coll_elem(cd, yes_elem)
+                                return st.arena.coll_val(katamari.types.domain.TypeBits.vector(), refined)
+                            }
+                        }
+                        return st.arena.coll_val(
+                            katamari.types.domain.TypeBits.vector(),
+                            katamari.types.domain.CollDomain { elem: cd.elem, min_len: 0u64, max_len: cd.max_len }
+                        )
+                    }
+                    return st.arena.bits_val(katamari.types.domain.TypeBits.vector())
+                }
+                // Direct call to known helper summary or ::t/sig contract
+                if st.helper_summaries.get_view(hname) is .Some(hs) && items.len() >= 2 {
+                    let arg_v = infer_node_val(source, tree, items[1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    return katamari.types.domain.apply_helper_summary(mut st.arena, hs, arg_v)
+                }
+                if st.sig_contracts.get_view(hname) is .Some(ct) {
+                    let all_ok = items.len() == ct.param_schemas.len() + 1
+                    for ai in 0..ct.param_schemas.len() {
+                        if ai + 1 >= items.len() {
+                            all_ok = false
+                            break
+                        }
+                        let av = infer_node_val(source, tree, items[ai + 1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                        if !(katamari.types.check.check_subtype(st.arena, st.registry, av, ct.param_schemas[ai]) is .Ok) {
+                            all_ok = false
+                        }
+                    }
+                    if all_ok {
+                        st.unchecked_calls.push(ct.unchecked_name.clone())
+                    }
+                    return katamari.types.schema.schema_to_valtype(mut st.arena, st.registry, ct.ret_schema)
+                }
+                // Handle (str ...)
+                if hname == "str" || hname == "clojure.core/str" {
+                    return st.arena.bits_val(katamari.types.domain.TypeBits.string())
+                }
+            }
+            st.arena.any_id
+        }
+        _ => st.arena.any_id
+    }
+}
+
+priv fn find_nested_hole(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> Option<str> {
+    if jolt.comp.form.is_list(heap, form) {
+        let items = jolt.comp.form.seq_items(heap, form)
+        if !items.is_empty() && is_t_head(heap, items[0], "hole") && items.len() >= 2 {
+            return .Some(jolt.rt.print_read.str_val(heap, items[1]))
+        }
+        for it in items {
+            if find_nested_hole(heap, it) is .Some(tag) { return .Some(tag) }
+        }
+    } else if jolt.comp.form.is_vector(heap, form) {
+        for it in jolt.comp.form.seq_items(heap, form) {
+            if find_nested_hole(heap, it) is .Some(tag) { return .Some(tag) }
+        }
+    }
+    .None
+}
+
+priv fn clone_env(env: Map<str, katamari.types.domain.ValId>) -> Map<str, katamari.types.domain.ValId> {
+    let out: Map<str, katamari.types.domain.ValId> = Map.new()
+    let ks = env.keys_view()
+    let vs = env.values_view()
+    for i in 0..ks.len() {
+        out.insert(ks[i].clone(), vs[i])
+    }
+    move out
+}
+
+priv fn refine_branch_envs(
+    source: str,
+    tree: katamari.syntax.SyntaxTree,
+    test_id: katamari.syntax.NodeId,
+    mut st: KatamariCheckState,
+    env: Map<str, katamari.types.domain.ValId>
+) -> (Map<str, katamari.types.domain.ValId>, Map<str, katamari.types.domain.ValId>) {
+    let yes_env = clone_env(env)
+    let no_env = clone_env(env)
+    if list_elems(tree, test_id) is .Some(items) && items.len() >= 2 {
+        if node_sym_text(source, tree, items[0]) is .Some(pred_name) {
+            if pred_name == "string?" && items.len() == 2 {
+                if node_sym_text(source, tree, items[1]) is .Some(vnm) {
+                    if env.get_view(vnm) is .Some(old_v) {
+                        let mask = st.arena.bits_val(katamari.types.domain.TypeBits.string())
+                        yes_env.insert(vnm.clone(), katamari.types.domain.intersect(mut st.arena, old_v, mask))
+                        no_env.insert(vnm, katamari.types.domain.difference(mut st.arena, old_v, mask))
+                    }
+                }
+            } else if pred_name == "int?" && items.len() == 2 {
+                if node_sym_text(source, tree, items[1]) is .Some(vnm) {
+                    if env.get_view(vnm) is .Some(old_v) {
+                        let mask = st.arena.bits_val(katamari.types.domain.TypeBits.int())
+                        yes_env.insert(vnm.clone(), katamari.types.domain.intersect(mut st.arena, old_v, mask))
+                        no_env.insert(vnm, katamari.types.domain.difference(mut st.arena, old_v, mask))
+                    }
+                }
+            } else if is_t_qualified(pred_name, "valid?") && items.len() == 3 {
+                if node_sym_text(source, tree, items[2]) is .Some(vnm) {
+                    let sc_res = try katamari.types.schema.parse_schema_node(source, tree, items[1])
+                    if sc_res is .Ok(sc) {
+                        let sc_v = schema_to_valtype_local(mut st.arena, st.registry, sc)
+                        if env.get_view(vnm) is .Some(old_v) {
+                            yes_env.insert(vnm, katamari.types.domain.intersect(mut st.arena, old_v, sc_v))
+                        }
+                    }
+                }
+            } else if st.pred_summaries.get_view(pred_name) is .Some(ps) && items.len() == 2 {
+                if node_sym_text(source, tree, items[1]) is .Some(vnm) {
+                    if env.get_view(vnm) is .Some(old_v) {
+                        let (yv, nv) = katamari.types.domain.apply_pred_summary(mut st.arena, ps, old_v)
+                        yes_env.insert(vnm.clone(), yv)
+                        no_env.insert(vnm, nv)
+                    }
+                }
+            }
+        }
+    }
+    (move yes_env, move no_env)
+}
+
+priv fn detect_pred_summary(
+    source: str,
+    tree: katamari.syntax.SyntaxTree,
+    params: [str],
+    body_id: katamari.syntax.NodeId
+) -> Option<katamari.types.domain.PredSummary> {
+    if params.len() == 1 {
+        if list_elems(tree, body_id) is .Some(items) && items.len() == 3 {
+            if node_sym_text(source, tree, items[0]) == .Some("=") {
+                let kw_opt: Option<str> = match node_kw_text(source, tree, items[1]) {
+                    .Some(k) => .Some(move k)
+                    .None => node_kw_text(source, tree, items[2])
+                }
+                let lookup_id = if node_kw_text(source, tree, items[1]).is_some() { items[2] } else { items[1] }
+                if kw_opt is .Some(tag_kw) {
+                    if list_elems(tree, lookup_id) is .Some(litems) && litems.len() == 2 {
+                        if node_kw_text(source, tree, litems[0]) is .Some(key_kw) {
+                            if node_sym_text(source, tree, litems[1]) == .Some(params[0].clone()) {
+                                return .Some(.KeyEq {
+                                    param: 0u32
+                                    key: key_kw
+                                    tag_kind: .Keyword
+                                    tag: tag_kw
+                                    exact_neg: true
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn detect_helper_summary(
+    source: str,
+    tree: katamari.syntax.SyntaxTree,
+    params: [str],
+    body_id: katamari.syntax.NodeId
+) -> Option<katamari.types.domain.HelperSummary> {
+    if params.len() == 1 {
+        if list_elems(tree, body_id) is .Some(items) && items.len() == 2 {
+            if node_kw_text(source, tree, items[0]) is .Some(key_kw) {
+                if node_sym_text(source, tree, items[1]) == .Some(params[0].clone()) {
+                    return .Some(.KeyGet {
+                        param: 0u32
+                        key: key_kw
+                        default_val: .None
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn detect_in_bounds_summary(
+    source: str,
+    tree: katamari.syntax.SyntaxTree,
+    params: [str],
+    body_id: katamari.syntax.NodeId
+) -> Option<InBoundsInfo> {
+    if params.len() != 2 { return .None }
+    let .Some(items) = list_elems(tree, body_id) else { return .None }
+    if items.len() != 3 || node_sym_text(source, tree, items[0]) != .Some("and") {
+        return .None
+    }
+    let has_lower = false
+    let strict_opt: Option<bool> = .None
+    for ci in 1..3 {
+        if list_elems(tree, items[ci]) is .Some(cmp) && cmp.len() == 3 {
+            let op = node_sym_text(source, tree, cmp[0]) ?? ""
+            let a_s = katamari.types.schema.node_slice(source, tree, cmp[1])
+            let b_s = katamari.types.schema.node_slice(source, tree, cmp[2])
+            if (op == "<=" && a_s == "0" && b_s == params[1])
+                || (op == ">=" && a_s == params[1] && b_s == "0") {
+                has_lower = true
+            } else if (op == "<" || op == "<=") && a_s == params[1] {
+                if list_elems(tree, cmp[2]) is .Some(cnt_items) && cnt_items.len() == 2 {
+                    if node_sym_text(source, tree, cnt_items[0]) == .Some("count")
+                        && node_sym_text(source, tree, cnt_items[1]) == .Some(params[0].clone()) {
+                        strict_opt = .Some(op == "<")
+                    }
+                }
+            }
+        }
+    }
+    if has_lower {
+        if strict_opt is .Some(su) {
+            return .Some(InBoundsInfo { coll_param: 0u16, idx_param: 1u16, strict_upper: su })
+        }
+    }
+    .None
+}
+
+priv fn analyze_top_level_node(
+    source: str,
+    tree: katamari.syntax.SyntaxTree,
+    root_id: katamari.syntax.NodeId,
+    mut st: KatamariCheckState,
+    file: str
+) {
+    let metas = node_meta_ids(tree, root_id)
+    let _ = extract_sig_schema_from_metas(source, tree, metas.view_of(), mut st, file)
+    let .Some(items) = list_elems(tree, root_id) else { return }
+    if items.is_empty() { return }
+    let .Some(head) = node_sym_text(source, tree, items[0]) else { return }
+
+    // (t/def Name Schema)
+    if is_t_qualified(head, "def") && items.len() >= 3 {
+        let sname = node_sym_text(source, tree, items[1]) ?? ""
+        if !sname.is_empty() {
+            match try katamari.types.schema.parse_schema_node(source, tree, items[2]) {
+                .Ok(sc) => {
+                    st.registry.define(sname, move sc)
+                }
+                .Err(se) => {
+                    st.diagnostics.push(KatamariDiag {
+                        message: "invalid schema in t/def $sname: ${se.message}"
+                        file: file.clone()
+                        line: 1u32
+                        col: 1u32
+                        is_error: true
+                    })
+                }
+            }
+        }
+        return
+    }
+
+    // (defn name [params...] body...) / (defn- name [params...] body...)
+    if (head == "defn" || head == "defn-") && items.len() >= 4 {
+        let name_node = items[1]
+        let .Some(fn_name) = node_sym_text(source, tree, name_node) else { return }
+        let name_metas = node_meta_ids(tree, name_node)
+        let sig_opt = extract_sig_schema_from_metas(source, tree, name_metas.view_of(), mut st, file)
+        let idx: u64 = 2
+        if idx < items.len() && tree.nodes[katamari.types.schema.strip_meta(tree, items[idx]).index].kind is .String(_) {
+            idx += 1
+        }
+        if idx < items.len() {
+            if map_elems(tree, items[idx]).is_some() {
+                let am: Vec<katamari.syntax.NodeId> = [items[idx]]
+                if sig_opt.is_none() {
+                    sig_opt = extract_sig_schema_from_metas(source, tree, am.view_of(), mut st, file)
+                }
+                idx += 1
+            }
+        }
+        if idx >= items.len() { return }
+        let .Some(pnodes) = vec_elems(tree, items[idx]) else { return }
+        let pnames: Vec<str> = []
+        for pn in pnodes {
+            if node_sym_text(source, tree, pn) is .Some(p) {
+                pnames.push(move p)
+            }
+        }
+        let body_start = idx + 1
+        if body_start >= items.len() { return }
+        let body_last = items[items.len() - 1]
+
+        // Detect predicate, helper, and in-bounds? summaries.
+        if body_start + 1 == items.len() {
+            if detect_pred_summary(source, tree, pnames.view_of(), body_last) is .Some(ps) {
+                st.pred_summaries.insert(fn_name.clone(), move ps)
+            }
+            if detect_helper_summary(source, tree, pnames.view_of(), body_last) is .Some(hs) {
+                st.helper_summaries.insert(fn_name.clone(), move hs)
+            }
+            if detect_in_bounds_summary(source, tree, pnames.view_of(), body_last) is .Some(ib) {
+                st.in_bounds_helpers.insert(fn_name.clone(), ib)
+            }
+        }
+
+        // Bind parameters from ::t/sig if present.
+        let env: Map<str, katamari.types.domain.ValId> = Map.new()
+        let param_schemas: Vec<katamari.types.schema.Schema> = []
+        let expected_ret: Option<katamari.types.schema.Schema> = .None
+        let is_infer = false
+        if sig_opt is .Some(.Fn { args, ret }) {
+            for ai in 0..pnames.len() {
+                if ai < args.len() {
+                    let pv = schema_to_valtype_local(mut st.arena, st.registry, args[ai])
+                    env.insert(pnames[ai].clone(), pv)
+                    param_schemas.push(args[ai].clone_val())
+                }
+            }
+            let rsc = ret.view().clone_val()
+            is_infer = rsc is .Infer
+            expected_ret = .Some(move rsc)
+        }
+
+        let input_name = if !pnames.is_empty() { pnames[0].clone() } else { "" }
+        let input_arg: Option<katamari.types.domain.ValId> = if !pnames.is_empty() { env.get_cloned(pnames[0]) } else { .None }
+        let ret_v = st.arena.nil_id
+        for bi in body_start..items.len() {
+            let is_last = bi + 1 == items.len()
+            let er: Option<katamari.types.schema.Schema> = if is_last { expected_ret } else { .None }
+            ret_v = infer_node_val(source, tree, items[bi], mut st, env, file, fn_name, er, input_name, input_arg)
+        }
+
+        // Track unpacked tagged-map producers (e.g. `event`).
+        let rv_node = st.arena.nodes[ret_v.index.to_u64()].clone_val()
+        if rv_node.maps is .Some(md) && !md.alts.is_empty() {
+            let has_kind = true
+            let has_val = true
+            let has_int = false
+            let int_lo: i64 = 0
+            let int_hi: i64 = 0
+            for alt in md.alts {
+                let k_ok = false
+                let v_ok = false
+                for e in alt.entries {
+                    if e.key == ":kind" { k_ok = true }
+                    if e.key == ":value" {
+                        v_ok = true
+                        if e.state is .Required(ev_id) {
+                            let evn = st.arena.nodes[ev_id.index]
+                            if (evn.bits.bits & katamari.types.domain.BIT_INT) != 0 && evn.int_range.known {
+                                has_int = true
+                                int_lo = evn.int_range.lo
+                                int_hi = evn.int_range.hi
+                            }
+                        }
+                    }
+                }
+                if !k_ok { has_kind = false }
+                if !v_ok { has_val = false }
+            }
+            if has_kind && has_val {
+                st.unpacked_producers.insert(fn_name.clone(), UnpackedProducerInfo {
+                    name: fn_name.clone()
+                    tag_key: ":kind"
+                    payload_key: ":value"
+                    has_int_payload: has_int
+                    int_lo
+                    int_hi
+                })
+            }
+        }
+
+        // Check explicit ::t/sig return schema (skip when :infer).
+        if expected_ret is .Some(ret_sc) && !is_infer {
+            match katamari.types.check.check_subtype(st.arena, st.registry, ret_v, ret_sc) {
+                .Ok => ()
+                .Mismatch { reason, counterexample, expected, actual } => {
+                    let ce = if !param_schemas.is_empty() && (counterexample.is_empty() || counterexample == "nil") {
+                        katamari.types.check.synthesize_order_counterexample(st.registry, param_schemas[0], ":items")
+                    } else if !counterexample.is_empty() {
+                        counterexample
+                    } else {
+                        ""
+                    }
+                    st.diagnostics.push(KatamariDiag {
+                        message: "contract violation in $fn_name: $reason (expected $expected, got $actual, counterexample: $ce)"
+                        file: file.clone()
+                        line: 1u32
+                        col: 1u32
+                        is_error: true
+                    })
+                }
+                .Unsupported { reason } => {
+                    st.diagnostics.push(KatamariDiag {
+                        message: "unsupported contract in $fn_name: $reason"
+                        file: file.clone()
+                        line: 1u32
+                        col: 1u32
+                        is_error: true
+                    })
+                }
+            }
+        }
+
+        if sig_opt is .Some(.Fn { ret, .. }) {
+            st.sig_contracts.insert(fn_name.clone(), FnContract {
+                ns_name: ""
+                name: fn_name.clone()
+                unchecked_name: "__kt_unchecked_$fn_name"
+                param_schemas
+                ret_schema: ret.view().clone_val()
+                var_version: 1u64
+                is_infer_ret: is_infer
+            })
+        }
+
+        let ret_str = katamari.types.domain.format(st.arena, ret_v)
+        st.var_types.insert(fn_name.clone(), (ret_v, 1u64))
+        let is_unpacked = st.unpacked_producers.contains(fn_name)
+        let evs: Vec<str> = ["inferred from body of $fn_name"]
+        let rem: Vec<str> = if sig_opt.is_some() { ["public boundary validate!"] } else { [] }
+        let rsn: Vec<str> = if sig_opt.is_some() { ["dynamic callers must satisfy ::t/sig"] } else { [] }
+        st.explains.insert(fn_name.clone(), katamari.types.explain.ExplainReport {
+            subject: fn_name.clone()
+            inferred_type: ret_str
+            evidence: move evs
+            producer_spans: []
+            private_storage: is_unpacked
+            escaping_reason: if is_unpacked { "" } else { "general return value" }
+            emitted_op: if is_unpacked { "unpacked-direct-eligible" } else { "standard-call" }
+            remaining_checks: move rem
+            check_reasons: move rsn
+        })
+        return
+    }
+
+    // Top-level expressions (e.g. `(label-lengths [...])`, `(t/check ...)`, `(t/hole ...)`).
+    let empty_env: Map<str, katamari.types.domain.ValId> = Map.new()
+    let _ = infer_node_val(source, tree, root_id, mut st, empty_env, file, "<top-level>", .None, "", .None)
+}
+
+pub fn analyze_source_program(src: str) -> AnalysisReport {
+    let st = KatamariCheckState.new()
+    let features = katamari.syntax.Features.Pair { first: "clj", second: "cljs" }
+    let parsed = try katamari.syntax.parse(src, move features)
+    match parsed {
+        .Ok(tree) => {
+            for ri in 0..tree.roots.len() {
+                analyze_top_level_node(src, tree, tree.roots[ri], mut st, "<source>")
+            }
+        }
+        .Err(e) => {
+            st.diagnostics.push(KatamariDiag {
+                message: "parse error: ${e.message()}"
+                file: "<source>"
+                line: 1u32
+                col: 1u32
+                is_error: true
+            })
+        }
+    }
+    let var_type_strs: Map<str, str> = Map.new()
+    let ks = st.var_types.keys_view()
+    for i in 0..ks.len() {
+        if st.var_types.get_view(ks[i]) is .Some(vt) {
+            var_type_strs.insert(ks[i].clone(), katamari.types.domain.format(st.arena, vt.0))
+        }
+    }
+    AnalysisReport {
+        diagnostics: move st.diagnostics
+        explains: move st.explains
+        var_type_strs
+        pred_summaries: move st.pred_summaries
+        helper_summaries: move st.helper_summaries
+        in_bounds_helpers: move st.in_bounds_helpers
+        unpacked_producers: move st.unpacked_producers
+        hole_solutions: move st.hole_solutions
+        unchecked_calls: move st.unchecked_calls
+    }
+}
+
+// ============================================================================
+// Loader / VM JVal hook for live top-level form checking & boundary rewrite
+// ============================================================================
+
+priv fn is_sym_eq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, ns_want: Option<str>, name_want: str) -> bool {
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
+        if nm != name_want { return false }
+        return match ns_want {
+            .None => ns_o.is_none()
+            .Some(nw) => match ns_o {
+                .Some(no) => no == nw
+                .None => false
+            }
+        }
+    }
+    false
+}
+
+priv fn is_t_head(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, name_want: str) -> bool {
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((.Some(ns_s), nm)) {
+        return nm == name_want && (ns_s == "t" || ns_s == "katamari.types")
+    }
+    false
+}
+
+priv fn find_sig_meta_val(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if m.is_nil() { return .None }
+    for pair in jolt.vm.ops.map_entries_raw(heap, m) {
+        if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((.Some(kns), knm)) {
+            if knm == "sig" && (kns == "t" || kns == "katamari.types") {
+                return .Some(pair.1)
+            }
+        }
+    }
+    .None
+}
+
+priv fn form_mentions_katamari(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> bool {
+    if jolt.comp.form.is_list(heap, form) {
+        let items = jolt.comp.form.seq_items(heap, form)
+        if !items.is_empty() {
+            if is_t_head(heap, items[0], "def")
+                || is_t_head(heap, items[0], "check")
+                || is_t_head(heap, items[0], "hole")
+            {
+                return true
+            }
+            if items.len() >= 2 && (is_sym_eq(heap, items[0], .None, "defn") || is_sym_eq(heap, items[0], .None, "defn-")) {
+                if find_sig_meta_val(heap, jolt.vm.ops.coll_meta(heap, items[1])).is_some() {
+                    return true
+                }
+                let aidx: u64 = 2
+                if aidx < items.len() && items[aidx].is_string() { aidx += 1 }
+                if aidx < items.len() && jolt.comp.form.is_map(heap, items[aidx]) {
+                    if find_sig_meta_val(heap, items[aidx]).is_some() {
+                        return true
+                    }
+                }
+            }
+        }
+        for it in items {
+            if form_mentions_katamari(heap, it) { return true }
+        }
+    } else if jolt.comp.form.is_vector(heap, form) {
+        for it in jolt.comp.form.seq_items(heap, form) {
+            if form_mentions_katamari(heap, it) { return true }
+        }
+    }
+    false
+}
+
+priv fn form_calls_sym(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal, target: str) -> bool {
+    if jolt.comp.form.is_list(heap, form) {
+        let items = jolt.comp.form.seq_items(heap, form)
+        if !items.is_empty() && is_sym_eq(heap, items[0], .None, target) {
+            return true
+        }
+        for it in items {
+            if form_calls_sym(heap, it, target) { return true }
+        }
+    } else if jolt.comp.form.is_vector(heap, form) {
+        for it in jolt.comp.form.seq_items(heap, form) {
+            if form_calls_sym(heap, it, target) { return true }
+        }
+    }
+    false
+}
+
+priv fn bump_var_version(mut vm: jolt.vm.eval.Vm, full_name: str) -> u64 {
+    let cur = vm.load_state.katamari_var_versions.get_cloned(full_name) ?? 0u64
+    let next = cur + 1u64
+    vm.load_state.katamari_var_versions.insert(full_name.clone(), next)
+    let _ = vm.load_state.katamari_unchecked_vars.remove(full_name)
+    next
+}
+
+pub fn check_and_transform_top_level_form(
+    mut vm: jolt.vm.eval.Vm,
+    ns_name: str,
+    file: str,
+    form: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> {
+    if !jolt.comp.form.is_list(vm.heap, form) {
+        return .Ok(form)
+    }
+    let items = jolt.comp.form.seq_items(vm.heap, form)
+    if items.is_empty() { return .Ok(form) }
+
+    // Always bump version and drop unchecked split if a tracked var is redefined!
+    if (is_sym_eq(vm.heap, items[0], .None, "def")
+        || is_sym_eq(vm.heap, items[0], .None, "defn")
+        || is_sym_eq(vm.heap, items[0], .None, "defn-"))
+        && items.len() >= 2
+    {
+        if jolt.comp.form.symbol_name(vm.heap, items[1]) is .Some(vnm) {
+            let fq = "$ns_name/$vnm"
+            let is_gen_wrapper = is_sym_eq(vm.heap, items[0], .None, "defn")
+                && form_calls_sym(vm.heap, form, "__kt_unchecked_$vnm")
+            if !is_gen_wrapper
+                && (vm.load_state.katamari_var_versions.contains(fq) || vm.load_state.katamari_unchecked_vars.contains(fq))
+            {
+                let _ = bump_var_version(mut vm, fq)
+            }
+        }
+    }
+
+    if !form_mentions_katamari(vm.heap, form) {
+        return .Ok(form)
+    }
+
+    // Check any top-level or nested `(t/hole :tag)` immediately at compile time.
+    if find_nested_hole(vm.heap, form) is .Some(tag) {
+        return .Err(jolt.comp.compiler.CompileDiag {
+            message: "unresolved katamari.types/hole $tag"
+            file: file.clone()
+            line: 1u32
+            col: 1u32
+        })
+    }
+
+    // Check `(defn f ...)` with `{::t/sig [:-> Arg... Ret]}` -> emit unchecked private helper
+    // + validated public wrapper (always-active t/validate! on dynamic entry).
+    if (is_sym_eq(vm.heap, items[0], .None, "defn") || is_sym_eq(vm.heap, items[0], .None, "defn-")) && items.len() >= 4 {
+        if jolt.comp.form.symbol_name(vm.heap, items[1]) is .Some(fnm) {
+            let idx: u64 = 2
+            if idx < items.len() && items[idx].is_string() { idx += 1 }
+            let sig_opt = find_sig_meta_val(vm.heap, jolt.vm.ops.coll_meta(vm.heap, items[1]))
+            if idx < items.len() && jolt.comp.form.is_map(vm.heap, items[idx]) {
+                if sig_opt.is_none() {
+                    sig_opt = find_sig_meta_val(vm.heap, items[idx])
+                }
+                idx += 1
+            }
+            if sig_opt is .Some(sig_v) {
+                let sig_items = if jolt.comp.form.is_vector(vm.heap, sig_v) {
+                    jolt.comp.form.seq_items(vm.heap, sig_v)
+                } else {
+                    []
+                }
+                if idx < items.len() && jolt.comp.form.is_vector(vm.heap, items[idx]) {
+                    let params = jolt.comp.form.seq_items(vm.heap, items[idx])
+                    if !sig_items.is_empty() && sig_items.len() >= params.len() + 2 {
+                        let unchecked_name = "__kt_unchecked_$fnm"
+                        let fq_pub = "$ns_name/$fnm"
+                        let fq_unch = "$ns_name/$unchecked_name"
+                        let ver = bump_var_version(mut vm, fq_pub)
+                        vm.load_state.katamari_unchecked_vars.insert(fq_pub.clone(), (fq_unch.clone(), ver))
+
+                        let defn_priv_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "defn-")
+                        let unch_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, unchecked_name)
+                        let unch_parts: Vec<jolt.vm.value.JVal> = [defn_priv_sym, unch_sym, items[idx]]
+                        for bi in (idx + 1)..items.len() { unch_parts.push(items[bi]) }
+                        let unch_defn = jolt.vm.ops.list_from_slice(mut vm.heap, unch_parts)
+
+                        let let_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "let")
+                        let val_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("katamari.types"), "validate!")
+                        let bind_vals: Vec<jolt.vm.value.JVal> = []
+                        let call_vals: Vec<jolt.vm.value.JVal> = [unch_sym]
+                        for pi in 0..params.len() {
+                            bind_vals.push(params[pi])
+                            bind_vals.push(jolt.vm.ops.list_from_slice(mut vm.heap, [val_sym, sig_items[pi + 1], params[pi]]))
+                            call_vals.push(params[pi])
+                        }
+                        let let_form = jolt.vm.ops.list_from_slice(mut vm.heap, [
+                            let_sym,
+                            jolt.vm.ops.vec_from_slice(mut vm.heap, bind_vals),
+                            jolt.vm.ops.list_from_slice(mut vm.heap, call_vals)
+                        ])
+                        let pub_defn = jolt.vm.ops.list_from_slice(mut vm.heap, [items[0], items[1], items[idx], let_form])
+                        let do_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "do")
+                        let wrapped = jolt.vm.ops.list_from_slice(mut vm.heap, [do_sym, unch_defn, pub_defn])
+                        let evs: Vec<str> = ["signature wrapper generated for $fq_pub"]
+                        let rem: Vec<str> = ["t/validate! on public entry"]
+                        let rsn: Vec<str> = ["dynamic callers checked at boundary"]
+                        vm.load_state.katamari_explains.insert(fq_pub, katamari.types.explain.ExplainReport {
+                            subject: fnm
+                            inferred_type: jolt.rt.print_read.str_val(vm.heap, sig_v)
+                            evidence: move evs
+                            producer_spans: []
+                            private_storage: false
+                            escaping_reason: "public contract entry"
+                            emitted_op: "split-checked-unchecked"
+                            remaining_checks: move rem
+                            check_reasons: move rsn
+                        })
+                        return .Ok(wrapped)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(form)
+}

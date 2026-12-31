@@ -979,3 +979,257 @@ pub fn plan_group_specializations(
         node_cap_rejects
     }
 }
+
+// ---------------------------------------------------------------------------
+// Coalton Experiment 3: Unpacked direct call with preserved public boxed entry
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TaggedMapProducerSpec {
+    pub proto_id: u32
+    pub var_id: u32
+    pub var_version: u64
+    pub tag_kw_id: u32
+    pub payload_kw_id: u32
+    pub payload_is_i64: bool
+    pub payload_lo: i64
+    pub payload_hi: i64
+}
+
+pub const UNPACKED_FALLBACK_OK: u8 = 0u8
+pub const UNPACKED_FALLBACK_ESCAPES: u8 = 1u8
+pub const UNPACKED_FALLBACK_DYNAMIC: u8 = 2u8
+pub const UNPACKED_FALLBACK_REDEF: u8 = 3u8
+pub const UNPACKED_FALLBACK_UNKNOWN_KEY: u8 = 4u8
+
+@derive(Copy, Eq, Show)
+pub struct UnpackedDirectCallPlan {
+    pub producer_proto_id: u32
+    pub consumer_proto_id: u32
+    pub call_node_id: u32
+    pub tag_kw_node: u32
+    pub payload_rep: jolt.opt.ir.Rep
+    pub uses_unpacked_entry: bool
+    pub fallback_reason: u8
+}
+
+priv fn node_refs_target(g: jolt.opt.ir.Graph, n: jolt.opt.ir.Node, target: u32) -> bool {
+    if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+        let cnt = n.b.to_u64()
+        let st = n.a.to_u64()
+        if st + cnt > g.operands.len() { return false }
+        for k in 0u64..cnt {
+            if g.operands[st + k] == target { return true }
+        }
+        return false
+    }
+    n.a == target || n.b == target
+}
+
+priv fn kw_id_for_get_ic(vm: jolt.vm.eval.Vm, n: jolt.opt.ir.Node) -> Option<u32> {
+    if n.op is .GetKeywordIc {
+        let idx = n.aux.to_u64()
+        if idx < vm.ics.get_keyword.len() {
+            return .Some(vm.ics.get_keyword[idx].kw_id)
+        }
+    }
+    .None
+}
+
+/// Plans an unpacked direct call `(tag_kw, payload)` from a separately compiled
+/// consumer to a tagged-map producer (keeping the producer's public boxed map
+/// entry intact for unknown callers and escaping uses). Works even with inlining
+/// disabled (`OptConfig.max_inline_depth == 0`).
+pub fn plan_unpacked_tagged_call(
+    vm: jolt.vm.eval.Vm,
+    g: jolt.opt.ir.Graph,
+    producer: TaggedMapProducerSpec,
+    current_var_version: u64
+) -> UnpackedDirectCallPlan {
+    if current_var_version != producer.var_version {
+        return UnpackedDirectCallPlan {
+            producer_proto_id: producer.proto_id
+            consumer_proto_id: g.proto_id
+            call_node_id: jolt.opt.ir.NO_ID
+            tag_kw_node: jolt.opt.ir.NO_ID
+            payload_rep: .JVal
+            uses_unpacked_entry: false
+            fallback_reason: UNPACKED_FALLBACK_REDEF
+        }
+    }
+    let call_nid = jolt.opt.ir.NO_ID
+    for ni in 0u64..g.nodes.len() {
+        let n = g.nodes[ni]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+        if (n.op is .CallDirectNative) && n.aux == producer.proto_id {
+            call_nid = ni.to_u32()
+            break
+        }
+    }
+    if call_nid == jolt.opt.ir.NO_ID {
+        return UnpackedDirectCallPlan {
+            producer_proto_id: producer.proto_id
+            consumer_proto_id: g.proto_id
+            call_node_id: jolt.opt.ir.NO_ID
+            tag_kw_node: jolt.opt.ir.NO_ID
+            payload_rep: .JVal
+            uses_unpacked_entry: false
+            fallback_reason: UNPACKED_FALLBACK_DYNAMIC
+        }
+    }
+    // Check that no block edge carries the map out of its local block.
+    for bi in 0u64..g.edges.len() {
+        let e = g.edges[bi]
+        let st = e.arg_start.to_u64()
+        let cnt = e.arg_count.to_u64()
+        if st + cnt <= g.edge_args.len() {
+            for k in 0u64..cnt {
+                if g.edge_args[st + k] == call_nid {
+                    return UnpackedDirectCallPlan {
+                        producer_proto_id: producer.proto_id
+                        consumer_proto_id: g.proto_id
+                        call_node_id: call_nid
+                        tag_kw_node: jolt.opt.ir.NO_ID
+                        payload_rep: .JVal
+                        uses_unpacked_entry: false
+                        fallback_reason: UNPACKED_FALLBACK_ESCAPES
+                    }
+                }
+            }
+        }
+    }
+    // Transitively inspect users following Copy / PiRefine aliases.
+    let work: Vec<u32> = [call_nid]
+    let seen: Set<u32> = Set.new()
+    let _ = seen.insert(call_nid)
+    let tag_kw_node = jolt.opt.ir.NO_ID
+    let saw_use = false
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let cur = work[wi]
+        wi += 1u64
+        for ni in 0u64..g.nodes.len() {
+            let n = g.nodes[ni]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+            if !node_refs_target(g, n, cur) { continue }
+            saw_use = true
+            if (n.op is .Copy) || (n.op is .PiRefine) {
+                let alias_id = ni.to_u32()
+                if !seen.contains(alias_id) {
+                    let _ = seen.insert(alias_id)
+                    work.push(alias_id)
+                }
+                continue
+            }
+            if n.op is .GetKeywordIc {
+                if kw_id_for_get_ic(vm, n) is .Some(kw_id) {
+                    if kw_id == producer.tag_kw_id {
+                        tag_kw_node = ni.to_u32()
+                        continue
+                    }
+                    if kw_id == producer.payload_kw_id {
+                        continue
+                    }
+                    return UnpackedDirectCallPlan {
+                        producer_proto_id: producer.proto_id
+                        consumer_proto_id: g.proto_id
+                        call_node_id: call_nid
+                        tag_kw_node: jolt.opt.ir.NO_ID
+                        payload_rep: .JVal
+                        uses_unpacked_entry: false
+                        fallback_reason: UNPACKED_FALLBACK_UNKNOWN_KEY
+                    }
+                }
+            }
+            return UnpackedDirectCallPlan {
+                producer_proto_id: producer.proto_id
+                consumer_proto_id: g.proto_id
+                call_node_id: call_nid
+                tag_kw_node: jolt.opt.ir.NO_ID
+                payload_rep: .JVal
+                uses_unpacked_entry: false
+                fallback_reason: UNPACKED_FALLBACK_ESCAPES
+            }
+        }
+    }
+    if !saw_use {
+        return UnpackedDirectCallPlan {
+            producer_proto_id: producer.proto_id
+            consumer_proto_id: g.proto_id
+            call_node_id: call_nid
+            tag_kw_node: jolt.opt.ir.NO_ID
+            payload_rep: .JVal
+            uses_unpacked_entry: false
+            fallback_reason: UNPACKED_FALLBACK_ESCAPES
+        }
+    }
+    UnpackedDirectCallPlan {
+        producer_proto_id: producer.proto_id
+        consumer_proto_id: g.proto_id
+        call_node_id: call_nid
+        tag_kw_node
+        payload_rep: if producer.payload_is_i64 { .I64 } else { .JVal }
+        uses_unpacked_entry: true
+        fallback_reason: UNPACKED_FALLBACK_OK
+    }
+}
+
+/// Applies a verified `UnpackedDirectCallPlan` onto the consumer graph:
+/// records a `VarDep` on the producer var, updates the direct call site's
+/// calling-convention signature to return the unpacked payload directly
+/// (`I64` when proven fixnum-safe, else `JVal`), and attaches the proven
+/// `IntRange` fact to the returned payload node without allocating a map.
+pub fn rewrite_consumer_unpacked_direct_call(
+    mut g: jolt.opt.ir.Graph,
+    plan: UnpackedDirectCallPlan,
+    producer: TaggedMapProducerSpec
+) -> bool {
+    if !plan.uses_unpacked_entry || plan.call_node_id == jolt.opt.ir.NO_ID {
+        return false
+    }
+    let cu = plan.call_node_id.to_u64()
+    if cu >= g.nodes.len() { return false }
+    let n = g.nodes[cu]
+    if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 || !(n.op is .CallDirectNative) {
+        return false
+    }
+    let arg_reps: Vec<jolt.opt.ir.Rep> = match infer_call_arg_reps(g, plan.call_node_id) {
+        .Some(rs) => move rs
+        .None => []
+    }
+    let ret_rep = plan.payload_rep
+    let sig_bits = jolt.opt.ir.encode_sig_bits(arg_reps.view_of(), ret_rep)
+    let updated_sig = false
+    for si in 0u64..g.call_site_sigs.len() {
+        if g.call_site_sigs[si].node_id == plan.call_node_id {
+            g.call_site_sigs[si].sig_bits = sig_bits
+            updated_sig = true
+            break
+        }
+    }
+    if !updated_sig {
+        g.call_site_sigs.push(jolt.opt.ir.CallSiteSig {
+            node_id: plan.call_node_id
+            sig_bits
+        })
+    }
+    g.deps.push(jolt.opt.ir.Dep {
+        kind: .VarDep
+        id0: producer.var_id
+        id1: 0u32
+        version: producer.var_version
+        expected: 0u64
+    })
+    g.nodes[cu].rep = ret_rep
+    if cu < g.facts.len() && (ret_rep is .I64) {
+        g.facts[cu] = jolt.opt.ir.Fact {
+            tag: .Int
+            shape_id: jolt.opt.ir.NO_ID
+            range: jolt.opt.ir.IntRange.from_bounds(producer.payload_lo, producer.payload_hi)
+            known_const: false
+            const_bits: 0u64
+            non_nil: true
+        }
+    }
+    true
+}

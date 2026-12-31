@@ -1,0 +1,448 @@
+namespace jolt.rt.jvm_interop_probe_tests
+
+// Comprehensive tests for JVM overload resolution, compile-time ambiguity
+// errors, *warn-on-reflection* scoping/invariance, warm JBC1 warning replay,
+// resolver_profile_hash invalidation, live-binding fallback, and zero spurious
+// warnings on clojure.data.json.
+
+priv fn boot_vm() -> (jolt.vm.eval.Vm, jolt.rt.core_natives.RuntimeHost) {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    (move vm, move rt)
+}
+
+priv fn make_loader(cache_dir: str, src_root: str) -> jolt.comp.loader.Loader {
+    jolt.comp.loader.Loader.new([src_root.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+}
+
+priv fn pjoin(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn eval_load_string_res(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, str> {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(jolt.vm.eval.throwable_message(vm.heap, e))
+    }
+}
+
+priv fn expect_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    jolt.rt.print_read.str_val(heap, v)
+}
+
+// ============================================================================
+// 1. Issue #51 full JVM interop overload & UTF-16 probe matrix
+// ============================================================================
+
+priv fn eval_file_in_loader(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("jolt_probe_eval_") catch {
+        std.sys.IoError { .. } => return .Err("TempDir failed")
+    }
+    let path = std.path.join_in(std.path.host_flavor(), tmp.path(), "probe.clj")
+    std.sys.write_text(path, src) catch {
+        std.sys.IoError { .. } => {
+            tmp.close() catch { std.sys.IoError { .. } => () }
+            return .Err("write failed")
+        }
+    }
+    let loader = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
+    let res = jolt.comp.loader.load_file_with_gc(mut loader, mut vm, path) { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        }
+    }
+    tmp.close() catch { std.sys.IoError { .. } => () }
+    match move res {
+        .Ok(v) => .Ok(v)
+        .Err(d) => .Err(d.message)
+    }
+}
+
+test "jolt_rt_jvm_probe_issue51_matrix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let probe = """
+(ns probe.issue51)
+(set! *warn-on-reflection* true)
+
+(defn remove-value [^java.util.ArrayList xs x] (.remove xs x))
+(defn remove-index [^java.util.ArrayList xs x] (.remove xs (int x)))
+
+(defn removal [f]
+  (let [xs (java.util.ArrayList.)]
+    (.add xs (int 1))
+    (.add xs (int 8))
+    [(f xs (int 1)) (vec xs)]))
+
+(defn title-size [e]
+  (let [s (:title e)]
+    (when (string? s) (.length (.trim s)))))
+
+(defn hinted-size [e]
+  (let [s (:title e)]
+    (when (string? s) (.length (.trim ^String s)))))
+
+(defn append-object [x] (str (.append (StringBuilder.) x)))
+(defn append-chars [^chars x] (str (.append (StringBuilder.) x)))
+(defn as-string [x] (String/valueOf x))
+(defn as-chars [^chars x] (String/valueOf x))
+(defn encode [^String s enc] (.getBytes s enc))
+(defn encode-name [^String s ^String enc] (.getBytes s enc))
+
+(defn display [^String s]
+  (if (.startsWith s "[C@") :array-identity s))
+
+(let [s "🏕"
+      e {:title (str " " s " ")}
+      cs (char-array "ok")]
+  (pr-str
+    {:remove-value (removal remove-value)
+     :remove-index (removal remove-index)
+     :lengths [(title-size e) (hinted-size e) (.length s) (count s)
+               (.length (StringBuilder. s))]
+     :append [(display (append-object cs)) (display (append-chars cs))]
+     :value-of [(display (as-string cs)) (display (as-chars cs))]
+     :nil [(as-string nil)
+           (try (as-chars nil) (catch NullPointerException _ :npe))
+           (try (String/valueOf nil) (catch NullPointerException _ :npe))]
+     :bytes [(seq (encode "ok" "UTF-8")) (seq (encode-name "ok" "UTF-8"))]}))
+"""
+    let .Ok(res) = eval_file_in_loader(mut vm, mut rt, probe) else {
+        assert false
+        return
+    }
+    let out = expect_str(vm.heap, res)
+    assert out.contains(":remove-value [true [8]]")
+    assert out.contains(":remove-index [8 [1]]")
+    assert out.contains(":lengths [2 2 2 2 2]")
+    assert out.contains(":append [:array-identity \"ok\"]")
+    assert out.contains(":value-of [:array-identity \"ok\"]")
+    assert out.contains(":nil [\"null\" :npe :npe]")
+    assert out.contains(":bytes [(111 107) (111 107)]")
+
+    // Exact 3 JVM reflection warnings combined: 2 in title-size (.trim, .length) + 1 in encode (.getBytes).
+    assert vm.load_state.reflection_warnings.len() == 3u64
+    let joined = std.text.join(vm.load_state.reflection_warnings, "\n")
+    assert joined.contains("trim")
+    assert joined.contains("length")
+    assert joined.contains("getBytes")
+    }
+}
+
+// ============================================================================
+// 2. Compile-time ambiguity error & Katamari narrowing note
+// ============================================================================
+
+test "jolt_rt_jvm_probe_append_byte_ambiguity_error" {
+    let (vm, rt) = boot_vm()
+    let res = eval_load_string_res(mut vm, mut rt, "(str (.append (StringBuilder.) (byte 97)))")
+    match res {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("More than one matching method found: append")
+    }
+}
+
+test "jolt_rt_jvm_probe_title_size_narrowing_note" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(ns probe.narrow)
+(set! *warn-on-reflection* true)
+(defn title-size [e]
+  (let [s (:title e)]
+    (when (string? s) (.length (.trim s)))))
+"""
+    assert eval_file_in_loader(mut vm, mut rt, src).is_ok()
+    let saw_note = false
+    for f in vm.load_state.all_reflection_findings {
+        if f.narrowing_note.contains("Katamari can narrow") && f.narrowing_note.contains("string?") {
+            saw_note = true
+        }
+    }
+    assert saw_note
+    }
+}
+
+// ============================================================================
+// 3. Inherited members, field vs method selection, & resolver profile hash
+// ============================================================================
+
+test "jolt_rt_jvm_probe_inherited_members_and_field_vs_method" {
+    let iface: Map<str, jolt.comp.jvm_signatures.UserInterfaceSig> = Map.new()
+    // Inherited CharSequence.length() on StringBuilder resolves without reflection.
+    let sb = jolt.comp.jvm_signatures.JvmType.StdClass(jolt.rt.jvm_classes.CLS_STRING_BUILDER)
+    let r_len = jolt.comp.jvm_signatures.resolve_instance_member(sb, "length", [], false, iface, "sb")
+    match r_len {
+        .Resolved { return_type, is_field, .. } => {
+            assert return_type is .PrimInt
+            assert !is_field
+        }
+        _ => assert false
+    }
+    // Inherited List.remove(Object) vs remove(int) on ArrayList.
+    let al = jolt.comp.jvm_signatures.JvmType.StdClass(jolt.rt.jvm_classes.CLS_ARRAY_LIST)
+    let obj = jolt.comp.jvm_signatures.JvmType.StdClass(jolt.rt.jvm_classes.CLS_OBJECT)
+    let r_obj = jolt.comp.jvm_signatures.resolve_instance_member(al, "remove", [obj], false, iface, "xs")
+    match r_obj {
+        .Resolved { descriptor, return_type, .. } => {
+            assert descriptor == "(Ljava/lang/Object;)"
+            assert return_type is .PrimBoolean
+        }
+        _ => assert false
+    }
+    let r_idx = jolt.comp.jvm_signatures.resolve_instance_member(al, "remove", [.PrimInt], false, iface, "xs")
+    match r_idx {
+        .Resolved { descriptor, .. } => assert descriptor == "(I)"
+        _ => assert false
+    }
+    // Field access (.-field) reports is_field: true separately from method calls.
+    let r_field = jolt.comp.jvm_signatures.resolve_instance_member(sb, "value", [], true, iface, "sb")
+    match r_field {
+        .Resolved { is_field, .. } => assert is_field
+        _ => assert false
+    }
+    // Profile hash is stable and versioned.
+    assert jolt.comp.jvm_signatures.RESOLVER_PROFILE_VERSION == 1u32
+    assert jolt.comp.jvm_signatures.resolver_profile_hash() != 0u64
+}
+
+// ============================================================================
+// 4. Toggle invariance (*warn-on-reflection* off vs on => identical bytecode)
+// ============================================================================
+
+test "jolt_rt_jvm_probe_warn_toggle_invariance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let src_off = """
+(ns probe.inv)
+(set! *warn-on-reflection* false)
+(defn remove-value [^java.util.ArrayList xs x] (.remove xs x))
+(defn remove-index [^java.util.ArrayList xs x] (.remove xs (int x)))
+(defn append-object [x] (str (.append (StringBuilder.) x)))
+(defn append-chars [^chars x] (str (.append (StringBuilder.) x)))
+"""
+    let src_on = """
+(ns probe.inv)
+(set! *warn-on-reflection* true)
+(defn remove-value [^java.util.ArrayList xs x] (.remove xs x))
+(defn remove-index [^java.util.ArrayList xs x] (.remove xs (int x)))
+(defn append-object [x] (str (.append (StringBuilder.) x)))
+(defn append-chars [^chars x] (str (.append (StringBuilder.) x)))
+"""
+    let (vm1, rt1) = boot_vm()
+    let (vm2, rt2) = boot_vm()
+    assert eval_file_in_loader(mut vm1, mut rt1, src_off).is_ok()
+    assert eval_file_in_loader(mut vm2, mut rt2, src_on).is_ok()
+    assert vm1.load_state.reflection_warnings.is_empty()
+    assert vm2.load_state.reflection_warnings.is_empty()
+
+    let names = ["remove-value", "remove-index", "append-object", "append-chars"]
+    for nm in names {
+        let .Some(v1) = jolt.vm.var_ns.find_var(vm1.env, "probe.inv", nm) else { assert false; return }
+        let .Some(v2) = jolt.vm.var_ns.find_var(vm2.env, "probe.inv", nm) else { assert false; return }
+        let f1 = vm1.env.vars[v1.to_u64()].root
+        let f2 = vm2.env.vars[v2.to_u64()].root
+        let p1 = match vm1.heap.objs[f1.as_obj_id().to_u64()].obj { .Closure { proto_id, .. } => proto_id, _ => 0u32 }
+        let p2 = match vm2.heap.objs[f2.as_obj_id().to_u64()].obj { .Closure { proto_id, .. } => proto_id, _ => 0u32 }
+        assert vm1.protos[p1.to_u64()].code.len() == vm2.protos[p2.to_u64()].code.len()
+        for ci in 0..vm1.protos[p1.to_u64()].code.len() {
+            assert vm1.protos[p1.to_u64()].code[ci] == vm2.protos[p2.to_u64()].code[ci]
+        }
+    }
+    }
+}
+
+// ============================================================================
+// 5. Cold vs warm JBC1 replay, off->on->off scope, isolation & profile invalidation
+// ============================================================================
+
+priv fn run_jbc1_warm_replay_body(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src_dir = pjoin(root, "src")
+    let cache_dir = pjoin(root, "cache")
+    std.sys.Fs.make_dir_all(pjoin(src_dir, "demo")) catch {
+        std.sys.IoError { .. } => return .Err("mkdir demo failed")
+    }
+    std.sys.Fs.make_dir_all(cache_dir) catch {
+        std.sys.IoError { .. } => return .Err("mkdir cache failed")
+    }
+
+    // off -> on -> off within one file: only `mid-fn` should have ForcedOn.
+    let scoped_src = """
+(ns demo.scoped)
+(defn before-fn [x] (.trim x))
+(set! *warn-on-reflection* true)
+(defn mid-fn [x] (.trim x))
+(set! *warn-on-reflection* false)
+(defn after-fn [x] (.trim x))
+"""
+    std.sys.write_text(pjoin(pjoin(src_dir, "demo"), "scoped.clj"), scoped_src) catch {
+        std.sys.IoError { .. } => return .Err("write scoped.clj failed")
+    }
+
+    // Independent file without set! inherits dynamic *warn-on-reflection*.
+    let inh_src = """
+(ns demo.inh)
+(defn inh-fn [x] (.trim x))
+"""
+    std.sys.write_text(pjoin(pjoin(src_dir, "demo"), "inh.clj"), inh_src) catch {
+        std.sys.IoError { .. } => return .Err("write inh.clj failed")
+    }
+
+    // Cold compile demo.scoped and demo.inh with inherited false.
+    let (vm1, rt1) = boot_vm()
+    let loader1 = make_loader(cache_dir, src_dir)
+    let r1 = jolt.comp.loader.load_ns_with_gc(mut loader1, mut vm1, "demo.scoped") { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt1)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt1, hid, hargs)
+        }
+    }
+    if r1.is_err() { return .Err("cold load demo.scoped failed") }
+    if vm1.load_state.reflection_warnings.len() != 1u64 { return .Err("cold demo.scoped expected 1 warning") }
+    let r1b = jolt.comp.loader.load_ns_with_gc(mut loader1, mut vm1, "demo.inh") { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt1)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt1, hid, hargs)
+        }
+    }
+    if r1b.is_err() { return .Err("cold load demo.inh failed") }
+    // Isolated across files: demo.inh saw inherited false (0 warnings).
+    if vm1.load_state.reflection_warnings.len() != 1u64 { return .Err("cold demo.inh leaked warning") }
+
+    // Warm replay under inherited false: must replay ONLY mid-fn (1 warning).
+    let (vm2, rt2) = boot_vm()
+    let loader2 = make_loader(cache_dir, src_dir)
+    let r2 = jolt.comp.loader.load_ns_with_gc(mut loader2, mut vm2, "demo.scoped") { mut vmx, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt2)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vmx, mut rt2, hid, hargs)
+        }
+    }
+    if r2.is_err() { return .Err("warm false demo.scoped failed") }
+    if loader2.stats.cache_hits < 1u64 { return .Err("warm false expected cache hit") }
+    if vm2.load_state.reflection_warnings.len() != 1u64 { return .Err("warm false expected 1 warning") }
+
+    // Warm replay under inherited true: demo.scoped emits before-fn + mid-fn (2 warnings, after-fn is ForcedOff),
+    // and demo.inh replays its Inherited finding (1 warning).
+    let (vm3, rt3) = boot_vm()
+    let .Some(wvid) = jolt.vm.var_ns.find_var(vm3.env, "clojure.core", "*warn-on-reflection*") else {
+        return .Err("missing *warn-on-reflection*")
+    }
+    jolt.vm.var_ns.set_var_root(mut vm3.env, wvid, jolt.vm.value.JVal.true_val())
+    let loader3 = make_loader(cache_dir, src_dir)
+    let r3 = jolt.comp.loader.load_ns_with_gc(mut loader3, mut vm3, "demo.scoped") { mut vmx, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt3)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vmx, mut rt3, hid, hargs)
+        }
+    }
+    if r3.is_err() { return .Err("warm true demo.scoped failed") }
+    if loader3.stats.cache_hits < 1u64 { return .Err("warm true expected cache hit") }
+    if vm3.load_state.reflection_warnings.len() != 2u64 { return .Err("warm true demo.scoped expected 2 warnings") }
+    let r3b = jolt.comp.loader.load_ns_with_gc(mut loader3, mut vm3, "demo.inh") { mut vmx, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt3)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vmx, mut rt3, hid, hargs)
+        }
+    }
+    if r3b.is_err() { return .Err("warm true demo.inh failed") }
+    if vm3.load_state.reflection_warnings.len() != 3u64 { return .Err("warm true demo.inh expected 3 total warnings") }
+
+    // resolver_profile_hash mismatch must reject stale JBC1!
+    let entries = std.sys.Fs.list(cache_dir) catch { std.sys.IoError { .. } => [] }
+    let checked_mismatch = false
+    for e in entries {
+        if e.name.ends_with(".jbc1") {
+            let data = std.sys.Fs.read(pjoin(cache_dir, e.name)) catch { std.sys.IoError { .. } => [] }
+            let bad = jolt.comp.cache.decode_cached_ns_with_profile(data.view_of(), .None, .None, .Some(0xDEAD_BEEFu64))
+            if bad.is_ok() { return .Err("expected profile hash mismatch error") }
+            let good = jolt.comp.cache.decode_cached_ns_with_profile(
+                data.view_of(), .None, .None, .Some(jolt.comp.jvm_signatures.resolver_profile_hash())
+            )
+            if good.is_err() { return .Err("expected valid profile hash decode") }
+            checked_mismatch = true
+            break
+        }
+    }
+    if !checked_mismatch { return .Err("no .jbc1 file found to check profile hash") }
+    .Ok(())
+}
+
+test "jolt_rt_jvm_probe_jbc1_warm_replay_and_scope_isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_refl_cache_")?
+        let r = run_jbc1_warm_replay_body(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Live-binding `string?` redef fallback
+// ============================================================================
+
+test "jolt_rt_jvm_probe_live_string_pred_redef" {
+    let (vm, rt) = boot_vm()
+    let src = """
+(ns probe.redef)
+(defn title-size [e]
+  (let [s (:title e)]
+    (when (string? s) (.length (.trim s)))))
+(with-redefs [string? (fn [_] false)]
+  (title-size {:title " hi "}))
+"""
+    let .Ok(res) = eval_load_string_res(mut vm, mut rt, src) else {
+        assert false
+        return
+    }
+    assert res.is_nil()
+}
+
+// ============================================================================
+// 7. clojure.data.json loads with ZERO spurious reflection warnings
+// ============================================================================
+
+test "jolt_rt_jvm_probe_clojure_data_json_zero_warnings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let loader = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
+    let r = jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "clojure.data.json") { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        }
+    }
+    assert r.is_ok()
+    assert vm.load_state.reflection_warnings.is_empty()
+    }
+}

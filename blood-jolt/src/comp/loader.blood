@@ -787,6 +787,63 @@ priv fn current_warn_on_reflection(vm: jolt.vm.eval.Vm) -> jolt.vm.value.JVal {
     jolt.vm.value.JVal.false_val()
 }
 
+priv fn is_set_warn_on_reflection_form(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> bool {
+    if !jolt.comp.form.is_list(heap, form) { return false }
+    let items = jolt.comp.form.seq_items(heap, form)
+    if items.len() < 3 { return false }
+    if !is_bare_sym(heap, items[0], "set!") { return false }
+    if jolt.comp.form.symbol_parts(heap, items[1]) is .Some((ns_o, nm)) {
+        if nm == "*warn-on-reflection*" {
+            return match ns_o {
+                .None => true
+                .Some(n) => n == "clojure.core"
+            }
+        }
+    }
+    false
+}
+
+priv fn record_cached_reflection_findings(
+    mut st: EvalFrameState,
+    findings: [jolt.comp.jvm_signatures.ReflectionFinding]
+) {
+    for i in 0..findings.len() {
+        let f = findings[i]
+        st.reflection_findings.push(jolt.comp.cache.CachedReflectionFinding {
+            line: f.line
+            col: f.col
+            message: f.message.clone()
+            form_warn_mode: f.form_warn_mode
+        })
+    }
+}
+
+priv fn replay_cached_reflection_findings(
+    mut vm: jolt.vm.eval.Vm,
+    findings: [jolt.comp.cache.CachedReflectionFinding],
+    inherited_warn_on: bool
+) {
+    for i in 0..findings.len() {
+        let f = findings[i]
+        let emit = match f.form_warn_mode {
+            .ForcedOn => true
+            .ForcedOff => false
+            .Inherited => inherited_warn_on
+        }
+        vm.load_state.all_reflection_findings.push(jolt.comp.jvm_signatures.ReflectionFinding {
+            line: f.line
+            col: f.col
+            message: f.message.clone()
+            form_warn_mode: f.form_warn_mode
+            root_expr: ""
+            narrowing_note: ""
+        })
+        if emit {
+            vm.load_state.reflection_warnings.push(f.message.clone())
+        }
+    }
+}
+
 priv fn active_loader_ns_name(vm: jolt.vm.eval.Vm) -> str {
     let slot = vm.cur_fiber_slot
     if vm.env.ns_var_id != jolt.vm.value.NO_ID {
@@ -1191,17 +1248,33 @@ priv fn eval_runtime_form_jval(
         }
     }
 
-    let pid_res = jolt.comp.compiler.compile_form_to_proto_with(mut vm, st.cur_ns, form, "__loader_eval__") { mut vm2, hid, hargs =>
+    let pid_res = jolt.comp.compiler.compile_form_to_proto_full(
+        mut vm,
+        st.cur_ns,
+        form,
+        "__loader_eval__",
+        st.file,
+        jolt.vm.value.is_truthy(st.warn_on_reflection),
+        st.warn_override
+    ) { mut vm2, hid, hargs =>
         host_dispatch_gc(mut vm2, false, hid, hargs)
     }
     let pid = match move pid_res {
-        .Ok(p) => p
+        .Ok((p, findings)) => {
+            record_cached_reflection_findings(mut st, findings.view_of())
+            p
+        }
         .Err(d) => {
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message, jolt.vm.value.JVal.nil()))
         }
     }
+    let prev_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
     let exec_res = exec_init_proto(mut loader, mut vm, pid, st.cur_ns_id, st.file, mut st.warn_on_reflection, host_dispatch_gc)
+    let next_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
+    if is_set_warn_on_reflection_form(vm.heap, form) || next_warn != prev_warn {
+        st.warn_override = if next_warn { .ForcedOn } else { .ForcedOff }
+    }
     jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
     exec_res
 }
@@ -2891,6 +2964,8 @@ priv struct EvalFrameState {
     ns_reloaded: Set<str>
     forms_evaled: u64
     warn_on_reflection: jolt.vm.value.JVal
+    warn_override: jolt.comp.jvm_signatures.WarnMode = .Inherited
+    reflection_findings: Vec<jolt.comp.cache.CachedReflectionFinding> = []
 }
 
 priv fn eval_require_directive(
@@ -3347,6 +3422,17 @@ priv fn eval_top_level_form(
         }
     }
 
+    // 1.5. Katamari compile-time contract checks & boundary validation split.
+    let form_checked = match jolt.comp.katamari_check.check_and_transform_top_level_form(mut vm, st.cur_ns, st.file, form_cur) {
+        .Ok(fc) => fc
+        .Err(kd) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(kd)
+        }
+    }
+    let form_cur = form_checked
+    jolt.vm.heap.push_root(mut vm.heap, form_cur)
+
     // 2. Top-level `(do ...)` before macroexpand.
     if jolt.comp.form.list_first_head(vm.heap, form_cur) is .Some(h1) {
         if is_bare_sym(vm.heap, h1, "do") {
@@ -3421,11 +3507,22 @@ priv fn eval_top_level_form(
 
     // 5. Compile to FnProto and execute on VM.
     let t_comp = std.perf.now_ns()
-    let pid_res = jolt.comp.compiler.compile_form_to_proto_with(mut vm, st.cur_ns, form, "__loader_eval__") { mut vm2, hid, hargs =>
+    let pid_res = jolt.comp.compiler.compile_form_to_proto_full(
+        mut vm,
+        st.cur_ns,
+        form,
+        "__loader_eval__",
+        st.file,
+        jolt.vm.value.is_truthy(st.warn_on_reflection),
+        st.warn_override
+    ) { mut vm2, hid, hargs =>
         host_dispatch_gc(mut vm2, false, hid, hargs)
     }
     let pid = match move pid_res {
-        .Ok(p) => p
+        .Ok((p, findings)) => {
+            record_cached_reflection_findings(mut st, findings.view_of())
+            p
+        }
         .Err(d) => {
             loader.stats.compile_ns += (std.perf.now_ns() - t_comp)
             loader.stats.compile_ms = loader.stats.compile_ns / 1_000_000u64
@@ -3444,7 +3541,12 @@ priv fn eval_top_level_form(
         vm.load_state.record_init(st.target_ns, st.origin)
         st.init_recorded = true
     }
+    let prev_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
     let exec_res = exec_init_proto(mut loader, mut vm, pid, cur_ns_id, st.file, mut st.warn_on_reflection, host_dispatch_gc)
+    let next_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
+    if is_set_warn_on_reflection_form(vm.heap, form) || next_warn != prev_warn {
+        st.warn_override = if next_warn { .ForcedOn } else { .ForcedOff }
+    }
     let out = match exec_res {
         .Ok(v) => .Ok(v)
         .Err(exc) => .Err(mk_diag_from_form(vm.heap, form, st.file, jolt.vm.eval.throwable_message(vm.heap, exc)))
@@ -3583,13 +3685,14 @@ priv fn compile_and_exec_tree(
             }
         }
         if loader.write_opt_summaries {
-            if jolt.comp.cache.encode_cached_ns_with_summary(
+            if jolt.comp.cache.encode_cached_ns_with_summary_and_findings(
                 vm,
                 spec,
                 st.entry_proto_ids.view_of(),
                 def_var_ids.view_of(),
                 source_hash,
-                dep_macro_hash
+                dep_macro_hash,
+                st.reflection_findings.view_of()
             ) is .Ok(encoded) {
                 if want_disk_cache {
                     if jolt.comp.cache.write_cache_entry(
@@ -3624,13 +3727,14 @@ priv fn compile_and_exec_tree(
                     captured_summary = move encoded.summary_bytes
                 }
             }
-        } else if jolt.comp.cache.encode_cached_ns(
+        } else if jolt.comp.cache.encode_cached_ns_with_findings(
             vm,
             spec,
             st.entry_proto_ids.view_of(),
             def_var_ids.view_of(),
             source_hash,
-            dep_macro_hash
+            dep_macro_hash,
+            st.reflection_findings.view_of()
         ) is .Ok(encoded_bytes) {
             if want_disk_cache {
                 if jolt.comp.cache.write_cache_entry(
@@ -3735,6 +3839,8 @@ priv fn load_cached_entry_after_deps(
     init_default_jvm_imports_loader(mut vm.env, cur_ns_id)
     vm.load_state.record_init(ns_name, origin)
     let warn_v = current_warn_on_reflection(vm)
+    let inherited_warn_on = jolt.vm.value.is_truthy(warn_v)
+    replay_cached_reflection_findings(mut vm, entry.reflection_findings.view_of(), inherited_warn_on)
     for pid in installed_res.entry_proto_ids {
         let exec_res = exec_init_proto(mut loader, mut vm, pid, cur_ns_id, file, mut warn_v, host_dispatch_gc)
         match exec_res {
