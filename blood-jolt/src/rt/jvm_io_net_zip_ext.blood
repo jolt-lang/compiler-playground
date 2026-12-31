@@ -27,6 +27,7 @@ pub const JVM_KIND_SOCKET: u32 = 319
 pub const JVM_KIND_SOCKET_INPUT_STREAM: u32 = 320
 pub const JVM_KIND_SOCKET_OUTPUT_STREAM: u32 = 321
 pub const JVM_KIND_HTTP_URL_CONNECTION: u32 = 322
+pub const JVM_KIND_HTTP_RESPONSE_INPUT_STREAM: u32 = 323
 
 // ============================================================================
 // Extension payload structs & store
@@ -200,8 +201,10 @@ pub struct IoNetZipExtStore {
     pub deflater_out_streams: Vec<DeflaterOutStreamData>
     pub inflater_out_streams: Vec<InflaterOutStreamData>
     pub http_conns: Vec<jolt.rt.jvm_net_live.HttpUrlConnData>
+    pub http_resp_streams: Vec<jolt.rt.jvm_net_live.HttpRespStreamData>
     pub net_handles: Vec<(u32, u64)>
     pub free_net_handles: Vec<u32>
+    pub deferred_close_net_fds: Vec<i32>
     pub file_visit_option_val: jolt.vm.value.JVal
     pub io_reader_marks: Map<u64, i64>
     pub free_slots: Vec<Vec<u32>>
@@ -209,7 +212,7 @@ pub struct IoNetZipExtStore {
 
 pub fn IoNetZipExtStore.new() -> IoNetZipExtStore {
     let free_slots: Vec<Vec<u32>> = []
-    for _ in JVM_KIND_EXT_MIN..=JVM_KIND_HTTP_URL_CONNECTION { free_slots.push([]) }
+    for _ in JVM_KIND_EXT_MIN..=JVM_KIND_HTTP_RESPONSE_INPUT_STREAM { free_slots.push([]) }
     IoNetZipExtStore {
         buffered_readers: []
         buffered_writers: []
@@ -227,8 +230,10 @@ pub fn IoNetZipExtStore.new() -> IoNetZipExtStore {
         deflater_out_streams: []
         inflater_out_streams: []
         http_conns: []
+        http_resp_streams: []
         net_handles: []
         free_net_handles: []
+        deferred_close_net_fds: []
         file_visit_option_val: jolt.vm.value.JVal.nil()
         io_reader_marks: Map.new()
         free_slots
@@ -237,6 +242,43 @@ pub fn IoNetZipExtStore.new() -> IoNetZipExtStore {
 
 pub fn alloc_http_conn_slot(mut store: jolt.rt.jvm_nio_util.JvmStore, move data: jolt.rt.jvm_net_live.HttpUrlConnData) -> u32 {
     alloc_ext_slot(mut store.ext.http_conns, mut store.ext.free_slots, JVM_KIND_HTTP_URL_CONNECTION, move data)
+}
+
+pub fn alloc_http_resp_stream_slot(mut store: jolt.rt.jvm_nio_util.JvmStore, move data: jolt.rt.jvm_net_live.HttpRespStreamData) -> u32 {
+    alloc_ext_slot(mut store.ext.http_resp_streams, mut store.ext.free_slots, JVM_KIND_HTTP_RESPONSE_INPUT_STREAM, move data)
+}
+
+pub fn drain_deferred_close_net_fds_io(mut ext: IoNetZipExtStore) needs { std.sys.Net } {
+    if ext.deferred_close_net_fds.is_empty() { return }
+    let fds = std.mem.replace(mut ext.deferred_close_net_fds, [])
+    for fd in fds {
+        jolt.rt.jvm_net_live.close_raw_socket_fd_quiet_io(fd)
+    }
+}
+
+pub fn release_all_ext_net_resources_io(mut ext: IoNetZipExtStore) needs { std.sys.Net } {
+    for i in 0..ext.net_handles.len() {
+        let (tag, handle) = ext.net_handles[i]
+        if handle != 0u64 {
+            ext.net_handles[i] = (0u32, 0u64)
+            let fd = if tag == jolt.rt.jvm_net_live.NET_HANDLE_SERVER_SOCKET {
+                jolt.rt.jvm_net_live.release_server_socket_handle(handle)
+            } else if tag == jolt.rt.jvm_net_live.NET_HANDLE_SOCKET {
+                jolt.rt.jvm_net_live.release_socket_handle(handle)
+            } else { -1i32 }
+            if fd >= 0i32 { ext.deferred_close_net_fds.push(fd) }
+        }
+    }
+    for i in 0..ext.http_conns.len() {
+        let raw = ext.http_conns[i].resp_raw_fd
+        if raw >= 0i32 {
+            ext.http_conns[i].resp_raw_fd = -1i32
+            ext.http_conns[i].disconnected = true
+            ext.http_conns[i].resp_stream_closed = true
+            ext.deferred_close_net_fds.push(raw)
+        }
+    }
+    drain_deferred_close_net_fds_io(mut ext)
 }
 
 // ============================================================================
@@ -313,22 +355,38 @@ pub fn reclaim_ext_slot(mut ext: IoNetZipExtStore, kind: u32, pidx: u32) {
                 let (tag, handle) = ext.net_handles[u]
                 ext.net_handles[u] = (0u32, 0u64)
                 ext.free_net_handles.push(pidx)
-                if tag == jolt.rt.jvm_net_live.NET_HANDLE_SERVER_SOCKET {
+                let fd = if tag == jolt.rt.jvm_net_live.NET_HANDLE_SERVER_SOCKET {
                     jolt.rt.jvm_net_live.release_server_socket_handle(handle)
                 } else if tag == jolt.rt.jvm_net_live.NET_HANDLE_SOCKET {
                     jolt.rt.jvm_net_live.release_socket_handle(handle)
+                } else { -1i32 }
+                if fd >= 0i32 {
+                    ext.deferred_close_net_fds.push(fd)
                 }
             }
             return
         }
         JVM_KIND_HTTP_URL_CONNECTION => {
+            let old_fd = ext.http_conns[u].resp_raw_fd
+            ext.http_conns[u].resp_raw_fd = -1i32
+            if old_fd >= 0i32 {
+                ext.deferred_close_net_fds.push(old_fd)
+            }
             let _ = std.mem.replace(mut ext.http_conns[u], jolt.rt.jvm_net_live.HttpUrlConnData {
                 url_val: nil_v, protocol: "", host: "", port: -1i32, path: "", query: .None, file: "",
                 method: "GET", req_headers: [], do_output: false, do_input: true,
                 connect_timeout_ms: 0i32, read_timeout_ms: 0i32, follow_redirects: true,
                 connected: false, executed: false, disconnected: true, req_body_stream: nil_v,
                 status_line: "", response_code: -1i32, response_message: .None,
-                resp_headers: [], resp_body: [], resp_in_stream: nil_v, err_stream: nil_v
+                resp_headers: [], resp_raw_fd: -1i32, body_mode: jolt.rt.jvm_net_live.HTTP_BODY_MODE_NONE,
+                body_remaining: 0u64, wire_buf: [], wire_pos: 0u64,
+                chunk_state: jolt.rt.jvm_net_live.HTTP_CHUNK_DONE, chunk_rem: 0u64,
+                body_eof: true, resp_stream_closed: true, resp_in_stream: nil_v, err_stream: nil_v
+            })
+        }
+        JVM_KIND_HTTP_RESPONSE_INPUT_STREAM => {
+            let _ = std.mem.replace(mut ext.http_resp_streams[u], jolt.rt.jvm_net_live.HttpRespStreamData {
+                conn_val: nil_v, conn_idx: 0u32, closed: true
             })
         }
         _ => return
@@ -404,6 +462,10 @@ pub fn gc_visit_ext(store: jolt.rt.jvm_nio_util.JvmStore, kind: u32, payload_idx
         out_roots.push(store.ext.http_conns[u].req_body_stream)
         out_roots.push(store.ext.http_conns[u].resp_in_stream)
         out_roots.push(store.ext.http_conns[u].err_stream)
+        return
+    }
+    if kind == JVM_KIND_HTTP_RESPONSE_INPUT_STREAM && u < store.ext.http_resp_streams.len() {
+        out_roots.push(store.ext.http_resp_streams[u].conn_val)
         return
     }
 }
@@ -3428,7 +3490,7 @@ pub fn dispatch_inet_address_static(mut heap: jolt.vm.heap.Heap, mut store: jolt
     if member == "getAllByName" && args.len() == 1 {
         let h_opt: Option<str> = if args[0].is_nil() { .None } else { .Some(arg_str(heap, store, args[0])?) }
         let addrs = resolve_host_to_inet_addrs(mut heap, mut store, h_opt)?
-        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, addrs, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, addrs, jolt.rt.jvm_classes.CLS_INET_ADDRESS_ARRAY))
     }
     if member == "getByAddress" && (args.len() == 1 || args.len() == 2) {
         let (h_opt, arr_val): (Option<str>, jolt.vm.value.JVal) = if args.len() == 1 {
@@ -4633,7 +4695,10 @@ pub fn dispatch_ext_method_io(
         return jolt.rt.jvm_net_live.dispatch_socket_out_stream_method_io(heap, recv, method, args)
     }
     if kind == JVM_KIND_HTTP_URL_CONNECTION {
-        return jolt.rt.jvm_net_live.dispatch_http_url_conn_method_io(mut heap, mut store, pidx, method, args)
+        return jolt.rt.jvm_net_live.dispatch_http_url_conn_method_io(mut heap, mut store, recv, pidx, method, args)
+    }
+    if kind == JVM_KIND_HTTP_RESPONSE_INPUT_STREAM {
+        return jolt.rt.jvm_net_live.dispatch_http_resp_stream_method_io(mut heap, mut store, pidx, method, args)
     }
     if kind == JVM_KIND_STREAM && !store.ext.streams[pidx.to_u64()].reader.is_nil() {
         return dispatch_reader_stream_io(mut heap, mut store, pidx, method, args)

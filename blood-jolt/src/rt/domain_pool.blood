@@ -2676,7 +2676,9 @@ priv fn try_intercept_multicore_host_inner(
                 // Local full GC runs immediately (clears local WeakReferences for gc-under-threads.clj!),
                 // and bumps SharedWorld.gc_epoch so active workers collect at their next safepoint!
                 let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+                jolt.rt.jvm_io_net_zip_ext.drain_deferred_close_net_fds_io(mut rt.jvm.ext)
                 collect_shared_if_idle(mut vm, h)
+                jolt.vm.shared_world.drain_deferred_net_fds_io(h.world)
                 let _ = h.world.gc_epoch.with { a => a.fetch_add(1u64, .AcqRel) }
                 return .Some(.Return(nil_v))
             }
@@ -3606,15 +3608,17 @@ priv fn unpack_task_meta(kind: DomainTaskKind) -> (u64, bool, jolt.vm.shared_wor
     }
 }
 
-priv fn finalize_single_spawned_task(
+priv fn prepare_finalized_task(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
     h: DomainPoolHandle,
     st: SpawnedDomainTask
-) {
+) -> (SpawnedDomainTask, bool, jolt.vm.shared_world.SharedVal) {
     let slot = st.slot
     let su = slot.to_u64()
     publish_pending(mut vm, mut rt, h)
+    let is_err = false
+    let res_sv = jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
     if su < vm.fibers.len() {
         match vm.fibers[su].state {
             .Done => {
@@ -3623,21 +3627,31 @@ priv fn finalize_single_spawned_task(
                 } else {
                     jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, vm.fibers[su].result, h.ref_type_id)
                 }
-                if !reject_unsupported_task(mut vm, mut rt, h, st.cell_id, out_sv) {
-                    jolt.vm.shared_world.shared_future_complete(h.world, st.cell_id, false, out_sv)
+                if jolt.vm.shared_world.shared_val_unsupported_reason(h.world, out_sv) is .Some(reason) {
+                    let err = mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "Cannot share $reason across domains")
+                    res_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err, h.ref_type_id)
+                    is_err = true
+                } else {
+                    res_sv = out_sv
+                    is_err = false
                 }
             }
             .Dead => {
                 let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, vm.fibers[su].error, h.ref_type_id)
-                if !reject_unsupported_task(mut vm, mut rt, h, st.cell_id, err_sv) {
-                    jolt.vm.shared_world.shared_future_complete(h.world, st.cell_id, true, err_sv)
+                if jolt.vm.shared_world.shared_val_unsupported_reason(h.world, err_sv) is .Some(reason) {
+                    let err = mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "Cannot share $reason across domains")
+                    res_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err, h.ref_type_id)
+                    is_err = true
+                } else {
+                    res_sv = err_sv
+                    is_err = true
                 }
             }
             _ => {
                 let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "worker fiber terminated without completing")
                 jolt.vm.fiber.finish_fiber(mut vm, slot, true, err_v)
-                let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err_v, h.ref_type_id)
-                jolt.vm.shared_world.shared_future_complete(h.world, st.cell_id, true, err_sv)
+                res_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err_v, h.ref_type_id)
+                is_err = true
             }
         }
         if st.is_thread {
@@ -3660,17 +3674,51 @@ priv fn finalize_single_spawned_task(
             vm.live_fiber_slots = move kept_lf
         }
     }
+    (st, is_err, res_sv)
+}
+
+priv fn complete_prepared_task(
+    mut vm: jolt.vm.eval.Vm,
+    h: DomainPoolHandle,
+    st: SpawnedDomainTask,
+    is_err: bool,
+    res_sv: jolt.vm.shared_world.SharedVal
+) {
+    jolt.vm.shared_world.shared_future_complete(h.world, st.cell_id, is_err, res_sv)
     finish_executor(h, st.exec_id, st.max_conc)
     jolt.vm.shared_world.flush_releases(mut vm.heap, h.world)
     let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
     h.world.wait_notify.with { wf => wf.notify_all() }
 }
 
+priv fn gc_collect_domain_core(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle
+) needs { std.sys.Net } {
+    let pushed = if !h.spawned_tasks.is_empty() {
+        let slots: Vec<u32> = Vec.with_capacity(h.spawned_tasks.len())
+        for st in h.spawned_tasks { slots.push(st.slot) }
+        vm.saved_ready_queues.push(move slots)
+        true
+    } else { false }
+    let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    jolt.rt.jvm_io_net_zip_ext.drain_deferred_close_net_fds_io(mut rt.jvm.ext)
+    jolt.vm.shared_world.flush_releases(mut vm.heap, h.world)
+    if h.spawned_tasks.is_empty() && rt.jvm.ext.net_handles.len() == rt.jvm.ext.free_net_handles.len() {
+        vm.heap.net_touched = false
+    }
+    if pushed {
+        let n = vm.saved_ready_queues.len()
+        if n > 0u64 { vm.saved_ready_queues.truncate(n - 1u64) }
+    }
+}
+
 priv fn finalize_completed_spawned_tasks(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut h: DomainPoolHandle
-) -> bool {
+) -> bool needs { std.sys.Net } {
     if h.spawned_tasks.is_empty() { return false }
     let has_done = for st in h.spawned_tasks {
         let su = st.slot.to_u64()
@@ -3681,16 +3729,30 @@ priv fn finalize_completed_spawned_tasks(
     if !has_done { return false }
     let tasks = std.mem.take(mut h.spawned_tasks)
     let kept: Vec<SpawnedDomainTask> = []
+    let done: Vec<SpawnedDomainTask> = []
     for st in move tasks {
         let su = st.slot.to_u64()
         let is_done = su >= vm.fibers.len() || !vm.fibers[su].alive || vm.fibers[su].id != st.fiber_id || jolt.vm.fiber.is_terminal_state(vm.fibers[su].state)
         if is_done {
-            finalize_single_spawned_task(mut vm, mut rt, h, st)
+            done.push(move st)
         } else {
             kept.push(move st)
         }
     }
     h.spawned_tasks = move kept
+    let prepared: Vec<(SpawnedDomainTask, bool, jolt.vm.shared_world.SharedVal)> = Vec.with_capacity(done.len())
+    for st in move done {
+        prepared.push(prepare_finalized_task(mut vm, mut rt, h, st))
+    }
+    if vm.heap.net_touched {
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_commit_all(mut vm.heap)
+        }
+        gc_collect_domain_core(mut vm, mut rt, mut h)
+    }
+    for item in move prepared {
+        complete_prepared_task(mut vm, h, item.0, item.1, item.2)
+    }
     true
 }
 
@@ -3698,20 +3760,10 @@ priv fn gc_collect_domain(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut h: DomainPoolHandle
-) {
+) needs { std.sys.Net } {
     reap_dead_fiber_shared_monitors(mut vm, h)
     let _ = finalize_completed_spawned_tasks(mut vm, mut rt, mut h)
-    let pushed = if !h.spawned_tasks.is_empty() {
-        let slots: Vec<u32> = Vec.with_capacity(h.spawned_tasks.len())
-        for st in h.spawned_tasks { slots.push(st.slot) }
-        vm.saved_ready_queues.push(move slots)
-        true
-    } else { false }
-    let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
-    if pushed {
-        let n = vm.saved_ready_queues.len()
-        if n > 0u64 { vm.saved_ready_queues.truncate(n - 1u64) }
-    }
+    gc_collect_domain_core(mut vm, mut rt, mut h)
 }
 
 priv fn try_spawn_helped_domain_task(
@@ -3720,7 +3772,7 @@ priv fn try_spawn_helped_domain_task(
     mut h: DomainPoolHandle,
     task_ch: std.sync.Channel<DomainTask>,
     mut synced_epoch: u64
-) -> bool {
+) -> bool needs { std.sys.Net } {
     if !h.is_worker || h.spawned_tasks.len() >= 256u64 { return false }
     let .Ok(task) = task_ch.try_recv() else { return false }
     if vm.heap.arena_depth > 0u32 {
@@ -3901,15 +3953,27 @@ priv fn execute_one_domain_task(
         }
     }
 
+    // Pop setup roots before finalizing so worker-local net handles/imports are unreachable for GC.
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+
     // Export and reclaim all remaining tasks on this worker BEFORE exiting scratch arena!
     let _ = finalize_completed_spawned_tasks(mut vm, mut rt, mut h)
     if !h.spawned_tasks.is_empty() {
         let leftover = std.mem.take(mut h.spawned_tasks)
+        let prepared: Vec<(SpawnedDomainTask, bool, jolt.vm.shared_world.SharedVal)> = Vec.with_capacity(leftover.len())
         for st in move leftover {
-            finalize_single_spawned_task(mut vm, mut rt, h, st)
+            prepared.push(prepare_finalized_task(mut vm, mut rt, h, st))
+        }
+        if vm.heap.net_touched {
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_commit_all(mut vm.heap)
+            }
+            gc_collect_domain_core(mut vm, mut rt, mut h)
+        }
+        for item in move prepared {
+            complete_prepared_task(mut vm, h, item.0, item.1, item.2)
         }
     }
-    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
 
     if scratch_id != 0u64 {
         let (_, stats) = jolt.vm.arena.arena_exit_promote_id(mut vm.heap, scratch_id, jolt.vm.value.JVal.nil())
@@ -3917,7 +3981,7 @@ priv fn execute_one_domain_task(
             let _ = h.arena_discards.with { a => a.fetch_add(1u64, .Relaxed) }
         }
     }
-    if jolt.vm.heap.should_gc(vm.heap) {
+    if jolt.vm.heap.should_gc(vm.heap) || vm.heap.net_touched {
         gc_collect_domain(mut vm, mut rt, mut h)
     }
 
@@ -3972,6 +4036,7 @@ pub fn worker_domain_loop(
     }
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    jolt.rt.jvm_io_net_zip_ext.release_all_ext_net_resources_io(mut rt.jvm.ext)
     jolt.rt.ffi.release(mut rt.ffi)
     jit_engine.destroy()
     DomainPoolHandle.release(move h)
