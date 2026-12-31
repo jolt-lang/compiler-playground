@@ -289,6 +289,12 @@ pub struct StackTraceElemData {
 pub struct PrintStreamData {
     pub is_err: bool
     pub buf: str
+    pub dst_val: jolt.vm.value.JVal = jolt.vm.value.JVal.nil()
+    pub charset: str = "UTF-8"
+    pub auto_flush: bool = false
+    pub wrote_bom: bool = false
+    pub closed: bool = false
+    pub error_flag: bool = false
 }
 
 pub struct BaisData {
@@ -759,6 +765,7 @@ pub struct HashMapEntryOwner {
 }
 
 pub struct JvmHashMapData {
+    pub defaults: jolt.vm.value.JVal
     pub buckets: Vec<Vec<JvmMapEntry>>
     pub count: u32
     pub table_allocated: bool
@@ -1047,7 +1054,10 @@ pub struct JvmStore {
     pub vfs_dirs: Set<str>
     pub vfs_tmp_counter: u64
     pub default_tz_id: str
-    pub system_props: Map<str, str>
+    // Keep the system table in native storage until getProperties exposes it as a JVM object.
+    pub system_property_seed: Map<str, str>
+    pub system_properties: jolt.vm.value.JVal
+    pub system_properties_env_initialized: bool
     pub sys_out_val: jolt.vm.value.JVal
     pub sys_err_val: jolt.vm.value.JVal
     pub main_thread_val: jolt.vm.value.JVal
@@ -1232,11 +1242,6 @@ priv fn build_crc32_table() -> Vec<u32> {
     move tbl
 }
 
-priv fn default_system_props() -> Map<str, str> {
-    // Store only explicit System/setProperty overrides here so clearProperty restores builtins.
-    Map.new()
-}
-
 pub fn JvmStore.new() -> JvmStore {
     let nil_v = jolt.vm.value.JVal.nil()
     JvmStore {
@@ -1327,7 +1332,9 @@ pub fn JvmStore.new() -> JvmStore {
         vfs_dirs: Set.new()
         vfs_tmp_counter: 0u64
         default_tz_id: "UTC"
-        system_props: default_system_props()
+        system_property_seed: jolt.rt.jvm_properties.system_property_defaults()
+        system_properties: nil_v
+        system_properties_env_initialized: false
         sys_out_val: nil_v
         sys_err_val: nil_v
         main_thread_val: nil_v
@@ -2364,7 +2371,12 @@ pub fn gc_visit_jvm_obj(heap: jolt.vm.heap.Heap, mut store: JvmStore, kind: u32,
         }
         return
     }
+    if kind == JVM_KIND_PRINT_STREAM && idx < store.print_streams.len() {
+        out_roots.push(store.print_streams[idx].dst_val)
+        return
+    }
     if kind == JVM_KIND_HASH_MAP && idx < store.hash_maps.len() {
+        if !store.hash_maps[idx].defaults.is_nil() { out_roots.push(store.hash_maps[idx].defaults) }
         for bucket in store.hash_maps[idx].buckets {
             for entry in bucket {
                 out_roots.push(entry.key)
@@ -2702,6 +2714,7 @@ pub fn gc_visit_throwable_suppressed(heap: jolt.vm.heap.Heap, store: JvmStore, o
 }
 
 pub fn gc_visit_jvm_singleton_roots(store: JvmStore, mut out_roots: Vec<jolt.vm.value.JVal>) {
+    if !store.system_properties.is_nil() { out_roots.push(store.system_properties) }
     if !store.big_endian_val.is_nil() { out_roots.push(store.big_endian_val) }
     if !store.little_endian_val.is_nil() { out_roots.push(store.little_endian_val) }
     if !store.sys_out_val.is_nil() { out_roots.push(store.sys_out_val) }
@@ -2850,6 +2863,7 @@ pub fn reclaim_unique_jvm_obj(mut store: JvmStore, kind: u32, payload_idx: u32) 
         store.hash_maps[u].order_tail = jolt.vm.value.NO_ID
         store.hash_maps[u].count = 0u32
         store.hash_maps[u].table_allocated = false
+        store.hash_maps[u].defaults = jolt.vm.value.JVal.nil()
         store.free_hash_maps.push(payload_idx)
         return
     }
@@ -2967,7 +2981,7 @@ pub fn reclaim_unique_jvm_obj(mut store: JvmStore, kind: u32, payload_idx: u32) 
         return
     }
     if kind == JVM_KIND_PRINT_STREAM && u < store.print_streams.len() {
-        store.print_streams[u].buf = ""
+        store.print_streams[u] = PrintStreamData { is_err: false, buf: "" }
         store.free_print_streams.push(payload_idx)
         return
     }
@@ -10332,7 +10346,16 @@ pub fn hash_set_items_ordered(hs: JvmHashSetData) -> Vec<jolt.vm.value.JVal> {
 }
 
 pub fn hash_map_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm.value.JVal {
+    new_hash_map(mut heap, mut store, jolt.rt.jvm_classes.CLS_HASH_MAP, jolt.vm.value.JVal.nil())
+}
+
+pub fn hash_map_new_with_defaults(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, defaults: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    new_hash_map(mut heap, mut store, jolt.rt.jvm_classes.CLS_PROPERTIES, defaults)
+}
+
+priv fn new_hash_map(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, class_id: u32, defaults: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     let pidx = alloc_hash_map_slot(mut store, JvmHashMapData {
+        defaults
         buckets: make_empty_map_buckets(16)
         count: 0u32
         table_allocated: false
@@ -10341,7 +10364,9 @@ pub fn hash_map_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore) -> jolt.vm
         order_head: jolt.vm.value.NO_ID
         order_tail: jolt.vm.value.NO_ID
     })
-    alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HASH_MAP, JVM_KIND_HASH_MAP, pidx)
+    let result = alloc_jvm_obj(mut heap, class_id, JVM_KIND_HASH_MAP, pidx)
+    if !defaults.is_nil() { jolt.vm.arena.arena_guard_store(mut heap, .Some(result.as_obj_id()), defaults) }
+    result
 }
 
 pub fn hash_map_get_idx(heap: jolt.vm.heap.Heap, store: JvmStore, hm_val: jolt.vm.value.JVal) -> Result<u64, str> {
@@ -10368,6 +10393,11 @@ pub fn hash_map_rehash(mut hm: JvmHashMapData) {
 
 pub fn hash_map_put(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, hm_val: jolt.vm.value.JVal, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let u = hash_map_get_idx(heap, store, hm_val)?
+    if jolt.rt.jvm_classes.class_of_val(heap, hm_val) == jolt.rt.jvm_classes.CLS_PROPERTIES {
+        if key.is_nil() || val.is_nil() { return .Err("NullPointerException") }
+        jolt.vm.arena.arena_guard_store(mut heap, .Some(hm_val.as_obj_id()), key)
+        jolt.vm.arena.arena_guard_store(mut heap, .Some(hm_val.as_obj_id()), val)
+    }
     store.hash_maps[u].table_allocated = true
     let h = jvm_hash_code(heap, store, key)
     let nb = store.hash_maps[u].buckets.len()
