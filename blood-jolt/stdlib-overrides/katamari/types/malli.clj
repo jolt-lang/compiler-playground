@@ -258,10 +258,16 @@
         :=
         (if (= 2 (count schema))
           (let [v (nth schema 1)
-                tok (if (symbol? v)
-                      (str "'" (pr-str v))
-                      (pr-str v))]
-            (str "[:= " tok "]"))
+                scalar? (or (nil? v) (boolean? v) (integer? v)
+                            (keyword? v) (string? v) (symbol? v))]
+            (if scalar?
+              (let [tok (if (symbol? v)
+                          (str "'" (pr-str v))
+                          (pr-str v))]
+                (str "[:= " tok "]"))
+              (do
+                (swap! findings conj {:path path :kind :lossy-conversion :message "unsupported non-scalar := literal"})
+                ":any")))
           (do
             (swap! findings conj {:path path :kind :parse-error :message "malformed := schema"})
             ":any"))
@@ -289,11 +295,13 @@
 
         :ref
         (if (= 2 (count schema))
-          (let [v (nth schema 1)
-                tok (if (symbol? v)
-                      (pr-str (str v))
-                      (pr-str v))]
-            (str "[:ref " tok "]"))
+          (let [v (nth schema 1)]
+            (cond
+              (symbol? v) (str "[:ref " (pr-str (str v)) "]")
+              (or (string? v) (keyword? v)) (str "[:ref " (pr-str v) "]")
+              :else (do
+                      (swap! findings conj {:path path :kind :parse-error :message "malformed :ref schema"})
+                      ":any")))
           (do
             (swap! findings conj {:path path :kind :parse-error :message "malformed :ref schema"})
             ":any"))

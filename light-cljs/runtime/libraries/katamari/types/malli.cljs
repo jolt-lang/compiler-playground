@@ -196,6 +196,13 @@
   (let [cur (strip-meta node)]
     (or (:raw cur) "")))
 
+(defn- unwrap-quoted-symbol [node]
+  (let [cur (strip-meta node)]
+    (when (= (:kind cur) :quote)
+      (let [tgt (strip-meta (:target cur))]
+        (when (= (:kind tgt) :symbol)
+          (:raw tgt))))))
+
 ;; =============================================================================
 ;; AST translation to katamari.types source + findings
 ;; =============================================================================
@@ -400,25 +407,27 @@
             (let [kept (loop [i start-idx acc []]
                          (if (>= i n)
                            acc
-                           (let [mnode (strip-meta (nth items i))
-                                 mk (:kind mnode)
-                                 mraw (or (:raw mnode) "")
-                                 scalar? (or (= mk :nil)
-                                             (= mk :boolean)
-                                             (= mk :keyword)
-                                             (= mk :string)
-                                             (= mk :symbol)
-                                             (and (= mk :number) (int-literal? mraw)))]
-                             (if scalar?
-                               (let [tok (if (= mk :symbol)
-                                           (str "'" mraw)
-                                           (node-raw (nth items i)))]
-                                 (recur (inc i) (conj acc tok)))
-                               (do
-                                 (swap! findings-atom conj (finding (push-path path (str i))
-                                                                    :lossy-conversion
-                                                                    "dropped unsupported compound :enum member"))
-                                 (recur (inc i) acc))))))]
+                           (if-let [qsym (unwrap-quoted-symbol (nth items i))]
+                             (recur (inc i) (conj acc (str "'" qsym)))
+                             (let [mnode (strip-meta (nth items i))
+                                   mk (:kind mnode)
+                                   mraw (or (:raw mnode) "")
+                                   scalar? (or (= mk :nil)
+                                               (= mk :boolean)
+                                               (= mk :keyword)
+                                               (= mk :string)
+                                               (= mk :symbol)
+                                               (and (= mk :number) (int-literal? mraw)))]
+                               (if scalar?
+                                 (let [tok (if (= mk :symbol)
+                                             (str "'" mraw)
+                                             (node-raw (nth items i)))]
+                                   (recur (inc i) (conj acc tok)))
+                                 (do
+                                   (swap! findings-atom conj (finding (push-path path (str i))
+                                                                      :lossy-conversion
+                                                                      "dropped unsupported compound :enum member"))
+                                   (recur (inc i) acc)))))))]
               (if (seq kept)
                 (str "[:enum " (str/join " " kept) "]")
                 (do
@@ -430,11 +439,25 @@
 
         ":="
         (if (= n 2)
-          (let [mnode (strip-meta (nth items 1))
-                tok (if (= (:kind mnode) :symbol)
-                      (str "'" (:raw mnode))
-                      (node-raw (nth items 1)))]
-            (str "[:= " tok "]"))
+          (if-let [qsym (unwrap-quoted-symbol (nth items 1))]
+            (str "[:= '" qsym "]")
+            (let [mnode (strip-meta (nth items 1))
+                  mk (:kind mnode)
+                  mraw (or (:raw mnode) "")
+                  scalar? (or (= mk :nil)
+                              (= mk :boolean)
+                              (= mk :keyword)
+                              (= mk :string)
+                              (= mk :symbol)
+                              (and (= mk :number) (int-literal? mraw)))]
+              (if scalar?
+                (let [tok (if (= mk :symbol)
+                            (str "'" mraw)
+                            (node-raw (nth items 1)))]
+                  (str "[:= " tok "]"))
+                (do
+                  (swap! findings-atom conj (finding path :lossy-conversion "unsupported non-scalar := literal"))
+                  ":any"))))
           (do
             (swap! findings-atom conj (finding path :parse-error "malformed := schema"))
             ":any"))
@@ -470,11 +493,16 @@
 
         ":ref"
         (if (= n 2)
-          (let [mnode (strip-meta (nth items 1))
-                tok (if (= (:kind mnode) :symbol)
-                      (pr-str (:raw mnode))
-                      (node-raw (nth items 1)))]
-            (str "[:ref " tok "]"))
+          (if-let [qsym (unwrap-quoted-symbol (nth items 1))]
+            (str "[:ref " (pr-str qsym) "]")
+            (let [mnode (strip-meta (nth items 1))
+                  mk (:kind mnode)]
+              (cond
+                (= mk :symbol) (str "[:ref " (pr-str (:raw mnode)) "]")
+                (or (= mk :string) (= mk :keyword)) (str "[:ref " (node-raw (nth items 1)) "]")
+                :else (do
+                        (swap! findings-atom conj (finding path :parse-error "malformed :ref schema"))
+                        ":any"))))
           (do
             (swap! findings-atom conj (finding path :parse-error "malformed :ref schema"))
             ":any"))

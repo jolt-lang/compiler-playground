@@ -59,6 +59,16 @@
    :value value
    :reason reason})
 
+(defn- strict-scalar-eq? [expected x]
+  (cond
+    (nil? expected) (nil? x)
+    (boolean? expected) (and (boolean? x) (= expected x))
+    (string? expected) (and (string? x) (= expected x))
+    (keyword? expected) (and (keyword? x) (= expected x))
+    (symbol? expected) (and (symbol? x) (= expected x))
+    (integer? expected) (and (integer? x) (= expected x))
+    :else (= expected x)))
+
 (defn- first-error-in [reg schema x path expanding]
   (cond
     (or (= schema :any) (= schema :infer) (= schema 'any?))
@@ -134,12 +144,15 @@
                           e
                           (recur (inc i))))
                       (if opt?
-                        (let [v (get x k ::not-found)]
-                          (if (identical? v ::not-found)
-                            (recur (inc i))
-                            (if-let [e (first-error-in reg fschema v (conj path k) #{})]
-                              e
-                              (recur (inc i)))))
+                        (let [v2 (get x k)
+                              v3 (get x k ::not-found)]
+                          (if-let [e (or (when (some? v2)
+                                           (first-error-in reg fschema v2 (conj path k) #{}))
+                                         (when (and (not (identical? v3 ::not-found))
+                                                    (not (identical? v3 v2)))
+                                           (first-error-in reg fschema v3 (conj path k) #{})))]
+                            e
+                            (recur (inc i))))
                         (mk-err (conj path k) fschema nil (str "missing required key " k)))))))
               (when closed?
                 (loop [ks (seq (keys x))]
@@ -227,13 +240,13 @@
 
         :enum
         (let [vals (subvec schema 1)]
-          (if (some #(= % x) vals)
+          (if (some #(strict-scalar-eq? % x) vals)
             nil
             (mk-err path schema x (str "expected one of " (pr-str vals) ", got " (pr-str x)))))
 
         :=
         (let [want (nth schema 1)]
-          (when-not (= want x)
+          (when-not (strict-scalar-eq? want x)
             (mk-err path schema x (str "expected " (pr-str want) ", got " (pr-str x)))))
 
         :ref

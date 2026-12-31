@@ -2091,6 +2091,7 @@ priv struct RecurTarget {
     slot_local_base: u64
     slot_explicit_tag: Vec<bool>
     slot_retyped: bool
+    saw_recur: bool
 }
 
 priv struct FnBuilder {
@@ -2162,6 +2163,9 @@ priv struct CompState {
     all_vars_redefined: bool
     sig_param_schemas: Vec<(str, str)>
     pending_fn_sig_params: Option<Vec<(str, str)>>
+    last_expr_threw: bool
+    in_sig_fn_check_depth: u32
+    fn_nested_macro_checks: Vec<(jolt.vm.value.JVal, Vec<str>, Option<str>, Vec<str>, bool)>
 }
 
 priv fn refine_loop_slot_type(
@@ -2357,6 +2361,76 @@ priv fn join_branch_jvm_type(a: jolt.comp.jvm_signatures.JvmType, b: jolt.comp.j
     if a is .Null && jolt.comp.jvm_signatures.jvm_type_is_ref(b) { return b }
     if b is .Null && jolt.comp.jvm_signatures.jvm_type_is_ref(a) { return a }
     .Unknown
+}
+
+priv fn join_case_branch_jvm_type(a: jolt.comp.jvm_signatures.JvmType, b: jolt.comp.jvm_signatures.JvmType) -> jolt.comp.jvm_signatures.JvmType {
+    if a is .Null || b is .Null { return .Unknown }
+    if a == b { return a }
+    .Unknown
+}
+
+priv fn expr_is_throw(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal, depth: u32) -> bool {
+    if depth >= 16u32 || !jolt.comp.form.is_list(heap, form) { return false }
+    let items = jolt.comp.form.seq_items(heap, form)
+    if items.is_empty() { return false }
+    if jolt.comp.form.symbol_parts(heap, items[0]) is .Some((.None, nm)) {
+        if nm == "throw" { return true }
+        if nm == "do" && items.len() >= 2 {
+            return expr_is_throw(heap, items[items.len() - 1], depth + 1u32)
+        }
+        if (nm == "let" || nm == "let*") && items.len() >= 3 {
+            return expr_is_throw(heap, items[items.len() - 1], depth + 1u32)
+        }
+    }
+    false
+}
+
+priv fn body_has_direct_fn_recur(heap: jolt.vm.heap.Heap, forms: [jolt.vm.value.JVal], depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    for f in forms {
+        if expr_has_direct_fn_recur(heap, f, depth) { return true }
+    }
+    false
+}
+
+priv fn expr_has_direct_fn_recur(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    if jolt.comp.form.is_list(heap, form) {
+        let items = jolt.comp.form.seq_items(heap, form)
+        if items.is_empty() { return false }
+        if jolt.comp.form.symbol_parts(heap, items[0]) is .Some((hns, hnm)) {
+            if hns.is_none() && hnm == "quote" { return false }
+            if hns.is_none() && hnm == "recur" { return true }
+            if (hns.is_none() || hns == .Some("clojure.core")) && (hnm == "fn" || hnm == "fn*") {
+                return false
+            }
+            if (hns.is_none() || hns == .Some("clojure.core")) && (hnm == "loop" || hnm == "loop*") {
+                if items.len() >= 2 && jolt.comp.form.is_vector(heap, items[1]) {
+                    let bnds = jolt.comp.form.seq_items(heap, items[1])
+                    let bi: u64 = 0
+                    while bi + 1 < bnds.len() {
+                        if expr_has_direct_fn_recur(heap, bnds[bi + 1], depth + 1u32) { return true }
+                        bi += 2
+                    }
+                }
+                return false
+            }
+        }
+        return body_has_direct_fn_recur(heap, items, depth + 1u32)
+    }
+    if jolt.comp.form.is_vector(heap, form) || jolt.comp.form.is_set(heap, form) {
+        return body_has_direct_fn_recur(heap, jolt.comp.form.seq_items(heap, form), depth + 1u32)
+    }
+    if jolt.comp.form.is_map(heap, form) {
+        for pair in jolt.vm.ops.map_entries_raw(heap, form) {
+            if expr_has_direct_fn_recur(heap, pair.0, depth + 1u32)
+                || expr_has_direct_fn_recur(heap, pair.1, depth + 1u32)
+            {
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv fn core_call_jvm_ret(nm: str, arg_jts: [jolt.comp.jvm_signatures.JvmType]) -> jolt.comp.jvm_signatures.JvmType {
@@ -2649,6 +2723,15 @@ priv fn peek_expr_jvm_type_rec(
                     return slot.jvm_type
                 }
             }
+            if resolve_var_id_unq(vm.env, cs.cur_ns_id, nm) is .Some(vid) {
+                let v = vm.env.vars[vid.to_u64()]
+                return extract_jvm_tag_from_meta(vm, v.ns_name, v.meta)
+            }
+        } else if ns_o is .Some(ns_s) {
+            if resolve_var_id_q(vm.env, cs.cur_ns_id, ns_s, nm) is .Some(vid) {
+                let v = vm.env.vars[vid.to_u64()]
+                return extract_jvm_tag_from_meta(vm, v.ns_name, v.meta)
+            }
         }
         return .Unknown
     }
@@ -2749,19 +2832,23 @@ priv fn peek_expr_jvm_type_rec(
                     let have = false
                     let ci: u64 = 0
                     while ci + 1 < cvec.len() {
-                        let br = peek_expr_jvm_type_rec(mut vm, cs, cvec[ci + 1], extra_locals, depth + 1u32)
-                        if have {
-                            joined = join_branch_jvm_type(joined, br)
-                        } else {
-                            joined = br
-                            have = true
+                        if !expr_is_throw(vm.heap, cvec[ci + 1], 0u32) {
+                            let raw_br = peek_expr_jvm_type_rec(mut vm, cs, cvec[ci + 1], extra_locals, depth + 1u32)
+                            let br = if raw_br is .Null { jolt.comp.jvm_signatures.JvmType.Unknown } else { raw_br }
+                            if have {
+                                joined = join_case_branch_jvm_type(joined, br)
+                            } else {
+                                joined = br
+                                have = true
+                            }
                         }
                         ci += 2
                     }
-                    if items.len() >= 4 {
-                        let dj = peek_expr_jvm_type_rec(mut vm, cs, items[3], extra_locals, depth + 1u32)
+                    if items.len() >= 4 && !expr_is_throw(vm.heap, items[3], 0u32) {
+                        let raw_dj = peek_expr_jvm_type_rec(mut vm, cs, items[3], extra_locals, depth + 1u32)
+                        let dj = if raw_dj is .Null { jolt.comp.jvm_signatures.JvmType.Unknown } else { raw_dj }
                         if have {
-                            joined = join_branch_jvm_type(joined, dj)
+                            joined = join_case_branch_jvm_type(joined, dj)
                         } else {
                             joined = dj
                             have = true
@@ -3935,6 +4022,7 @@ priv fn compile_expr(
 ) -> Result<(), CompileDiag> {
     let orig_tag = extract_jvm_tag_hint(vm, cs, form_in)
     cs.last_jvm_type = .Unknown
+    cs.last_expr_threw = false
     compile_expr_inner(mut vm, mut cs, host_dispatch, form_in, dst, in_tail, in_recur_tail)?
     if !(orig_tag is .Unknown) {
         cs.last_jvm_type = orig_tag
@@ -4131,6 +4219,11 @@ priv fn pre_expand_interop_arg(
             {
                 let vis_locals = collect_visible_local_names(cs)
                 jolt.comp.katamari_check.check_expanded_nested_form(mut vm, cs.exp.current_ns, cs.file, form, vis_locals.view_of(), cs.enclosing_def_name, cs.active_redefined_vars.view_of(), cs.all_vars_redefined, cs.sig_param_schemas.view_of())?
+                if cs.in_sig_fn_check_depth > 0u32 {
+                    let redef_copy: Vec<str> = []
+                    for rv in cs.active_redefined_vars { redef_copy.push(rv.clone()) }
+                    cs.fn_nested_macro_checks.push((form, vis_locals, cs.enclosing_def_name.clone(), move redef_copy, cs.all_vars_redefined))
+                }
             }
         }
     }
@@ -4294,6 +4387,11 @@ priv fn compile_expr_inner(
             {
                 let vis_locals = collect_visible_local_names(cs)
                 jolt.comp.katamari_check.check_expanded_nested_form(mut vm, cs.exp.current_ns, cs.file, form, vis_locals.view_of(), cs.enclosing_def_name, cs.active_redefined_vars.view_of(), cs.all_vars_redefined, cs.sig_param_schemas.view_of())?
+                if cs.in_sig_fn_check_depth > 0u32 {
+                    let redef_copy: Vec<str> = []
+                    for rv in cs.active_redefined_vars { redef_copy.push(rv.clone()) }
+                    cs.fn_nested_macro_checks.push((form, vis_locals, cs.enclosing_def_name.clone(), move redef_copy, cs.all_vars_redefined))
+                }
             }
         }
     }
@@ -4504,6 +4602,30 @@ priv fn compile_symbol(
             emit_abx_or_wide(mut cs, jolt.vm.bytecode.OP_GET_VAR, dst, found_vid)
         }
         cs.last_jvm_type = extract_jvm_tag_from_meta(vm, vm.env.vars[found_vid.to_u64()].ns_name, vm.env.vars[found_vid.to_u64()].meta)
+        {
+            let vref = vm.env.vars[found_vid.to_u64()]
+            let is_core_mut = vref.ns_name == "clojure.core" && (
+                vref.name == "alter-var-root"
+                || vref.name == "with-redefs-fn"
+                || vref.name == "resolve"
+                || vref.name == "ns-resolve"
+                || vref.name == "find-var"
+                || vref.name == "ns-interns"
+                || vref.name == "ns-publics"
+                || vref.name == "ns-map"
+                || vref.name == "intern"
+                || vref.name == "eval"
+                || vref.name == "load-string"
+            )
+            let is_kt_mut = vref.ns_name == "katamari.types" && (
+                vref.name == "registry*"
+                || vref.name == "register!"
+                || vref.name == "register-schema!"
+            )
+            if is_core_mut || is_kt_mut {
+                cs.all_vars_redefined = true
+            }
+        }
         return .Ok(())
     }
     if kind == 5u8 {
@@ -4894,6 +5016,7 @@ priv fn compile_list(
                     jolt.vm.bytecode.push_wide_reg(mut cs.frames[t].code, jolt.vm.bytecode.OP_THROW, 0u8, dst, 0u16, 0u32)
                 }
                 cs.last_jvm_type = .Unknown
+                cs.last_expr_threw = true
                 return .Ok(())
             }
             13u8 => return compile_set_bang(mut vm, mut cs, host_dispatch, form, args, dst)
@@ -5557,17 +5680,33 @@ priv fn compile_call(
     let saved = saved_regs(cs)
     let base = alloc_reg_block(mut cs, (args.len() + 1).to_u16())
     let head_pc = cur_pc(cs)
+    let pre_head_all_redef = cs.all_vars_redefined
     compile_expr(mut vm, mut cs, host_dispatch, head, base, false, false)?
     let prev_redef_len = cs.active_redefined_vars.len()
-    let prev_all_redef = cs.all_vars_redefined
-    let is_with_redefs_fn = match jolt.comp.form.symbol_parts(vm.heap, head) {
-        .Some((hns, hnm)) => {
-            let is_loc = hns.is_none() && jolt.comp.expander.is_local(cs.exp, hnm)
-            !is_loc && (hns.is_none() || hns == .Some("clojure.core")) && hnm == "with-redefs-fn"
+    let prev_all_redef = pre_head_all_redef
+    let is_with_redefs_fn = false
+    let is_alter_var_root = false
+    let is_dyn_mutator = false
+    if jolt.comp.form.symbol_parts(vm.heap, head) is .Some((hns, hnm)) {
+        let is_loc = hns.is_none() && jolt.comp.expander.is_local(cs.exp, hnm)
+        if !is_loc && (hns.is_none() || hns == .Some("clojure.core")) {
+            if hnm == "with-redefs-fn" {
+                is_with_redefs_fn = true
+            } else if hnm == "alter-var-root" {
+                is_alter_var_root = true
+            } else if hnm == "resolve" || hnm == "ns-resolve" || hnm == "find-var"
+                || hnm == "ns-interns" || hnm == "ns-publics" || hnm == "ns-map"
+                || hnm == "intern" || hnm == "eval" || hnm == "load-string"
+            {
+                is_dyn_mutator = true
+            }
         }
-        .None => false
+    }
+    if is_alter_var_root {
+        cs.all_vars_redefined = pre_head_all_redef
     }
     if is_with_redefs_fn {
+        cs.all_vars_redefined = pre_head_all_redef
         if !args.is_empty() && jolt.comp.form.is_map(vm.heap, args[0]) {
             for pair in jolt.vm.ops.map_entries_raw(vm.heap, args[0]) {
                 push_redef_var_form(vm.env, vm.heap, mut cs, pair.0)
@@ -5580,14 +5719,22 @@ priv fn compile_call(
     for i in 0..args.len() {
         let cr = compile_expr(mut vm, mut cs, host_dispatch, args[i], base + 1u16 + i.to_u16(), false, false)
         if cr is .Err(e) {
-            cs.active_redefined_vars.truncate(prev_redef_len)
-            cs.all_vars_redefined = prev_all_redef
+            if is_with_redefs_fn {
+                cs.active_redefined_vars.truncate(prev_redef_len)
+                cs.all_vars_redefined = prev_all_redef
+            }
             return .Err(e)
         }
         arg_jts.push(cs.last_jvm_type)
     }
-    cs.active_redefined_vars.truncate(prev_redef_len)
-    cs.all_vars_redefined = prev_all_redef
+    if is_alter_var_root && !args.is_empty() {
+        push_redef_var_form(vm.env, vm.heap, mut cs, args[0])
+    } else if is_dyn_mutator {
+        cs.all_vars_redefined = true
+    } else if is_with_redefs_fn {
+        cs.active_redefined_vars.truncate(prev_redef_len)
+        cs.all_vars_redefined = prev_all_redef
+    }
     if args.len() != 1 || !try_inline_escape(vm, mut cs, head_pc, base, dst, do_tail) {
         emit_call(mut cs, dst, base, args.len().to_u16(), do_tail)
     }
@@ -5958,6 +6105,8 @@ priv fn compile_letfn_star(
         return .Err(mk_diag_from_form(vm.heap, form, cs.file, "letfn* binding vector requires even forms"))
     }
     let saved_locals_len = cs.frames[cur_top(cs)].locals.len()
+    let saved_letfn_sig_params: Vec<(str, str)> = []
+    for sp in cs.sig_param_schemas { saved_letfn_sig_params.push((sp.0.clone(), sp.1.clone())) }
     let undo_list: Vec<(str, Option<bool>)> = []
     let cell_regs: Vec<u16> = []
     let tmp_nil = alloc_reg(mut cs)
@@ -5966,8 +6115,10 @@ priv fn compile_letfn_star(
     let i: u64 = 0
     while i < binds.len() {
         let .Some(nm) = jolt.comp.form.symbol_name(vm.heap, binds[i]) else {
+            cs.sig_param_schemas = saved_letfn_sig_params
             return .Err(mk_diag_from_form(vm.heap, form, cs.file, "letfn* name must be a symbol"))
         }
+        drop_shadowed_sig_params(mut cs.sig_param_schemas, nm)
         let cr = alloc_reg(mut cs)
         emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_MAKE_MUT_CELL, cr, tmp_nil, 0u16)
         cell_regs.push(cr)
@@ -5991,7 +6142,11 @@ priv fn compile_letfn_star(
     i = 0
     let idx: u64 = 0
     while i < binds.len() {
-        compile_expr(mut vm, mut cs, host_dispatch, binds[i + 1], fn_r, false, false)?
+        let cr = compile_expr(mut vm, mut cs, host_dispatch, binds[i + 1], fn_r, false, false)
+        if cr is .Err(e) {
+            cs.sig_param_schemas = saved_letfn_sig_params
+            return .Err(e)
+        }
         emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_STORE_MUT_CELL, cell_regs[idx], fn_r, 0u16)
         i += 2
         idx += 1
@@ -5999,6 +6154,7 @@ priv fn compile_letfn_star(
     reset_regs_to(mut cs, saved)
     let body = args[1..args.len()]
     let res = compile_do_body(mut vm, mut cs, host_dispatch, body, dst, in_tail, in_recur_tail)
+    cs.sig_param_schemas = saved_letfn_sig_params
     jolt.comp.expander.pop_locals(mut cs.exp, undo_list)
     cs.frames[cur_top(cs)].locals.truncate(saved_locals_len)
     res
@@ -6157,6 +6313,8 @@ priv fn compile_loop_star(
         return .Err(mk_diag_from_form(vm.heap, form, cs.file, "loop* binding vector requires even forms"))
     }
     let saved_locals_len = cs.frames[cur_top(cs)].locals.len()
+    let saved_loop_sig_params: Vec<(str, str)> = []
+    for sp in cs.sig_param_schemas { saved_loop_sig_params.push((sp.0.clone(), sp.1.clone())) }
     let body = args[1..args.len()]
     let num_loop_slots = binds.len() / 2
     // The body sees all loop names. Initializers below still see only prior bindings.
@@ -6197,6 +6355,8 @@ priv fn compile_loop_star(
     let max_attempts = num_loop_slots + 1
     let attempt: u64 = 0
     while attempt < max_attempts {
+        cs.sig_param_schemas = []
+        for sp in saved_loop_sig_params { cs.sig_param_schemas.push((sp.0.clone(), sp.1.clone())) }
         let undo_list: Vec<(str, Option<bool>)> = []
         let param_regs: Vec<u16> = []
         let param_names: Vec<str> = []
@@ -6232,6 +6392,7 @@ priv fn compile_loop_star(
                 }
             }
             let slot_idx = i / 2
+            drop_shadowed_sig_params(mut cs.sig_param_schemas, nm)
             let raw_jt = if has_tag { bind_jt } else { cs.last_jvm_type }
             let init_jt = if !has_tag && boxed_slots[slot_idx] {
                 jolt.comp.jvm_signatures.JvmType.Unknown
@@ -6297,6 +6458,7 @@ priv fn compile_loop_star(
             slot_local_base: saved_locals_len
             slot_explicit_tag: move slot_explicit_tag
             slot_retyped: false
+            saw_recur: false
         })
         res = compile_do_body(mut vm, mut cs, host_dispatch, body, dst, in_tail && !has_any_owned, true)
         let retyped = cs.frames[cur_top(cs)].recur_targets[rt_idx].slot_retyped
@@ -6340,6 +6502,7 @@ priv fn compile_loop_star(
         cs.frames[cur_top(cs)].locals.truncate(saved_locals_len)
         break
     }
+    cs.sig_param_schemas = saved_loop_sig_params
     cs.expand_record_depth = saved_record_depth
     cs.expand_replaying = saved_replaying
     if !saved_replaying && saved_record_depth == 0u32 {
@@ -6368,6 +6531,9 @@ priv fn compile_recur(
     }
     let rt_idx = cs.frames[t].recur_targets.len() - 1
     let is_loop = cs.frames[t].recur_targets[rt_idx].is_loop
+    if !is_loop {
+        cs.frames[t].recur_targets[rt_idx].saw_recur = true
+    }
     let arity_idx = cs.frames[t].recur_targets[rt_idx].arity_idx
     let is_var = cs.frames[t].recur_targets[rt_idx].is_variadic
     let loop_pc = cs.frames[t].recur_targets[rt_idx].loop_pc
@@ -6805,6 +6971,7 @@ priv fn compile_fn_star_with_fields(
             slot_local_base: 0
             slot_explicit_tag: []
             slot_retyped: false
+            saw_recur: false
         })
         let ret_r = alloc_reg(mut cs)
         let body = citems[1..citems.len()]
@@ -6823,13 +6990,36 @@ priv fn compile_fn_star_with_fields(
         if rest_name is .Some(rn) {
             drop_shadowed_sig_params(mut cs.sig_param_schemas, rn)
         }
-        if own_sig_params is .Some(osp) {
+        let body_has_recur = own_sig_params.is_some() && body_has_direct_fn_recur(vm.heap, body, 0u32)
+        if own_sig_params is .Some(osp) && !body_has_recur {
             for p in osp {
                 cs.sig_param_schemas.push((p.0.clone(), p.1.clone()))
             }
         }
+        let prev_fn_checks_len = cs.fn_nested_macro_checks.len()
+        let track_macro_recur = own_sig_params.is_some() && !body_has_recur
+        if track_macro_recur {
+            cs.in_sig_fn_check_depth += 1u32
+        }
         let bres = compile_do_body(mut vm, mut cs, host_dispatch, body, ret_r, allow_tail, true)
+        if track_macro_recur {
+            cs.in_sig_fn_check_depth -= 1u32
+        }
+        let fn_rt_idx = cs.frames[cur_top(cs)].recur_targets.len() - 1
+        let fn_saw_recur = cs.frames[cur_top(cs)].recur_targets[fn_rt_idx].saw_recur
         cs.sig_param_schemas = saved_fn_sig_params
+        if bres.is_ok() && track_macro_recur && fn_saw_recur {
+            for ci in prev_fn_checks_len..cs.fn_nested_macro_checks.len() {
+                let rec = cs.fn_nested_macro_checks[ci]
+                if jolt.comp.katamari_check.check_expanded_nested_form(
+                    mut vm, cs.exp.current_ns, cs.file, rec.0, rec.1.view_of(), rec.2, rec.3.view_of(), rec.4, cs.sig_param_schemas.view_of()
+                ) is .Err(e) {
+                    bres = .Err(e)
+                    break
+                }
+            }
+        }
+        cs.fn_nested_macro_checks.truncate(prev_fn_checks_len)
         cs.active_redefined_vars.truncate(saved_fn_redef_len)
         cs.all_vars_redefined = saved_fn_all_redef
         if bres is .Err(e) {
@@ -6945,10 +7135,14 @@ priv fn compile_fn_star(
                 expr_type: .Unknown
                 jvm_type: .Unknown
             })
+            let saved_named_sig_params: Vec<(str, str)> = []
+            for sp in cs.sig_param_schemas { saved_named_sig_params.push((sp.0.clone(), sp.1.clone())) }
+            drop_shadowed_sig_params(mut cs.sig_param_schemas, sn)
             jolt.comp.expander.push_local_one(mut cs.exp, sn, mut undo_list)
             let res = compile_fn_star_with_fields(
                 mut vm, mut cs, host_dispatch, form, args[1..args.len()], dst, sn, .None, is_once, .Some(cr)
             )
+            cs.sig_param_schemas = saved_named_sig_params
             jolt.comp.expander.pop_locals(mut cs.exp, undo_list)
             cs.frames[cur_top(cs)].locals.truncate(saved_locals_len)
             res?
@@ -6999,13 +7193,9 @@ priv fn compile_try(
 
     let has_catch = !catch_clauses.is_empty()
     let has_finally = !finally_exprs.is_empty()
-    let prev_try_redef_len = cs.active_redefined_vars.len()
-    let prev_try_all_redef = cs.all_vars_redefined
     if !has_catch && !has_finally {
         cs.frames[cur_top(cs)].extent_depth += 1u32
         let res = compile_do_body(mut vm, mut cs, host_dispatch, body_exprs, dst, false, in_recur_tail)
-        cs.active_redefined_vars.truncate(prev_try_redef_len)
-        cs.all_vars_redefined = prev_try_all_redef
         cs.frames[cur_top(cs)].extent_depth -= 1u32
         cs.last_jvm_type = .Unknown
         return res
@@ -7026,8 +7216,6 @@ priv fn compile_try(
     cs.frames[cur_top(cs)].extent_depth += 1u32
     let tb_res = compile_do_body(mut vm, mut cs, host_dispatch, body_exprs, dst, false, in_recur_tail)
     if tb_res is .Err(e) {
-        cs.active_redefined_vars.truncate(prev_try_redef_len)
-        cs.all_vars_redefined = prev_try_all_redef
         return .Err(e)
     }
     cs.frames[cur_top(cs)].code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8))
@@ -7061,6 +7249,9 @@ priv fn compile_try(
             let j_next = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, ok_r)
 
             let saved_loc_len = cs.frames[cur_top(cs)].locals.len()
+            let saved_catch_sig_params: Vec<(str, str)> = []
+            for sp in cs.sig_param_schemas { saved_catch_sig_params.push((sp.0.clone(), sp.1.clone())) }
+            drop_shadowed_sig_params(mut cs.sig_param_schemas, bind_name)
             let undo = jolt.comp.expander.push_locals(mut cs.exp, [bind_name.clone()])
             push_local_slot(mut cs, bind_name, LocalSlot {
                 reg: exc_reg
@@ -7076,11 +7267,10 @@ priv fn compile_try(
             let cbody: Vec<jolt.vm.value.JVal> = []
             for bi in 3..citems.len() { cbody.push(citems[bi]) }
             let cb_res = compile_do_body(mut vm, mut cs, host_dispatch, cbody, dst, false, false)
+            cs.sig_param_schemas = saved_catch_sig_params
             jolt.comp.expander.pop_locals(mut cs.exp, undo)
             cs.frames[cur_top(cs)].locals.truncate(saved_loc_len)
             if cb_res is .Err(e) {
-                cs.active_redefined_vars.truncate(prev_try_redef_len)
-                cs.all_vars_redefined = prev_try_all_redef
                 return .Err(e)
             }
             cs.frames[cur_top(cs)].code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8))
@@ -7099,8 +7289,6 @@ priv fn compile_try(
             patch_jump(mut cs, end_jumps[ji], after_catches)
         }
     }
-    cs.active_redefined_vars.truncate(prev_try_redef_len)
-    cs.all_vars_redefined = prev_try_all_redef
 
     let finally_pc: u32 = 0
     if has_finally {
@@ -7230,11 +7418,14 @@ priv fn compile_case_star(
             targets.push(target_pc)
         }
         compile_expr(mut vm, mut cs, host_dispatch, then_form, dst, in_tail, in_recur_tail)?
-        if !have_branch {
-            joined_jt = cs.last_jvm_type
-            have_branch = true
-        } else {
-            joined_jt = join_branch_jvm_type(joined_jt, cs.last_jvm_type)
+        if !cs.last_expr_threw {
+            let br_jt = if cs.last_jvm_type is .Null { jolt.comp.jvm_signatures.JvmType.Unknown } else { cs.last_jvm_type }
+            if !have_branch {
+                joined_jt = br_jt
+                have_branch = true
+            } else {
+                joined_jt = join_case_branch_jvm_type(joined_jt, br_jt)
+            }
         }
         end_jumps.push(emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16))
         i += 2
@@ -7243,11 +7434,14 @@ priv fn compile_case_star(
     let default_pc = cur_pc(cs)
     if has_default {
         compile_expr(mut vm, mut cs, host_dispatch, args[2], dst, in_tail, in_recur_tail)?
-        if !have_branch {
-            joined_jt = cs.last_jvm_type
-            have_branch = true
-        } else {
-            joined_jt = join_branch_jvm_type(joined_jt, cs.last_jvm_type)
+        if !cs.last_expr_threw {
+            let dj_jt = if cs.last_jvm_type is .Null { jolt.comp.jvm_signatures.JvmType.Unknown } else { cs.last_jvm_type }
+            if !have_branch {
+                joined_jt = dj_jt
+                have_branch = true
+            } else {
+                joined_jt = join_case_branch_jvm_type(joined_jt, dj_jt)
+            }
         }
     } else {
         let ex_r = alloc_reg(mut cs)
@@ -7312,6 +7506,7 @@ priv fn compile_case_star(
         dense_targets: move dense
     }
     cs.last_jvm_type = joined_jt
+    cs.last_expr_threw = !have_branch
     .Ok(())
 }
 
@@ -9101,6 +9296,9 @@ priv fn compile_proto_inner_body(
             all_vars_redefined: false
             sig_param_schemas: []
             pending_fn_sig_params: .None
+            last_expr_threw: false
+            in_sig_fn_check_depth: 0u32
+            fn_nested_macro_checks: []
         }
         let dst = alloc_reg(mut cs)
         compile_expr(mut vm, mut cs, host_dispatch, form, dst, true, false)?

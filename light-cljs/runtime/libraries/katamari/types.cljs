@@ -98,12 +98,15 @@
                     err
                     (recur (next es))))
                 (if optional?
-                  (let [v (get x k ::not-found)]
-                    (if (identical? v ::not-found)
-                      (recur (next es))
-                      (if-let [err (explain-mismatch-in reg sub-schema v (conj path k) #{})]
-                        err
-                        (recur (next es)))))
+                  (let [v2 (get x k)
+                        v3 (get x k ::not-found)]
+                    (if-let [err (or (when (some? v2)
+                                       (explain-mismatch-in reg sub-schema v2 (conj path k) #{}))
+                                     (when (and (not (identical? v3 ::not-found))
+                                                (not (identical? v3 v2)))
+                                       (explain-mismatch-in reg sub-schema v3 (conj path k) #{})))]
+                      err
+                      (recur (next es))))
                   (mismatch (conj path k) sub-schema nil
                             (str "missing required key " (pr-str k))))))))))))
 
@@ -180,6 +183,16 @@
               (when (not= i len)
                 (mismatch path schema x (str "vector seq length " i " does not match count " len))))))))))
 
+(defn- strict-scalar-eq? [expected x]
+  (cond
+    (nil? expected) (nil? x)
+    (boolean? expected) (and (boolean? x) (= expected x))
+    (string? expected) (and (string? x) (= expected x))
+    (keyword? expected) (and (keyword? x) (= expected x))
+    (symbol? expected) (and (symbol? x) (= expected x))
+    (int? expected) (and (int? x) (= expected x))
+    :else (= expected x)))
+
 (defn- explain-vector-form [reg schema x path expanding]
   (let [head (first schema)]
     (case head
@@ -237,13 +250,13 @@
 
       :enum
       (let [lits (rest schema)]
-        (if (some #(= % x) lits)
+        (if (some #(strict-scalar-eq? % x) lits)
           nil
           (mismatch path schema x "value is outside :enum")))
 
       :=
       (let [expected (nth schema 1)]
-        (if (= x expected)
+        (if (strict-scalar-eq? expected x)
           nil
           (mismatch path schema x (str "expected value equal to " (pr-str expected)))))
 
