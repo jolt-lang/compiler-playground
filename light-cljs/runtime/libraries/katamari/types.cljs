@@ -12,36 +12,44 @@
 
 (def registry (atom {}))
 
-(defn- ref-key [k]
+(defn- key-name [k]
   (cond
-    (symbol? k) (name k)
+    (string? k) k
     (keyword? k) (if-let [ns-part (namespace k)]
                    (str ns-part "/" (name k))
                    (name k))
-    (string? k) k
+    (symbol? k) (if-let [ns-part (namespace k)]
+                  (str ns-part "/" (name k))
+                  (name k))
     :else (str k)))
 
-(defn register-schema!
+(defn register!
   "Registers `schema` under `sym` in the katamari.types registry and returns it."
   [sym schema]
-  (let [k (ref-key sym)]
-    (swap! registry assoc k schema sym schema)
+  (let [k (key-name sym)]
+    (swap! registry assoc k schema)
     schema))
 
-(defn resolve-ref
+(defn register-schema!
+  "Alias for `register!` shared across Blood Jolt and light-cljs."
+  [sym schema]
+  (register! sym schema))
+
+(defn lookup
   "Looks up a registered schema by symbol, keyword, or string name."
   [sym]
-  (let [reg @registry
-        k (ref-key sym)]
-    (cond
-      (contains? reg sym) (get reg sym)
-      (contains? reg k) (get reg k)
-      :else nil)))
+  (get @registry (key-name sym)))
 
-(defn- mismatch [path expected actual reason]
-  {:path path
-   :expected expected
-   :actual actual
+(defn resolve-ref
+  "Alias for `lookup` shared across Blood Jolt and light-cljs."
+  [sym]
+  (lookup sym))
+
+(defn- mismatch [path schema value reason]
+  {:katamari.types/error :validation-failed
+   :path path
+   :schema schema
+   :value value
    :reason reason})
 
 (defn- parse-int-opts [opts]
@@ -49,7 +57,7 @@
 
 (declare explain-mismatch)
 
-(defn- explain-map-entries [schema entries closed? x path visiting]
+(defn- explain-map-entries [schema entries closed? x path]
   (if-not (map? x)
     (mismatch path schema x "expected map")
     (let [declared (reduce (fn [acc entry]
@@ -77,7 +85,7 @@
                   sub-schema (if has-opts (nth entry 2) (nth entry 1))
                   optional? (true? (:optional opts))]
               (if (contains? x k)
-                (if-let [err (explain-mismatch sub-schema (get x k) (conj path k) visiting)]
+                (if-let [err (explain-mismatch sub-schema (get x k) (conj path k) #{})]
                   err
                   (recur (next es)))
                 (if optional?
@@ -85,15 +93,15 @@
                   (mismatch (conj path k) sub-schema nil
                             (str "missing required key " (pr-str k))))))))))))
 
-(defn- explain-seq-items [schema elem-schema x path visiting]
+(defn- explain-seq-items [schema elem-schema x path]
   (loop [i 0
          xs (seq x)]
     (when xs
-      (if-let [err (explain-mismatch elem-schema (first xs) (conj path i) visiting)]
+      (if-let [err (explain-mismatch elem-schema (first xs) (conj path i) #{})]
         err
         (recur (inc i) (next xs))))))
 
-(defn- explain-vector-schema [schema items x path visiting]
+(defn- explain-vector-schema [schema items x path]
   (if-not (vector? x)
     (mismatch path schema x "expected vector")
     (let [has-opts (and (= (count items) 3) (map? (nth items 1)))
@@ -110,9 +118,9 @@
         (mismatch path schema x (str "vector length " len " exceeds maximum " max-len))
 
         :else
-        (explain-seq-items schema elem-schema x path visiting)))))
+        (explain-seq-items schema elem-schema x path)))))
 
-(defn- explain-vector-form [schema x path visiting]
+(defn- explain-vector-form [schema x path expanding]
   (let [head (first schema)]
     (case head
       :int
@@ -134,35 +142,35 @@
             opts (if has-opts (first tail) {})
             entries (if has-opts (rest tail) tail)
             closed? (true? (:closed opts))]
-        (explain-map-entries schema entries closed? x path visiting))
+        (explain-map-entries schema entries closed? x path))
 
       :vector
-      (explain-vector-schema schema schema x path visiting)
+      (explain-vector-schema schema schema x path)
 
       :set
       (if-not (set? x)
         (mismatch path schema x "expected set")
         (let [elem-schema (nth schema 1)]
-          (loop [xs (seq x)]
+          (loop [xs (seq x) i 0]
             (when xs
-              (if-let [err (explain-mismatch elem-schema (first xs) path visiting)]
+              (if-let [err (explain-mismatch elem-schema (first xs) (conj path i) #{})]
                 err
-                (recur (next xs)))))))
+                (recur (next xs) (inc i)))))))
 
       :sequential
       (if-not (sequential? x)
         (mismatch path schema x "expected sequential collection")
-        (explain-seq-items schema (nth schema 1) x path visiting))
+        (explain-seq-items schema (nth schema 1) x path))
 
       :maybe
       (when-not (nil? x)
-        (explain-mismatch (nth schema 1) x path visiting))
+        (explain-mismatch (nth schema 1) x path expanding))
 
       :or
       (let [branches (rest schema)]
         (loop [bs (seq branches)]
           (if bs
-            (if (nil? (explain-mismatch (first bs) x path visiting))
+            (if (nil? (explain-mismatch (first bs) x path expanding))
               nil
               (recur (next bs)))
             (mismatch path schema x "value did not match any :or branch"))))
@@ -181,28 +189,28 @@
 
       :ref
       (let [target-name (nth schema 1)
-            rk (ref-key target-name)]
-        (if (contains? visiting rk)
-          nil
-          (if-let [resolved (resolve-ref target-name)]
-            (explain-mismatch resolved x path (conj visiting rk))
-            (mismatch path schema x (str "unknown schema ref " (pr-str target-name))))))
+            rk (key-name target-name)]
+        (if (contains? expanding rk)
+          (mismatch path schema x (str "unproductive recursive schema ref: " rk))
+          (if-let [resolved (lookup target-name)]
+            (explain-mismatch resolved x path (conj expanding rk))
+            (mismatch path schema x (str "unknown schema ref: " rk)))))
 
       :->
-      (if (fn? x)
+      (if (ifn? x)
         nil
         (mismatch path schema x "expected function"))
 
       (mismatch path schema x (str "unsupported schema constructor " (pr-str head))))))
 
-(defn- explain-map-schema [schema x path visiting]
+(defn- explain-map-schema [schema x path expanding]
   (cond
     (contains? schema :schema)
-    (explain-mismatch (:schema schema) x path visiting)
+    (explain-mismatch (:schema schema) x path expanding)
 
     (contains? schema :pred)
     (let [pred (:pred schema)]
-      (if (and (fn? pred) (pred x))
+      (if (and (ifn? pred) (pred x))
         nil
         (mismatch path schema x "value failed custom predicate")))
 
@@ -213,16 +221,16 @@
         (when es
           (let [[k sub-schema] (first es)]
             (if (contains? x k)
-              (if-let [err (explain-mismatch sub-schema (get x k) (conj path k) visiting)]
+              (if-let [err (explain-mismatch sub-schema (get x k) (conj path k) #{})]
                 err
                 (recur (next es)))
               (mismatch (conj path k) sub-schema nil
                         (str "missing required key " (pr-str k))))))))))
 
 (defn explain-mismatch
-  "Returns nil if `x` satisfies `schema`, or a mismatch map {:path :expected :actual :reason}."
+  "Returns nil if `x` satisfies `schema`, or a mismatch map {:katamari.types/error :path :schema :value :reason}."
   ([schema x] (explain-mismatch schema x [] #{}))
-  ([schema x path visiting]
+  ([schema x path expanding]
    (cond
      (keyword? schema)
      (case schema
@@ -237,20 +245,20 @@
        (mismatch path schema x (str "unknown schema keyword " (pr-str schema))))
 
      (symbol? schema)
-     (let [rk (ref-key schema)]
-       (if (contains? visiting rk)
-         nil
-         (if-let [resolved (resolve-ref schema)]
-           (explain-mismatch resolved x path (conj visiting rk))
-           (mismatch path schema x (str "unknown schema symbol " (pr-str schema))))))
+     (let [rk (key-name schema)]
+       (if (contains? expanding rk)
+         (mismatch path schema x (str "unproductive recursive schema ref: " rk))
+         (if-let [resolved (lookup schema)]
+           (explain-mismatch resolved x path (conj expanding rk))
+           (mismatch path schema x (str "unknown schema ref: " rk)))))
 
      (vector? schema)
      (if (empty? schema)
        (mismatch path schema x "empty schema vector")
-       (explain-vector-form schema x path visiting))
+       (explain-vector-form schema x path expanding))
 
      (map? schema)
-     (explain-map-schema schema x path visiting)
+     (explain-map-schema schema x path expanding)
 
      (fn? schema)
      (if (schema x)
@@ -267,11 +275,10 @@
 
 (defn validate!
   "Validates `x` against `schema` at runtime (always active, including release builds).
-   Returns `x` when valid; throws ex-info with concrete :path and :reason otherwise."
+   Returns `x` when valid; throws ex-info with concrete :path, :schema, :value, and :reason otherwise."
   [schema x]
   (if-let [err (explain-mismatch schema x [] #{})]
-    (throw (ex-info (str "Validation failed at " (pr-str (:path err)) ": " (:reason err))
-                    (assoc err :katamari.types/error :validation-failed)))
+    (throw (ex-info (str "katamari.types validation failed at " (:path err) ": " (:reason err)) err))
     x))
 
 (defn check
@@ -282,32 +289,35 @@
 (defn hole-runtime
   "Runtime stub for unresolved typed holes."
   [tag]
-  (throw (ex-info (str "Unresolved typed hole: " (pr-str tag))
-                  {:katamari.types/hole tag})))
+  (throw (ex-info (str "Unresolved katamari.types/hole: " tag)
+                  {:katamari/hole tag})))
 
-(defn- value-type-label [x]
+(defn- runtime-type-label [x]
   (cond
-    (nil? x) :nil
-    (boolean? x) :boolean
-    (int? x) :int
-    (number? x) :number
-    (string? x) :string
-    (keyword? x) :keyword
-    (symbol? x) :symbol
-    (vector? x) :vector
-    (map? x) :map
-    (set? x) :set
-    (sequential? x) :sequential
-    (fn? x) :fn
-    :else :any))
+    (nil? x) "nil"
+    (boolean? x) "boolean"
+    (int? x) "int"
+    (number? x) "number"
+    (string? x) "string"
+    (keyword? x) "keyword"
+    (symbol? x) "symbol"
+    (vector? x) "vector"
+    (map? x) "map"
+    (set? x) "set"
+    (fn? x) "fn"
+    :else (str (type x))))
 
 (defn explain
-  "Returns a structured runtime explanation map for `x`."
+  "Return a three-part Katamari explanation string for `x`."
   [x]
-  {:value x
-   :type (value-type-label x)
-   :meta (meta x)
-   :version version})
+  (str "explain " (pr-str x) "\n"
+       "Values:\n"
+       "  type: " (runtime-type-label x) "\n"
+       "Ownership/Escape:\n"
+       "  storage: shared/escaping\n"
+       "Representation:\n"
+       "  op: dynamic\n"
+       "  remaining checks: runtime"))
 
 (defmacro hole
   "Typed hole placeholder. Fails compilation with expected type and suggestions."
@@ -315,8 +325,9 @@
   (list 'katamari.types/hole-runtime tag))
 
 (defmacro def
-  "Defines a named schema and registers it in katamari.types/registry."
+  "Defines a named schema and registers it in katamari.types/registry, evaluating `schema` strictly once."
   [sym schema]
   (list 'do
-        (list 'katamari.types/register-schema! (list 'quote sym) schema)
-        (list 'def sym schema)))
+        (list 'def sym schema)
+        (list 'katamari.types/register! (list 'quote sym) sym)
+        sym))

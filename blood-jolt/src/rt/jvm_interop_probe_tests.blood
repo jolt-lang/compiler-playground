@@ -208,8 +208,14 @@ test "jolt_rt_jvm_probe_inherited_members_and_field_vs_method" {
         .Resolved { descriptor, .. } => assert descriptor == "(I)"
         _ => assert false
     }
-    // Field access (.-field) reports is_field: true separately from method calls.
-    let r_field = jolt.comp.jvm_signatures.resolve_instance_member(sb, "value", [], true, iface, "sb")
+    // Field access on non-public StringBuilder.value must remain .Reflective (`H6`).
+    let r_priv_field = jolt.comp.jvm_signatures.resolve_instance_member(sb, "value", [], true, iface, "sb")
+    match r_priv_field {
+        .Reflective { .. } => ()
+        _ => assert false
+    }
+    // Genuine public static field (`System.out`) reports is_field: true.
+    let r_field = jolt.comp.jvm_signatures.resolve_static_member(jolt.rt.jvm_classes.CLS_SYSTEM, "java.lang.System", "out", [])
     match r_field {
         .Resolved { is_field, .. } => assert is_field
         _ => assert false
@@ -444,5 +450,105 @@ test "jolt_rt_jvm_probe_clojure_data_json_zero_warnings" {
     }
     assert r.is_ok()
     assert vm.load_state.reflection_warnings.is_empty()
+    }
+}
+
+// ============================================================================
+// 8. Stage E regressions: C12, C13, H6 (4 negative warnings), H7 (load-string & cache bypass)
+// ============================================================================
+
+test "jolt_rt_jvm_probe_stage_e_C12_C13_H6_H7" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // C12: operand JVM types must not leak into overload selection
+    let (vm12, rt12) = boot_vm()
+    let r12a = eval_load_string_res(mut vm12, mut rt12, """
+(let [a (java.util.ArrayList.)]
+  (.add a (int 1))
+  (.add a (int 8))
+  (pr-str [(.remove a (nth [(int 1)] 0)) (vec a)]))
+""")
+    let .Ok(v12a) = r12a else { assert false; return }
+    assert expect_str(vm12.heap, v12a) == "[true [8]]"
+
+    let r12b = eval_load_string_res(mut vm12, mut rt12, "(str (.append (StringBuilder.) 'foo))")
+    let .Ok(v12b) = r12b else { assert false; return }
+    assert expect_str(vm12.heap, v12b) == "foo"
+
+    let r12c = eval_load_string_res(mut vm12, mut rt12, """
+(let [s (String/valueOf (nth [(char-array "ok")] 0))]
+  (.startsWith s "[C@"))
+""")
+    let .Ok(v12c) = r12c else { assert false; return }
+    assert expect_str(vm12.heap, v12c) == "true"
+
+    // C13: resolved JVM descriptor enforces ^String cast on second overload
+    let r13_v = jolt.vm.heap.alloc_string(mut vm12.heap, """
+(defn enc [^String s ^String cs]
+  (vec (.getBytes s cs)))
+(enc "ok" java.nio.charset.StandardCharsets/UTF_8)
+""")
+    match jolt.rt.core_natives.eval_var_call(mut vm12, mut rt12, "clojure.core", "load-string", [r13_v]) {
+        .Ok(_) => assert false
+        .Err(exc) => {
+            assert jolt.vm.eval.throwable_class_id(vm12.heap, exc) == jolt.vm.var_ns.CLASS_CLASS_CAST
+        }
+    }
+
+    // H6: all 4 Astra negative reflection forms must emit 4 reflection warnings
+    let (vm6, rt6) = boot_vm()
+    let h6_src = """
+(ns probe.h6)
+(set! *warn-on-reflection* true)
+(defn a [^Object x] (.trim x))
+(defn b [^java.io.Reader r x] (.read r x))
+(defn c [^java.io.Writer w x] (.write w x))
+(defn d [^String s] (.noSuchThing s))
+"""
+    assert eval_file_in_loader(mut vm6, mut rt6, h6_src).is_ok()
+    assert vm6.load_state.reflection_warnings.len() == 4u64
+
+    // H7a: load-string isolates (set! *warn-on-reflection* false) and restores true
+    let (vm7, rt7) = boot_vm()
+    let r7a = eval_load_string_res(mut vm7, mut rt7, """
+(set! *warn-on-reflection* true)
+(load-string "(set! *warn-on-reflection* false)")
+(pr-str *warn-on-reflection*)
+""")
+    let .Ok(v7a) = r7a else { assert false; return }
+    assert expect_str(vm7.heap, v7a) == "true"
+
+    // H7b: non-literal (set! *warn-on-reflection* (not *warn-on-reflection*)) bypasses JBC1 cache
+    let tmp = std.r#test.TempDir.with_prefix("jolt_h7_cache_")?
+    let src_dir = pjoin(tmp.path(), "src")
+    let cache_dir = pjoin(tmp.path(), "cache")
+    let h7_res = try {
+        std.sys.Fs.make_dir_all(pjoin(src_dir, "demo"))?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        let dyn_src = """
+(ns demo.dynwarn)
+(set! *warn-on-reflection* (not *warn-on-reflection*))
+(defn f [x] (.trim x))
+"""
+        std.sys.write_text(pjoin(pjoin(src_dir, "demo"), "dynwarn.clj"), dyn_src)?
+        let loader7 = make_loader(cache_dir, src_dir)
+        let r7b = jolt.comp.loader.load_ns_with_gc(mut loader7, mut vm7, "demo.dynwarn") { mut vmx, is_gc, hid, hargs =>
+            if is_gc {
+                let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt7)
+                .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                jolt.rt.core_natives.dispatch_host(mut vmx, mut rt7, hid, hargs)
+            }
+        }
+        let entries7 = std.sys.Fs.list(cache_dir) catch { std.sys.IoError { .. } => [] }
+        let saw_jbc1 = false
+        for e in entries7 {
+            if e.name.ends_with(".jbc1") { saw_jbc1 = true }
+        }
+        r7b.is_ok() && !saw_jbc1
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    tmp.close()?
+    assert h7_res
     }
 }

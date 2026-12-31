@@ -32,23 +32,30 @@ bb benchmarks/katamari-types/bench.bb
 | --- | --- | --- |
 | Stdout parity (`remove-value`, `remove-index`, UTF-16 lengths, `append`, `valueOf`, `nil`, `bytes`) | baseline | Exact match (`true`) |
 | Reflection warnings (`*warn-on-reflection* true`) | 3 | 3 |
-| Warm JBC1 cache warnings (cold / warm) | n/a | 3 / 3 |
+| Warm JBC1 cache (`--source-paths` `require`, `files=1`, cold / warm warnings) | n/a | 3 / 3 |
 | Ambiguous `(.append (StringBuilder.) (byte 97))` | exit 1, `More than one matching method found: append` | exit 1, `More than one matching method found: append` |
-| End-to-end probe time | 437.9 ms | 5.1 ms |
-| Cold startup (`-e 1`, median of 5) | n/a | 3.7 ms |
-| `jvm_signatures.blood` size | n/a | 42,520 bytes |
+| End-to-end probe time | 442.4 ms | 5.1 ms |
+| Cold startup (`-e 1`, median of 5) | n/a | 3.9 ms |
+| `jvm_signatures.blood` size | n/a | 52,447 bytes |
 
 ### 2. Shared Contracts & Jolt IR Visitor
 
 | Workload | Blood Jolt | `light-cljs` |
 | --- | --- | --- |
-| `contracts_shared.cljc` | `["0.1.0" true false false false :rejected ["A" "B"] "A"]` (exit 0) | `["0.1.0" true false false false :rejected ["A" "B"] "A"]` (exit 0) |
-| `jolt_ir_visitor.cljc` | `[2 1]` (exit 0) | `[2 1]` (exit 0) |
-| `explain jolt_ir_visitor_broken.cljc` mentions `:args` | `false` (intra-expression `let` checked in unit test; cross-fn `filterv` propagation gap noted for follow-up) | `true` (names both `make-invoke` and `count-invoke-args`) |
+| `contracts_shared.cljc` | `["0.1.0" true false false false :rejected ["A" "B"] "A"]` (exit 0) | `["0.1.0" true false false false :rejected ["A" "B"] "A"]` + trailing `nil` (exit 0) |
+| `jolt_ir_visitor.cljc` | `[2 1]` (exit 0) | `[2 1]` + trailing `nil` (exit 0) |
+| `explain jolt_ir_visitor_broken.cljc` (`:args`, `make-invoke`, `count-invoke-args`) | `true` / `true` / `true` (exit 0) | `true` / `true` / `true` (exit 0) |
 
-### 3. `light-cljs` Pipeline Comparison Matrix (`debug compile --optimize advanced`)
+### 3. `light-cljs` Pipeline Comparison Matrix (`debug compile --optimize advanced`, helper counts via `--pseudo-names`)
 
-| Variant | Compile time | Emitted JS | `countSite` | `bufToVector` | `.length` | Node 200x median |
-| --- | --- | --- | --- | --- | --- | --- |
-| Stock (`--no-katamari-opt`) | 10.6 ms | 109,313 B | 0 | 0 | 189 | 27.492 ms |
-| Katamari opt | 9.9 ms | 109,451 B | 0 | 0 | 192 | 27.828 ms |
+| Variant | Compile time | Emitted JS (minified) | `rt$countSite` | `rt$bufToVector` | `rt$bufFiltervInPlace` | `rt$bufMapv` | `.length` | Node 32-elem (2000x median) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Stock (`--no-katamari-opt`) | 11.2 ms | 116,033 B | 3 | 0 | 0 | 0 | 199 | 3.184 ms |
+| Katamari opt | 11.0 ms | 116,186 B | 0 | 2 | 2 | 2 | 202 | 2.539 ms |
+
+Helper counts above are total occurrences in `--pseudo-names` output (definitions, exports, and call sites); minified `--optimize advanced` output is used for byte sizes and Node timings. On the 32-element mixed input, Katamari opt reduced median runtime from `3.184 ms` to `2.539 ms` (~20.3% faster).
+
+### Follow-Up Notes
+
+- Blood Jolt multi-value Coalton unpacked producer+consumer ABI (replacing the removed unwired single-value stub) remains follow-up work.
+- Blood Jolt helper-based `in-bounds?` BCE stays disabled in production until SSA operand-tracking helper extraction replaces the removed bytecode opcode scanner.

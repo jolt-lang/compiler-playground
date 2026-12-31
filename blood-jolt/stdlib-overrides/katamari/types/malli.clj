@@ -115,17 +115,53 @@
               parts (cond-> [":map"] mopts (conj mopts))
               parts (reduce
                       (fn [acc entry]
-                        (if (and (vector? entry) (>= (count entry) 2))
+                        (cond
+                          (not (vector? entry))
+                          (do
+                            (swap! findings conj {:path path
+                                                  :kind :parse-error
+                                                  :message "malformed :map field entry; expected vector [key opts? schema]"})
+                            acc)
+                          (or (< (count entry) 2) (> (count entry) 3))
+                          (do
+                            (swap! findings conj {:path (push-path path (pr-str (first entry)))
+                                                  :kind :parse-error
+                                                  :message "malformed :map field entry; expected [key opts? schema]"})
+                            acc)
+                          (and (= (count entry) 3) (not (map? (nth entry 1))))
+                          (do
+                            (swap! findings conj {:path (push-path path (pr-str (nth entry 0)))
+                                                  :kind :parse-error
+                                                  :message "expected options map as second element of map field entry"})
+                            acc)
+                          :else
                           (let [k (nth entry 0)
                                 fpath (push-path path (pr-str k))
                                 has-fopts? (and (= 3 (count entry)) (map? (nth entry 1)))
                                 fopts (when has-fopts? (nth entry 1))
-                                opt? (boolean (:optional fopts))
+                                opt-val (:optional fopts)
+                                _ (when has-fopts?
+                                    (doseq [[fk fv] fopts]
+                                      (cond
+                                        (= fk :optional)
+                                        (when-not (boolean? fv)
+                                          (swap! findings conj {:path (push-path fpath (pr-str fk))
+                                                                :kind :parse-error
+                                                                :message (str "expected boolean for :optional, got " (pr-str fv))}))
+                                        (and (keyword? fk)
+                                             (or (= (namespace fk) "decode") (= (namespace fk) "encode")))
+                                        (swap! findings conj {:path (push-path fpath (pr-str fk))
+                                                              :kind :unsupported-decoder
+                                                              :message (str "decoder/encoder property " fk " is not part of katamari.types")})
+                                        :else
+                                        (swap! findings conj {:path (push-path fpath (pr-str fk))
+                                                              :kind :lossy-conversion
+                                                              :message (str "dropped unsupported map field option " fk)}))))
+                                opt? (true? opt-val)
                                 fs (translate-schema (if has-fopts? (nth entry 2) (nth entry 1)) fpath findings)]
                             (conj acc (if opt?
                                         (str "[" (pr-str k) " {:optional true} " fs "]")
-                                        (str "[" (pr-str k) " " fs "]"))))
-                          acc))
+                                        (str "[" (pr-str k) " " fs "]"))))))
                       parts
                       entries)]
           (str "[" (str/join " " parts) "]"))
@@ -173,7 +209,7 @@
              "]")
 
         :ref
-        (str "[:ref " (nth schema 1) "]")
+        (str "[:ref " (pr-str (nth schema 1)) "]")
 
         (:fn :re :and)
         (do

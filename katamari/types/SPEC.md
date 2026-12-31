@@ -42,7 +42,9 @@ name      := symbol | keyword | string
 ```
 
 `[:ref Name]` resolves against the consumer's `SchemaRegistry`. Cyclic `:ref` chains are
-terminated with a visiting set and depth bound (`MAX_DEPTH = 4`), widening soundly to `:any`.
+terminated with a visiting set and separate alias-expansion budget (`MAX_REF_STEPS = 64`),
+while structural nesting is bounded by `MAX_SCHEMA_DEPTH = 12` (`MAX_CHECK_DEPTH = 12`),
+widening soundly to `:any` (and marking `exact = false` for negative-branch narrowing).
 
 ## 2. Abstract Value Domain
 
@@ -57,7 +59,7 @@ terminated with a visiting set and depth bound (`MAX_DEPTH = 4`), widening sound
 3. `AtomSet` — bounded (`MAX_ATOMS = 16`) per-kind exact literal set (keywords, symbols, strings).
    Per-kind openness preserves keyword tags when unioned with open strings or symbols.
 4. `MapDomain` — bounded union of `MapAlt` alternatives (`MAX_MAP_ALTS = 8`, `MAX_MAP_KEYS = 24`,
-   `MAX_DEPTH = 4`). Each entry records `KeyState`:
+   `MAX_DEPTH = 12`). Each entry records `KeyState`:
    - `Required(ValId)` — key is definitely present; payload may still contain `nil` or `false`.
    - `Optional(ValId)` — key may be present with payload `ValId` or absent.
    - `Absent` — key is definitely absent (overrides `extra_val` on open maps).

@@ -187,23 +187,61 @@
       (if (>= idx n)
         (str "[" (str/join " " out) "]")
         (let [entry (strip-meta (nth items idx))]
-          (if (and (= (:kind entry) :vector) (>= (count (:items entry)) 2))
+          (cond
+            (not= (:kind entry) :vector)
+            (do
+              (swap! findings-atom conj
+                     (finding (push-path path (str idx))
+                              :parse-error
+                              "malformed :map field entry; expected vector [key opts? schema]"))
+              (recur (inc idx) out))
+
+            (or (< (count (:items entry)) 2) (> (count (:items entry)) 3))
+            (do
+              (swap! findings-atom conj
+                     (finding (push-path path (str idx))
+                              :parse-error
+                              "malformed :map field entry; expected [key opts? schema]"))
+              (recur (inc idx) out))
+
+            (and (= (count (:items entry)) 3)
+                 (not= (:kind (strip-meta (nth (:items entry) 1))) :map))
+            (do
+              (swap! findings-atom conj
+                     (finding (push-path path (node-raw (nth (:items entry) 0)))
+                              :parse-error
+                              "expected options map as second element of map field entry"))
+              (recur (inc idx) out))
+
+            :else
             (let [eitems (:items entry)
                   fkey (node-raw (nth eitems 0))
                   fpath (push-path path fkey)
-                  has-fopts (and (= (count eitems) 3)
-                                 (= (:kind (strip-meta (nth eitems 1))) :map))
+                  has-fopts (= (count eitems) 3)
                   optional? (if has-fopts
                               (let [fo (:items (strip-meta (nth eitems 1)))]
                                 (loop [fi 0
                                        opt false]
                                   (if (>= (inc fi) (count fo))
-                                    opt
+                                    (do
+                                      (when (odd? (count fo))
+                                        (swap! findings-atom conj
+                                               (finding fpath :parse-error
+                                                        "odd number of entries in map field options")))
+                                      opt)
                                     (let [fk (node-raw (nth fo fi))
                                           fv (node-raw (nth fo (inc fi)))]
                                       (cond
-                                        (and (= fk ":optional") (= fv "true"))
-                                        (recur (+ fi 2) true)
+                                        (= fk ":optional")
+                                        (cond
+                                          (= fv "true") (recur (+ fi 2) true)
+                                          (= fv "false") (recur (+ fi 2) false)
+                                          :else
+                                          (do
+                                            (swap! findings-atom conj
+                                                   (finding (push-path fpath fk) :parse-error
+                                                            (str "expected boolean for :optional, got '" fv "'")))
+                                            (recur (+ fi 2) opt)))
                                         (or (str/starts-with? fk ":decode/")
                                             (str/starts-with? fk ":encode/"))
                                         (do
@@ -212,15 +250,20 @@
                                                           :unsupported-decoder
                                                           (str "decoder/encoder property " fk " is not part of katamari.types")))
                                           (recur (+ fi 2) opt))
-                                        :else (recur (+ fi 2) opt))))))
+                                        :else
+                                        (do
+                                          (swap! findings-atom conj
+                                                 (finding (push-path fpath fk)
+                                                          :lossy-conversion
+                                                          (str "dropped unsupported map field option " fk)))
+                                          (recur (+ fi 2) opt)))))))
                               false)
                   sch-idx (if has-fopts 2 1)
                   fs (translate-node (nth eitems sch-idx) fpath findings-atom)]
               (recur (inc idx)
                      (conj out (if optional?
                                  (str "[" fkey " {:optional true} " fs "]")
-                                 (str "[" fkey " " fs "]")))))
-            (recur (inc idx) out)))))))
+                                 (str "[" fkey " " fs "]")))))))))))
 
 (defn- translate-vector-node [items path findings-atom]
   (if (empty? items)
@@ -489,5 +532,12 @@
 
 (defn import-schema
   "Translates a quoted Malli schema data form into {:emitted-source str :findings [...]}."
-  [schema-form]
-  (import-source (str "(def Imported " (pr-str schema-form) ")")))
+  ([schema-form] (import-schema schema-form "[]"))
+  ([schema-form path]
+   (let [nodes (parse-forms (pr-str schema-form))
+         findings (atom [])
+         emitted (if (seq nodes)
+                   (translate-node (first nodes) path findings)
+                   "")]
+     {:emitted-source emitted
+      :findings @findings})))

@@ -21,22 +21,38 @@
   (swap! registry* assoc (key-name name) schema)
   schema)
 
+(defn register-schema!
+  "Alias for `register!` shared across Blood Jolt and light-cljs."
+  [name schema]
+  (register! name schema))
+
 (defn lookup
   "Look up a registered schema by symbol, keyword, or string name."
   [name]
   (get @registry* (key-name name)))
 
+(defn resolve-ref
+  "Alias for `lookup` shared across Blood Jolt and light-cljs."
+  [name]
+  (lookup name))
+
 (defmacro def
-  "Register `schema` in the katamari.types registry and bind `name` to it."
+  "Register `schema` in the katamari.types registry and bind `name` to it,
+   evaluating `schema` strictly once."
   [name schema]
   `(do
-     (katamari.types/register! '~name ~schema)
-     (~'def ~name ~schema)))
+     (~'def ~name ~schema)
+     (katamari.types/register! '~name ~name)
+     ~name))
 
 (defn- mk-err [path schema value reason]
-  {:path path :schema schema :value value :reason reason})
+  {:katamari.types/error :validation-failed
+   :path path
+   :schema schema
+   :value value
+   :reason reason})
 
-(defn- first-error [schema x path visited]
+(defn- first-error [schema x path expanding]
   (cond
     (or (= schema :any) (= schema :infer) (= schema 'any?))
     nil
@@ -103,7 +119,7 @@
                         opt? (boolean (:optional fopts))
                         fschema (if fhas-opts? (nth entry 2) (nth entry 1))]
                     (if (contains? x k)
-                      (if-let [e (first-error fschema (get x k) (conj path k) visited)]
+                      (if-let [e (first-error fschema (get x k) (conj path k) #{})]
                         e
                         (recur (inc i)))
                       (if opt?
@@ -134,7 +150,7 @@
               :else
               (loop [i 0]
                 (when (< i n)
-                  (if-let [e (first-error eschema (nth x i) (conj path i) visited)]
+                  (if-let [e (first-error eschema (nth x i) (conj path i) #{})]
                     e
                     (recur (inc i))))))))
 
@@ -144,7 +160,7 @@
           (let [eschema (nth schema 1)]
             (loop [xs (seq x) i 0]
               (when xs
-                (if-let [e (first-error eschema (first xs) (conj path i) visited)]
+                (if-let [e (first-error eschema (first xs) (conj path i) #{})]
                   e
                   (recur (next xs) (inc i)))))))
 
@@ -154,17 +170,17 @@
           (let [eschema (nth schema 1)]
             (loop [xs (seq x) i 0]
               (when xs
-                (if-let [e (first-error eschema (first xs) (conj path i) visited)]
+                (if-let [e (first-error eschema (first xs) (conj path i) #{})]
                   e
                   (recur (next xs) (inc i)))))))
 
         :maybe
         (when-not (nil? x)
-          (first-error (nth schema 1) x path visited))
+          (first-error (nth schema 1) x path expanding))
 
         :or
         (let [branches (subvec schema 1)]
-          (if (some #(nil? (first-error % x path visited)) branches)
+          (if (some #(nil? (first-error % x path expanding)) branches)
             nil
             (mk-err path schema x "value did not match any :or branch")))
 
@@ -181,10 +197,10 @@
 
         :ref
         (let [ref-name (key-name (nth schema 1))]
-          (if (contains? visited ref-name)
-            nil
+          (if (contains? expanding ref-name)
+            (mk-err path schema x (str "unproductive recursive schema ref: " ref-name))
             (if-let [target (lookup ref-name)]
-              (first-error target x path (conj visited ref-name))
+              (first-error target x path (conj expanding ref-name))
               (mk-err path schema x (str "unknown schema ref: " ref-name)))))
 
         :->
@@ -195,10 +211,10 @@
 
     (symbol? schema)
     (let [rn (key-name schema)]
-      (if (contains? visited rn)
-        nil
+      (if (contains? expanding rn)
+        (mk-err path schema x (str "unproductive recursive schema ref: " rn))
         (if-let [target (lookup rn)]
-          (first-error target x path (conj visited rn))
+          (first-error target x path (conj expanding rn))
           (mk-err path schema x (str "unknown schema ref: " rn)))))
 
     (fn? schema)

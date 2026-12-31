@@ -1,6 +1,9 @@
 namespace katamari.types.schema
 
 pub const SCHEMA_VERSION: str = "0.1.0"
+pub const MAX_SCHEMA_DEPTH: u32 = 12
+pub const MAX_REF_STEPS: u32 = 64
+priv const MAX_SCHEMA_MEMO: u64 = 256
 
 @derive(Eq, Hash, Show)
 pub struct SchemaError {
@@ -156,13 +159,16 @@ pub fn SchemaRegistry.lookup(reg: SchemaRegistry, name: str) -> Option<view Sche
 pub fn SchemaRegistry.resolve_ref(reg: SchemaRegistry, name: str) -> Option<Schema> {
     let visiting: Vec<str> = []
     let cur = name.clone()
+    let steps: u32 = 0
     loop {
+        if steps >= MAX_REF_STEPS { return .None }
         if visiting.contains(cur) { return .None }
         visiting.push(cur.clone())
         let .Some(found) = reg.lookup(cur) else { return .None }
         match found {
             .Ref(next) => {
                 cur = next.clone()
+                steps += 1
             }
             other => return .Some(other.clone_val())
         }
@@ -527,10 +533,46 @@ pub fn parse_schema_str(src: str) -> Schema fails { SchemaError } {
     parse_schema_node(src, tree, tree.roots[0])?
 }
 
+@derive(Copy, Eq, Show)
+pub struct SchemaConvResult {
+    pub val: katamari.types.domain.ValId
+    pub exact: bool
+}
+
+priv struct SchemaValMemo {
+    name: str
+    depth: u32
+    val: katamari.types.domain.ValId
+    exact: bool
+}
+
+priv struct SchemaConvState {
+    visiting: Vec<str>
+    ref_steps: u32
+    hit_limit: bool
+    memo: Vec<SchemaValMemo>
+}
+
+priv fn checked_span_count(lo: i64, hi: i64) -> Option<u64> {
+    if lo > hi { return .None }
+    let dist: u64 = if lo >= 0 || hi < 0 {
+        (hi - lo).to_u64()
+    } else {
+        let neg_part: u64 = if lo == std.i64.MIN {
+            9_223_372_036_854_775_808u64
+        } else {
+            (-lo).to_u64()
+        }
+        neg_part + hi.to_u64()
+    }
+    if dist == std.u64.MAX { return .None }
+    .Some(dist + 1u64)
+}
+
 priv fn atom_lit_to_valtype(mut arena: katamari.types.domain.TypeArena, lit: AtomLit) -> katamari.types.domain.ValId {
     match lit {
         .Nil => arena.nil_id
-        .Bool(_) => arena.bool_id
+        .Bool(b) => arena.bool_lit(b)
         .Int(n) => arena.int_range_val(katamari.types.domain.IntRange.exact(n))
         .Keyword(k) => arena.exact_atom(.Keyword, k)
         .Symbol(s) => arena.exact_atom(.Symbol, s)
@@ -542,61 +584,76 @@ priv fn schema_to_valtype_inner(
     mut arena: katamari.types.domain.TypeArena,
     reg: SchemaRegistry,
     schema: Schema,
-    mut visiting: Vec<str>,
+    mut st: SchemaConvState,
     depth: u32
-) -> katamari.types.domain.ValId {
-    if depth >= katamari.types.domain.MAX_DEPTH {
-        return arena.any_id
+) -> SchemaConvResult {
+    if depth >= MAX_SCHEMA_DEPTH {
+        st.hit_limit = true
+        return SchemaConvResult { val: arena.any_id, exact: false }
     }
     match schema {
-        .Any | .Infer => arena.any_id
-        .Nil => arena.nil_id
-        .Boolean => arena.bool_id
+        .Any => SchemaConvResult { val: arena.any_id, exact: true }
+        .Infer => SchemaConvResult { val: arena.any_id, exact: false }
+        .Nil => SchemaConvResult { val: arena.nil_id, exact: true }
+        .Boolean => SchemaConvResult { val: arena.bool_id, exact: true }
         .Int { min, max } => {
             if min.is_none() && max.is_none() {
-                arena.int_id
+                SchemaConvResult { val: arena.int_id, exact: true }
             } else {
                 let lo = min ?? std.i64.MIN
                 let hi = max ?? std.i64.MAX
-                arena.int_range_val(katamari.types.domain.IntRange.from_bounds(lo, hi))
+                if lo > hi {
+                    return SchemaConvResult { val: arena.never_id, exact: true }
+                }
+                SchemaConvResult {
+                    val: arena.int_range_val(katamari.types.domain.IntRange.from_bounds(lo, hi))
+                    exact: true
+                }
             }
         }
-        .Number => arena.bits_val(katamari.types.domain.TypeBits.number())
-        .String => arena.string_id
-        .Keyword => arena.keyword_id
-        .Symbol => arena.symbol_id
+        .Number => SchemaConvResult { val: arena.bits_val(katamari.types.domain.TypeBits.number()), exact: true }
+        .String => SchemaConvResult { val: arena.string_id, exact: true }
+        .Keyword => SchemaConvResult { val: arena.keyword_id, exact: true }
+        .Symbol => SchemaConvResult { val: arena.symbol_id, exact: true }
         .Map { closed, fields } => {
             let entries: Vec<katamari.types.domain.MapEntry> = []
+            let exact = fields.len() <= katamari.types.domain.MAX_MAP_KEYS
             for f in fields {
-                let fv = schema_to_valtype_inner(mut arena, reg, f.schema, mut visiting, depth + 1)
-                let st = if f.optional {
-                    katamari.types.domain.KeyState.Optional(fv)
+                let fr = schema_to_valtype_inner(mut arena, reg, f.schema, mut st, depth + 1)
+                if !fr.exact { exact = false }
+                let ks = if f.optional {
+                    katamari.types.domain.KeyState.Optional(fr.val)
                 } else {
-                    katamari.types.domain.KeyState.Required(fv)
+                    katamari.types.domain.KeyState.Required(fr.val)
                 }
-                entries.push(katamari.types.domain.MapEntry { key: f.key.clone(), state: st })
+                entries.push(katamari.types.domain.MapEntry { key: f.key.clone(), state: ks })
             }
             entries.sort_by { a, b => katamari.types.domain.cmp_str(a.key, b.key) }
             let extra = if closed { arena.never_id } else { arena.any_id }
             let alt = katamari.types.domain.MapAlt { closed, entries, extra_val: extra, origin: .None }
-            arena.map_val(katamari.types.domain.MapDomain { alts: [alt] })
+            SchemaConvResult {
+                val: arena.map_val(katamari.types.domain.MapDomain { alts: [alt] })
+                exact
+            }
         }
         .Vector { min, max, elem } => {
-            let ev = schema_to_valtype_inner(mut arena, reg, elem.view(), mut visiting, depth + 1)
-            arena.coll_val(
+            let er = schema_to_valtype_inner(mut arena, reg, elem.view(), mut st, depth + 1)
+            let v = arena.coll_val(
                 katamari.types.domain.TypeBits.vector(),
-                katamari.types.domain.CollDomain { elem: ev, min_len: min, max_len: max }
+                katamari.types.domain.CollDomain { elem: er.val, min_len: min, max_len: max }
             )
+            SchemaConvResult { val: v, exact: er.exact }
         }
         .Set(elem) => {
-            let ev = schema_to_valtype_inner(mut arena, reg, elem.view(), mut visiting, depth + 1)
-            arena.coll_val(
+            let er = schema_to_valtype_inner(mut arena, reg, elem.view(), mut st, depth + 1)
+            let v = arena.coll_val(
                 katamari.types.domain.TypeBits.set(),
-                katamari.types.domain.CollDomain { elem: ev, min_len: 0, max_len: .None }
+                katamari.types.domain.CollDomain { elem: er.val, min_len: 0, max_len: .None }
             )
+            SchemaConvResult { val: v, exact: er.exact }
         }
         .Sequential(elem) => {
-            let ev = schema_to_valtype_inner(mut arena, reg, elem.view(), mut visiting, depth + 1)
+            let er = schema_to_valtype_inner(mut arena, reg, elem.view(), mut st, depth + 1)
             let bits = katamari.types.domain.TypeBits.union(
                 katamari.types.domain.TypeBits.vector(),
                 katamari.types.domain.TypeBits.union(
@@ -604,43 +661,147 @@ priv fn schema_to_valtype_inner(
                     katamari.types.domain.TypeBits.seq()
                 )
             )
-            arena.coll_val(bits, katamari.types.domain.CollDomain { elem: ev, min_len: 0, max_len: .None })
+            let v = arena.coll_val(bits, katamari.types.domain.CollDomain { elem: er.val, min_len: 0, max_len: .None })
+            SchemaConvResult { val: v, exact: er.exact }
         }
         .Maybe(inner) => {
-            let iv = schema_to_valtype_inner(mut arena, reg, inner.view(), mut visiting, depth + 1)
-            katamari.types.domain.join(mut arena, iv, arena.nil_id)
+            let ir = schema_to_valtype_inner(mut arena, reg, inner.view(), mut st, depth)
+            SchemaConvResult {
+                val: katamari.types.domain.join(mut arena, ir.val, arena.nil_id)
+                exact: ir.exact
+            }
         }
         .Or(branches) => {
             let acc = arena.never_id
+            let exact = true
+            let int_branch_count: u64 = 0
+            let map_branch_count: u64 = 0
+            let coll_branch_count: u64 = 0
             for b in branches {
-                let bv = schema_to_valtype_inner(mut arena, reg, b, mut visiting, depth + 1)
-                acc = katamari.types.domain.join(mut arena, acc, bv)
+                let br = schema_to_valtype_inner(mut arena, reg, b, mut st, depth)
+                if !br.exact { exact = false }
+                let bv = arena.nodes[br.val.index.to_u64()]
+                if (bv.bits.bits & katamari.types.domain.BIT_INT) != 0 { int_branch_count += 1 }
+                if (bv.bits.bits & katamari.types.domain.BIT_MAP) != 0 { map_branch_count += 1 }
+                if (bv.bits.bits & (katamari.types.domain.BIT_VECTOR | katamari.types.domain.BIT_SET | katamari.types.domain.BIT_LIST | katamari.types.domain.BIT_SEQ)) != 0 {
+                    coll_branch_count += 1
+                }
+                let prev_open_kw = arena.nodes[acc.index.to_u64()].atoms.open_kw || bv.atoms.open_kw
+                let prev_open_sym = arena.nodes[acc.index.to_u64()].atoms.open_sym || bv.atoms.open_sym
+                let prev_open_str = arena.nodes[acc.index.to_u64()].atoms.open_str || bv.atoms.open_str
+                acc = katamari.types.domain.join(mut arena, acc, br.val)
+                let av = arena.nodes[acc.index.to_u64()]
+                if (av.atoms.open_kw && !prev_open_kw) || (av.atoms.open_sym && !prev_open_sym) || (av.atoms.open_str && !prev_open_str) {
+                    exact = false
+                }
             }
-            acc
+            if int_branch_count > 1 || map_branch_count > 1 || coll_branch_count > 1 {
+                // Joining disjoint intervals, map shapes, or collection domains can over-approximate.
+                exact = false
+            }
+            SchemaConvResult { val: acc, exact }
         }
         .Enum(lits) => {
             let acc = arena.never_id
+            let exact = true
+            let int_vals: Vec<i64> = []
             for lit in lits {
+                if lit is .Int(n) {
+                    if !int_vals.contains(n) { int_vals.push(n) }
+                }
                 let lv = atom_lit_to_valtype(mut arena, lit)
                 acc = katamari.types.domain.join(mut arena, acc, lv)
             }
-            acc
+            let av = arena.nodes[acc.index.to_u64()]
+            if av.atoms.open_kw || av.atoms.open_sym || av.atoms.open_str {
+                exact = false
+            }
+            if int_vals.len() > 1 {
+                let lo = int_vals[0]
+                let hi = int_vals[0]
+                for n in int_vals {
+                    if n < lo { lo = n }
+                    if n > hi { hi = n }
+                }
+                match checked_span_count(lo, hi) {
+                    .Some(cnt) if cnt == int_vals.len() => {}
+                    _ => { exact = false }
+                }
+            }
+            SchemaConvResult { val: acc, exact }
         }
-        .Eq(lit) => atom_lit_to_valtype(mut arena, lit)
+        .Eq(lit) => SchemaConvResult { val: atom_lit_to_valtype(mut arena, lit), exact: true }
         .Ref(name) => {
-            if visiting.contains(name) {
-                return arena.any_id
+            // Iteratively unwrap alias chains (.Ref -> .Ref -> ...) without growing the call stack.
+            let pushed_names: Vec<str> = []
+            let cur_name = name.clone()
+            let saved_hit = st.hit_limit
+            st.hit_limit = false
+            let result_opt: Option<SchemaConvResult> = .None
+            let target_schema: Option<Schema> = .None
+            loop {
+                for m in st.memo {
+                    if m.name == cur_name && m.depth == depth {
+                        result_opt = .Some(SchemaConvResult { val: m.val, exact: m.exact })
+                        break
+                    }
+                }
+                if result_opt.is_some() { break }
+                if st.visiting.contains(cur_name) || st.ref_steps >= MAX_REF_STEPS {
+                    st.hit_limit = true
+                    result_opt = .Some(SchemaConvResult { val: arena.any_id, exact: false })
+                    break
+                }
+                let .Some(resolved) = reg.lookup(cur_name) else {
+                    st.hit_limit = true
+                    result_opt = .Some(SchemaConvResult { val: arena.any_id, exact: false })
+                    break
+                }
+                st.ref_steps += 1
+                st.visiting.push(cur_name.clone())
+                pushed_names.push(cur_name.clone())
+                match resolved {
+                    .Ref(next_name) => {
+                        cur_name = next_name.clone()
+                    }
+                    other => {
+                        target_schema = .Some(other.clone_val())
+                        break
+                    }
+                }
             }
-            let .Some(resolved) = reg.lookup(name) else {
-                return arena.any_id
+            let out = match result_opt {
+                .Some(r) => r
+                .None => match target_schema {
+                    .Some(ts) => {
+                        let r = schema_to_valtype_inner(mut arena, reg, ts, mut st, depth)
+                        if !st.hit_limit && st.memo.len() < MAX_SCHEMA_MEMO {
+                            for pn in pushed_names {
+                                st.memo.push(SchemaValMemo { name: pn.clone(), depth, val: r.val, exact: r.exact })
+                            }
+                        }
+                        r
+                    }
+                    .None => SchemaConvResult { val: arena.any_id, exact: false }
+                }
             }
-            visiting.push(name.clone())
-            let out = schema_to_valtype_inner(mut arena, reg, resolved, mut visiting, depth)
-            let _ = visiting.pop() ?? ""
+            for _ in 0..pushed_names.len() {
+                let _ = st.visiting.pop() ?? ""
+            }
+            st.hit_limit = saved_hit || st.hit_limit
             out
         }
-        .Fn { .. } => arena.bits_val(katamari.types.domain.TypeBits.function())
+        .Fn { .. } => SchemaConvResult { val: arena.bits_val(katamari.types.domain.TypeBits.function()), exact: false }
     }
+}
+
+pub fn schema_to_valtype_exact(
+    mut arena: katamari.types.domain.TypeArena,
+    reg: SchemaRegistry,
+    schema: Schema
+) -> SchemaConvResult {
+    let st = SchemaConvState { visiting: [], ref_steps: 0, hit_limit: false, memo: [] }
+    schema_to_valtype_inner(mut arena, reg, schema, mut st, 0)
 }
 
 pub fn schema_to_valtype(
@@ -648,8 +809,7 @@ pub fn schema_to_valtype(
     reg: SchemaRegistry,
     schema: Schema
 ) -> katamari.types.domain.ValId {
-    let visiting: Vec<str> = []
-    schema_to_valtype_inner(mut arena, reg, schema, mut visiting, 0)
+    schema_to_valtype_exact(mut arena, reg, schema).val
 }
 
 pub fn format_schema(schema: Schema) -> str {

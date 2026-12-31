@@ -21,8 +21,17 @@ pub enum CheckResult {
     }
 }
 
+pub const MAX_CHECK_DEPTH: u32 = 12
+pub const MAX_CHECK_REF_STEPS: u32 = 64
+pub const MAX_WITNESS_LEN: u64 = 8
+
+priv struct CheckState {
+    visiting: Vec<str>
+    ref_steps: u32
+}
+
 priv fn default_val_for_schema(reg: katamari.types.schema.SchemaRegistry, schema: katamari.types.schema.Schema, depth: u32) -> str {
-    if depth >= katamari.types.domain.MAX_DEPTH { return "nil" }
+    if depth >= MAX_CHECK_DEPTH { return "nil" }
     match schema {
         .Any | .Infer => "0"
         .Nil => "nil"
@@ -51,9 +60,10 @@ priv fn default_val_for_schema(reg: katamari.types.schema.SchemaRegistry, schema
         }
         .Vector { min, elem, .. } => {
             if min == 0 { return "[]" }
+            let count = if min > MAX_WITNESS_LEN { MAX_WITNESS_LEN } else { min }
             let ev = default_val_for_schema(reg, elem.view(), depth + 1)
             let parts: Vec<str> = []
-            for _ in 0..min { parts.push(ev.clone()) }
+            for _ in 0..count { parts.push(ev.clone()) }
             let body = std.text.join(parts, " ")
             "[$body]"
         }
@@ -76,7 +86,7 @@ priv fn default_val_for_schema(reg: katamari.types.schema.SchemaRegistry, schema
 }
 
 priv fn default_val_for_valtype(arena: katamari.types.domain.TypeArena, id: katamari.types.domain.ValId, depth: u32) -> str {
-    if depth >= katamari.types.domain.MAX_DEPTH { return "nil" }
+    if depth >= MAX_CHECK_DEPTH { return "nil" }
     let v = arena.nodes[id.index.to_u64()]
     if (v.bits.bits & katamari.types.domain.BIT_NIL) != 0 { return "nil" }
     if (v.bits.bits & katamari.types.domain.BIT_STRING) != 0 {
@@ -85,13 +95,15 @@ priv fn default_val_for_valtype(arena: katamari.types.domain.TypeArena, id: kata
                 if item.kind == .String { return "\"${item.text}\"" }
             }
         }
-        return "\"7\""
+        return "\"x\""
     }
     if (v.bits.bits & katamari.types.domain.BIT_INT) != 0 {
         if v.int_range.known { return "${v.int_range.lo}" }
         return "0"
     }
-    if (v.bits.bits & katamari.types.domain.BIT_BOOL) != 0 { return "false" }
+    if (v.bits.bits & katamari.types.domain.BIT_BOOL) != 0 {
+        return if v.bool_mask == katamari.types.domain.BOOL_TRUE { "true" } else { "false" }
+    }
     if (v.bits.bits & katamari.types.domain.BIT_KEYWORD) != 0 {
         if !v.atoms.open_kw {
             for item in v.atoms.items {
@@ -151,7 +163,10 @@ priv fn check_lit_match(
     let v = arena.nodes[actual.index.to_u64()]
     match lit {
         .Nil => v.bits.bits == katamari.types.domain.BIT_NIL
-        .Bool(_) => v.bits.bits == katamari.types.domain.BIT_BOOL
+        .Bool(b) => {
+            let want = if b { katamari.types.domain.BOOL_TRUE } else { katamari.types.domain.BOOL_FALSE }
+            v.bits.bits == katamari.types.domain.BIT_BOOL && v.bool_mask == want
+        }
         .Int(n) => v.bits.bits == katamari.types.domain.BIT_INT && v.int_range.known && v.int_range.lo == n && v.int_range.hi == n
         .Keyword(k) => v.bits.bits == katamari.types.domain.BIT_KEYWORD && v.atoms.is_singleton() && v.atoms.contains_exact(.Keyword, k)
         .Symbol(s) => v.bits.bits == katamari.types.domain.BIT_SYMBOL && v.atoms.is_singleton() && v.atoms.contains_exact(.Symbol, s)
@@ -167,7 +182,8 @@ priv fn check_enum_match(
     let v = arena.nodes[actual.index.to_u64()]
     if v.bits.is_never() { return true }
     let has_nil = false
-    let has_bool = false
+    let has_false = false
+    let has_true = false
     let kw_ok: Vec<str> = []
     let sym_ok: Vec<str> = []
     let str_ok: Vec<str> = []
@@ -175,7 +191,9 @@ priv fn check_enum_match(
     for lit in lits {
         match lit {
             .Nil => { has_nil = true }
-            .Bool(_) => { has_bool = true }
+            .Bool(b) => {
+                if b { has_true = true } else { has_false = true }
+            }
             .Keyword(k) => kw_ok.push(k.clone())
             .Symbol(s) => sym_ok.push(s.clone())
             .String(s) => str_ok.push(s.clone())
@@ -188,7 +206,9 @@ priv fn check_enum_match(
         rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_NIL)
     }
     if (rem & katamari.types.domain.BIT_BOOL) != 0 {
-        if !has_bool { return false }
+        if v.bool_mask == katamari.types.domain.BOOL_NONE { return false }
+        if (v.bool_mask & katamari.types.domain.BOOL_FALSE) != 0 && !has_false { return false }
+        if (v.bool_mask & katamari.types.domain.BOOL_TRUE) != 0 && !has_true { return false }
         rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_BOOL)
     }
     if (rem & katamari.types.domain.BIT_KEYWORD) != 0 {
@@ -213,8 +233,15 @@ priv fn check_enum_match(
         rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_STRING)
     }
     if (rem & katamari.types.domain.BIT_INT) != 0 {
-        if !v.int_range.known || v.int_range.lo != v.int_range.hi || !int_ok.contains(v.int_range.lo) {
-            return false
+        if !v.int_range.known { return false }
+        let cur = v.int_range.lo
+        let steps: u64 = 0u64
+        loop {
+            if !int_ok.contains(cur) { return false }
+            if cur == v.int_range.hi { break }
+            steps += 1u64
+            if steps > 64u64 { return false }
+            cur += 1i64
         }
         rem = rem & (katamari.types.domain.BIT_ANY ^ katamari.types.domain.BIT_INT)
     }
@@ -227,7 +254,7 @@ priv fn check_map_alt(
     alt: katamari.types.domain.MapAlt,
     closed: bool,
     fields: [katamari.types.schema.MapField],
-    mut visiting: Vec<str>,
+    mut st: CheckState,
     depth: u32
 ) -> CheckResult {
     if closed && !alt.closed {
@@ -251,13 +278,13 @@ priv fn check_map_alt(
         }
     }
     for f in fields {
-        let st = match alt_has_key(alt, f.key) {
+        let ks = match alt_has_key(alt, f.key) {
             .Some(s) => s
             .None => if alt.closed { katamari.types.domain.KeyState.Absent } else { katamari.types.domain.KeyState.Optional(alt.extra_val) }
         }
-        match st {
+        match ks {
             .Required(fv) => {
-                let res = check_subtype_inner(arena, reg, fv, f.schema, mut visiting, depth + 1)
+                let res = check_subtype_inner(arena, reg, fv, f.schema, mut st, depth + 1)
                 if res is .Mismatch { counterexample, .. } {
                     let parts: Vec<str> = []
                     for f2 in fields {
@@ -295,7 +322,7 @@ priv fn check_map_alt(
                         actual: "optional ${katamari.types.domain.format(arena, fv)}"
                     }
                 }
-                let res = check_subtype_inner(arena, reg, fv, f.schema, mut visiting, depth + 1)
+                let res = check_subtype_inner(arena, reg, fv, f.schema, mut st, depth + 1)
                 if !(res is .Ok) { return res }
             }
             .Absent => {
@@ -334,20 +361,110 @@ priv fn mismatch_simple(
     }
 }
 
+priv fn copy_arena_nodes(arena: katamari.types.domain.TypeArena) -> katamari.types.domain.TypeArena {
+    let nodes: Vec<katamari.types.domain.ValType> = []
+    for n in arena.nodes { nodes.push(n.clone_val()) }
+    katamari.types.domain.TypeArena {
+        nodes
+        never_id: arena.never_id
+        any_id: arena.any_id
+        nil_id: arena.nil_id
+        bool_id: arena.bool_id
+        int_id: arena.int_id
+        float_id: arena.float_id
+        string_id: arena.string_id
+        keyword_id: arena.keyword_id
+        symbol_id: arena.symbol_id
+    }
+}
+
+priv fn collect_union_slices(
+    mut arena: katamari.types.domain.TypeArena,
+    actual: katamari.types.domain.ValId
+) -> Vec<katamari.types.domain.ValId> {
+    let slices: Vec<katamari.types.domain.ValId> = []
+    let v = arena.nodes[actual.index.to_u64()].clone_val()
+    let b = v.bits.bits & katamari.types.domain.BIT_ANY
+    if (b & katamari.types.domain.BIT_NIL) != 0 {
+        slices.push(arena.nil_id)
+    }
+    if (b & katamari.types.domain.BIT_BOOL) != 0 {
+        if (v.bool_mask & katamari.types.domain.BOOL_FALSE) != 0 {
+            slices.push(arena.bool_lit(false))
+        }
+        if (v.bool_mask & katamari.types.domain.BOOL_TRUE) != 0 {
+            slices.push(arena.bool_lit(true))
+        }
+    }
+    let simple_bits: [u32; 12] = [
+        katamari.types.domain.BIT_INT,
+        katamari.types.domain.BIT_FLOAT,
+        katamari.types.domain.BIT_STRING,
+        katamari.types.domain.BIT_KEYWORD,
+        katamari.types.domain.BIT_SYMBOL,
+        katamari.types.domain.BIT_FN,
+        katamari.types.domain.BIT_VECTOR,
+        katamari.types.domain.BIT_SET,
+        katamari.types.domain.BIT_LIST,
+        katamari.types.domain.BIT_SEQ,
+        katamari.types.domain.BIT_RECORD,
+        katamari.types.domain.BIT_OBJECT,
+    ]
+    for sb in simple_bits {
+        if (b & sb) != 0 {
+            let sv = v.clone_val()
+            sv.bits = katamari.types.domain.TypeBits { bits: sb }
+            sv.bool_mask = katamari.types.domain.BOOL_NONE
+            if sb != katamari.types.domain.BIT_INT { sv.int_range = katamari.types.domain.IntRange.unknown() }
+            if sb != katamari.types.domain.BIT_KEYWORD { sv.atoms.open_kw = false }
+            if sb != katamari.types.domain.BIT_SYMBOL { sv.atoms.open_sym = false }
+            if sb != katamari.types.domain.BIT_STRING { sv.atoms.open_str = false }
+            let filtered_items: Vec<katamari.types.domain.AtomTag> = []
+            for it in v.atoms.items {
+                let keep = match it.kind {
+                    .Keyword => sb == katamari.types.domain.BIT_KEYWORD
+                    .Symbol => sb == katamari.types.domain.BIT_SYMBOL
+                    .String => sb == katamari.types.domain.BIT_STRING
+                }
+                if keep { filtered_items.push(it.clone()) }
+            }
+            sv.atoms.items = filtered_items
+            sv.maps = .None
+            let coll_mask = katamari.types.domain.BIT_VECTOR | katamari.types.domain.BIT_SET | katamari.types.domain.BIT_LIST | katamari.types.domain.BIT_SEQ
+            if (sb & coll_mask) == 0 { sv.coll = .None }
+            slices.push(arena.intern(move sv))
+        }
+    }
+    if (b & katamari.types.domain.BIT_HOST) != 0 {
+        slices.push(arena.bits_val(katamari.types.domain.TypeBits.host()))
+    }
+    if (b & katamari.types.domain.BIT_MAP) != 0 {
+        match v.maps {
+            .Some(md) => {
+                for alt in md.alts {
+                    slices.push(arena.map_val(katamari.types.domain.MapDomain { alts: [alt.clone_val()] }))
+                }
+            }
+            .None => slices.push(arena.bits_val(katamari.types.domain.TypeBits.map()))
+        }
+    }
+    slices
+}
+
 priv fn check_subtype_inner(
     arena: katamari.types.domain.TypeArena,
     reg: katamari.types.schema.SchemaRegistry,
     actual: katamari.types.domain.ValId,
     expected: katamari.types.schema.Schema,
-    mut visiting: Vec<str>,
+    mut st: CheckState,
     depth: u32
 ) -> CheckResult {
     let v = arena.nodes[actual.index.to_u64()]
     if v.bits.is_never() { return .Ok }
-    if depth >= katamari.types.domain.MAX_DEPTH {
+    if depth >= MAX_CHECK_DEPTH {
         return match expected {
             .Any | .Infer => .Ok
-            _ => .Unsupported { reason: "schema nesting exceeded MAX_DEPTH" }
+            _ => .Unsupported { reason: "schema nesting exceeded MAX_CHECK_DEPTH" }
         }
     }
     match expected {
@@ -366,7 +483,13 @@ priv fn check_subtype_inner(
             }
             if min is .Some(mn) {
                 if !v.int_range.known || v.int_range.lo < mn {
-                    let bad = if v.int_range.known { "${v.int_range.lo}" } else { "${mn - 1}" }
+                    let bad = if v.int_range.known {
+                        "${v.int_range.lo}"
+                    } else if mn > std.i64.MIN {
+                        "${mn - 1}"
+                    } else {
+                        "-9223372036854775809"
+                    }
                     return .Mismatch {
                         reason: "integer may be below minimum $mn"
                         counterexample: bad
@@ -377,7 +500,13 @@ priv fn check_subtype_inner(
             }
             if max is .Some(mx) {
                 if !v.int_range.known || v.int_range.hi > mx {
-                    let bad = if v.int_range.known { "${v.int_range.hi}" } else { "${mx + 1}" }
+                    let bad = if v.int_range.known {
+                        "${v.int_range.hi}"
+                    } else if mx < std.i64.MAX {
+                        "${mx + 1}"
+                    } else {
+                        "9223372036854775808"
+                    }
                     return .Mismatch {
                         reason: "integer may exceed maximum $mx"
                         counterexample: bad
@@ -417,39 +546,44 @@ priv fn check_subtype_inner(
             if (v.bits.bits & katamari.types.domain.BIT_NIL) != 0 {
                 let non_nil_bits = katamari.types.domain.TypeBits.difference(v.bits, katamari.types.domain.TypeBits.nil())
                 let tmp = clone_arena_with_bits(arena, non_nil_bits, actual)
-                return check_subtype_inner(tmp.0, reg, tmp.1, inner.view(), mut visiting, depth + 1)
+                return check_subtype_inner(tmp.0, reg, tmp.1, inner.view(), mut st, depth + 1)
             }
-            check_subtype_inner(arena, reg, actual, inner.view(), mut visiting, depth + 1)
+            check_subtype_inner(arena, reg, actual, inner.view(), mut st, depth + 1)
         }
         .Or(branches) => {
             for b in branches {
-                if check_subtype_inner(arena, reg, actual, b, mut visiting, depth + 1) is .Ok {
+                if check_subtype_inner(arena, reg, actual, b, mut st, depth) is .Ok {
                     return .Ok
                 }
             }
-            // Also accept map unions when every alternative individually matches one branch.
-            if v.bits.bits == katamari.types.domain.BIT_MAP && v.maps is .Some(md) {
-                let all_ok = for alt in md.alts {
-                    let alt_ok = for b in branches {
-                        let resolved = match b {
-                            .Ref(rn) => reg.resolve_ref(rn)
-                            other => Option.Some(other.clone_val())
-                        }
-                        if resolved is .Some(.Map { closed, fields }) {
-                            if check_map_alt(arena, reg, alt, closed, fields.view_of(), mut visiting, depth + 1) is .Ok {
-                                break true
-                            }
+            // Decompose multi-family unions, bool singletons, and map alternatives across :or branches.
+            let copy = copy_arena_nodes(arena)
+            let slices = collect_union_slices(mut copy, actual)
+            if slices.len() > 1 {
+                let first_fail: Option<CheckResult> = .None
+                for sl in slices {
+                    let covered = for b in branches {
+                        if check_subtype_inner(copy, reg, sl, b, mut st, depth) is .Ok {
+                            break true
                         }
                     } else {
                         false
                     }
-                    if !alt_ok {
-                        break false
+                    if !covered {
+                        let ce = default_val_for_valtype(copy, sl, depth)
+                        first_fail = .Some(.Mismatch {
+                            reason: "value does not match any :or branch"
+                            counterexample: ce
+                            expected: katamari.types.schema.format_schema(expected)
+                            actual: katamari.types.domain.format(copy, sl)
+                        })
+                        break
                     }
-                } else {
-                    true
                 }
-                if all_ok { return .Ok }
+                match first_fail {
+                    .Some(err) => return err
+                    .None => return .Ok
+                }
             }
             mismatch_simple(arena, actual, expected, "value does not match any :or branch")
         }
@@ -466,7 +600,7 @@ priv fn check_subtype_inner(
                 }
             }
             for alt in md.alts {
-                let res = check_map_alt(arena, reg, alt, closed, fields.view_of(), mut visiting, depth + 1)
+                let res = check_map_alt(arena, reg, alt, closed, fields.view_of(), mut st, depth)
                 if !(res is .Ok) { return res }
             }
             .Ok
@@ -488,10 +622,15 @@ priv fn check_subtype_inner(
                 let ce = if cd.min_len == 0 {
                     "[]"
                 } else {
+                    let count = if cd.min_len > MAX_WITNESS_LEN { MAX_WITNESS_LEN } else { cd.min_len }
                     let ev = default_val_for_valtype(arena, cd.elem, depth + 1)
                     let parts: Vec<str> = []
-                    for _ in 0..cd.min_len { parts.push(ev.clone()) }
-                    "[${std.text.join(parts, " ")}]"
+                    for _ in 0..count { parts.push(ev.clone()) }
+                    if cd.min_len > MAX_WITNESS_LEN {
+                        "[${std.text.join(parts, " ")} ...]"
+                    } else {
+                        "[${std.text.join(parts, " ")}]"
+                    }
                 }
                 return .Mismatch {
                     reason: "vector length ${cd.min_len} may be less than minimum $min"
@@ -506,15 +645,23 @@ priv fn check_subtype_inner(
                     .None => true
                 }
                 if too_long {
+                    let ce = if mx < MAX_WITNESS_LEN {
+                        let ev = default_val_for_valtype(arena, cd.elem, depth + 1)
+                        let parts: Vec<str> = []
+                        for _ in 0..(mx + 1) { parts.push(ev.clone()) }
+                        "[${std.text.join(parts, " ")}]"
+                    } else {
+                        "[...length > $mx]"
+                    }
                     return .Mismatch {
                         reason: "vector length may exceed maximum $mx"
-                        counterexample: "[]"
+                        counterexample: ce
                         expected: katamari.types.schema.format_schema(expected)
                         actual: katamari.types.domain.format(arena, actual)
                     }
                 }
             }
-            let er = check_subtype_inner(arena, reg, cd.elem, elem.view(), mut visiting, depth + 1)
+            let er = check_subtype_inner(arena, reg, cd.elem, elem.view(), mut st, depth + 1)
             if er is .Mismatch { counterexample, .. } {
                 return .Mismatch {
                     reason: "vector element does not satisfy schema"
@@ -532,7 +679,7 @@ priv fn check_subtype_inner(
             let .Some(cd) = v.coll else {
                 return mismatch_simple(arena, actual, expected, "unrefined set does not prove element type")
             }
-            check_subtype_inner(arena, reg, cd.elem, elem.view(), mut visiting, depth + 1)
+            check_subtype_inner(arena, reg, cd.elem, elem.view(), mut st, depth + 1)
         }
         .Sequential(elem) => {
             let seq_bits = katamari.types.domain.TypeBits.union(
@@ -548,18 +695,22 @@ priv fn check_subtype_inner(
             let .Some(cd) = v.coll else {
                 return mismatch_simple(arena, actual, expected, "unrefined sequential does not prove element type")
             }
-            check_subtype_inner(arena, reg, cd.elem, elem.view(), mut visiting, depth + 1)
+            check_subtype_inner(arena, reg, cd.elem, elem.view(), mut st, depth + 1)
         }
         .Ref(name) => {
-            if visiting.contains(name) {
+            if st.visiting.contains(name) {
                 return .Unsupported { reason: "recursive schema reference '$name'" }
+            }
+            if st.ref_steps >= MAX_CHECK_REF_STEPS {
+                return .Unsupported { reason: "schema reference expansion exceeded limit at '$name'" }
             }
             let .Some(resolved) = reg.lookup(name) else {
                 return .Unsupported { reason: "unknown schema reference '$name'" }
             }
-            visiting.push(name.clone())
-            let res = check_subtype_inner(arena, reg, actual, resolved, mut visiting, depth + 1)
-            let _ = visiting.pop() ?? ""
+            st.ref_steps += 1
+            st.visiting.push(name.clone())
+            let res = check_subtype_inner(arena, reg, actual, resolved, mut st, depth)
+            let _ = st.visiting.pop() ?? ""
             res
         }
         .Fn { .. } => {
@@ -573,22 +724,12 @@ priv fn clone_arena_with_bits(
     bits: katamari.types.domain.TypeBits,
     base_id: katamari.types.domain.ValId
 ) -> (katamari.types.domain.TypeArena, katamari.types.domain.ValId) {
-    let nodes: Vec<katamari.types.domain.ValType> = []
-    for n in arena.nodes { nodes.push(n.clone_val()) }
-    let copy = katamari.types.domain.TypeArena {
-        nodes
-        never_id: arena.never_id
-        any_id: arena.any_id
-        nil_id: arena.nil_id
-        bool_id: arena.bool_id
-        int_id: arena.int_id
-        float_id: arena.float_id
-        string_id: arena.string_id
-        keyword_id: arena.keyword_id
-        symbol_id: arena.symbol_id
-    }
+    let copy = copy_arena_nodes(arena)
     let v = copy.nodes[base_id.index.to_u64()].clone_val()
     v.bits = bits
+    if (bits.bits & katamari.types.domain.BIT_BOOL) == 0 {
+        v.bool_mask = katamari.types.domain.BOOL_NONE
+    }
     let new_id = copy.intern(move v)
     (copy, new_id)
 }
@@ -599,8 +740,8 @@ pub fn check_subtype(
     actual: katamari.types.domain.ValId,
     expected: katamari.types.schema.Schema
 ) -> CheckResult {
-    let visiting: Vec<str> = []
-    check_subtype_inner(arena, reg, actual, expected, mut visiting, 0)
+    let st = CheckState { visiting: [], ref_steps: 0 }
+    check_subtype_inner(arena, reg, actual, expected, mut st, 0)
 }
 
 pub fn synthesize_counterexample(
@@ -633,7 +774,11 @@ pub fn synthesize_order_counterexample(
                     let bad = match f.schema {
                         .Vector { .. } => "[]"
                         .Maybe(_) => "nil"
-                        .Int { min, .. } => if min is .Some(mn) { "${mn - 1}" } else { "0" }
+                        .Int { min, .. } => if min is .Some(mn) {
+                            if mn > std.i64.MIN { "${mn - 1}" } else { "-9223372036854775809" }
+                        } else {
+                            "0"
+                        }
                         .String => "nil"
                         _ => "nil"
                     }
@@ -748,7 +893,7 @@ pub fn solve_hole(
     let suggestions: Vec<str> = []
     if req.input_arg is .Some(arg_id) {
         let v = arena.nodes[arg_id.index.to_u64()]
-        if v.maps is .Some(md) && !md.alts.is_empty() {
+        if v.bits.bits == katamari.types.domain.BIT_MAP && v.maps is .Some(md) && !md.alts.is_empty() {
             let first_alt = md.alts[0]
             for e in first_alt.entries {
                 if e.state is .Required(fv) {
