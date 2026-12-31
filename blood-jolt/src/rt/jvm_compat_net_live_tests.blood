@@ -1,0 +1,489 @@
+namespace jolt.rt.tests_jvm_compat_net_live
+
+// Deterministic offline loopback regression tests for Epic #49 Audit 3 §3.3
+// live java.net APIs backed by std.sys.Net and std.sys.Dns:
+//   - InetAddress live DNS (getByName, getAllByName, getLocalHost, UnknownHostException)
+//   - ServerSocket & Socket (bind, options, accept, connect, timeouts, cross-domain future/Thread)
+//   - Streaming SocketInputStream / SocketOutputStream with BufferedReader, InputStreamReader,
+//     PrintWriter, clojure.java.io/{reader,writer,copy}, slurp, shutdownInput/shutdownOutput
+//   - HttpURLConnection (GET/POST/PUT/DELETE/HEAD/OPTIONS/PATCH, headers, Content-Length,
+//     Transfer-Encoding: chunked, Connection: close, 404/500 errorStream, 302/307 redirects,
+//     read timeout, URL.openStream, slurp, https UnsupportedOperationException)
+
+priv fn run_net_mc(src: str, use_jit: bool) -> str needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process,
+    std.sys.Net, std.sys.Dns, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe
+} {
+    match jolt.rt.domain_pool.eval_multicore_source(src, use_jit) {
+        .Ok(r) => r.value_str
+        .Err(msg) => {
+            dbg(msg)
+            assert false
+            ""
+        }
+    }
+}
+
+test "jolt_net_live_dns_and_exception_hierarchy" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (import '[java.net InetAddress Inet4Address Inet6Address InetSocketAddress
+                           UnknownHostException SocketException ConnectException
+                           BindException SocketTimeoutException ProtocolException]
+                '[java.io IOException InterruptedIOException])
+        (let [lo (InetAddress/getByName "localhost")
+              nil-lo (InetAddress/getByName nil)
+              empty-lo (InetAddress/getByName "")
+              v4 (InetAddress/getByName "127.0.0.1")
+              v6 (InetAddress/getByName "::1")
+              all-lo (InetAddress/getAllByName "localhost")
+              lh (InetAddress/getLocalHost)
+              bad-host (try (InetAddress/getByName "nonexistent.jolt-offline.invalid")
+                            :unexpected
+                            (catch UnknownHostException e [(instance? IOException e) true]))
+              bad-all (try (InetAddress/getAllByName "nonexistent.jolt-offline.invalid")
+                           :unexpected
+                           (catch UnknownHostException _ :uhe))
+              bad-addr (try (InetAddress/getByAddress (byte-array [1 2 3]))
+                            :unexpected
+                            (catch UnknownHostException _ :uhe))
+              isa-unres (InetSocketAddress. "nonexistent.jolt-offline.invalid" 8080)
+              isa-lo (InetSocketAddress. "localhost" 9090)
+              hier [(isa? UnknownHostException IOException)
+                    (isa? SocketException IOException)
+                    (isa? ConnectException SocketException)
+                    (isa? ConnectException IOException)
+                    (isa? BindException SocketException)
+                    (isa? BindException IOException)
+                    (isa? SocketTimeoutException InterruptedIOException)
+                    (isa? SocketTimeoutException IOException)
+                    (isa? ProtocolException IOException)]]
+          [(.getHostAddress lo)
+           (= lo nil-lo)
+           (= lo empty-lo)
+           (str v4)
+           (.getHostAddress v6)
+           (>= (alength all-lo) 1)
+           (instance? InetAddress lh)
+           (pos? (count (.getHostAddress lh)))
+           bad-host
+           bad-all
+           bad-addr
+           (.isUnresolved isa-unres)
+           (nil? (.getAddress isa-unres))
+           (.isUnresolved isa-lo)
+           (.getHostAddress (.getAddress isa-lo))
+           hier])
+        """
+        let expected = "[\"127.0.0.1\" true true \"/127.0.0.1\" \"0:0:0:0:0:0:0:1\" true true true [true true] :uhe :uhe true true false \"127.0.0.1\" [true true true true true true true true true]]"
+        assert run_net_mc(src, false) == expected
+        assert run_net_mc(src, true) == expected
+    } } }
+}
+
+test "jolt_net_live_tcp_echo_wrappers_and_options" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (import '[java.net ServerSocket Socket InetAddress InetSocketAddress
+                           SocketTimeoutException SocketException ConnectException]
+                '[java.io BufferedReader InputStreamReader PrintWriter])
+
+        (let [;; 1. Unbound ServerSocket -> options -> explicit bind -> accept in future
+              ss (ServerSocket.)
+              unbound-state [(.isBound ss) (.isClosed ss) (.getLocalPort ss) (nil? (.getInetAddress ss)) (nil? (.getLocalSocketAddress ss))]
+              _ (.setReuseAddress ss true)
+              _ (.setSoTimeout ss 5000)
+              opts-before [(.getReuseAddress ss) (.getSoTimeout ss)]
+              _ (.bind ss (InetSocketAddress. "127.0.0.1" 0))
+              port (.getLocalPort ss)
+              bound-state [(.isBound ss) (pos? port) (.getHostAddress (.getInetAddress ss)) (= port (.getPort (.getLocalSocketAddress ss)))]
+
+              srv (future
+                    (with-open [c (.accept ss)
+                                br (BufferedReader. (InputStreamReader. (.getInputStream c) "UTF-8"))
+                                pw (PrintWriter. (.getOutputStream c) true)]
+                      (let [line1 (.readLine br)
+                            _ (.println pw (str "ECHO1:" line1))
+                            line2 (.readLine br)
+                            _ (.println pw (str "ECHO2:" line2))]
+                        [line1 line2])))
+
+              client-res
+              (with-open [sock (Socket.)]
+                (let [pre [(.isConnected sock) (.isBound sock) (.isClosed sock) (.getPort sock) (.getLocalPort sock)]]
+                  (.setTcpNoDelay sock true)
+                  (.setSoTimeout sock 5000)
+                  (.connect sock (InetSocketAddress. "127.0.0.1" port) 5000)
+                  (let [r (clojure.java.io/reader sock)
+                        w (clojure.java.io/writer sock)]
+                    (.write w "ping\n")
+                    (.flush w)
+                    (let [r1 (.readLine r)]
+                      (.write w "pong\n")
+                      (.flush w)
+                      (let [r2 (.readLine r)]
+                        [pre
+                         [(.isConnected sock) (.isBound sock) (.isClosed sock)
+                          (= port (.getPort sock)) (pos? (.getLocalPort sock))
+                          (.getTcpNoDelay sock) (.getSoTimeout sock)
+                          (.getHostAddress (.getInetAddress sock))
+                          (= port (.getPort (.getRemoteSocketAddress sock)))
+                          (= (.getLocalPort sock) (.getPort (.getLocalSocketAddress sock)))]
+                         r1 r2])))))
+              srv-res @srv
+              _ (.close ss)
+              closed-state [(.isBound ss) (.isClosed ss) (= port (.getLocalPort ss))]]
+          [unbound-state opts-before bound-state client-res srv-res closed-state])
+        """
+        let expected = "[[false false -1 true true] [true 5000] [true true \"127.0.0.1\" true] [[false false false 0 -1] [true true false true true true 5000 \"127.0.0.1\" true true] \"ECHO1:ping\" \"ECHO2:pong\"] [\"ping\" \"pong\"] [true true true]]"
+        assert run_net_mc(src, false) == expected
+        assert run_net_mc(src, true) == expected
+    } } }
+}
+
+test "jolt_net_live_tcp_half_close_slurp_copy_and_errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (import '[java.net ServerSocket Socket InetAddress InetSocketAddress
+                           SocketTimeoutException SocketException ConnectException BindException
+                           UnknownHostException])
+
+        (let [;; 1. Half-close (shutdownOutput) + slurp + io/copy + (Socket. inetAddr port) + Thread
+              ss (ServerSocket. 0 16 (InetAddress/getByName "127.0.0.1"))
+              port (.getLocalPort ss)
+              srv-res (promise)
+              t (Thread. (fn []
+                           (with-open [c (.accept ss)]
+                             (let [req (slurp c)]
+                               (clojure.java.io/copy (str "GOT:" req) (.getOutputStream c))
+                               (.shutdownOutput c)
+                               (deliver srv-res req)))))
+              _ (.start t)
+              client-reply (with-open [sock (Socket. (InetAddress/getByName "127.0.0.1") port)]
+                             (clojure.java.io/copy "hello-half-close" (.getOutputStream sock))
+                             (.shutdownOutput sock)
+                             (let [resp (slurp (.getInputStream sock))]
+                               [resp (.isOutputShutdown sock)]))
+              _ (.join t)
+              _ (.close ss)
+
+              ;; 2. ServerSocket.accept timeout -> SocketTimeoutException
+              accept-to (with-open [ss2 (ServerSocket. 0)]
+                          (.setSoTimeout ss2 60)
+                          (try (.accept ss2)
+                               :unexpected
+                               (catch SocketTimeoutException _ :accept-timeout)))
+
+              ;; 3. ServerSocket closed while accepting on worker -> SocketException
+              accept-closed (let [ss3 (ServerSocket. 0)
+                                  started (promise)
+                                  f (future
+                                      (deliver started true)
+                                      (try (.accept ss3)
+                                           :unexpected
+                                           (catch SocketException _ :accept-closed)))]
+                              @started
+                              (Thread/sleep 40)
+                              (.close ss3)
+                              @f)
+
+              ;; 4. Socket read timeout -> SocketTimeoutException
+              read-to (with-open [ss4 (ServerSocket. 0)]
+                        (let [p4 (.getLocalPort ss4)
+                              hold (promise)
+                              srv4 (future
+                                     (with-open [c (.accept ss4)]
+                                       @hold
+                                       :done))]
+                          (try
+                            (with-open [c4 (Socket. "127.0.0.1" p4)]
+                              (.setSoTimeout c4 60)
+                              (try (.read (.getInputStream c4))
+                                   :unexpected
+                                   (catch SocketTimeoutException _ :read-timeout)))
+                            (finally
+                              (deliver hold true)
+                              @srv4))))
+
+              ;; 5. ConnectException on refused port (bind ephemeral port then close it)
+              dead-port (let [tmp (ServerSocket. 0)
+                              p (.getLocalPort tmp)]
+                          (.close tmp)
+                          p)
+              conn-refused (try (Socket. "127.0.0.1" dead-port)
+                                :unexpected
+                                (catch ConnectException _ :conn-refused))
+
+              ;; 6. BindException when binding same addr:port twice with reuseAddress=false
+              bind-err (with-open [s-a (ServerSocket.)]
+                         (.setReuseAddress s-a false)
+                         (.bind s-a (InetSocketAddress. "127.0.0.1" 0))
+                         (let [pa (.getLocalPort s-a)]
+                           (try
+                             (with-open [s-b (ServerSocket.)]
+                               (.setReuseAddress s-b false)
+                               (.bind s-b (InetSocketAddress. "127.0.0.1" pa))
+                               :unexpected)
+                             (catch BindException _ :bind-err))))
+
+              ;; 7. Connecting to unresolved InetSocketAddress throws UnknownHostException
+              unres-err (with-open [s-u (Socket.)]
+                          (try (.connect s-u (InetSocketAddress/createUnresolved "no-such-host.jolt.invalid" 80))
+                               :unexpected
+                               (catch UnknownHostException _ :uhe)))]
+          [@srv-res client-reply accept-to accept-closed read-to conn-refused bind-err unres-err])
+        """
+        let expected = "[\"hello-half-close\" [\"GOT:hello-half-close\" true] :accept-timeout :accept-closed :read-timeout :conn-refused :bind-err :uhe]"
+        assert run_net_mc(src, false) == expected
+        assert run_net_mc(src, true) == expected
+    } } }
+}
+
+test "jolt_net_live_http_url_connection_and_open_stream" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (import '[java.net ServerSocket URL URLConnection HttpURLConnection ProtocolException SocketTimeoutException]
+                '[java.io BufferedReader InputStreamReader IOException FileNotFoundException])
+
+        (defn- read-http-req [sock]
+          (let [is (.getInputStream sock)
+                buf (java.io.ByteArrayOutputStream.)]
+            (loop [tail []]
+              (let [b (.read is)]
+                (if (neg? b)
+                  nil
+                  (do
+                    (.write buf b)
+                    (let [nt (let [t (conj tail b)]
+                               (if (> (count t) 4) (subvec t (- (count t) 4)) t))]
+                      (if (= nt [13 10 13 10])
+                        (let [hdr-str (String. (.toByteArray buf) "UTF-8")
+                              lines (clojure.string/split hdr-str #"\r\n")
+                              [method path _] (clojure.string/split (first lines) #" ")
+                              hdrs (into {}
+                                         (for [ln (rest lines)
+                                               :when (clojure.string/includes? ln ":")]
+                                           (let [idx (.indexOf ln ":")]
+                                             [(clojure.string/lower-case (clojure.string/trim (subs ln 0 idx)))
+                                              (clojure.string/trim (subs ln (inc idx)))])))
+                              cl (if-let [s (get hdrs "content-length")] (Long/parseLong s) 0)
+                              body-bytes (if (pos? cl) (.readNBytes is cl) (byte-array 0))
+                              body (String. body-bytes "UTF-8")]
+                          {:method method :path path :headers hdrs :body body})
+                        (recur nt)))))))))
+
+        (defn- send-raw [sock text]
+          (let [os (.getOutputStream sock)]
+            (.write os (.getBytes text "UTF-8"))
+            (.flush os)))
+
+        (let [ss (ServerSocket. 0)
+              port (.getLocalPort ss)
+              base (str "http://127.0.0.1:" port)
+              done (atom false)
+              srv (future
+                    (while (not @done)
+                      (try
+                        (with-open [c (.accept ss)]
+                          (when-let [{:keys [method path headers body]} (read-http-req c)]
+                            (cond
+                              (= path "/hello")
+                              (let [msg (str "hi " (get headers "x-custom") " " (get headers "x-multi"))
+                                    bs (.getBytes msg "UTF-8")]
+                                (send-raw c (str "HTTP/1.1 200 OK\r\n"
+                                                 "Content-Type: text/plain; charset=utf-8\r\n"
+                                                 "X-Resp: yes\r\n"
+                                                 "Content-Length: " (alength bs) "\r\n"
+                                                 "Connection: close\r\n\r\n"
+                                                 msg)))
+
+                              (= path "/echo")
+                              (let [msg (str method ":" (get headers "content-type") ":" body)
+                                    bs (.getBytes msg "UTF-8")]
+                                (send-raw c (str "HTTP/1.1 201 Created\r\n"
+                                                 "Content-Type: text/plain\r\n"
+                                                 "Content-Length: " (alength bs) "\r\n"
+                                                 "Connection: close\r\n\r\n"
+                                                 msg)))
+
+                              (= path "/head")
+                              (send-raw c (str "HTTP/1.1 200 OK\r\n"
+                                               "Content-Type: text/plain\r\n"
+                                               "Content-Length: 9999\r\n"
+                                               "Connection: close\r\n\r\n"))
+
+                              (= path "/chunked")
+                              (send-raw c (str "HTTP/1.1 200 OK\r\n"
+                                               "Content-Type: text/plain\r\n"
+                                               "Transfer-Encoding: chunked\r\n"
+                                               "Connection: close\r\n\r\n"
+                                               "5\r\nHello\r\n"
+                                               "7\r\n, chunk\r\n"
+                                               "1\r\n!\r\n"
+                                               "0\r\n\r\n"))
+
+                              (= path "/close-delim")
+                              (send-raw c (str "HTTP/1.1 200 OK\r\n"
+                                               "Content-Type: text/plain\r\n"
+                                               "Connection: close\r\n\r\n"
+                                               "until-eof-body"))
+
+                              (= path "/redir-302")
+                              (send-raw c (str "HTTP/1.1 302 Found\r\n"
+                                               "Location: /final\r\n"
+                                               "Content-Length: 0\r\n"
+                                               "Connection: close\r\n\r\n"))
+
+                              (= path "/redir-307")
+                              (send-raw c (str "HTTP/1.1 307 Temporary Redirect\r\n"
+                                               "Location: /echo\r\n"
+                                               "Content-Length: 0\r\n"
+                                               "Connection: close\r\n\r\n"))
+
+                              (= path "/final")
+                              (send-raw c (str "HTTP/1.1 200 OK\r\n"
+                                               "Content-Length: 10\r\n"
+                                               "Connection: close\r\n\r\n"
+                                               "redirected"))
+
+                              (= path "/not-found")
+                              (send-raw c (str "HTTP/1.1 404 Not Found\r\n"
+                                               "Content-Length: 11\r\n"
+                                               "Connection: close\r\n\r\n"
+                                               "missing-404"))
+
+                              (= path "/boom")
+                              (send-raw c (str "HTTP/1.1 500 Internal Server Error\r\n"
+                                               "Content-Length: 10\r\n"
+                                               "Connection: close\r\n\r\n"
+                                               "server-500"))
+
+                              (= path "/slow")
+                              (do (Thread/sleep 250)
+                                  (send-raw c "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow")))))
+                        (catch SocketException _ nil))))]
+          (try
+            (let [;; 1. GET with headers + response inspection
+                  c1 (.openConnection (URL. (str base "/hello")))
+                  is-http [(instance? HttpURLConnection c1) (instance? URLConnection c1)]
+                  _ (.setRequestProperty c1 "X-Custom" "old")
+                  _ (.setRequestProperty c1 "X-Custom" "val1")
+                  _ (.addRequestProperty c1 "X-Multi" "m1")
+                  _ (.setConnectTimeout c1 3000)
+                  _ (.setReadTimeout c1 3000)
+                  req-props [(.getRequestMethod c1) (.getRequestProperty c1 "X-Custom")
+                             (count (.get (.getRequestProperties c1) "X-Custom"))
+                             (.getDoInput c1) (.getDoOutput c1) (.getInstanceFollowRedirects c1)]
+                  rc1 (.getResponseCode c1)
+                  rm1 (.getResponseMessage c1)
+                  hdr0 (.getHeaderField c1 0)
+                  ct1 (.getContentType c1)
+                  xr1 (.getHeaderField c1 "x-resp")
+                  cl1 [(.getContentLength c1) (.getContentLengthLong c1)]
+                  body1 (slurp (.getInputStream c1))
+                  err1 (.getErrorStream c1)
+                  _ (.disconnect c1)
+
+                  ;; 2. POST with doOutput + getOutputStream
+                  c2 (.openConnection (URL. (str base "/echo")))
+                  _ (.setRequestMethod c2 "POST")
+                  _ (.setDoOutput c2 true)
+                  _ (.setRequestProperty c2 "Content-Type" "application/json")
+                  _ (with-open [os (.getOutputStream c2)]
+                      (.write os (.getBytes "k=1" "UTF-8")))
+                  post-res [(.getResponseCode c2) (.getResponseMessage c2) (slurp (.getInputStream c2))]
+
+                  ;; 3. PUT, DELETE, PATCH, OPTIONS, HEAD, invalid method
+                  c-put (.openConnection (URL. (str base "/echo")))
+                  _ (.setRequestMethod c-put "PUT")
+                  _ (.setDoOutput c-put true)
+                  _ (with-open [os (.getOutputStream c-put)] (.write os (.getBytes "put-data" "UTF-8")))
+                  put-body (slurp (.getInputStream c-put))
+
+                  c-del (.openConnection (URL. (str base "/echo")))
+                  _ (.setRequestMethod c-del "DELETE")
+                  del-body (slurp (.getInputStream c-del))
+
+                  c-opt (.openConnection (URL. (str base "/echo")))
+                  _ (.setRequestMethod c-opt "OPTIONS")
+                  opt-body (slurp (.getInputStream c-opt))
+
+                  c-pat (.openConnection (URL. (str base "/echo")))
+                  _ (.setRequestMethod c-pat "PATCH")
+                  _ (.setDoOutput c-pat true)
+                  _ (with-open [os (.getOutputStream c-pat)] (.write os (.getBytes "p1" "UTF-8")))
+                  pat-body (slurp (.getInputStream c-pat))
+
+                  c-head (.openConnection (URL. (str base "/head")))
+                  _ (.setRequestMethod c-head "HEAD")
+                  head-res [(.getResponseCode c-head) (.getContentLength c-head) (slurp (.getInputStream c-head))]
+                  hdr-map-ok (let [hf (.getHeaderFields c1)]
+                               [(vec (.get hf nil)) (vec (.get hf "X-Resp"))])
+
+                  bad-method (let [cb (.openConnection (URL. (str base "/hello")))]
+                               (try (.setRequestMethod cb "BOGUS")
+                                    :unexpected
+                                    (catch ProtocolException _ :proto-err)))
+
+                  ;; 4. Transfer-Encoding: chunked & Connection: close
+                  chunked-body (slurp (URL. (str base "/chunked")))
+                  close-body (slurp (str base "/close-delim"))
+                  open-stream-body (with-open [is (.openStream (URL. (str base "/final")))
+                                               br (BufferedReader. (InputStreamReader. is "UTF-8"))]
+                                     (.readLine br))
+
+                  ;; 5. Redirects: 302 follow vs no-follow, 307 preserves POST body
+                  redir-follow (slurp (URL. (str base "/redir-302")))
+                  c-nofol (.openConnection (URL. (str base "/redir-302")))
+                  _ (.setInstanceFollowRedirects c-nofol false)
+                  redir-nofol [(.getResponseCode c-nofol) (.getHeaderField c-nofol "Location")]
+
+                  c-307 (.openConnection (URL. (str base "/redir-307")))
+                  _ (.setRequestMethod c-307 "POST")
+                  _ (.setDoOutput c-307 true)
+                  _ (.setRequestProperty c-307 "Content-Type" "text/plain")
+                  _ (with-open [os (.getOutputStream c-307)] (.write os (.getBytes "kept" "UTF-8")))
+                  redir-307 [(.getResponseCode c-307) (slurp (.getInputStream c-307))]
+
+                  ;; 6. 404 (FileNotFoundException + errorStream) & 500 (IOException + errorStream)
+                  c404 (.openConnection (URL. (str base "/not-found")))
+                  r404 [(.getResponseCode c404)
+                        (try (.getInputStream c404) :unexpected (catch FileNotFoundException _ :fnf))
+                        (slurp (.getErrorStream c404))]
+
+                  c500 (.openConnection (URL. (str base "/boom")))
+                  r500 [(.getResponseCode c500)
+                        (try (.getInputStream c500) :unexpected (catch IOException _ :ioe))
+                        (slurp (.getErrorStream c500))]
+
+                  ;; 7. Read timeout on slow server
+                  c-slow (.openConnection (URL. (str base "/slow")))
+                  _ (.setReadTimeout c-slow 60)
+                  slow-res (try (.getResponseCode c-slow)
+                                :unexpected
+                                (catch SocketTimeoutException _ :read-to))
+
+                  ;; 8. HTTPS clearly reports UnsupportedOperationException (Blood std.sys has no TLS client)
+                  https-res (try (.openStream (URL. "https://127.0.0.1:443/"))
+                                 :unexpected
+                                 (catch UnsupportedOperationException _ :https-unsupported))]
+              [is-http req-props rc1 rm1 hdr0 ct1 xr1 cl1 body1 (nil? err1)
+               HttpURLConnection/HTTP_OK hdr-map-ok
+               post-res put-body del-body opt-body pat-body head-res bad-method
+               chunked-body close-body open-stream-body
+               redir-follow redir-nofol redir-307
+               r404 r500 slow-res https-res])
+            (finally
+              (reset! done true)
+              (.close ss)
+              @srv)))
+        """
+        let expected = "[[true true] [\"GET\" \"val1\" 1 true false true] 200 \"OK\" \"HTTP/1.1 200 OK\" \"text/plain; charset=utf-8\" \"yes\" [10 10] \"hi val1 m1\" true 200 [[\"HTTP/1.1 200 OK\"] [\"yes\"]] [201 \"Created\" \"POST:application/json:k=1\"] \"PUT::put-data\" \"DELETE::\" \"OPTIONS::\" \"PATCH::p1\" [200 9999 \"\"] :proto-err \"Hello, chunk!\" \"until-eof-body\" \"redirected\" \"redirected\" [302 \"/final\"] [201 \"POST:text/plain:kept\"] [404 :fnf \"missing-404\"] [500 :ioe \"server-500\"] :read-to :https-unsupported]"
+        assert run_net_mc(src, false) == expected
+        assert run_net_mc(src, true) == expected
+    } } }
+}

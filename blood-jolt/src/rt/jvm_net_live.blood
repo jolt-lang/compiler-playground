@@ -1,0 +1,2847 @@
+namespace jolt.rt.jvm_net_live
+
+// Live java.net networking backed by Blood's std.sys.Net and std.sys.Dns (Epic #49 Audit 3 §3.3):
+//   - InetAddress live DNS (getByName, getAllByName, getLocalHost) & InetSocketAddress(host, port)
+//   - ServerSocket & Socket + streaming SocketInputStream / SocketOutputStream
+//     (cross-domain safe via refcounted std.hot.box_new_shared handles)
+//   - HttpURLConnection & HTTP URL.openConnection / URL.openStream
+//     (HTTP/1.1 Content-Length, Transfer-Encoding: chunked, Connection: close, redirects)
+//
+// Note on HTTPS: Blood's std.sys does not include a TLS client layer (only std.sys.TlsRoots
+// for root certificates), so https:// connections fail cleanly with UnsupportedOperationException.
+
+pub const NET_HANDLE_SERVER_SOCKET: u32 = 1
+pub const NET_HANDLE_SOCKET: u32 = 2
+
+// ============================================================================
+// Cross-domain socket state boxes (std.hot.box_new_shared)
+// ============================================================================
+
+pub struct ServerSocketBox {
+    pub raw_fd: i32
+    pub bound: bool
+    pub closed: bool
+    pub reuse_addr: bool
+    pub backlog: i32
+    pub so_timeout_ms: i32
+    pub local_ip: Vec<u8>
+    pub local_is_v6: bool
+    pub local_host: Option<str>
+    pub local_port: i32
+    pub in_flight: u32
+    pub ref_count: u32
+}
+
+pub struct SocketBox {
+    pub raw_fd: i32
+    pub connected: bool
+    pub bound: bool
+    pub closed: bool
+    pub input_shutdown: bool
+    pub output_shutdown: bool
+    pub so_timeout_ms: i32
+    pub tcp_no_delay: bool
+    pub local_ip: Vec<u8>
+    pub local_is_v6: bool
+    pub local_port: i32
+    pub remote_ip: Vec<u8>
+    pub remote_is_v6: bool
+    pub remote_host: Option<str>
+    pub remote_port: i32
+    pub in_flight: u32
+    pub ref_count: u32
+}
+
+pub struct HttpUrlConnData {
+    pub url_val: jolt.vm.value.JVal
+    pub protocol: str
+    pub host: str
+    pub port: i32
+    pub path: str
+    pub query: Option<str>
+    pub file: str
+    pub method: str
+    pub req_headers: Vec<(str, str)>
+    pub do_output: bool
+    pub do_input: bool
+    pub connect_timeout_ms: i32
+    pub read_timeout_ms: i32
+    pub follow_redirects: bool
+    pub connected: bool
+    pub executed: bool
+    pub disconnected: bool
+    pub req_body_stream: jolt.vm.value.JVal
+    pub status_line: str
+    pub response_code: i32
+    pub response_message: Option<str>
+    pub resp_headers: Vec<(str, str)>
+    pub resp_body: Vec<u8>
+    pub resp_in_stream: jolt.vm.value.JVal
+    pub err_stream: jolt.vm.value.JVal
+}
+
+priv fn claim_ss(handle: u64) -> ServerSocketBox {
+    loop {
+        match std.hot.try_box_claim<ServerSocketBox>(handle) {
+            .Claimed { value } => return move value
+            .Busy => continue
+            .Invalid => {
+                assert false
+                return ServerSocketBox {
+                    raw_fd: -1i32, bound: false, closed: true, reuse_addr: true, backlog: 50i32,
+                    so_timeout_ms: 0i32, local_ip: [], local_is_v6: false, local_host: .None,
+                    local_port: -1i32, in_flight: 0u32, ref_count: 0u32
+                }
+            }
+        }
+    }
+}
+
+priv fn claim_sock(handle: u64) -> SocketBox {
+    loop {
+        match std.hot.try_box_claim<SocketBox>(handle) {
+            .Claimed { value } => return move value
+            .Busy => continue
+            .Invalid => {
+                assert false
+                return SocketBox {
+                    raw_fd: -1i32, connected: false, bound: false, closed: true,
+                    input_shutdown: true, output_shutdown: true, so_timeout_ms: 0i32,
+                    tcp_no_delay: false, local_ip: [], local_is_v6: false, local_port: -1i32,
+                    remote_ip: [], remote_is_v6: false, remote_host: .None, remote_port: 0i32,
+                    in_flight: 0u32, ref_count: 0u32
+                }
+            }
+        }
+    }
+}
+
+pub fn retain_server_socket_handle(handle: u64) {
+    if handle == 0u64 { return }
+    let st = claim_ss(handle)
+    st.ref_count += 1u32
+    std.hot.box_put(handle, move st)
+}
+
+pub fn release_server_socket_handle(handle: u64) {
+    if handle == 0u64 { return }
+    let st = claim_ss(handle)
+    if st.ref_count > 1u32 {
+        st.ref_count -= 1u32
+        std.hot.box_put(handle, move st)
+        return
+    }
+    st.ref_count = 0u32
+    std.hot.box_put(handle, move st)
+    std.hot.box_drop<ServerSocketBox>(handle)
+}
+
+pub fn retain_socket_handle(handle: u64) {
+    if handle == 0u64 { return }
+    let st = claim_sock(handle)
+    st.ref_count += 1u32
+    std.hot.box_put(handle, move st)
+}
+
+pub fn release_socket_handle(handle: u64) {
+    if handle == 0u64 { return }
+    let st = claim_sock(handle)
+    if st.ref_count > 1u32 {
+        st.ref_count -= 1u32
+        std.hot.box_put(handle, move st)
+        return
+    }
+    st.ref_count = 0u32
+    std.hot.box_put(handle, move st)
+    std.hot.box_drop<SocketBox>(handle)
+}
+
+pub fn get_net_handle(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(u32, u64)> {
+    if !v.is_obj() { return .None }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    if heap.objs[u].obj is .JvmObj { kind, shared_array, .. } {
+        if shared_array != 0u64 {
+            return .Some((kind, shared_array))
+        }
+    }
+    .None
+}
+
+priv fn alloc_net_jvm_obj(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    class_id: u32,
+    kind: u32,
+    handle_tag: u32,
+    handle: u64
+) -> jolt.vm.value.JVal {
+    let slot = if (try store.ext.free_net_handles.pop()) is .Ok(idx) {
+        store.ext.net_handles[idx.to_u64()] = (handle_tag, handle)
+        idx
+    } else {
+        let idx = store.ext.net_handles.len().to_u32()
+        store.ext.net_handles.push((handle_tag, handle))
+        idx
+    }
+    jolt.vm.heap.alloc_obj(mut heap, .JvmObj { class_id, kind, payload_idx: slot, shared_array: handle })
+}
+
+// ============================================================================
+// Common argument, address, and error-mapping helpers
+// ============================================================================
+
+priv fn arg_i64(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<i64, str> {
+    if v.is_nil() { return .Err("NullPointerException") }
+    match jolt.vm.ops.as_i64_exact(heap, v) {
+        .Some(n) => .Ok(n)
+        .None => .Err("ClassCastException: expected integer")
+    }
+}
+
+priv fn arg_str(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Result<str, str> {
+    if v.is_nil() { return .Err("NullPointerException") }
+    if v.is_string() {
+        return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    .Ok(jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, v))
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src { out.push(b) }
+    move out
+}
+
+priv fn copy_bytes_from_byte_array(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<Vec<u8>, str> {
+    if v.is_nil() { return .Err("NullPointerException") }
+    let .Some((cid, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) else {
+        return .Err("ClassCastException: expected byte[]")
+    }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && p.to_u64() < heap.nio.byte_arrays.len() {
+        return .Ok(clone_u8_vec(heap.nio.byte_arrays[p.to_u64()]))
+    }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_SHARED_ARRAY && cid == jolt.rt.jvm_classes.CLS_BYTE_ARRAY {
+        let .JvmObj { shared_array, .. } = heap.objs[v.as_obj_id().to_u64()].obj else {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        return .Ok(jolt.rt.shared_arrays.copy<u8>(shared_array))
+    }
+    .Err("ClassCastException: expected byte[]")
+}
+
+priv fn byte_array_len(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u64, str> {
+    if v.is_nil() { return .Err("NullPointerException") }
+    let .Some((cid, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) else {
+        return .Err("ClassCastException: expected byte[]")
+    }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && p.to_u64() < heap.nio.byte_arrays.len() {
+        return .Ok(heap.nio.byte_arrays[p.to_u64()].len())
+    }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_SHARED_ARRAY && cid == jolt.rt.jvm_classes.CLS_BYTE_ARRAY {
+        return .Ok(p.to_u64())
+    }
+    .Err("ClassCastException: expected byte[]")
+}
+
+priv fn write_into_byte_array(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, off: u64, src: [u8]) -> Result<(), str> {
+    let .Some((cid, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) else {
+        return .Err("ClassCastException: expected byte[]")
+    }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && p.to_u64() < heap.nio.byte_arrays.len() {
+        let u = p.to_u64()
+        for i in 0..src.len() {
+            heap.nio.byte_arrays[u][off + i] = src[i]
+        }
+        return .Ok(())
+    }
+    if k == jolt.rt.jvm_nio_util.JVM_KIND_SHARED_ARRAY && cid == jolt.rt.jvm_classes.CLS_BYTE_ARRAY {
+        let .JvmObj { shared_array, .. } = heap.objs[v.as_obj_id().to_u64()].obj else {
+            return .Err("ClassCastException: expected byte[]")
+        }
+        let buf = jolt.rt.shared_arrays.claim<u8>(shared_array)
+        for i in 0..src.len() {
+            buf[off + i] = src[i]
+        }
+        std.hot.box_put(shared_array, move buf)
+        return .Ok(())
+    }
+    .Err("ClassCastException: expected byte[]")
+}
+
+priv fn socket_addr_from_bytes(bs: [u8], is_v6: bool, port: u16) -> Result<std.sys.SocketAddr, str> {
+    if !is_v6 && bs.len() == 4 {
+        let ip = std.sys.Ipv4Addr.from_octets([bs[0], bs[1], bs[2], bs[3]])
+        return .Ok(std.sys.SocketAddr.v4(ip, port))
+    }
+    if is_v6 && bs.len() == 16 {
+        let oct: [u8; 16] = [
+            bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7],
+            bs[8], bs[9], bs[10], bs[11], bs[12], bs[13], bs[14], bs[15]
+        ]
+        let ip = std.sys.Ipv6Addr.from_octets(oct)
+        return .Ok(std.sys.SocketAddr.v6(ip, port))
+    }
+    .Err("SocketException: invalid IP address length")
+}
+
+priv fn ip_bytes_from_str(s: str) -> Option<(Vec<u8>, bool)> {
+    let cleaned = if s.starts_with("[") && s.ends_with("]") && s.len() >= 2 {
+        let v: view str = s[1..(s.len() - 1)]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+    let ip_res = try std.sys.IpAddr.parse(cleaned)
+    match ip_res {
+        .Ok(ip) => match ip {
+            .V4(v4) => {
+                let oct = v4.octets()
+                .Some(([oct[0], oct[1], oct[2], oct[3]], false))
+            }
+            .V6(v6) => {
+                let oct = v6.octets()
+                let bs: Vec<u8> = Vec.with_capacity(16)
+                for i in 0..16 { bs.push(oct[i]) }
+                .Some((move bs, true))
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn format_ip_text(bs: [u8], is_v6: bool) -> str {
+    if !is_v6 && bs.len() == 4 {
+        return "${bs[0]}.${bs[1]}.${bs[2]}.${bs[3]}"
+    }
+    if is_v6 && bs.len() == 16 {
+        let oct: [u8; 16] = [
+            bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7],
+            bs[8], bs[9], bs[10], bs[11], bs[12], bs[13], bs[14], bs[15]
+        ]
+        return std.sys.Ipv6Addr.from_octets(oct).text()
+    }
+    "0.0.0.0"
+}
+
+priv fn map_bind_err(e: std.sys.IoError) -> str {
+    match e.kind {
+        .Other { code } => {
+            if code == std.os.EADDRINUSE { return "BindException: Address already in use" }
+            if code == std.os.EADDRNOTAVAIL { return "BindException: Cannot assign requested address" }
+            if code == std.os.EACCES || code == std.os.EPERM { return "BindException: Permission denied" }
+            "SocketException: bind failed (errno=$code)"
+        }
+        .Denied | .NotPermitted => "BindException: Permission denied"
+        _ => "SocketException: bind failed"
+    }
+}
+
+priv fn map_connect_err(e: std.sys.IoError) -> str {
+    match e.kind {
+        .TimedOut => "SocketTimeoutException: Connect timed out"
+        .Other { code } => {
+            if code == std.os.ECONNREFUSED { return "ConnectException: Connection refused" }
+            if code == std.os.ETIMEDOUT { return "SocketTimeoutException: Connect timed out" }
+            if code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH { return "ConnectException: No route to host" }
+            if code == std.os.ECONNRESET { return "SocketException: Connection reset" }
+            "SocketException: connect failed (errno=$code)"
+        }
+        .Denied | .NotPermitted => "ConnectException: Permission denied"
+        _ => "SocketException: connect failed"
+    }
+}
+
+priv fn map_socket_io_err(e: std.sys.IoError, op: str) -> str {
+    match e.kind {
+        .TimedOut => "SocketTimeoutException: Read timed out"
+        .BrokenPipe => "SocketException: Broken pipe"
+        .Other { code } => {
+            if code == std.os.ECONNRESET { return "SocketException: Connection reset" }
+            if code == std.os.EPIPE { return "SocketException: Broken pipe" }
+            if code == std.os.ETIMEDOUT { return "SocketTimeoutException: Read timed out" }
+            if code == std.os.EBADF || code == std.os.ENOTCONN { return "SocketException: Socket closed" }
+            "SocketException: $op failed (errno=$code)"
+        }
+        _ => "SocketException: $op failed"
+    }
+}
+
+priv fn sleep_slice(sleep_ns: u64, deadline_ns: Option<u64>) needs { std.sys.Clock } {
+    let wait_ns = sleep_ns
+    if deadline_ns is .Some(dl) {
+        let now = std.sys.Clock.now()
+        if now >= dl { return }
+        let rem = dl - now
+        if rem < wait_ns { wait_ns = rem }
+    }
+    if wait_ns > 0u64 {
+        std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
+    }
+}
+
+priv fn next_backoff_ns(cur: u64) -> u64 {
+    let nxt = cur * 2u64
+    if nxt > 2_000_000u64 { 2_000_000u64 } else { nxt }
+}
+
+priv fn alloc_inet_addr_from_parts(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    move host_name: Option<str>,
+    move bytes: Vec<u8>,
+    is_v6: bool
+) -> jolt.vm.value.JVal {
+    jolt.rt.jvm_io_net_zip_ext.alloc_inet_addr_pub(mut heap, mut store, move host_name, move bytes, is_v6)
+}
+
+priv fn alloc_inet_sock_addr_from_parts(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    move ip_bytes: Vec<u8>,
+    is_v6: bool,
+    move host_opt: Option<str>,
+    port: i32
+) -> jolt.vm.value.JVal {
+    let hn = match host_opt {
+        .Some(h) => h.clone()
+        .None => format_ip_text(ip_bytes, is_v6)
+    }
+    let addr_v = alloc_inet_addr_from_parts(mut heap, mut store, move host_opt, move ip_bytes, is_v6)
+    jolt.rt.jvm_io_net_zip_ext.alloc_inet_sock_addr_pub(mut heap, mut store, addr_v, move hn, port, false)
+}
+
+// ============================================================================
+// 1. Live DNS: InetAddress & InetSocketAddress
+// ============================================================================
+
+pub fn resolve_host_raw_io(host_opt: Option<str>) -> Result<Vec<(Option<str>, Vec<u8>, bool)>, str> needs { std.sys.Dns } {
+    let host = match host_opt {
+        .None => ""
+        .Some(s) => s
+    }
+    if host.is_empty() || host == "localhost" {
+        return .Ok([(.Some("localhost"), [127u8, 0u8, 0u8, 1u8], false)])
+    }
+    if ip_bytes_from_str(host) is .Some((bs, is_v6)) {
+        return .Ok([(.None, move bs, is_v6)])
+    }
+    let dns_res = try std.sys.Dns.resolve(host)
+    match dns_res {
+        .Ok(ips) => {
+            let out: Vec<(Option<str>, Vec<u8>, bool)> = []
+            for ip_s in ips {
+                if ip_bytes_from_str(ip_s) is .Some((bs, is_v6)) {
+                    out.push((.Some(host.clone()), move bs, is_v6))
+                }
+            }
+            if out.is_empty() {
+                return .Err("UnknownHostException: $host")
+            }
+            .Ok(move out)
+        }
+        .Err(_) => .Err("UnknownHostException: $host")
+    }
+}
+
+pub fn resolve_host_to_inet_addrs_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    host_opt: Option<str>
+) -> Result<Vec<jolt.vm.value.JVal>, str> needs { std.sys.Dns } {
+    let resolved = resolve_host_raw_io(host_opt)?
+    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(resolved.len())
+    for item in resolved {
+        let (hn, bs, is_v6) = item.clone()
+        out.push(alloc_inet_addr_from_parts(mut heap, mut store, move hn, move bs, is_v6))
+    }
+    .Ok(move out)
+}
+
+pub fn dispatch_inet_address_static_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    member: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net, std.sys.Dns, std.sys.Env } {
+    if member == "getLoopbackAddress" && args.is_empty() {
+        return .Ok(alloc_inet_addr_from_parts(mut heap, mut store, .Some("localhost"), [127u8, 0u8, 0u8, 1u8], false))
+    }
+    if member == "getLocalHost" && args.is_empty() {
+        if std.sys.Env.var("HOSTNAME") is .Some(hn) {
+            if !hn.is_empty() {
+                if resolve_host_raw_io(.Some(hn.clone())) is .Ok(res) {
+                    if !res.is_empty() {
+                        let (_, bs, is_v6) = res[0].clone()
+                        return .Ok(alloc_inet_addr_from_parts(mut heap, mut store, .Some(hn), move bs, is_v6))
+                    }
+                }
+            }
+        }
+        let local_ips = try std.sys.Net.local_addrs()
+        if local_ips is .Ok(ips) {
+            for ip in ips {
+                let oct = ip.octets()
+                if oct[0] != 127u8 {
+                    return .Ok(alloc_inet_addr_from_parts(mut heap, mut store, .Some("localhost"), [oct[0], oct[1], oct[2], oct[3]], false))
+                }
+            }
+        }
+        return .Ok(alloc_inet_addr_from_parts(mut heap, mut store, .Some("localhost"), [127u8, 0u8, 0u8, 1u8], false))
+    }
+    if member == "getByName" && args.len() == 1 {
+        let h_opt: Option<str> = if args[0].is_nil() { .None } else { .Some(arg_str(heap, store, args[0])?) }
+        let addrs = resolve_host_to_inet_addrs_io(mut heap, mut store, h_opt)?
+        return .Ok(addrs[0])
+    }
+    if member == "getAllByName" && args.len() == 1 {
+        let h_opt: Option<str> = if args[0].is_nil() { .None } else { .Some(arg_str(heap, store, args[0])?) }
+        let addrs = resolve_host_to_inet_addrs_io(mut heap, mut store, h_opt)?
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, addrs, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY))
+    }
+    if member == "getByAddress" && (args.len() == 1 || args.len() == 2) {
+        let (h_opt, arr_val): (Option<str>, jolt.vm.value.JVal) = if args.len() == 1 {
+            (Option.None, args[0])
+        } else {
+            let ho: Option<str> = if args[0].is_nil() { .None } else { .Some(arg_str(heap, store, args[0])?) }
+            (move ho, args[1])
+        }
+        if arr_val.is_nil() { return .Err("UnknownHostException: addr is of illegal length") }
+        let bs = copy_bytes_from_byte_array(heap, arr_val)?
+        if bs.len() != 4 && bs.len() != 16 {
+            return .Err("UnknownHostException: addr is of illegal length")
+        }
+        let is_v6 = bs.len() == 16
+        return .Ok(alloc_inet_addr_from_parts(mut heap, mut store, move h_opt, move bs, is_v6))
+    }
+    .Err("NoSuchMethodError: InetAddress.$member")
+}
+
+pub fn inet_sock_addr_new_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Dns } {
+    if args.len() == 1 {
+        let port = arg_i64(heap, args[0])?
+        if port < 0 || port > 65535 { return .Err("IllegalArgumentException: port out of range:$port") }
+        let any = alloc_inet_addr_from_parts(mut heap, mut store, .Some("0.0.0.0"), [0u8, 0u8, 0u8, 0u8], false)
+        return .Ok(jolt.rt.jvm_io_net_zip_ext.alloc_inet_sock_addr_pub(mut heap, mut store, any, "0.0.0.0", port.to_i32(), false))
+    }
+    if args.len() == 2 {
+        let port = arg_i64(heap, args[1])?
+        if port < 0 || port > 65535 { return .Err("IllegalArgumentException: port out of range:$port") }
+        if args[0].is_nil() {
+            let any = alloc_inet_addr_from_parts(mut heap, mut store, .Some("0.0.0.0"), [0u8, 0u8, 0u8, 0u8], false)
+            return .Ok(jolt.rt.jvm_io_net_zip_ext.alloc_inet_sock_addr_pub(mut heap, mut store, any, "0.0.0.0", port.to_i32(), false))
+        }
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, p)) {
+            if k == jolt.rt.jvm_io_net_zip_ext.JVM_KIND_INET_ADDRESS && p.to_u64() < store.ext.inet_addrs.len() {
+                let d = store.ext.inet_addrs[p.to_u64()]
+                let hn = match d.host_name {
+                    .Some(h) => h.clone()
+                    .None => format_ip_text(d.bytes, d.is_v6)
+                }
+                return .Ok(jolt.rt.jvm_io_net_zip_ext.alloc_inet_sock_addr_pub(mut heap, mut store, args[0], move hn, port.to_i32(), false))
+            }
+        }
+        let host = arg_str(heap, store, args[0])?
+        match resolve_host_to_inet_addrs_io(mut heap, mut store, .Some(host.clone())) {
+            .Ok(addrs) => {
+                return .Ok(jolt.rt.jvm_io_net_zip_ext.alloc_inet_sock_addr_pub(mut heap, mut store, addrs[0], move host, port.to_i32(), false))
+            }
+            .Err(_) => {
+                return .Ok(jolt.rt.jvm_io_net_zip_ext.alloc_inet_sock_addr_pub(mut heap, mut store, jolt.vm.value.JVal.nil(), move host, port.to_i32(), true))
+            }
+        }
+    }
+    .Err("ArityException: InetSocketAddress expects 1 or 2 args")
+}
+
+// ============================================================================
+// 2. java.net.ServerSocket
+// ============================================================================
+
+priv fn extract_inet_addr_parts(
+    heap: jolt.vm.heap.Heap,
+    store: jolt.rt.jvm_nio_util.JvmStore,
+    v: jolt.vm.value.JVal
+) -> Result<(Option<str>, Vec<u8>, bool), str> {
+    if v.is_nil() {
+        return .Ok((.Some("0.0.0.0"), [0u8, 0u8, 0u8, 0u8], false))
+    }
+    let .Some((_, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) else {
+        return .Err("ClassCastException: expected InetAddress")
+    }
+    if k != jolt.rt.jvm_io_net_zip_ext.JVM_KIND_INET_ADDRESS || p.to_u64() >= store.ext.inet_addrs.len() {
+        return .Err("ClassCastException: expected InetAddress")
+    }
+    let d = store.ext.inet_addrs[p.to_u64()]
+    let hn = match d.host_name {
+        .Some(h) => Option.Some(h.clone())
+        .None => Option<str>.None
+    }
+    .Ok((move hn, clone_u8_vec(d.bytes), d.is_v6))
+}
+
+priv fn bind_server_socket_box_io(
+    handle: u64,
+    move bind_ip: Vec<u8>,
+    bind_is_v6: bool,
+    move bind_host: Option<str>,
+    port: i32,
+    backlog_req: i32
+) -> Result<(), str> needs { std.sys.Net } {
+    if port < 0 || port > 65535 {
+        return .Err("IllegalArgumentException: Port value out of range: $port")
+    }
+    let st = claim_ss(handle)
+    if st.closed {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Socket is closed")
+    }
+    if st.bound {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Already bound")
+    }
+    let reuse = st.reuse_addr
+    let bl = if backlog_req < 1 { 50i32 } else { backlog_req }
+    std.hot.box_put(handle, move st)
+
+    let saddr = socket_addr_from_bytes(bind_ip, bind_is_v6, port.to_u16())?
+    let opts = std.sys.ListenOptions {
+        reuse_addr: reuse
+        reuse_port: false
+        backlog: bl
+        v6_only: .None
+    }
+    let fd = match (try std.sys.Net.listen(saddr, opts)) {
+        .Ok(f) => move f
+        .Err(e) => return .Err(map_bind_err(e))
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(map_socket_io_err(e, "set_nonblocking"))
+    }
+    let actual_port = match (try std.sys.Net.local_port(fd)) {
+        .Ok(p) => p.to_i32()
+        .Err(_) => port
+    }
+    let raw = std.os.into_raw(move fd)
+
+    let st2 = claim_ss(handle)
+    if st2.closed || st2.bound {
+        let already_bound = st2.bound
+        std.hot.box_put(handle, move st2)
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        return .Err(if already_bound { "SocketException: Already bound" } else { "SocketException: Socket is closed" })
+    }
+    st2.raw_fd = raw
+    st2.bound = true
+    st2.backlog = bl
+    st2.local_ip = move bind_ip
+    st2.local_is_v6 = bind_is_v6
+    st2.local_host = move bind_host
+    st2.local_port = actual_port
+    std.hot.box_put(handle, move st2)
+    .Ok(())
+}
+
+pub fn server_socket_new_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net } {
+    if args.len() > 3 {
+        return .Err("ArityException: ServerSocket expects 0..3 args")
+    }
+    let handle = std.hot.box_new_shared<ServerSocketBox>(ServerSocketBox {
+        raw_fd: -1i32
+        bound: false
+        closed: false
+        reuse_addr: true
+        backlog: 50i32
+        so_timeout_ms: 0i32
+        local_ip: []
+        local_is_v6: false
+        local_host: .None
+        local_port: -1i32
+        in_flight: 0u32
+        ref_count: 1u32
+    })
+    if args.is_empty() {
+        return .Ok(alloc_net_jvm_obj(mut heap, mut store, jolt.rt.jvm_classes.CLS_SERVER_SOCKET, jolt.rt.jvm_io_net_zip_ext.JVM_KIND_SERVER_SOCKET, NET_HANDLE_SERVER_SOCKET, handle))
+    }
+    let port_res = arg_i64(heap, args[0])
+    let port = match port_res {
+        .Ok(p) => p
+        .Err(m) => { release_server_socket_handle(handle); return .Err(move m) }
+    }
+    if port < 0 || port > 65535 {
+        release_server_socket_handle(handle)
+        return .Err("IllegalArgumentException: Port value out of range: $port")
+    }
+    let backlog = if args.len() >= 2 {
+        match arg_i64(heap, args[1]) {
+            .Ok(b) => b.to_i32()
+            .Err(m) => { release_server_socket_handle(handle); return .Err(move m) }
+        }
+    } else { 50i32 }
+    let (host_opt, ip_bytes, is_v6): (Option<str>, Vec<u8>, bool) = if args.len() == 3 {
+        match extract_inet_addr_parts(heap, store, args[2]) {
+            .Ok(p) => move p
+            .Err(m) => { release_server_socket_handle(handle); return .Err(move m) }
+        }
+    } else {
+        let any_ip: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+        (Option.Some("0.0.0.0"), move any_ip, false)
+    }
+    if bind_server_socket_box_io(handle, move ip_bytes, is_v6, move host_opt, port.to_i32(), backlog) is .Err(m) {
+        release_server_socket_handle(handle)
+        return .Err(move m)
+    }
+    .Ok(alloc_net_jvm_obj(mut heap, mut store, jolt.rt.jvm_classes.CLS_SERVER_SOCKET, jolt.rt.jvm_io_net_zip_ext.JVM_KIND_SERVER_SOCKET, NET_HANDLE_SERVER_SOCKET, handle))
+}
+
+priv fn close_server_socket_handle_io(handle: u64) needs { std.sys.Net } {
+    let st = claim_ss(handle)
+    st.closed = true
+    let fd_to_close = if st.in_flight == 0u32 && st.raw_fd >= 0i32 {
+        let r = st.raw_fd
+        st.raw_fd = -1i32
+        r
+    } else { -1i32 }
+    std.hot.box_put(handle, move st)
+    if fd_to_close >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(fd_to_close))
+    }
+}
+
+priv fn server_socket_accept_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    handle: u64
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net, std.sys.Clock } {
+    let st0 = claim_ss(handle)
+    if st0.closed {
+        std.hot.box_put(handle, move st0)
+        return .Err("SocketException: Socket is closed")
+    }
+    if !st0.bound {
+        std.hot.box_put(handle, move st0)
+        return .Err("SocketException: Socket is not bound yet")
+    }
+    let timeout_ms = st0.so_timeout_ms
+    let srv_local_ip = clone_u8_vec(st0.local_ip)
+    let srv_is_v6 = st0.local_is_v6
+    let srv_port = st0.local_port
+    std.hot.box_put(handle, move st0)
+
+    let deadline_ns: Option<u64> = if timeout_ms > 0i32 {
+        .Some(std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000u64)
+    } else { .None }
+    let backoff_ns: u64 = 100_000u64
+
+    loop {
+        let st = claim_ss(handle)
+        if st.closed || st.raw_fd < 0i32 {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket closed")
+        }
+        let raw = st.raw_fd
+        st.in_flight += 1u32
+        std.hot.box_put(handle, move st)
+
+        let fd = std.os.from_raw(raw)
+        let acc_res = try std.sys.Net.accept(fd)
+        let _ = std.os.into_raw(move fd)
+
+        let st_after = claim_ss(handle)
+        st_after.in_flight -= 1u32
+        let is_closed_now = st_after.closed
+        let deferred_close = if is_closed_now && st_after.in_flight == 0u32 && st_after.raw_fd >= 0i32 {
+            let r = st_after.raw_fd
+            st_after.raw_fd = -1i32
+            r
+        } else { -1i32 }
+        std.hot.box_put(handle, move st_after)
+        if deferred_close >= 0i32 {
+            std.sys.Net.close_quiet(std.os.from_raw(deferred_close))
+        }
+
+        match acc_res {
+            .Ok(client_fd) => {
+                if (try std.sys.Net.set_nonblocking(client_fd, true)) is .Err(e) {
+                    std.sys.Net.close_quiet(move client_fd)
+                    return .Err(map_socket_io_err(e, "accept"))
+                }
+                let lp = match (try std.sys.Net.local_port(client_fd)) {
+                    .Ok(p) => p.to_i32()
+                    .Err(_) => srv_port
+                }
+                let is_any = true
+                for b in srv_local_ip { if b != 0u8 { is_any = false } }
+                let eff_ip: Vec<u8> = if is_any {
+                    if srv_is_v6 {
+                        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+                    } else {
+                        [127u8, 0u8, 0u8, 1u8]
+                    }
+                } else {
+                    clone_u8_vec(srv_local_ip)
+                }
+                let client_raw = std.os.into_raw(move client_fd)
+                let sock_handle = std.hot.box_new_shared<SocketBox>(SocketBox {
+                    raw_fd: client_raw
+                    connected: true
+                    bound: true
+                    closed: false
+                    input_shutdown: false
+                    output_shutdown: false
+                    so_timeout_ms: 0i32
+                    tcp_no_delay: true
+                    local_ip: clone_u8_vec(eff_ip)
+                    local_is_v6: srv_is_v6
+                    local_port: lp
+                    remote_ip: move eff_ip
+                    remote_is_v6: srv_is_v6
+                    remote_host: .None
+                    remote_port: 0i32
+                    in_flight: 0u32
+                    ref_count: 1u32
+                })
+                return .Ok(alloc_net_jvm_obj(mut heap, mut store, jolt.rt.jvm_classes.CLS_SOCKET, jolt.rt.jvm_io_net_zip_ext.JVM_KIND_SOCKET, NET_HANDLE_SOCKET, sock_handle))
+            }
+            .Err(io_err) => {
+                if is_closed_now {
+                    return .Err("SocketException: Socket closed")
+                }
+                if io_err.kind == .WouldBlock {
+                    if deadline_ns is .Some(dl) {
+                        if std.sys.Clock.now() >= dl {
+                            return .Err("SocketTimeoutException: Accept timed out")
+                        }
+                    }
+                    sleep_slice(backoff_ns, deadline_ns)
+                    backoff_ns = next_backoff_ns(backoff_ns)
+                    continue
+                }
+                return .Err(map_socket_io_err(io_err, "accept"))
+            }
+        }
+    }
+}
+
+pub fn dispatch_server_socket_method_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    recv: jolt.vm.value.JVal,
+    method: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net, std.sys.Clock } {
+    let .Some((_, handle)) = get_net_handle(heap, recv) else {
+        return .Err("SocketException: invalid ServerSocket")
+    }
+    if method == "close" && args.is_empty() {
+        close_server_socket_handle_io(handle)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "isClosed" && args.is_empty() {
+        let st = claim_ss(handle)
+        let c = st.closed
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.bool_val(c))
+    }
+    if method == "isBound" && args.is_empty() {
+        let st = claim_ss(handle)
+        let b = st.bound
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.bool_val(b))
+    }
+    if method == "getLocalPort" && args.is_empty() {
+        let st = claim_ss(handle)
+        let p = if st.bound { st.local_port } else { -1i32 }
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.fixnum(p.to_i64()))
+    }
+    if method == "getInetAddress" && args.is_empty() {
+        let st = claim_ss(handle)
+        if !st.bound {
+            std.hot.box_put(handle, move st)
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let ip = clone_u8_vec(st.local_ip)
+        let is_v6 = st.local_is_v6
+        let hn: Option<str> = match st.local_host { .Some(h) => .Some(h.clone()), .None => .None }
+        std.hot.box_put(handle, move st)
+        return .Ok(alloc_inet_addr_from_parts(mut heap, mut store, move hn, move ip, is_v6))
+    }
+    if method == "getLocalSocketAddress" && args.is_empty() {
+        let st = claim_ss(handle)
+        if !st.bound {
+            std.hot.box_put(handle, move st)
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let ip = clone_u8_vec(st.local_ip)
+        let is_v6 = st.local_is_v6
+        let hn: Option<str> = match st.local_host { .Some(h) => .Some(h.clone()), .None => .None }
+        let lp = st.local_port
+        std.hot.box_put(handle, move st)
+        return .Ok(alloc_inet_sock_addr_from_parts(mut heap, mut store, move ip, is_v6, move hn, lp))
+    }
+    if method == "setReuseAddress" && args.len() == 1 {
+        let on = jolt.vm.value.is_truthy(args[0])
+        let st = claim_ss(handle)
+        if st.closed {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        st.reuse_addr = on
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getReuseAddress" && args.is_empty() {
+        let st = claim_ss(handle)
+        if st.closed {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        let r = st.reuse_addr
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.bool_val(r))
+    }
+    if method == "setSoTimeout" && args.len() == 1 {
+        let ms = arg_i64(heap, args[0])?
+        if ms < 0 { return .Err("IllegalArgumentException: timeout can't be negative") }
+        let st = claim_ss(handle)
+        if st.closed {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        st.so_timeout_ms = ms.to_i32()
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getSoTimeout" && args.is_empty() {
+        let st = claim_ss(handle)
+        if st.closed {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        let ms = st.so_timeout_ms
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.fixnum(ms.to_i64()))
+    }
+    if method == "bind" && (args.len() == 1 || args.len() == 2) {
+        let backlog = if args.len() == 2 { arg_i64(heap, args[1])?.to_i32() } else { 50i32 }
+        if args[0].is_nil() {
+            bind_server_socket_box_io(handle, [0u8, 0u8, 0u8, 0u8], false, .Some("0.0.0.0"), 0i32, backlog)?
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let .Some((_, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+            return .Err("IllegalArgumentException: Unsupported address type")
+        }
+        if k != jolt.rt.jvm_io_net_zip_ext.JVM_KIND_INET_SOCKET_ADDRESS || p.to_u64() >= store.ext.inet_sock_addrs.len() {
+            return .Err("IllegalArgumentException: Unsupported address type")
+        }
+        let isa = store.ext.inet_sock_addrs[p.to_u64()]
+        if isa.unresolved {
+            return .Err("SocketException: Unresolved address")
+        }
+        let (hn, ip, is_v6) = extract_inet_addr_parts(heap, store, isa.addr_val)?
+        bind_server_socket_box_io(handle, move ip, is_v6, move hn, isa.port, backlog)?
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "accept" && args.is_empty() {
+        return server_socket_accept_io(mut heap, mut store, handle)
+    }
+    if method == "toString" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, server_socket_display(handle)))
+    }
+    if method == "equals" && args.len() == 1 {
+        let same = if get_net_handle(heap, args[0]) is .Some((ok, oh)) {
+            ok == jolt.rt.jvm_io_net_zip_ext.JVM_KIND_SERVER_SOCKET && oh == handle
+        } else { false }
+        return .Ok(jolt.vm.value.JVal.bool_val(same))
+    }
+    if method == "hashCode" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum((handle & 0x7fff_ffffu64).to_i64()))
+    }
+    .Err("NoSuchMethodError: ServerSocket.$method")
+}
+
+pub fn server_socket_display(handle: u64) -> str {
+    if handle == 0u64 { return "ServerSocket[unbound]" }
+    let st = claim_ss(handle)
+    let out = if !st.bound {
+        "ServerSocket[unbound]"
+    } else {
+        let ip = format_ip_text(st.local_ip, st.local_is_v6)
+        let prefix = match st.local_host {
+            .Some(h) => "$h/$ip"
+            .None => "/$ip"
+        }
+        "ServerSocket[addr=$prefix,localport=${st.local_port}]"
+    }
+    std.hot.box_put(handle, move st)
+    move out
+}
+
+// ============================================================================
+// 3. java.net.Socket & Streaming SocketInputStream / SocketOutputStream
+// ============================================================================
+
+priv fn connect_socket_box_io(
+    handle: u64,
+    move rem_ip: Vec<u8>,
+    rem_is_v6: bool,
+    move rem_host: Option<str>,
+    port: i32,
+    timeout_ms: i32
+) -> Result<(), str> needs { std.sys.Net } {
+    if timeout_ms < 0i32 {
+        return .Err("IllegalArgumentException: connect: timeout can't be negative")
+    }
+    if port < 0 || port > 65535 {
+        return .Err("IllegalArgumentException: port out of range:$port")
+    }
+    let st = claim_sock(handle)
+    if st.closed {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Socket is closed")
+    }
+    if st.connected {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: already connected")
+    }
+    std.hot.box_put(handle, move st)
+
+    let saddr = socket_addr_from_bytes(rem_ip, rem_is_v6, port.to_u16())?
+    let t_opt: Option<std.os.Timespec> = if timeout_ms > 0i32 {
+        let secs = (timeout_ms / 1000i32).to_i64()
+        let nsecs = ((timeout_ms % 1000i32).to_i64()) * 1_000_000i64
+        .Some(std.os.Timespec { sec: secs, nsec: nsecs })
+    } else { .None }
+
+    let fd = match (try std.sys.Net.connect(saddr, t_opt)) {
+        .Ok(f) => move f
+        .Err(e) => return .Err(map_connect_err(e))
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(map_socket_io_err(e, "set_nonblocking"))
+    }
+    let lp = match (try std.sys.Net.local_port(fd)) {
+        .Ok(p) => p.to_i32()
+        .Err(_) => 0i32
+    }
+    let raw = std.os.into_raw(move fd)
+    let local_ip: Vec<u8> = if rem_is_v6 {
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    } else {
+        [127u8, 0u8, 0u8, 1u8]
+    }
+
+    let st2 = claim_sock(handle)
+    if st2.closed || st2.connected {
+        let was_conn = st2.connected
+        std.hot.box_put(handle, move st2)
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        return .Err(if was_conn { "SocketException: already connected" } else { "SocketException: Socket is closed" })
+    }
+    st2.raw_fd = raw
+    st2.connected = true
+    st2.bound = true
+    st2.local_ip = move local_ip
+    st2.local_is_v6 = rem_is_v6
+    st2.local_port = lp
+    st2.remote_ip = move rem_ip
+    st2.remote_is_v6 = rem_is_v6
+    st2.remote_host = move rem_host
+    st2.remote_port = port
+    std.hot.box_put(handle, move st2)
+    .Ok(())
+}
+
+pub fn socket_new_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net, std.sys.Dns } {
+    if args.len() != 0 && args.len() != 2 {
+        return .Err("ArityException: Socket expects 0 or 2 args")
+    }
+    let handle = std.hot.box_new_shared<SocketBox>(SocketBox {
+        raw_fd: -1i32
+        connected: false
+        bound: false
+        closed: false
+        input_shutdown: false
+        output_shutdown: false
+        so_timeout_ms: 0i32
+        tcp_no_delay: false
+        local_ip: [0u8, 0u8, 0u8, 0u8]
+        local_is_v6: false
+        local_port: -1i32
+        remote_ip: []
+        remote_is_v6: false
+        remote_host: .None
+        remote_port: 0i32
+        in_flight: 0u32
+        ref_count: 1u32
+    })
+    if args.is_empty() {
+        return .Ok(alloc_net_jvm_obj(mut heap, mut store, jolt.rt.jvm_classes.CLS_SOCKET, jolt.rt.jvm_io_net_zip_ext.JVM_KIND_SOCKET, NET_HANDLE_SOCKET, handle))
+    }
+    let port = match arg_i64(heap, args[1]) {
+        .Ok(p) => p
+        .Err(m) => { release_socket_handle(handle); return .Err(move m) }
+    }
+    if port < 0 || port > 65535 {
+        release_socket_handle(handle)
+        return .Err("IllegalArgumentException: port out of range:$port")
+    }
+    let is_inet = if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, k, _)) {
+        k == jolt.rt.jvm_io_net_zip_ext.JVM_KIND_INET_ADDRESS
+    } else { false }
+    let (hn, ip, is_v6) = if is_inet {
+        match extract_inet_addr_parts(heap, store, args[0]) {
+            .Ok(p) => move p
+            .Err(m) => { release_socket_handle(handle); return .Err(move m) }
+        }
+    } else {
+        let h_opt: Option<str> = if args[0].is_nil() {
+            .None
+        } else {
+            match arg_str(heap, store, args[0]) {
+                .Ok(s) => .Some(move s)
+                .Err(m) => { release_socket_handle(handle); return .Err(move m) }
+            }
+        }
+        match resolve_host_raw_io(h_opt) {
+            .Ok(addrs) => addrs[0].clone()
+            .Err(m) => { release_socket_handle(handle); return .Err(move m) }
+        }
+    }
+    if connect_socket_box_io(handle, move ip, is_v6, move hn, port.to_i32(), 0i32) is .Err(m) {
+        release_socket_handle(handle)
+        return .Err(move m)
+    }
+    .Ok(alloc_net_jvm_obj(mut heap, mut store, jolt.rt.jvm_classes.CLS_SOCKET, jolt.rt.jvm_io_net_zip_ext.JVM_KIND_SOCKET, NET_HANDLE_SOCKET, handle))
+}
+
+pub fn close_socket_handle_io(handle: u64) needs { std.sys.Net } {
+    let st = claim_sock(handle)
+    st.closed = true
+    let fd_to_close = if st.in_flight == 0u32 && st.raw_fd >= 0i32 {
+        let r = st.raw_fd
+        st.raw_fd = -1i32
+        r
+    } else { -1i32 }
+    std.hot.box_put(handle, move st)
+    if fd_to_close >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(fd_to_close))
+    }
+}
+
+pub fn socket_get_input_stream_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    sock_val: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, handle)) = get_net_handle(heap, sock_val) else {
+        return .Err("SocketException: invalid Socket")
+    }
+    let st = claim_sock(handle)
+    if st.closed {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Socket is closed")
+    }
+    if !st.connected {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Socket is not connected")
+    }
+    if st.input_shutdown {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Socket input is shutdown")
+    }
+    st.ref_count += 1u32
+    std.hot.box_put(handle, move st)
+    .Ok(alloc_net_jvm_obj(mut heap, mut store, jolt.rt.jvm_classes.CLS_INPUT_STREAM, jolt.rt.jvm_io_net_zip_ext.JVM_KIND_SOCKET_INPUT_STREAM, NET_HANDLE_SOCKET, handle))
+}
+
+pub fn socket_get_output_stream_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    sock_val: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, handle)) = get_net_handle(heap, sock_val) else {
+        return .Err("SocketException: invalid Socket")
+    }
+    let st = claim_sock(handle)
+    if st.closed {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Socket is closed")
+    }
+    if !st.connected {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Socket is not connected")
+    }
+    if st.output_shutdown {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Socket output is shutdown")
+    }
+    st.ref_count += 1u32
+    std.hot.box_put(handle, move st)
+    .Ok(alloc_net_jvm_obj(mut heap, mut store, jolt.rt.jvm_classes.CLS_OUTPUT_STREAM, jolt.rt.jvm_io_net_zip_ext.JVM_KIND_SOCKET_OUTPUT_STREAM, NET_HANDLE_SOCKET, handle))
+}
+
+// Reads at most max_len bytes from a live socket (returns [] on EOF, blocks until >=1 byte or timeout/close).
+pub fn socket_read_chunk_io(handle: u64, max_len: u64) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock } {
+    if max_len == 0u64 { return .Ok([]) }
+    let st0 = claim_sock(handle)
+    if st0.closed {
+        std.hot.box_put(handle, move st0)
+        return .Err("SocketException: Socket closed")
+    }
+    if !st0.connected {
+        std.hot.box_put(handle, move st0)
+        return .Err("SocketException: Socket is not connected")
+    }
+    if st0.input_shutdown {
+        std.hot.box_put(handle, move st0)
+        return .Ok([])
+    }
+    let timeout_ms = st0.so_timeout_ms
+    std.hot.box_put(handle, move st0)
+
+    let deadline_ns: Option<u64> = if timeout_ms > 0i32 {
+        .Some(std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000u64)
+    } else { .None }
+    let backoff_ns: u64 = 100_000u64
+
+    loop {
+        let st = claim_sock(handle)
+        if st.closed || st.raw_fd < 0i32 {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket closed")
+        }
+        if st.input_shutdown {
+            std.hot.box_put(handle, move st)
+            return .Ok([])
+        }
+        let raw = st.raw_fd
+        st.in_flight += 1u32
+        std.hot.box_put(handle, move st)
+
+        let cap = if max_len > 65536u64 { 65536u64 } else { max_len }
+        let buf = std.bytes.Bytes.with_capacity(cap)
+        let fd = std.os.from_raw(raw)
+        let rres = try std.sys.Net.recv_upto(fd, mut buf, cap)
+        let _ = std.os.into_raw(move fd)
+
+        let st_after = claim_sock(handle)
+        st_after.in_flight -= 1u32
+        let is_closed_now = st_after.closed
+        let deferred_close = if is_closed_now && st_after.in_flight == 0u32 && st_after.raw_fd >= 0i32 {
+            let r = st_after.raw_fd
+            st_after.raw_fd = -1i32
+            r
+        } else { -1i32 }
+        std.hot.box_put(handle, move st_after)
+        if deferred_close >= 0i32 {
+            std.sys.Net.close_quiet(std.os.from_raw(deferred_close))
+        }
+
+        match rres {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Ok([])
+                }
+                return .Ok(std.bytes.Bytes.into_vec(move buf))
+            }
+            .Err(io_err) => {
+                if is_closed_now {
+                    return .Err("SocketException: Socket closed")
+                }
+                if io_err.kind == .WouldBlock {
+                    if deadline_ns is .Some(dl) {
+                        if std.sys.Clock.now() >= dl {
+                            return .Err("SocketTimeoutException: Read timed out")
+                        }
+                    }
+                    sleep_slice(backoff_ns, deadline_ns)
+                    backoff_ns = next_backoff_ns(backoff_ns)
+                    continue
+                }
+                return .Err(map_socket_io_err(io_err, "read"))
+            }
+        }
+    }
+}
+
+pub fn socket_read_all_io(handle: u64) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock } {
+    let out: Vec<u8> = []
+    loop {
+        let chunk = socket_read_chunk_io(handle, 16384u64)?
+        if chunk.is_empty() { break }
+        for b in chunk { out.push(b) }
+    }
+    .Ok(move out)
+}
+
+pub fn socket_write_all_io(handle: u64, data: [u8]) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    if data.is_empty() {
+        let st = claim_sock(handle)
+        let bad = st.closed || !st.connected || st.output_shutdown
+        let msg = if st.closed { "SocketException: Socket closed" }
+            else if !st.connected { "SocketException: Socket is not connected" }
+            else { "SocketException: Socket output is shutdown" }
+        std.hot.box_put(handle, move st)
+        if bad { return .Err(move msg) }
+        return .Ok(())
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0u64
+    let backoff_ns: u64 = 100_000u64
+
+    while sent < tx.len() {
+        let st = claim_sock(handle)
+        if st.closed || st.raw_fd < 0i32 {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket closed")
+        }
+        if !st.connected {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is not connected")
+        }
+        if st.output_shutdown {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket output is shutdown")
+        }
+        let raw = st.raw_fd
+        st.in_flight += 1u32
+        std.hot.box_put(handle, move st)
+
+        let fd = std.os.from_raw(raw)
+        let wres = try std.sys.Net.send_from(fd, tx, sent)
+        let _ = std.os.into_raw(move fd)
+
+        let st_after = claim_sock(handle)
+        st_after.in_flight -= 1u32
+        let is_closed_now = st_after.closed
+        let deferred_close = if is_closed_now && st_after.in_flight == 0u32 && st_after.raw_fd >= 0i32 {
+            let r = st_after.raw_fd
+            st_after.raw_fd = -1i32
+            r
+        } else { -1i32 }
+        std.hot.box_put(handle, move st_after)
+        if deferred_close >= 0i32 {
+            std.sys.Net.close_quiet(std.os.from_raw(deferred_close))
+        }
+
+        match wres {
+            .Ok(n) => {
+                if n == 0u64 {
+                    sleep_slice(backoff_ns, .None)
+                    backoff_ns = next_backoff_ns(backoff_ns)
+                } else {
+                    sent += n
+                    backoff_ns = 100_000u64
+                }
+            }
+            .Err(io_err) => {
+                if is_closed_now {
+                    return .Err("SocketException: Socket closed")
+                }
+                if io_err.kind == .WouldBlock {
+                    sleep_slice(backoff_ns, .None)
+                    backoff_ns = next_backoff_ns(backoff_ns)
+                    continue
+                }
+                return .Err(map_socket_io_err(io_err, "write"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn socket_available_io(handle: u64) -> Result<i64, str> needs { std.sys.Net } {
+    let st = claim_sock(handle)
+    if st.closed || st.raw_fd < 0i32 {
+        std.hot.box_put(handle, move st)
+        return .Err("SocketException: Socket closed")
+    }
+    if st.input_shutdown {
+        std.hot.box_put(handle, move st)
+        return .Ok(0i64)
+    }
+    let raw = st.raw_fd
+    st.in_flight += 1u32
+    std.hot.box_put(handle, move st)
+
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Net.readable(fd)
+    let _ = std.os.into_raw(move fd)
+
+    let st_after = claim_sock(handle)
+    st_after.in_flight -= 1u32
+    let deferred_close = if st_after.closed && st_after.in_flight == 0u32 && st_after.raw_fd >= 0i32 {
+        let rr = st_after.raw_fd
+        st_after.raw_fd = -1i32
+        rr
+    } else { -1i32 }
+    std.hot.box_put(handle, move st_after)
+    if deferred_close >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(deferred_close))
+    }
+    match r {
+        .Ok(n) => .Ok(n.to_i64())
+        .Err(_) => .Ok(0i64)
+    }
+}
+
+pub fn dispatch_socket_method_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    recv: jolt.vm.value.JVal,
+    method: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net } {
+    let .Some((_, handle)) = get_net_handle(heap, recv) else {
+        return .Err("SocketException: invalid Socket")
+    }
+    if method == "close" && args.is_empty() {
+        close_socket_handle_io(handle)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "isClosed" && args.is_empty() {
+        let st = claim_sock(handle)
+        let v = st.closed
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.bool_val(v))
+    }
+    if method == "isConnected" && args.is_empty() {
+        let st = claim_sock(handle)
+        let v = st.connected
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.bool_val(v))
+    }
+    if method == "isBound" && args.is_empty() {
+        let st = claim_sock(handle)
+        let v = st.bound
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.bool_val(v))
+    }
+    if method == "isInputShutdown" && args.is_empty() {
+        let st = claim_sock(handle)
+        let v = st.input_shutdown
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.bool_val(v))
+    }
+    if method == "isOutputShutdown" && args.is_empty() {
+        let st = claim_sock(handle)
+        let v = st.output_shutdown
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.bool_val(v))
+    }
+    if method == "getPort" && args.is_empty() {
+        let st = claim_sock(handle)
+        let p = if st.connected { st.remote_port } else { 0i32 }
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.fixnum(p.to_i64()))
+    }
+    if method == "getLocalPort" && args.is_empty() {
+        let st = claim_sock(handle)
+        let p = if st.bound { st.local_port } else { -1i32 }
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.fixnum(p.to_i64()))
+    }
+    if method == "getInetAddress" && args.is_empty() {
+        let st = claim_sock(handle)
+        if !st.connected {
+            std.hot.box_put(handle, move st)
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let ip = clone_u8_vec(st.remote_ip)
+        let is_v6 = st.remote_is_v6
+        let hn: Option<str> = match st.remote_host { .Some(h) => .Some(h.clone()), .None => .None }
+        std.hot.box_put(handle, move st)
+        return .Ok(alloc_inet_addr_from_parts(mut heap, mut store, move hn, move ip, is_v6))
+    }
+    if method == "getLocalAddress" && args.is_empty() {
+        let st = claim_sock(handle)
+        if !st.bound {
+            std.hot.box_put(handle, move st)
+            return .Ok(alloc_inet_addr_from_parts(mut heap, mut store, .Some("0.0.0.0"), [0u8, 0u8, 0u8, 0u8], false))
+        }
+        let ip = clone_u8_vec(st.local_ip)
+        let is_v6 = st.local_is_v6
+        std.hot.box_put(handle, move st)
+        return .Ok(alloc_inet_addr_from_parts(mut heap, mut store, .None, move ip, is_v6))
+    }
+    if method == "getRemoteSocketAddress" && args.is_empty() {
+        let st = claim_sock(handle)
+        if !st.connected {
+            std.hot.box_put(handle, move st)
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let ip = clone_u8_vec(st.remote_ip)
+        let is_v6 = st.remote_is_v6
+        let hn: Option<str> = match st.remote_host { .Some(h) => .Some(h.clone()), .None => .None }
+        let rp = st.remote_port
+        std.hot.box_put(handle, move st)
+        return .Ok(alloc_inet_sock_addr_from_parts(mut heap, mut store, move ip, is_v6, move hn, rp))
+    }
+    if method == "getLocalSocketAddress" && args.is_empty() {
+        let st = claim_sock(handle)
+        if !st.bound {
+            std.hot.box_put(handle, move st)
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let ip = clone_u8_vec(st.local_ip)
+        let is_v6 = st.local_is_v6
+        let lp = st.local_port
+        std.hot.box_put(handle, move st)
+        return .Ok(alloc_inet_sock_addr_from_parts(mut heap, mut store, move ip, is_v6, .None, lp))
+    }
+    if method == "setSoTimeout" && args.len() == 1 {
+        let ms = arg_i64(heap, args[0])?
+        if ms < 0 { return .Err("IllegalArgumentException: timeout can't be negative") }
+        let st = claim_sock(handle)
+        if st.closed {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        st.so_timeout_ms = ms.to_i32()
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getSoTimeout" && args.is_empty() {
+        let st = claim_sock(handle)
+        if st.closed {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        let ms = st.so_timeout_ms
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.fixnum(ms.to_i64()))
+    }
+    if method == "setTcpNoDelay" && args.len() == 1 {
+        let on = jolt.vm.value.is_truthy(args[0])
+        let st = claim_sock(handle)
+        if st.closed {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        st.tcp_no_delay = on
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getTcpNoDelay" && args.is_empty() {
+        let st = claim_sock(handle)
+        if st.closed {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        let on = st.tcp_no_delay
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.bool_val(on))
+    }
+    if method == "connect" && (args.len() == 1 || args.len() == 2) {
+        let timeout_ms = if args.len() == 2 { arg_i64(heap, args[1])?.to_i32() } else { 0i32 }
+        if timeout_ms < 0i32 { return .Err("IllegalArgumentException: connect: timeout can't be negative") }
+        if args[0].is_nil() { return .Err("IllegalArgumentException: connect: The address can't be null") }
+        let .Some((_, k, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+            return .Err("IllegalArgumentException: Unsupported address type")
+        }
+        if k != jolt.rt.jvm_io_net_zip_ext.JVM_KIND_INET_SOCKET_ADDRESS || p.to_u64() >= store.ext.inet_sock_addrs.len() {
+            return .Err("IllegalArgumentException: Unsupported address type")
+        }
+        let isa = store.ext.inet_sock_addrs[p.to_u64()]
+        if isa.unresolved {
+            return .Err("UnknownHostException: ${isa.host_name}")
+        }
+        let (hn, ip, is_v6) = extract_inet_addr_parts(heap, store, isa.addr_val)?
+        connect_socket_box_io(handle, move ip, is_v6, move hn, isa.port, timeout_ms)?
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getInputStream" && args.is_empty() {
+        return socket_get_input_stream_io(mut heap, mut store, recv)
+    }
+    if method == "getOutputStream" && args.is_empty() {
+        return socket_get_output_stream_io(mut heap, mut store, recv)
+    }
+    if method == "shutdownInput" && args.is_empty() {
+        let st = claim_sock(handle)
+        if st.closed {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        if !st.connected {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is not connected")
+        }
+        if st.input_shutdown {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket input is already shutdown")
+        }
+        st.input_shutdown = true
+        std.hot.box_put(handle, move st)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "shutdownOutput" && args.is_empty() {
+        let st = claim_sock(handle)
+        if st.closed || st.raw_fd < 0i32 {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is closed")
+        }
+        if !st.connected {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket is not connected")
+        }
+        if st.output_shutdown {
+            std.hot.box_put(handle, move st)
+            return .Err("SocketException: Socket output is already shutdown")
+        }
+        let raw = st.raw_fd
+        st.output_shutdown = true
+        st.in_flight += 1u32
+        std.hot.box_put(handle, move st)
+
+        let fd = std.os.from_raw(raw)
+        let sres = try std.sys.Net.shutdown_write(fd)
+        let _ = std.os.into_raw(move fd)
+
+        let st_after = claim_sock(handle)
+        st_after.in_flight -= 1u32
+        let deferred_close = if st_after.closed && st_after.in_flight == 0u32 && st_after.raw_fd >= 0i32 {
+            let rr = st_after.raw_fd
+            st_after.raw_fd = -1i32
+            rr
+        } else { -1i32 }
+        std.hot.box_put(handle, move st_after)
+        if deferred_close >= 0i32 {
+            std.sys.Net.close_quiet(std.os.from_raw(deferred_close))
+        }
+        if sres is .Err(e) {
+            return .Err(map_socket_io_err(e, "shutdownOutput"))
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "toString" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, socket_display(handle)))
+    }
+    if method == "equals" && args.len() == 1 {
+        let same = if get_net_handle(heap, args[0]) is .Some((ok, oh)) {
+            ok == jolt.rt.jvm_io_net_zip_ext.JVM_KIND_SOCKET && oh == handle
+        } else { false }
+        return .Ok(jolt.vm.value.JVal.bool_val(same))
+    }
+    if method == "hashCode" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum((handle & 0x7fff_ffffu64).to_i64()))
+    }
+    .Err("NoSuchMethodError: Socket.$method")
+}
+
+pub fn socket_display(handle: u64) -> str {
+    if handle == 0u64 { return "Socket[unconnected]" }
+    let st = claim_sock(handle)
+    let out = if !st.connected {
+        "Socket[unconnected]"
+    } else {
+        let ip = format_ip_text(st.remote_ip, st.remote_is_v6)
+        let prefix = match st.remote_host {
+            .Some(h) => "$h/$ip"
+            .None => "/$ip"
+        }
+        "Socket[addr=$prefix,port=${st.remote_port},localport=${st.local_port}]"
+    }
+    std.hot.box_put(handle, move st)
+    move out
+}
+
+pub fn dispatch_socket_in_stream_method_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    recv: jolt.vm.value.JVal,
+    method: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net, std.sys.Clock } {
+    let .Some((_, handle)) = get_net_handle(heap, recv) else {
+        return .Err("SocketException: invalid SocketInputStream")
+    }
+    if method == "close" && args.is_empty() {
+        close_socket_handle_io(handle)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "markSupported" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.false_val())
+    }
+    if method == "available" && args.is_empty() {
+        let n = socket_available_io(handle)?
+        return .Ok(jolt.vm.value.JVal.fixnum(n))
+    }
+    if method == "read" && args.is_empty() {
+        let bs = socket_read_chunk_io(handle, 1u64)?
+        if bs.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        return .Ok(jolt.vm.value.JVal.fixnum(bs[0].to_i64()))
+    }
+    if method == "read" && (args.len() == 1 || args.len() == 3) {
+        let alen = byte_array_len(heap, args[0])?
+        let (off, len) = if args.len() == 1 {
+            (0i64, alen.to_i64())
+        } else {
+            (arg_i64(heap, args[1])?, arg_i64(heap, args[2])?)
+        }
+        if off < 0 || len < 0 || (off + len).to_u64() > alen {
+            return .Err("IndexOutOfBoundsException")
+        }
+        if len == 0 { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        let bs = socket_read_chunk_io(handle, len.to_u64())?
+        if bs.is_empty() { return .Ok(jolt.vm.value.JVal.fixnum(-1)) }
+        write_into_byte_array(mut heap, args[0], off.to_u64(), bs)?
+        return .Ok(jolt.vm.value.JVal.fixnum(bs.len().to_i64()))
+    }
+    if method == "readAllBytes" && args.is_empty() {
+        let bs = socket_read_all_io(handle)?
+        return .Ok(jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, bs))
+    }
+    if method == "readNBytes" && args.len() == 1 {
+        let n = arg_i64(heap, args[0])?
+        if n < 0 { return .Err("IllegalArgumentException: len < 0") }
+        let want = n.to_u64()
+        let out: Vec<u8> = []
+        while out.len() < want {
+            let chunk = socket_read_chunk_io(handle, want - out.len())?
+            if chunk.is_empty() { break }
+            for b in chunk { out.push(b) }
+        }
+        return .Ok(jolt.rt.jvm_nio_util.make_byte_array_from(mut heap, mut store, out))
+    }
+    if method == "readNBytes" && args.len() == 3 {
+        let alen = byte_array_len(heap, args[0])?
+        let off = arg_i64(heap, args[1])?
+        let len = arg_i64(heap, args[2])?
+        if off < 0 || len < 0 || (off + len).to_u64() > alen {
+            return .Err("IndexOutOfBoundsException")
+        }
+        let want = len.to_u64()
+        let total: u64 = 0u64
+        while total < want {
+            let chunk = socket_read_chunk_io(handle, want - total)?
+            if chunk.is_empty() { break }
+            write_into_byte_array(mut heap, args[0], off.to_u64() + total, chunk)?
+            total += chunk.len()
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(total.to_i64()))
+    }
+    if method == "skip" && args.len() == 1 {
+        let n = arg_i64(heap, args[0])?
+        if n <= 0 { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        let want = n.to_u64()
+        let skipped: u64 = 0u64
+        while skipped < want {
+            let chunk = socket_read_chunk_io(handle, want - skipped)?
+            if chunk.is_empty() { break }
+            skipped += chunk.len()
+        }
+        return .Ok(jolt.vm.ops.make_long(mut heap, skipped.to_i64()))
+    }
+    .Err("NoSuchMethodError: InputStream.$method")
+}
+
+pub fn dispatch_socket_out_stream_method_io(
+    heap: jolt.vm.heap.Heap,
+    recv: jolt.vm.value.JVal,
+    method: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net, std.sys.Clock } {
+    let .Some((_, handle)) = get_net_handle(heap, recv) else {
+        return .Err("SocketException: invalid SocketOutputStream")
+    }
+    if method == "close" && args.is_empty() {
+        close_socket_handle_io(handle)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "flush" && args.is_empty() {
+        let st = claim_sock(handle)
+        let closed = st.closed
+        std.hot.box_put(handle, move st)
+        if closed { return .Err("SocketException: Socket closed") }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "write" && args.len() == 1 {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]).is_some() {
+            let bs = copy_bytes_from_byte_array(heap, args[0])?
+            socket_write_all_io(handle, bs)?
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let b = (arg_i64(heap, args[0])? & 0xff).to_u8()
+        socket_write_all_io(handle, [b])?
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "write" && args.len() == 3 {
+        let bs = copy_bytes_from_byte_array(heap, args[0])?
+        let off = arg_i64(heap, args[1])?
+        let len = arg_i64(heap, args[2])?
+        if off < 0 || len < 0 || (off + len).to_u64() > bs.len() {
+            return .Err("IndexOutOfBoundsException")
+        }
+        let slice = bs.slice(off.to_u64(), (off + len).to_u64())
+        socket_write_all_io(handle, slice)?
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    .Err("NoSuchMethodError: OutputStream.$method")
+}
+
+// ============================================================================
+// 4. java.net.HttpURLConnection & HTTP/1.1 client
+// ============================================================================
+
+priv fn ascii_lower_str(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = ""
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            std.text.push_byte(mut out, b + 32u8)
+        } else if b < 128u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            // Preserve UTF-8 via raw bytes? Header names are ASCII.
+            out.push("?")
+        }
+    }
+    move out
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let ba = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    for i in 0..ba.len() {
+        let ca = if ba[i] >= 'A' && ba[i] <= 'Z' { ba[i] + 32u8 } else { ba[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn has_header_ci(headers: [(str, str)], name: str) -> bool {
+    for h in headers {
+        if eq_ascii_ci(h.0, name) { return true }
+    }
+    false
+}
+
+priv fn last_header_ci(headers: [(str, str)], name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for h in headers {
+        if eq_ascii_ci(h.0, name) {
+            found = .Some(h.1.clone())
+        }
+    }
+    move found
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    ascii_lower_str(haystack).contains(ascii_lower_str(needle))
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some((i, i + 4u64))
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j + 1u64 < n {
+        if buf[j] == '\n' && buf[j + 1u64] == '\n' {
+            return .Some((j, j + 2u64))
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn find_crlf(buf: [u8], start: u64) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i = start
+    while i < n {
+        if buf[i] == '\r' && i + 1u64 < n && buf[i + 1u64] == '\n' {
+            return .Some((i, i + 2u64))
+        }
+        if buf[i] == '\n' {
+            return .Some((i, i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bytes_to_ascii_str(bs: [u8]) -> str {
+    match (try std.text.from_utf8_slice(bs)) {
+        .Ok(s) => move s
+        .Err(_) => jolt.rt.jvm_io_zip_net.decode_bytes_charset(bs, "ISO-8859-1")
+    }
+}
+
+priv fn parse_hex_u64(s: str) -> Result<u64, str> {
+    let trimmed = s.trim()
+    let semi_opt: Option<u64> = try { Option.Some(trimmed.find(";")?) } catch { NotFound { .. } => .None }
+    let core = match semi_opt {
+        .Some(pos) => {
+            let v: view str = trimmed[0..pos]
+            v.to_owned().trim()
+        }
+        .None => trimmed
+    }
+    let bs = std.bytes.of_str(core)
+    if bs.is_empty() { return .Err("IOException: malformed chunk size") }
+    let acc: u64 = 0u64
+    for b in bs {
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            return .Err("IOException: invalid hex digit in chunk size")
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Ok(acc)
+}
+
+priv fn raw_fd_recv_chunk_io(
+    fd: std.os.Fd,
+    max_len: u64,
+    deadline_ns: Option<u64>
+) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock } {
+    let backoff_ns: u64 = 100_000u64
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(max_len)
+        match (try std.sys.Net.recv_upto(fd, mut buf, max_len)) {
+            .Ok(n) => {
+                if n == 0u64 { return .Ok([]) }
+                return .Ok(std.bytes.Bytes.into_vec(move buf))
+            }
+            .Err(io_err) => {
+                if io_err.kind == .WouldBlock {
+                    if deadline_ns is .Some(dl) {
+                        if std.sys.Clock.now() >= dl {
+                            return .Err("SocketTimeoutException: Read timed out")
+                        }
+                    }
+                    sleep_slice(backoff_ns, deadline_ns)
+                    backoff_ns = next_backoff_ns(backoff_ns)
+                    continue
+                }
+                return .Err(map_socket_io_err(io_err, "read"))
+            }
+        }
+    }
+}
+
+priv fn raw_fd_send_all_io(
+    fd: std.os.Fd,
+    data: [u8],
+    deadline_ns: Option<u64>
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0u64
+    let backoff_ns: u64 = 100_000u64
+    while sent < tx.len() {
+        match (try std.sys.Net.send_from(fd, tx, sent)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    if deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl {
+                        return .Err("SocketTimeoutException: Write timed out")
+                    }
+                    sleep_slice(backoff_ns, deadline_ns)
+                    backoff_ns = next_backoff_ns(backoff_ns)
+                } else {
+                    sent += n
+                    backoff_ns = 100_000u64
+                }
+            }
+            .Err(io_err) => {
+                if io_err.kind == .WouldBlock {
+                    if deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl {
+                        return .Err("SocketTimeoutException: Write timed out")
+                    }
+                    sleep_slice(backoff_ns, deadline_ns)
+                    backoff_ns = next_backoff_ns(backoff_ns)
+                    continue
+                }
+                return .Err(map_socket_io_err(io_err, "write"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv struct HttpUrlParts {
+    pub protocol: str
+    pub host: str
+    pub port: i32
+    pub path: str
+    pub query: Option<str>
+}
+
+priv fn parse_redirect_target(cur: HttpUrlParts, location: str) -> Result<HttpUrlParts, str> {
+    let loc = location.trim()
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        let is_https = loc.starts_with("https://")
+        let proto = if is_https { "https" } else { "http" }
+        let rest_start: u64 = if is_https { 8u64 } else { 7u64 }
+        let rest_v: view str = loc[rest_start..loc.len()]
+        let rest = rest_v.to_owned()
+        // Strip fragment
+        let hash_opt: Option<u64> = try { Option.Some(rest.find("#")?) } catch { NotFound { .. } => .None }
+        if hash_opt is .Some(hp) {
+            let rv: view str = rest[0..hp]
+            rest = rv.to_owned()
+        }
+        let slash_opt: Option<u64> = try { Option.Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+        let q_opt: Option<u64> = try { Option.Some(rest.find("?")?) } catch { NotFound { .. } => .None }
+        let auth_end = match (slash_opt, q_opt) {
+            (.Some(s), .Some(q)) => if s < q { s } else { q }
+            (.Some(s), .None) => s
+            (.None, .Some(q)) => q
+            (.None, .None) => rest.len()
+        }
+        let auth_v: view str = rest[0..auth_end]
+        let auth = auth_v.to_owned()
+        let path_and_q_v: view str = rest[auth_end..rest.len()]
+        let path_and_q = path_and_q_v.to_owned()
+        let (path, query): (str, Option<str>) = match (try { Option.Some(path_and_q.find("?")?) } catch { NotFound { .. } => .None }) {
+            .Some(qi) => {
+                let pv: view str = path_and_q[0..qi]
+                let qv: view str = path_and_q[(qi + 1)..path_and_q.len()]
+                let ps = pv.to_owned()
+                (if ps.is_empty() { "/" } else { move ps }, .Some(qv.to_owned()))
+            }
+            .None => (if path_and_q.is_empty() { "/" } else { move path_and_q }, .None)
+        }
+        // Split host:port (supporting [ipv6]:port)
+        let (host, port): (str, i32) = if auth.starts_with("[") {
+            let close_opt: Option<u64> = try { Option.Some(auth.find("]")?) } catch { NotFound { .. } => .None }
+            match close_opt {
+                .Some(cb) => {
+                    let hv: view str = auth[0..(cb + 1)]
+                    let rem_v: view str = auth[(cb + 1)..auth.len()]
+                    let rem = rem_v.to_owned()
+                    let p: i64 = if rem.starts_with(":") {
+                        let pv: view str = rem[1..rem.len()]
+                        let po: Option<i64> = try std.num.parse_i64(pv.to_owned())
+                        po ?? -1i64
+                    } else { -1i64 }
+                    (hv.to_owned(), p.to_i32())
+                }
+                .None => return .Err("MalformedURLException: invalid IPv6 host in redirect")
+            }
+        } else {
+            let colon_opt: Option<u64> = try { Option.Some(auth.find(":")?) } catch { NotFound { .. } => .None }
+            match colon_opt {
+                .Some(ci) => {
+                    let hv: view str = auth[0..ci]
+                    let pv: view str = auth[(ci + 1)..auth.len()]
+                    let po: Option<i64> = try std.num.parse_i64(pv.to_owned())
+                    let pn = match po {
+                        .Some(n) => n.to_i32()
+                        .None => return .Err("MalformedURLException: invalid port in redirect")
+                    }
+                    (hv.to_owned(), pn)
+                }
+                .None => (move auth, -1i32)
+            }
+        }
+        return .Ok(HttpUrlParts { protocol: move proto, host: move host, port, path: move path, query: move query })
+    }
+    // Strip fragment from relative Location
+    let rel = loc.clone()
+    let hash_opt: Option<u64> = try { Option.Some(rel.find("#")?) } catch { NotFound { .. } => .None }
+    if hash_opt is .Some(hp) {
+        let rv: view str = rel[0..hp]
+        rel = rv.to_owned()
+    }
+    let (rpath, rquery): (str, Option<str>) = match (try { Option.Some(rel.find("?")?) } catch { NotFound { .. } => .None }) {
+        .Some(qi) => {
+            let pv: view str = rel[0..qi]
+            let qv: view str = rel[(qi + 1)..rel.len()]
+            (pv.to_owned(), .Some(qv.to_owned()))
+        }
+        .None => (move rel, .None)
+    }
+    let final_path = if rpath.starts_with("/") {
+        move rpath
+    } else if rpath.is_empty() {
+        cur.path.clone()
+    } else {
+        // Resolve relative to current directory
+        let base_bs = std.bytes.of_str(cur.path)
+        let last_slash: Option<u64> = .None
+        for i in 0..base_bs.len() {
+            if base_bs[i] == '/' { last_slash = .Some(i) }
+        }
+        match last_slash {
+            .Some(sl) => {
+                let pv: view str = cur.path[0..(sl + 1)]
+                let p = pv.to_owned()
+                p.push(rpath)
+                move p
+            }
+            .None => "/$rpath"
+        }
+    }
+    .Ok(HttpUrlParts {
+        protocol: cur.protocol.clone()
+        host: cur.host.clone()
+        port: cur.port
+        path: move final_path
+        query: move rquery
+    })
+}
+
+priv struct HttpResponseRaw {
+    pub status_line: str
+    pub status_code: i32
+    pub status_message: Option<str>
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+priv fn do_single_http_request_io(
+    target: HttpUrlParts,
+    method: str,
+    req_headers: [(str, str)],
+    body: [u8],
+    do_output: bool,
+    connect_timeout_ms: i32,
+    read_timeout_ms: i32
+) -> Result<HttpResponseRaw, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if target.protocol == "https" {
+        return .Err("UnsupportedOperationException: https is not supported (Blood std.sys has no TLS client layer)")
+    }
+    if target.protocol != "http" {
+        return .Err("MalformedURLException: unsupported protocol: ${target.protocol}")
+    }
+    let eff_port: u16 = if target.port > 0i32 { target.port.to_u16() } else { 80u16 }
+    let resolved = resolve_host_raw_io(.Some(target.host.clone()))?
+    let (_, ip_bytes, is_v6) = resolved[0].clone()
+    let saddr = socket_addr_from_bytes(ip_bytes, is_v6, eff_port)?
+
+    let conn_timeout: Option<std.os.Timespec> = if connect_timeout_ms > 0i32 {
+        .Some(std.os.Timespec {
+            sec: (connect_timeout_ms / 1000i32).to_i64()
+            nsec: ((connect_timeout_ms % 1000i32).to_i64()) * 1_000_000i64
+        })
+    } else { .None }
+
+    let fd = match (try std.sys.Net.connect(saddr, conn_timeout)) {
+        .Ok(f) => move f
+        .Err(e) => return .Err(map_connect_err(e))
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err(map_socket_io_err(e, "set_nonblocking"))
+    }
+
+    let deadline_ns: Option<u64> = if read_timeout_ms > 0i32 {
+        .Some(std.sys.Clock.now() + read_timeout_ms.to_u64() * 1_000_000u64)
+    } else { .None }
+
+    let req_target = if target.path.is_empty() { "/" } else { target.path.clone() }
+    if target.query is .Some(q) {
+        req_target.push("?")
+        req_target.push(q)
+    }
+    let req = std.bytes.Bytes.new()
+    req.push_str("$method $req_target HTTP/1.1\r\n")
+    if !has_header_ci(req_headers, "Host") {
+        let host_hdr = if target.host.contains(":") && !target.host.starts_with("[") {
+            "[${target.host}]"
+        } else {
+            target.host.clone()
+        }
+        if eff_port != 80u16 {
+            req.push_str("Host: $host_hdr:$eff_port\r\n")
+        } else {
+            req.push_str("Host: $host_hdr\r\n")
+        }
+    }
+    if !has_header_ci(req_headers, "Connection") {
+        req.push_str("Connection: close\r\n")
+    }
+    if !has_header_ci(req_headers, "User-Agent") {
+        req.push_str("User-Agent: BloodJolt/1.0\r\n")
+    }
+    for h in req_headers {
+        req.push_str("${h.0}: ${h.1}\r\n")
+    }
+    if (!body.is_empty() || do_output) && !has_header_ci(req_headers, "Content-Length") {
+        req.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    req.push_str("\r\n")
+    if !body.is_empty() {
+        req.push_bytes(body)
+    }
+
+    raw_fd_send_all_io(fd, req.view_of(), deadline_ns)?
+
+    // Read response headers
+    let raw: Vec<u8> = []
+    let hdr_end_pos: u64 = 0u64
+    let body_start_pos: u64 = 0u64
+    loop {
+        if find_header_end(raw) is .Some((he, bs)) {
+            hdr_end_pos = he
+            body_start_pos = bs
+            break
+        }
+        let ch = raw_fd_recv_chunk_io(fd, 8192u64, deadline_ns)?
+        if ch.is_empty() {
+            return .Err("IOException: Unexpected end of file from server")
+        }
+        for b in ch { raw.push(b) }
+    }
+
+    let hdr_text = bytes_to_ascii_str(raw.slice(0u64, hdr_end_pos))
+    let lines = hdr_text.lines()
+    if lines.is_empty() {
+        return .Err("IOException: Invalid HTTP response (empty status line)")
+    }
+    let status_line = lines[0].trim()
+    let sp1_opt: Option<u64> = try { Option.Some(status_line.find(" ")?) } catch { NotFound { .. } => .None }
+    let .Some(sp1) = sp1_opt else {
+        return .Err("IOException: Invalid HTTP status line: $status_line")
+    }
+    let after1_v: view str = status_line[(sp1 + 1u64)..status_line.len()]
+    let after1 = after1_v.to_owned().trim()
+    let (code_str, msg_opt): (str, Option<str>) = match (try { Option.Some(after1.find(" ")?) } catch { NotFound { .. } => .None }) {
+        .Some(sp2) => {
+            let cv: view str = after1[0..sp2]
+            let mv: view str = after1[(sp2 + 1u64)..after1.len()]
+            (cv.to_owned(), .Some(mv.to_owned()))
+        }
+        .None => (move after1, .Some(""))
+    }
+    let sc_opt: Option<i64> = try std.num.parse_i64(code_str)
+    let status_code = match sc_opt {
+        .Some(n) => n.to_i32()
+        .None => return .Err("IOException: Invalid HTTP status code in: $status_line")
+    }
+
+    let resp_headers: Vec<(str, str)> = []
+    for li in 1..lines.len() {
+        let ln = lines[li].trim()
+        if ln.is_empty() { continue }
+        let colon_opt: Option<u64> = try { Option.Some(ln.find(":")?) } catch { NotFound { .. } => .None }
+        if colon_opt is .Some(ci) {
+            let kv: view str = ln[0..ci]
+            let vv: view str = ln[(ci + 1u64)..ln.len()]
+            resp_headers.push((kv.to_owned().trim(), vv.to_owned().trim()))
+        }
+    }
+
+    let body_buf = raw.slice(body_start_pos, raw.len())
+    let resp_body: Vec<u8> = []
+    let no_body = method == "HEAD"
+        || status_code == 204i32
+        || status_code == 304i32
+        || (status_code >= 100i32 && status_code < 200i32)
+
+    if !no_body {
+        let is_chunked = match last_header_ci(resp_headers, "Transfer-Encoding") {
+            .Some(te) => contains_ci(te, "chunked")
+            .None => false
+        }
+        if is_chunked {
+            let pos: u64 = 0u64
+            loop {
+                // Ensure chunk size line is available
+                let line_end: u64 = 0u64
+                let next_pos: u64 = 0u64
+                loop {
+                    if find_crlf(body_buf, pos) is .Some((le, np)) {
+                        line_end = le
+                        next_pos = np
+                        break
+                    }
+                    let ch = raw_fd_recv_chunk_io(fd, 8192u64, deadline_ns)?
+                    if ch.is_empty() {
+                        return .Err("IOException: Premature EOF in chunked response")
+                    }
+                    for b in ch { body_buf.push(b) }
+                }
+                let sz_str = bytes_to_ascii_str(body_buf.slice(pos, line_end))
+                let chunk_sz = parse_hex_u64(sz_str)?
+                pos = next_pos
+                if chunk_sz == 0u64 {
+                    break
+                }
+                // Need chunk_sz bytes + trailing CRLF (or LF)
+                while body_buf.len() < pos + chunk_sz {
+                    let ch = raw_fd_recv_chunk_io(fd, 16384u64, deadline_ns)?
+                    if ch.is_empty() {
+                        return .Err("IOException: Premature EOF in chunk body")
+                    }
+                    for b in ch { body_buf.push(b) }
+                }
+                for bi in pos..(pos + chunk_sz) {
+                    resp_body.push(body_buf[bi])
+                }
+                pos += chunk_sz
+                // Consume trailing \r\n or \n after chunk data
+                while body_buf.len() <= pos {
+                    let ch = raw_fd_recv_chunk_io(fd, 1024u64, deadline_ns)?
+                    if ch.is_empty() { break }
+                    for b in ch { body_buf.push(b) }
+                }
+                if pos < body_buf.len() && body_buf[pos] == '\r' {
+                    pos += 1u64
+                    while body_buf.len() <= pos {
+                        let ch = raw_fd_recv_chunk_io(fd, 1024u64, deadline_ns)?
+                        if ch.is_empty() { break }
+                        for b in ch { body_buf.push(b) }
+                    }
+                }
+                if pos < body_buf.len() && body_buf[pos] == '\n' {
+                    pos += 1u64
+                }
+            }
+        } else if last_header_ci(resp_headers, "Content-Length") is .Some(cl_str) {
+            let cl_opt: Option<u64> = try std.num.parse_u64(cl_str.trim())
+            if cl_opt is .Some(cl) {
+                while body_buf.len() < cl {
+                    let ch = raw_fd_recv_chunk_io(fd, 16384u64, deadline_ns)?
+                    if ch.is_empty() { break }
+                    for b in ch { body_buf.push(b) }
+                }
+                let take = if body_buf.len() > cl { cl } else { body_buf.len() }
+                resp_body = body_buf.slice(0u64, take)
+            } else {
+                // Invalid Content-Length: fall back to read-to-EOF
+                loop {
+                    let ch = raw_fd_recv_chunk_io(fd, 16384u64, deadline_ns)?
+                    if ch.is_empty() { break }
+                    for b in ch { body_buf.push(b) }
+                }
+                resp_body = move body_buf
+            }
+        } else {
+            // Connection: close / read until EOF
+            loop {
+                let ch = raw_fd_recv_chunk_io(fd, 16384u64, deadline_ns)?
+                if ch.is_empty() { break }
+                for b in ch { body_buf.push(b) }
+            }
+            resp_body = move body_buf
+        }
+    }
+
+    .Ok(HttpResponseRaw {
+        status_line: move status_line
+        status_code
+        status_message: move msg_opt
+        headers: move resp_headers
+        body: move resp_body
+    })
+}
+
+priv fn execute_http_conn_io(
+    heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    u: u64
+) -> Result<(), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if store.ext.http_conns[u].executed { return .Ok(()) }
+    let proto = store.ext.http_conns[u].protocol.clone()
+    if proto == "https" {
+        return .Err("UnsupportedOperationException: https is not supported (Blood std.sys has no TLS client layer)")
+    }
+    let cur = HttpUrlParts {
+        protocol: proto
+        host: store.ext.http_conns[u].host.clone()
+        port: store.ext.http_conns[u].port
+        path: store.ext.http_conns[u].path.clone()
+        query: match store.ext.http_conns[u].query { .Some(q) => .Some(q.clone()), .None => .None }
+    }
+    let method = store.ext.http_conns[u].method.clone()
+    let req_headers: Vec<(str, str)> = []
+    for h in store.ext.http_conns[u].req_headers {
+        req_headers.push((h.0.clone(), h.1.clone()))
+    }
+    let do_output = store.ext.http_conns[u].do_output
+    let connect_timeout_ms = store.ext.http_conns[u].connect_timeout_ms
+    let read_timeout_ms = store.ext.http_conns[u].read_timeout_ms
+    let follow_redirects = store.ext.http_conns[u].follow_redirects
+    let body: Vec<u8> = []
+    let out_s = store.ext.http_conns[u].req_body_stream
+    if !out_s.is_nil() {
+        if jolt.rt.jvm_nio_util.get_jvm_obj(heap, out_s) is .Some((_, k, p)) {
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM && p.to_u64() < store.baos_list.len() {
+                body = clone_u8_vec(store.baos_list[p.to_u64()].bytes)
+            }
+        }
+    }
+
+    let redirects: u32 = 0u32
+    let resp = loop {
+        let r = do_single_http_request_io(cur, method, req_headers, body, do_output, connect_timeout_ms, read_timeout_ms)?
+        let is_redir = follow_redirects && (
+            r.status_code == 301i32 || r.status_code == 302i32 || r.status_code == 303i32
+            || r.status_code == 307i32 || r.status_code == 308i32
+        )
+        if is_redir {
+            if last_header_ci(r.headers, "Location") is .Some(loc) {
+                redirects += 1u32
+                if redirects > 20u32 {
+                    return .Err("ProtocolException: Server redirected too many times (20)")
+                }
+                let next_target = parse_redirect_target(cur, loc)?
+                if next_target.protocol != cur.protocol {
+                    // JDK does not auto-redirect across protocols (e.g. http -> https); return redirect response or fail on https
+                    break r
+                }
+                if r.status_code == 303i32 || ((r.status_code == 301i32 || r.status_code == 302i32) && method == "POST") {
+                    method = "GET"
+                    body = []
+                    do_output = false
+                }
+                cur = move next_target
+                continue
+            }
+        }
+        break r
+    }
+
+    store.ext.http_conns[u].connected = true
+    store.ext.http_conns[u].executed = true
+    store.ext.http_conns[u].status_line = move resp.status_line
+    store.ext.http_conns[u].response_code = resp.status_code
+    store.ext.http_conns[u].response_message = move resp.status_message
+    store.ext.http_conns[u].resp_headers = move resp.headers
+    store.ext.http_conns[u].resp_body = move resp.body
+    .Ok(())
+}
+
+pub fn http_url_conn_new(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    recv: jolt.vm.value.JVal,
+    url_idx: u32
+) -> Result<jolt.vm.value.JVal, str> {
+    let u = url_idx.to_u64()
+    if u >= store.urls.len() { return .Err("IOException: invalid URL") }
+    let url = store.urls[u]
+    let nil_v = jolt.vm.value.JVal.nil()
+    let data = HttpUrlConnData {
+        url_val: recv
+        protocol: url.protocol.clone()
+        host: url.host.clone()
+        port: url.port
+        path: url.path.clone()
+        query: match url.query { .Some(q) => .Some(q.clone()), .None => .None }
+        file: url.file.clone()
+        method: "GET"
+        req_headers: []
+        do_output: false
+        do_input: true
+        connect_timeout_ms: 0i32
+        read_timeout_ms: 0i32
+        follow_redirects: true
+        connected: false
+        executed: false
+        disconnected: false
+        req_body_stream: nil_v
+        status_line: ""
+        response_code: -1i32
+        response_message: .None
+        resp_headers: []
+        resp_body: []
+        resp_in_stream: nil_v
+        err_stream: nil_v
+    }
+    let idx = jolt.rt.jvm_io_net_zip_ext.alloc_http_conn_slot(mut store, move data)
+    .Ok(jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_HTTP_URL_CONNECTION, jolt.rt.jvm_io_net_zip_ext.JVM_KIND_HTTP_URL_CONNECTION, idx))
+}
+
+pub fn http_open_stream_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    recv: jolt.vm.value.JVal,
+    url_idx: u32
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let conn = http_url_conn_new(mut heap, mut store, recv, url_idx)?
+    let .Some((_, _, cp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, conn) else {
+        return .Err("IOException: failed to open HttpURLConnection")
+    }
+    dispatch_http_url_conn_method_io(mut heap, mut store, cp, "getInputStream", [])
+}
+
+pub fn dispatch_http_url_conn_static(member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if !args.is_empty() { return .Err("NoSuchMethodError: HttpURLConnection.$member") }
+    let code_opt: Option<i64> = match member {
+        "HTTP_OK" => .Some(200)
+        "HTTP_CREATED" => .Some(201)
+        "HTTP_ACCEPTED" => .Some(202)
+        "HTTP_NOT_AUTHORITATIVE" => .Some(203)
+        "HTTP_NO_CONTENT" => .Some(204)
+        "HTTP_RESET" => .Some(205)
+        "HTTP_PARTIAL" => .Some(206)
+        "HTTP_MULT_CHOICE" => .Some(300)
+        "HTTP_MOVED_PERM" => .Some(301)
+        "HTTP_MOVED_TEMP" => .Some(302)
+        "HTTP_SEE_OTHER" => .Some(303)
+        "HTTP_NOT_MODIFIED" => .Some(304)
+        "HTTP_USE_PROXY" => .Some(305)
+        "HTTP_BAD_REQUEST" => .Some(400)
+        "HTTP_UNAUTHORIZED" => .Some(401)
+        "HTTP_PAYMENT_REQUIRED" => .Some(402)
+        "HTTP_FORBIDDEN" => .Some(403)
+        "HTTP_NOT_FOUND" => .Some(404)
+        "HTTP_BAD_METHOD" => .Some(405)
+        "HTTP_NOT_ACCEPTABLE" => .Some(406)
+        "HTTP_PROXY_AUTH" => .Some(407)
+        "HTTP_CLIENT_TIMEOUT" => .Some(408)
+        "HTTP_CONFLICT" => .Some(409)
+        "HTTP_GONE" => .Some(410)
+        "HTTP_LENGTH_REQUIRED" => .Some(411)
+        "HTTP_PRECON_FAILED" => .Some(412)
+        "HTTP_ENTITY_TOO_LARGE" => .Some(413)
+        "HTTP_REQ_TOO_LONG" => .Some(414)
+        "HTTP_UNSUPPORTED_TYPE" => .Some(415)
+        "HTTP_INTERNAL_ERROR" => .Some(500)
+        "HTTP_NOT_IMPLEMENTED" => .Some(501)
+        "HTTP_BAD_GATEWAY" => .Some(502)
+        "HTTP_UNAVAILABLE" => .Some(503)
+        "HTTP_GATEWAY_TIMEOUT" => .Some(504)
+        "HTTP_VERSION" => .Some(505)
+        _ => .None
+    }
+    match code_opt {
+        .Some(c) => .Ok(jolt.vm.value.JVal.fixnum(c))
+        .None => .Err("NoSuchFieldError: HttpURLConnection.$member")
+    }
+}
+
+priv fn build_header_map(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    status_line_opt: Option<str>,
+    headers: [(str, str)]
+) -> Result<jolt.vm.value.JVal, str> {
+    let hm = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
+    let saved = jolt.vm.heap.root_mark(heap)
+    jolt.vm.heap.push_root(mut heap, hm)
+    if status_line_opt is .Some(sl) {
+        if !sl.is_empty() {
+            let sl_v = jolt.vm.heap.alloc_string(mut heap, sl)
+            let al_idx = jolt.rt.jvm_nio_util.alloc_array_list_slot(mut store, [sl_v])
+            let al_v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_LIST, jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST, al_idx)
+            let _ = jolt.rt.jvm_nio_util.hash_map_put(mut heap, mut store, hm, jolt.vm.value.JVal.nil(), al_v)?
+        }
+    }
+    // Group values by header key preserving order
+    let keys_seen: Vec<str> = []
+    let grouped: Vec<Vec<str>> = []
+    for h in headers {
+        let found_idx: Option<u64> = .None
+        for ki in 0..keys_seen.len() {
+            if eq_ascii_ci(keys_seen[ki], h.0) {
+                found_idx = .Some(ki)
+                break
+            }
+        }
+        match found_idx {
+            .Some(idx) => grouped[idx].push(h.1.clone())
+            .None => {
+                keys_seen.push(h.0.clone())
+                grouped.push([h.1.clone()])
+            }
+        }
+    }
+    for ki in 0..keys_seen.len() {
+        let k_v = jolt.vm.heap.alloc_string(mut heap, keys_seen[ki].clone())
+        let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(grouped[ki].len())
+        for val_s in grouped[ki] {
+            items.push(jolt.vm.heap.alloc_string(mut heap, val_s))
+        }
+        let al_idx = jolt.rt.jvm_nio_util.alloc_array_list_slot(mut store, move items)
+        let al_v = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_ARRAY_LIST, jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST, al_idx)
+        let _ = jolt.rt.jvm_nio_util.hash_map_put(mut heap, mut store, hm, k_v, al_v)?
+    }
+    jolt.vm.heap.pop_roots(mut heap, saved)
+    .Ok(hm)
+}
+
+priv fn is_valid_http_method(m: str) -> bool {
+    m == "GET" || m == "POST" || m == "PUT" || m == "DELETE"
+        || m == "HEAD" || m == "OPTIONS" || m == "PATCH" || m == "TRACE"
+}
+
+pub fn dispatch_http_url_conn_method_io(
+    mut heap: jolt.vm.heap.Heap,
+    mut store: jolt.rt.jvm_nio_util.JvmStore,
+    pidx: u32,
+    method: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let u = pidx.to_u64()
+    if u >= store.ext.http_conns.len() { return .Err("IOException: invalid HttpURLConnection") }
+
+    if method == "getURL" && args.is_empty() {
+        return .Ok(store.ext.http_conns[u].url_val)
+    }
+    if method == "setRequestMethod" && args.len() == 1 {
+        if store.ext.http_conns[u].connected {
+            return .Err("ProtocolException: Can't reset method: already connected")
+        }
+        let m = arg_str(heap, store, args[0])?
+        if !is_valid_http_method(m) {
+            return .Err("ProtocolException: Invalid HTTP method: $m")
+        }
+        store.ext.http_conns[u].method = move m
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getRequestMethod" && args.is_empty() {
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, store.ext.http_conns[u].method.clone()))
+    }
+    if method == "setRequestProperty" && args.len() == 2 {
+        if store.ext.http_conns[u].connected {
+            return .Err("IllegalStateException: Already connected")
+        }
+        if args[0].is_nil() { return .Err("NullPointerException: key is null") }
+        let k = arg_str(heap, store, args[0])?
+        let filtered: Vec<(str, str)> = []
+        for h in store.ext.http_conns[u].req_headers {
+            if !eq_ascii_ci(h.0, k) {
+                filtered.push((h.0.clone(), h.1.clone()))
+            }
+        }
+        if !args[1].is_nil() {
+            let v = arg_str(heap, store, args[1])?
+            filtered.push((move k, move v))
+        }
+        store.ext.http_conns[u].req_headers = move filtered
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "addRequestProperty" && args.len() == 2 {
+        if store.ext.http_conns[u].connected {
+            return .Err("IllegalStateException: Already connected")
+        }
+        if args[0].is_nil() { return .Err("NullPointerException: key is null") }
+        let k = arg_str(heap, store, args[0])?
+        if !args[1].is_nil() {
+            let v = arg_str(heap, store, args[1])?
+            store.ext.http_conns[u].req_headers.push((move k, move v))
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getRequestProperty" && args.len() == 1 {
+        if args[0].is_nil() { return .Ok(jolt.vm.value.JVal.nil()) }
+        let k = arg_str(heap, store, args[0])?
+        return match last_header_ci(store.ext.http_conns[u].req_headers, k) {
+            .Some(v) => .Ok(jolt.vm.heap.alloc_string(mut heap, v))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getRequestProperties" && args.is_empty() {
+        if store.ext.http_conns[u].connected {
+            return .Err("IllegalStateException: Already connected")
+        }
+        let copy: Vec<(str, str)> = []
+        for h in store.ext.http_conns[u].req_headers {
+            copy.push((h.0.clone(), h.1.clone()))
+        }
+        return build_header_map(mut heap, mut store, .None, copy)
+    }
+    if method == "setDoOutput" && args.len() == 1 {
+        if store.ext.http_conns[u].connected { return .Err("IllegalStateException: Already connected") }
+        store.ext.http_conns[u].do_output = jolt.vm.value.is_truthy(args[0])
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getDoOutput" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.ext.http_conns[u].do_output))
+    }
+    if method == "setDoInput" && args.len() == 1 {
+        if store.ext.http_conns[u].connected { return .Err("IllegalStateException: Already connected") }
+        store.ext.http_conns[u].do_input = jolt.vm.value.is_truthy(args[0])
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getDoInput" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.ext.http_conns[u].do_input))
+    }
+    if method == "setConnectTimeout" && args.len() == 1 {
+        let ms = arg_i64(heap, args[0])?
+        if ms < 0 { return .Err("IllegalArgumentException: timeout can not be negative") }
+        store.ext.http_conns[u].connect_timeout_ms = ms.to_i32()
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getConnectTimeout" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum(store.ext.http_conns[u].connect_timeout_ms.to_i64()))
+    }
+    if method == "setReadTimeout" && args.len() == 1 {
+        let ms = arg_i64(heap, args[0])?
+        if ms < 0 { return .Err("IllegalArgumentException: timeout can not be negative") }
+        store.ext.http_conns[u].read_timeout_ms = ms.to_i32()
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getReadTimeout" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.fixnum(store.ext.http_conns[u].read_timeout_ms.to_i64()))
+    }
+    if method == "setInstanceFollowRedirects" && args.len() == 1 {
+        store.ext.http_conns[u].follow_redirects = jolt.vm.value.is_truthy(args[0])
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getInstanceFollowRedirects" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.bool_val(store.ext.http_conns[u].follow_redirects))
+    }
+    if method == "getOutputStream" && args.is_empty() {
+        if !store.ext.http_conns[u].do_output {
+            return .Err("ProtocolException: cannot write to a URLConnection if doOutput=false - call setDoOutput(true)")
+        }
+        if store.ext.http_conns[u].method == "GET" {
+            store.ext.http_conns[u].method = "POST"
+        }
+        store.ext.http_conns[u].connected = true
+        if store.ext.http_conns[u].req_body_stream.is_nil() {
+            let bp = jolt.rt.jvm_nio_util.alloc_baos_slot(mut store, jolt.rt.jvm_nio_util.BaosData { bytes: [], closed: false })
+            store.ext.http_conns[u].req_body_stream = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_OUTPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM, bp)
+        }
+        return .Ok(store.ext.http_conns[u].req_body_stream)
+    }
+    if method == "connect" && args.is_empty() {
+        if store.ext.http_conns[u].protocol == "https" {
+            return .Err("UnsupportedOperationException: https is not supported (Blood std.sys has no TLS client layer)")
+        }
+        store.ext.http_conns[u].connected = true
+        if !store.ext.http_conns[u].do_output {
+            execute_http_conn_io(heap, mut store, u)?
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getResponseCode" && args.is_empty() {
+        execute_http_conn_io(heap, mut store, u)?
+        return .Ok(jolt.vm.value.JVal.fixnum(store.ext.http_conns[u].response_code.to_i64()))
+    }
+    if method == "getResponseMessage" && args.is_empty() {
+        execute_http_conn_io(heap, mut store, u)?
+        return match store.ext.http_conns[u].response_message {
+            .Some(m) => .Ok(jolt.vm.heap.alloc_string(mut heap, m))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getHeaderField" && args.len() == 1 {
+        execute_http_conn_io(heap, mut store, u)?
+        if args[0].is_nil() { return .Ok(jolt.vm.value.JVal.nil()) }
+        if jolt.vm.ops.as_i64_exact(heap, args[0]) is .Some(idx) {
+            if idx < 0 { return .Ok(jolt.vm.value.JVal.nil()) }
+            if idx == 0 {
+                let sl = store.ext.http_conns[u].status_line.clone()
+                return if sl.is_empty() { .Ok(jolt.vm.value.JVal.nil()) } else { .Ok(jolt.vm.heap.alloc_string(mut heap, sl)) }
+            }
+            let hi = (idx - 1).to_u64()
+            if hi < store.ext.http_conns[u].resp_headers.len() {
+                return .Ok(jolt.vm.heap.alloc_string(mut heap, store.ext.http_conns[u].resp_headers[hi].1.clone()))
+            }
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        let name = arg_str(heap, store, args[0])?
+        return match last_header_ci(store.ext.http_conns[u].resp_headers, name) {
+            .Some(v) => .Ok(jolt.vm.heap.alloc_string(mut heap, v))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if method == "getHeaderFieldKey" && args.len() == 1 {
+        execute_http_conn_io(heap, mut store, u)?
+        let idx = arg_i64(heap, args[0])?
+        if idx <= 0 { return .Ok(jolt.vm.value.JVal.nil()) }
+        let hi = (idx - 1).to_u64()
+        if hi < store.ext.http_conns[u].resp_headers.len() {
+            return .Ok(jolt.vm.heap.alloc_string(mut heap, store.ext.http_conns[u].resp_headers[hi].0.clone()))
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "getHeaderFields" && args.is_empty() {
+        execute_http_conn_io(heap, mut store, u)?
+        let sl = store.ext.http_conns[u].status_line.clone()
+        let copy: Vec<(str, str)> = []
+        for h in store.ext.http_conns[u].resp_headers {
+            copy.push((h.0.clone(), h.1.clone()))
+        }
+        return build_header_map(mut heap, mut store, .Some(move sl), copy)
+    }
+    if method == "getContentType" && args.is_empty() {
+        execute_http_conn_io(heap, mut store, u)?
+        return match last_header_ci(store.ext.http_conns[u].resp_headers, "content-type") {
+            .Some(v) => .Ok(jolt.vm.heap.alloc_string(mut heap, v))
+            .None => .Ok(jolt.vm.value.JVal.nil())
+        }
+    }
+    if (method == "getContentLength" || method == "getContentLengthLong") && args.is_empty() {
+        execute_http_conn_io(heap, mut store, u)?
+        let cl: i64 = match last_header_ci(store.ext.http_conns[u].resp_headers, "content-length") {
+            .Some(s) => {
+                let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+                parsed ?? -1i64
+            }
+            .None => -1i64
+        }
+        if method == "getContentLength" {
+            let v32 = if cl > 2_147_483_647i64 || cl < -1i64 { -1i64 } else { cl }
+            return .Ok(jolt.vm.value.JVal.fixnum(v32))
+        }
+        return .Ok(jolt.vm.ops.make_long(mut heap, cl))
+    }
+    if method == "getInputStream" && args.is_empty() {
+        if !store.ext.http_conns[u].do_input {
+            return .Err("ProtocolException: Cannot read from URLConnection if doInput=false (call setDoInput(true))")
+        }
+        execute_http_conn_io(heap, mut store, u)?
+        let code = store.ext.http_conns[u].response_code
+        if code >= 400i32 {
+            let url_s = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, store.ext.http_conns[u].url_val)
+            if code == 404i32 || code == 410i32 {
+                return .Err("FileNotFoundException: $url_s")
+            }
+            return .Err("IOException: Server returned HTTP response code: $code for URL: $url_s")
+        }
+        if store.ext.http_conns[u].resp_in_stream.is_nil() {
+            let copy = clone_u8_vec(store.ext.http_conns[u].resp_body)
+            let cnt = copy.len().to_u32()
+            let bp = jolt.rt.jvm_nio_util.alloc_bais_slot(mut store, jolt.rt.jvm_nio_util.BaisData { bytes: move copy, pos: 0u32, count: cnt, mark: 0u32, closed: false })
+            store.ext.http_conns[u].resp_in_stream = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM, bp)
+        }
+        return .Ok(store.ext.http_conns[u].resp_in_stream)
+    }
+    if method == "getErrorStream" && args.is_empty() {
+        if !store.ext.http_conns[u].executed || store.ext.http_conns[u].response_code < 400i32 {
+            return .Ok(jolt.vm.value.JVal.nil())
+        }
+        if store.ext.http_conns[u].err_stream.is_nil() {
+            let copy = clone_u8_vec(store.ext.http_conns[u].resp_body)
+            let cnt = copy.len().to_u32()
+            let bp = jolt.rt.jvm_nio_util.alloc_bais_slot(mut store, jolt.rt.jvm_nio_util.BaisData { bytes: move copy, pos: 0u32, count: cnt, mark: 0u32, closed: false })
+            store.ext.http_conns[u].err_stream = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BYTE_ARRAY_INPUT_STREAM, jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM, bp)
+        }
+        return .Ok(store.ext.http_conns[u].err_stream)
+    }
+    if method == "disconnect" && args.is_empty() {
+        store.ext.http_conns[u].disconnected = true
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if method == "toString" && args.is_empty() {
+        let url_s = jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, store.ext.http_conns[u].url_val)
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, "java.net.HttpURLConnection:$url_s"))
+    }
+    .Err("NoSuchMethodError: HttpURLConnection.$method")
+}
