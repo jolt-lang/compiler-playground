@@ -1854,6 +1854,48 @@ priv fn jvm_obj_find_entry(
     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "find not supported on type: $cls_nm"))
 }
 
+// Clojure's Iterable bridge checks for emptiness, then reads chunks on demand.
+priv fn tree_values_iterator(
+    mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, v: jolt.vm.value.JVal
+) -> Option<jolt.vm.value.JVal> {
+    let .Some((_, jolt.rt.jvm_nio_util.JVM_KIND_MAP_VALUES, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, v) else { return .None }
+    let map_view = rt.jvm.map_views[p.to_u64()]
+    if map_view.read_only { return .None }
+    let .Some((_, jolt.rt.jvm_nio_util.JVM_KIND_TREE_MAP, map_idx)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, map_view.map_val) else { return .None }
+    let (_, start, end, _) = jolt.rt.jvm_nio_util.tree_map_span(rt.jvm, map_idx.to_u64())
+    if start == end { return .Some(jolt.vm.value.JVal.nil()) }
+    .Some(jolt.rt.jvm_nio_util.make_tree_iterator(mut vm.heap, mut rt.jvm, map_view.map_val, map_idx.to_u64(), .Values))
+}
+
+priv fn tree_values_lazy(mut vm: jolt.vm.eval.Vm, iter: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let vid = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "tree-values-chunk") ?? jolt.vm.value.NO_ID
+    assert vid != jolt.vm.value.NO_ID
+    let template = vm.env.vars[vid.to_u64()].root
+    let .Closure { proto_id, .. } = vm.heap.objs[template.as_obj_id().to_u64()].obj else { assert false; return nil_v }
+    let thunk = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id, upvalues: .One(iter), meta: nil_v })
+    jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq { thunk, seq_val: nil_v, realized: false, meta: nil_v })
+}
+
+priv fn tree_values_chunk(
+    mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, iter: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, str> {
+    let .Some((_, jolt.rt.jvm_nio_util.JVM_KIND_LIST_ITERATOR, p)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, iter) else {
+        return .Err("IllegalArgumentException: expected TreeMap values iterator")
+    }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(32)
+    while items.len() < 32 && jolt.rt.jvm_io_zip_net.dispatch_list_iter_method(mut rt.jvm, p, "hasNext", [])?.is_true() {
+        items.push(jolt.rt.jvm_io_zip_net.dispatch_list_iter_method(mut rt.jvm, p, "next", [])?)
+    }
+    if items.is_empty() { return .Ok(nil_v) }
+    let chunk_vec = vec_from_owned(mut vm.heap, move items)
+    let more = if jolt.rt.jvm_io_zip_net.dispatch_list_iter_method(mut rt.jvm, p, "hasNext", [])?.is_true() {
+        tree_values_lazy(mut vm, iter)
+    } else { nil_v }
+    .Ok(jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, chunk_vec, 0, more, nil_v))
+}
+
 // Host dispatcher for `__st/*` functions.
 pub fn dispatch_seq_host(
     mut vm: jolt.vm.eval.Vm,
@@ -1864,6 +1906,25 @@ pub fn dispatch_seq_host(
     let nil_v = jolt.vm.value.JVal.nil()
     let b_true = jolt.vm.value.JVal.true_val()
     let b_false = jolt.vm.value.JVal.false_val()
+
+    if fn_name == "tree-values-chunk" && args.len() == 1 {
+        return .Some(match tree_values_chunk(mut vm, mut rt, args[0]) {
+            .Ok(chunk) => .Ok(chunk)
+            .Err(msg) => .Err(jolt.rt.core_natives.err_from_str(mut vm, msg))
+        })
+    }
+    if (fn_name == "seq-ext" || fn_name == "seq-step") && args.len() == 1
+        && tree_values_iterator(mut vm, mut rt, args[0]) is .Some(iter) {
+        if iter.is_nil() { return .Some(.Ok(nil_v)) }
+        if fn_name == "seq-ext" { return .Some(.Ok(tree_values_lazy(mut vm, iter))) }
+        return .Some(match tree_values_chunk(mut vm, mut rt, iter) {
+            .Ok(chunk) => match seq_step(mut vm, mut rt, chunk) {
+                .Ok(step) => .Ok(step)
+                .Err(msg) => .Err(jolt.rt.core_natives.err_from_str(mut vm, msg))
+            }
+            .Err(msg) => .Err(jolt.rt.core_natives.err_from_str(mut vm, msg))
+        })
+    }
 
     if fn_name == "seq-ext" {
         let v = if args.is_empty() { nil_v } else { args[0] }
@@ -10644,6 +10705,15 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     let _ = rt
     // Internal low-level helpers (not bound in clojure.core)
     let h_seq_step = reg_st(mut vm, "seq-step")
+    let h_tree_values_chunk = reg_st(mut vm, "tree-values-chunk")
+    let pb_tree_values_chunk = ProtoBuilder.new("tree-values-chunk", "__jolt.rt", 2u16)
+    pb_tree_values_chunk.add_arity(0u16, false)
+    pb_tree_values_chunk.add_upval(true, 0u16)
+    pb_tree_values_chunk.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
+    pb_tree_values_chunk.emit_call_host(0u16, h_tree_values_chunk, 1u8)
+    pb_tree_values_chunk.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let tree_values_thunk = make_proto_closure(mut vm, pb_tree_values_chunk.finish(mut vm))
+    let _ = bind_var(mut vm, "__jolt.rt", "tree-values-chunk", tree_values_thunk)
     let h_seq_ext = reg_st(mut vm, "seq-ext")
     let h_lazy_ext = reg_st(mut vm, "lazy-extract")
     let h_lazy_commit = reg_st(mut vm, "lazy-commit")
