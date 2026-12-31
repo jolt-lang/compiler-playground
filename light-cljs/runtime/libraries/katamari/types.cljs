@@ -62,9 +62,20 @@
 
 (declare explain-mismatch-in)
 
+(defn- builtin-map? [x]
+  (or (instance? PersistentArrayMap x)
+      (instance? PersistentHashMap x)
+      (instance? ObjMap x)))
+
 (defn- explain-map-entries [reg schema entries closed? x path]
-  (if-not (map? x)
+  (cond
+    (not (map? x))
     (mismatch path schema x "expected map")
+
+    (and (or closed? (seq entries)) (not (builtin-map? x)))
+    (mismatch path schema x "custom map implementation not supported for keyed or closed :map schema")
+
+    :else
     (let [declared (reduce (fn [acc entry]
                              (if (and (vector? entry) (pos? (count entry)))
                                (conj acc (nth entry 0))
@@ -159,10 +170,13 @@
         (mismatch path schema x (str "vector length " len " exceeds maximum " max-len))
 
         (and (not (builtin-vector? x))
-             (or (satisfies? IReduce x)
+             (or (some? min-len)
+                 (some? max-len)
+                 (not (or (= elem-schema :any) (= elem-schema :infer) (= elem-schema 'any?)))
+                 (satisfies? IReduce x)
                  (satisfies? IIterable x)
                  (satisfies? ISeq x)))
-        (mismatch path schema x "custom IReduce/IIterable/ISeq vector not supported by :vector schema")
+        (mismatch path schema x "custom vector implementation not supported for constrained :vector schema")
 
         :else
         (let [indexed? (satisfies? IIndexed x)]

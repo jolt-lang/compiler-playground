@@ -198,10 +198,20 @@
 
 (defn- unwrap-quoted-symbol [node]
   (let [cur (strip-meta node)]
-    (when (= (:kind cur) :quote)
+    (cond
+      (= (:kind cur) :quote)
       (let [tgt (strip-meta (:target cur))]
         (when (= (:kind tgt) :symbol)
-          (:raw tgt))))))
+          (:raw tgt)))
+
+      (and (= (:kind cur) :list)
+           (= (count (:items cur)) 2)
+           (= (node-raw (nth (:items cur) 0)) "quote"))
+      (let [tgt (strip-meta (nth (:items cur) 1))]
+        (when (= (:kind tgt) :symbol)
+          (:raw tgt)))
+
+      :else nil)))
 
 ;; =============================================================================
 ;; AST translation to katamari.types source + findings
@@ -655,7 +665,8 @@
               (cond
                 (and (= head "def") (>= n 3))
                 (let [nm (node-raw (nth items 1))
-                      rhs (strip-meta (nth items 2))]
+                      rhs-idx (if (and (>= n 4) (= (:kind (strip-meta (nth items 2))) :string)) 3 2)
+                      rhs (strip-meta (nth items rhs-idx))]
                   (if (and (= (:kind rhs) :list) (seq (:items rhs)))
                     (let [ritems (:items rhs)
                           rhead (node-raw (nth ritems 0))]
@@ -675,12 +686,20 @@
                     (let [body (translate-node rhs (str "[" nm "]") findings)]
                       (swap! emitted conj (str "(t/def " nm " " body ")")))))
 
-                (and (= head "defn") (>= n 3))
+                (and (or (= head "defn") (= head "defn-")) (>= n 3))
                 (let [nm (node-raw (nth items 1))
-                      schema-node (or (when (= (:kind (nth items 1)) :meta)
-                                        (find-malli-meta-schema (:meta (nth items 1))))
-                                      (when (= (:kind (strip-meta (nth items 2))) :map)
-                                        (find-malli-meta-schema (nth items 2))))]
+                      meta-schema (when (= (:kind (nth items 1)) :meta)
+                                    (find-malli-meta-schema (:meta (nth items 1))))
+                      idx (if (and (< 2 n) (= (:kind (strip-meta (nth items 2))) :string)) 3 2)
+                      has-attr (and (< idx n) (= (:kind (strip-meta (nth items idx))) :map))
+                      attr-schema (when has-attr (find-malli-meta-schema (nth items idx)))
+                      body-idx (if has-attr (inc idx) idx)
+                      trailing-schema (when (and (< body-idx n)
+                                                 (> n (inc body-idx))
+                                                 (= (:kind (strip-meta (nth items body-idx))) :list)
+                                                 (= (:kind (strip-meta (nth items (dec n)))) :map))
+                                        (find-malli-meta-schema (nth items (dec n))))
+                      schema-node (or trailing-schema attr-schema meta-schema)]
                   (when schema-node
                     (let [sig (translate-node schema-node (str "[" nm " :malli/schema]") findings)]
                       (swap! emitted conj (str ";; " nm " {::t/sig " sig "}")))))

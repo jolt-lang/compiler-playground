@@ -59,6 +59,14 @@
    :value value
    :reason reason})
 
+(defn- builtin-map? [x]
+  (or (instance? clojure.lang.PersistentArrayMap x)
+      (instance? clojure.lang.PersistentHashMap x)))
+
+(defn- builtin-vector? [x]
+  (or (instance? clojure.lang.PersistentVector x)
+      (instance? clojure.lang.MapEntry x)))
+
 (defn- strict-scalar-eq? [expected x]
   (cond
     (nil? expected) (nil? x)
@@ -126,7 +134,9 @@
                 closed? (boolean (:closed opts))
                 entries (if has-opts? (subvec schema 2) (subvec schema 1))
                 allowed (when closed? (set (map first entries)))]
-            (or
+            (if (and (or closed? (seq entries)) (not (builtin-map? x)))
+              (mk-err path schema x "custom map implementation not supported for keyed or closed :map schema")
+              (or
               (loop [i 0]
                 (when (< i (count entries))
                   (let [entry (nth entries i)
@@ -160,7 +170,7 @@
                     (let [k (first ks)]
                       (if (contains? allowed k)
                         (recur (next ks))
-                        (mk-err (conj path k) schema (get x k) (str "disallowed key " k " in closed map"))))))))))
+                        (mk-err (conj path k) schema (get x k) (str "disallowed key " k " in closed map")))))))))))
 
         :vector
         (if-not (vector? x)
@@ -172,6 +182,11 @@
                 hi (:max opts)
                 n (count x)]
             (cond
+              (and (not (builtin-vector? x))
+                   (or (some? lo)
+                       (some? hi)
+                       (not (or (= eschema :any) (= eschema :infer) (= eschema 'any?)))))
+              (mk-err path schema x "custom vector implementation not supported for constrained :vector schema")
               (not (and (integer? n) (>= n 0)))
               (mk-err path schema x "vector count must be a non-negative integer")
               (and (some? lo) (< n lo))
