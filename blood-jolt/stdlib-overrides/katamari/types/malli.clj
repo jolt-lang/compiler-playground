@@ -168,48 +168,90 @@
 
         :vector
         (let [epath (push-path path "0")]
-          (if (and (= 3 (count schema)) (map? (nth schema 1)))
+          (cond
+            (and (= 3 (count schema)) (map? (nth schema 1)))
             (let [vopts (format-opts (nth schema 1) path findings)
                   es (translate-schema (nth schema 2) epath findings)]
               (if vopts (str "[:vector " vopts " " es "]") (str "[:vector " es "]")))
-            (str "[:vector " (translate-schema (nth schema 1) epath findings) "]")))
+            (= 2 (count schema))
+            (str "[:vector " (translate-schema (nth schema 1) epath findings) "]")
+            :else
+            (do
+              (swap! findings conj {:path path :kind :parse-error :message "malformed :vector schema"})
+              ":any")))
 
         :set
-        (str "[:set " (translate-schema (nth schema 1) (push-path path "0") findings) "]")
+        (if (= 2 (count schema))
+          (str "[:set " (translate-schema (nth schema 1) (push-path path "0") findings) "]")
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed :set schema"})
+            ":any"))
 
         :sequential
-        (str "[:sequential " (translate-schema (nth schema 1) (push-path path "0") findings) "]")
+        (if (= 2 (count schema))
+          (str "[:sequential " (translate-schema (nth schema 1) (push-path path "0") findings) "]")
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed :sequential schema"})
+            ":any"))
 
         :maybe
-        (str "[:maybe " (translate-schema (nth schema 1) path findings) "]")
+        (if (= 2 (count schema))
+          (str "[:maybe " (translate-schema (nth schema 1) path findings) "]")
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed :maybe schema"})
+            ":any"))
 
         :or
-        (str "[:or "
-             (str/join " " (map-indexed (fn [i b] (translate-schema b (push-path path (str (inc i))) findings))
-                                        (subvec schema 1)))
-             "]")
+        (if (>= (count schema) 2)
+          (str "[:or "
+               (str/join " " (map-indexed (fn [i b] (translate-schema b (push-path path (str (inc i))) findings))
+                                          (subvec schema 1)))
+               "]")
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed :or schema"})
+            ":any"))
 
         :enum
-        (str "[:enum " (str/join " " (map pr-str (subvec schema 1))) "]")
+        (if (>= (count schema) 2)
+          (str "[:enum " (str/join " " (map pr-str (subvec schema 1))) "]")
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed :enum schema"})
+            ":any"))
 
         :=
-        (str "[:= " (pr-str (nth schema 1)) "]")
+        (if (= 2 (count schema))
+          (str "[:= " (pr-str (nth schema 1)) "]")
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed := schema"})
+            ":any"))
 
         :=>
-        (let [cat (nth schema 1)
-              arg-items (if (and (vector? cat) (= :cat (first cat))) (subvec cat 1) cat)
-              args-s (map-indexed (fn [i a] (translate-schema a (push-path path (str "arg-" i)) findings)) arg-items)
-              ret-s (translate-schema (nth schema 2) (push-path path "ret") findings)]
-          (str "[:-> " (str/join " " (concat args-s [ret-s])) "]"))
+        (if (and (= 3 (count schema)) (vector? (nth schema 1)))
+          (let [cat (nth schema 1)
+                arg-items (if (and (vector? cat) (= :cat (first cat))) (subvec cat 1) cat)
+                args-s (map-indexed (fn [i a] (translate-schema a (push-path path (str "arg-" i)) findings)) arg-items)
+                ret-s (translate-schema (nth schema 2) (push-path path "ret") findings)]
+            (str "[:-> " (str/join " " (concat args-s [ret-s])) "]"))
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed :=> schema"})
+            ":any"))
 
         :->
-        (str "[:-> "
-             (str/join " " (map-indexed (fn [i a] (translate-schema a (push-path path (str (inc i))) findings))
-                                        (subvec schema 1)))
-             "]")
+        (if (>= (count schema) 2)
+          (str "[:-> "
+               (str/join " " (map-indexed (fn [i a] (translate-schema a (push-path path (str (inc i))) findings))
+                                          (subvec schema 1)))
+               "]")
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed :-> schema"})
+            ":any"))
 
         :ref
-        (str "[:ref " (pr-str (nth schema 1)) "]")
+        (if (= 2 (count schema))
+          (str "[:ref " (pr-str (nth schema 1)) "]")
+          (do
+            (swap! findings conj {:path path :kind :parse-error :message "malformed :ref schema"})
+            ":any"))
 
         (:fn :re :and)
         (do

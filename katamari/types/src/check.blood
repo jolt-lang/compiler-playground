@@ -347,15 +347,164 @@ priv fn check_map_alt(
     .Ok
 }
 
+priv fn atom_kind_bit(lit: katamari.types.schema.AtomLit) -> u32 {
+    match lit {
+        .Nil => katamari.types.domain.BIT_NIL
+        .Bool(_) => katamari.types.domain.BIT_BOOL
+        .Int(_) => katamari.types.domain.BIT_INT
+        .String(_) => katamari.types.domain.BIT_STRING
+        .Keyword(_) => katamari.types.domain.BIT_KEYWORD
+        .Symbol(_) => katamari.types.domain.BIT_SYMBOL
+    }
+}
+
+priv fn expected_allowed_bits(reg: katamari.types.schema.SchemaRegistry, schema: katamari.types.schema.Schema, depth: u32) -> u32 {
+    if depth >= MAX_CHECK_DEPTH { return katamari.types.domain.BIT_ANY }
+    match schema {
+        .Any | .Infer => katamari.types.domain.BIT_ANY
+        .Nil => katamari.types.domain.BIT_NIL
+        .Boolean => katamari.types.domain.BIT_BOOL
+        .Int { .. } => katamari.types.domain.BIT_INT
+        .Number => katamari.types.domain.TypeBits.number().bits
+        .String => katamari.types.domain.BIT_STRING
+        .Keyword => katamari.types.domain.BIT_KEYWORD
+        .Symbol => katamari.types.domain.BIT_SYMBOL
+        .Map { .. } => katamari.types.domain.BIT_MAP
+        .Vector { .. } => katamari.types.domain.BIT_VECTOR
+        .Set(_) => katamari.types.domain.BIT_SET
+        .Sequential(_) => katamari.types.domain.BIT_VECTOR | katamari.types.domain.BIT_LIST | katamari.types.domain.BIT_SEQ
+        .Fn { .. } => katamari.types.domain.BIT_FN
+        .Eq(lit) => atom_kind_bit(lit)
+        .Enum(lits) => {
+            let mask: u32 = 0
+            for lit in lits { mask = mask | atom_kind_bit(lit) }
+            mask
+        }
+        .Maybe(inner) => katamari.types.domain.BIT_NIL | expected_allowed_bits(reg, inner.view(), depth + 1)
+        .Or(branches) => {
+            let mask: u32 = 0
+            for b in branches { mask = mask | expected_allowed_bits(reg, b, depth + 1) }
+            mask
+        }
+        .Ref(name) => match reg.resolve_ref(name) {
+            .Some(s) => expected_allowed_bits(reg, s, depth + 1)
+            .None => katamari.types.domain.BIT_ANY
+        }
+    }
+}
+
+priv fn counterexample_for_mismatch(
+    arena: katamari.types.domain.TypeArena,
+    reg: katamari.types.schema.SchemaRegistry,
+    actual: katamari.types.domain.ValId,
+    expected: katamari.types.schema.Schema,
+    depth: u32
+) -> str {
+    if depth >= MAX_CHECK_DEPTH { return "nil" }
+    let v = arena.nodes[actual.index.to_u64()]
+    let allowed = expected_allowed_bits(reg, expected, 0)
+    let bad = v.bits.bits & (allowed ^ 0xFFFF_FFFFu32)
+    if bad != 0 {
+        if (bad & katamari.types.domain.BIT_NIL) != 0 { return "nil" }
+        if (bad & katamari.types.domain.BIT_INT) != 0 {
+            return if v.int_range.known { "${v.int_range.lo}" } else { "0" }
+        }
+        if (bad & katamari.types.domain.BIT_FLOAT) != 0 { return "1.5" }
+        if (bad & katamari.types.domain.BIT_BOOL) != 0 {
+            return if v.bool_mask == katamari.types.domain.BOOL_TRUE { "true" } else { "false" }
+        }
+        if (bad & katamari.types.domain.BIT_STRING) != 0 {
+            if !v.atoms.open_str {
+                for item in v.atoms.items {
+                    if item.kind == .String { return "\"${item.text}\"" }
+                }
+            }
+            return "\"x\""
+        }
+        if (bad & katamari.types.domain.BIT_KEYWORD) != 0 {
+            if !v.atoms.open_kw {
+                for item in v.atoms.items {
+                    if item.kind == .Keyword { return item.text.clone() }
+                }
+            }
+            return ":other"
+        }
+        if (bad & katamari.types.domain.BIT_SYMBOL) != 0 {
+            if !v.atoms.open_sym {
+                for item in v.atoms.items {
+                    if item.kind == .Symbol { return "'${item.text}" }
+                }
+            }
+            return "'x"
+        }
+        if (bad & katamari.types.domain.BIT_VECTOR) != 0 {
+            if v.coll is .Some(cd) && cd.min_len == 0 { return "[]" }
+            return "[0]"
+        }
+        if (bad & katamari.types.domain.BIT_MAP) != 0 { return "{}" }
+        if (bad & katamari.types.domain.BIT_SET) != 0 { return "#{}" }
+        if (bad & katamari.types.domain.BIT_FN) != 0 { return "(fn [] nil)" }
+    }
+    if expected is .Eq(lit) {
+        if (v.bits.bits & katamari.types.domain.BIT_BOOL) != 0 && lit is .Bool(b) {
+            return if b { "false" } else { "true" }
+        }
+        if (v.bits.bits & katamari.types.domain.BIT_INT) != 0 && lit is .Int(n) {
+            if v.int_range.known && v.int_range.lo != n { return "${v.int_range.lo}" }
+            if v.int_range.known && v.int_range.hi != n { return "${v.int_range.hi}" }
+            return if n < std.i64.MAX { "${n + 1}" } else { "${n - 1}" }
+        }
+    }
+    if expected is .Enum(lits) {
+        if (v.bits.bits & katamari.types.domain.BIT_INT) != 0 && v.int_range.known {
+            for cand in [v.int_range.lo, v.int_range.hi] {
+                let in_enum = for lit in lits {
+                    if lit == .Int(cand) { break true }
+                } else {
+                    false
+                }
+                if !in_enum { return "$cand" }
+            }
+            if v.int_range.lo < v.int_range.hi && v.int_range.lo < std.i64.MAX {
+                let mid = v.int_range.lo + 1
+                let in_enum = for lit in lits {
+                    if lit == .Int(mid) { break true }
+                } else {
+                    false
+                }
+                if !in_enum { return "$mid" }
+            }
+        }
+        if (v.bits.bits & katamari.types.domain.BIT_BOOL) != 0 {
+            let want_t = (v.bool_mask & katamari.types.domain.BOOL_TRUE) != 0
+            let want_f = (v.bool_mask & katamari.types.domain.BOOL_FALSE) != 0
+            let has_t = for lit in lits { if lit == .Bool(true) { break true } } else { false }
+            let has_f = for lit in lits { if lit == .Bool(false) { break true } } else { false }
+            if want_t && !has_t { return "true" }
+            if want_f && !has_f { return "false" }
+        }
+    }
+    if expected is .Int { min, max } && (v.bits.bits & katamari.types.domain.BIT_INT) != 0 {
+        if min is .Some(mn) && (!v.int_range.known || v.int_range.lo < mn) {
+            return if v.int_range.known { "${v.int_range.lo}" } else if mn > std.i64.MIN { "${mn - 1}" } else { "-9223372036854775809" }
+        }
+        if max is .Some(mx) && (!v.int_range.known || v.int_range.hi > mx) {
+            return if v.int_range.known { "${v.int_range.hi}" } else if mx < std.i64.MAX { "${mx + 1}" } else { "9223372036854775808" }
+        }
+    }
+    default_val_for_valtype(arena, actual, depth)
+}
+
 priv fn mismatch_simple(
     arena: katamari.types.domain.TypeArena,
+    reg: katamari.types.schema.SchemaRegistry,
     actual: katamari.types.domain.ValId,
     expected: katamari.types.schema.Schema,
     reason: str
 ) -> CheckResult {
     .Mismatch {
         reason: reason.clone()
-        counterexample: default_val_for_valtype(arena, actual, 0)
+        counterexample: counterexample_for_mismatch(arena, reg, actual, expected, 0)
         expected: katamari.types.schema.format_schema(expected)
         actual: katamari.types.domain.format(arena, actual)
     }
@@ -471,15 +620,15 @@ priv fn check_subtype_inner(
         .Any | .Infer => .Ok
         .Nil => {
             if v.bits.bits == katamari.types.domain.BIT_NIL { .Ok }
-            else { mismatch_simple(arena, actual, expected, "expected nil") }
+            else { mismatch_simple(arena, reg, actual, expected, "expected nil") }
         }
         .Boolean => {
             if v.bits.bits == katamari.types.domain.BIT_BOOL { .Ok }
-            else { mismatch_simple(arena, actual, expected, "expected boolean") }
+            else { mismatch_simple(arena, reg, actual, expected, "expected boolean") }
         }
         .Int { min, max } => {
             if v.bits.bits != katamari.types.domain.BIT_INT {
-                return mismatch_simple(arena, actual, expected, "expected int")
+                return mismatch_simple(arena, reg, actual, expected, "expected int")
             }
             if min is .Some(mn) {
                 if !v.int_range.known || v.int_range.lo < mn {
@@ -519,27 +668,27 @@ priv fn check_subtype_inner(
         }
         .Number => {
             if v.bits.is_subset_of(katamari.types.domain.TypeBits.number()) { .Ok }
-            else { mismatch_simple(arena, actual, expected, "expected number") }
+            else { mismatch_simple(arena, reg, actual, expected, "expected number") }
         }
         .String => {
             if v.bits.bits == katamari.types.domain.BIT_STRING { .Ok }
-            else { mismatch_simple(arena, actual, expected, "expected string") }
+            else { mismatch_simple(arena, reg, actual, expected, "expected string") }
         }
         .Keyword => {
             if v.bits.bits == katamari.types.domain.BIT_KEYWORD { .Ok }
-            else { mismatch_simple(arena, actual, expected, "expected keyword") }
+            else { mismatch_simple(arena, reg, actual, expected, "expected keyword") }
         }
         .Symbol => {
             if v.bits.bits == katamari.types.domain.BIT_SYMBOL { .Ok }
-            else { mismatch_simple(arena, actual, expected, "expected symbol") }
+            else { mismatch_simple(arena, reg, actual, expected, "expected symbol") }
         }
         .Eq(lit) => {
             if check_lit_match(arena, actual, lit) { .Ok }
-            else { mismatch_simple(arena, actual, expected, "value does not equal required literal") }
+            else { mismatch_simple(arena, reg, actual, expected, "value does not equal required literal") }
         }
         .Enum(lits) => {
             if check_enum_match(arena, actual, lits.view_of()) { .Ok }
-            else { mismatch_simple(arena, actual, expected, "value is outside enum") }
+            else { mismatch_simple(arena, reg, actual, expected, "value is outside enum") }
         }
         .Maybe(inner) => {
             if v.bits.bits == katamari.types.domain.BIT_NIL { return .Ok }
@@ -585,11 +734,11 @@ priv fn check_subtype_inner(
                     .None => return .Ok
                 }
             }
-            mismatch_simple(arena, actual, expected, "value does not match any :or branch")
+            mismatch_simple(arena, reg, actual, expected, "value does not match any :or branch")
         }
         .Map { closed, fields } => {
             if v.bits.bits != katamari.types.domain.BIT_MAP {
-                return mismatch_simple(arena, actual, expected, "expected map")
+                return mismatch_simple(arena, reg, actual, expected, "expected map")
             }
             let .Some(md) = v.maps else {
                 return .Mismatch {
@@ -607,7 +756,7 @@ priv fn check_subtype_inner(
         }
         .Vector { min, max, elem } => {
             if v.bits.bits != katamari.types.domain.BIT_VECTOR {
-                return mismatch_simple(arena, actual, expected, "expected vector")
+                return mismatch_simple(arena, reg, actual, expected, "expected vector")
             }
             let .Some(cd) = v.coll else {
                 let ce = if min > 0 { "[]" } else { "[nil]" }
@@ -674,10 +823,10 @@ priv fn check_subtype_inner(
         }
         .Set(elem) => {
             if v.bits.bits != katamari.types.domain.BIT_SET {
-                return mismatch_simple(arena, actual, expected, "expected set")
+                return mismatch_simple(arena, reg, actual, expected, "expected set")
             }
             let .Some(cd) = v.coll else {
-                return mismatch_simple(arena, actual, expected, "unrefined set does not prove element type")
+                return mismatch_simple(arena, reg, actual, expected, "unrefined set does not prove element type")
             }
             check_subtype_inner(arena, reg, cd.elem, elem.view(), mut st, depth + 1)
         }
@@ -690,10 +839,10 @@ priv fn check_subtype_inner(
                 )
             )
             if !v.bits.is_subset_of(seq_bits) {
-                return mismatch_simple(arena, actual, expected, "expected sequential")
+                return mismatch_simple(arena, reg, actual, expected, "expected sequential")
             }
             let .Some(cd) = v.coll else {
-                return mismatch_simple(arena, actual, expected, "unrefined sequential does not prove element type")
+                return mismatch_simple(arena, reg, actual, expected, "unrefined sequential does not prove element type")
             }
             check_subtype_inner(arena, reg, cd.elem, elem.view(), mut st, depth + 1)
         }

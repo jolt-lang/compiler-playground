@@ -291,36 +291,53 @@
                 (str "[:vector {" (str/join " " vopts) "} " es "]")))
             (= n 2)
             (str "[:vector " (translate-node (nth items 1) epath findings-atom) "]")
-            :else "[:vector :any]"))
+            :else
+            (do
+              (swap! findings-atom conj (finding path :parse-error "malformed :vector schema"))
+              ":any")))
 
         ":set"
         (if (= n 2)
           (str "[:set " (translate-node (nth items 1) (push-path path "0") findings-atom) "]")
-          ":any")
+          (do
+            (swap! findings-atom conj (finding path :parse-error "malformed :set schema"))
+            ":any"))
 
         ":sequential"
         (if (= n 2)
           (str "[:sequential " (translate-node (nth items 1) (push-path path "0") findings-atom) "]")
-          ":any")
+          (do
+            (swap! findings-atom conj (finding path :parse-error "malformed :sequential schema"))
+            ":any"))
 
         ":maybe"
         (if (= n 2)
           (str "[:maybe " (translate-node (nth items 1) path findings-atom) "]")
-          ":any")
+          (do
+            (swap! findings-atom conj (finding path :parse-error "malformed :maybe schema"))
+            ":any"))
 
         ":or"
-        (let [bs (map-indexed (fn [idx item]
-                                (translate-node item (push-path path (str (inc idx))) findings-atom))
-                              (rest items))]
-          (str "[:or " (str/join " " bs) "]"))
+        (if (>= n 2)
+          (let [bs (map-indexed (fn [idx item]
+                                  (translate-node item (push-path path (str (inc idx))) findings-atom))
+                                (rest items))]
+            (str "[:or " (str/join " " bs) "]"))
+          (do
+            (swap! findings-atom conj (finding path :parse-error "malformed :or schema"))
+            ":any"))
 
         (":enum" ":=")
-        (str "[" head " " (str/join " " (map node-raw (rest items))) "]")
+        (if (or (and (= head ":enum") (>= n 2)) (and (= head ":=") (= n 2)))
+          (str "[" head " " (str/join " " (map node-raw (rest items))) "]")
+          (do
+            (swap! findings-atom conj (finding path :parse-error (str "malformed " head " schema")))
+            ":any"))
 
         ":=>"
-        (if (= n 3)
+        (if (and (= n 3) (= (:kind (strip-meta (nth items 1))) :vector))
           (let [cat-node (strip-meta (nth items 1))
-                citems (if (= (:kind cat-node) :vector) (:items cat-node) [])
+                citems (:items cat-node)
                 start-idx (if (and (seq citems) (= (node-raw (first citems)) ":cat")) 1 0)
                 arg-strs (loop [i start-idx
                                 acc []]
@@ -332,18 +349,26 @@
                                                               findings-atom)))))
                 ret-str (translate-node (nth items 2) (push-path path "ret") findings-atom)]
             (str "[:-> " (str/join " " (conj arg-strs ret-str)) "]"))
-          ":any")
+          (do
+            (swap! findings-atom conj (finding path :parse-error "malformed :=> schema"))
+            ":any"))
 
         ":->"
-        (let [parts (map-indexed (fn [idx item]
-                                   (translate-node item (push-path path (str (inc idx))) findings-atom))
-                                 (rest items))]
-          (str "[:-> " (str/join " " parts) "]"))
+        (if (>= n 2)
+          (let [parts (map-indexed (fn [idx item]
+                                     (translate-node item (push-path path (str (inc idx))) findings-atom))
+                                   (rest items))]
+            (str "[:-> " (str/join " " parts) "]"))
+          (do
+            (swap! findings-atom conj (finding path :parse-error "malformed :-> schema"))
+            ":any"))
 
         ":ref"
         (if (= n 2)
           (str "[:ref " (node-raw (nth items 1)) "]")
-          ":any")
+          (do
+            (swap! findings-atom conj (finding path :parse-error "malformed :ref schema"))
+            ":any"))
 
         (":fn" ":re" ":and")
         (do

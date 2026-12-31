@@ -32,11 +32,11 @@ bb benchmarks/katamari-types/bench.bb
 | --- | --- | --- |
 | Stdout parity (`remove-value`, `remove-index`, UTF-16 lengths, `append`, `valueOf`, `nil`, `bytes`) | baseline | Exact match (`true`) |
 | Reflection warnings (`*warn-on-reflection* true`) | 3 | 3 |
-| Warm JBC1 cache (`--source-paths` `require`, `files=1`, cold / warm warnings) | n/a | 3 / 3 |
+| Warm JBC1 cache (`--source-paths` `require`, `files=1`, `mtime_unchanged=true`, cold / warm warnings) | n/a | 3 / 3 |
 | Ambiguous `(.append (StringBuilder.) (byte 97))` | exit 1, `More than one matching method found: append` | exit 1, `More than one matching method found: append` |
-| End-to-end probe time | 442.4 ms | 5.1 ms |
-| Cold startup (`-e 1`, median of 5) | n/a | 3.9 ms |
-| `jvm_signatures.blood` size | n/a | 52,447 bytes |
+| End-to-end probe time | 404.3 ms | 5.0 ms |
+| Cold startup (`-e 1`, median of 5) | n/a | 3.8 ms |
+| `jvm_signatures.blood` size | n/a | 62,461 bytes |
 
 ### 2. Shared Contracts & Jolt IR Visitor
 
@@ -46,14 +46,21 @@ bb benchmarks/katamari-types/bench.bb
 | `jolt_ir_visitor.cljc` | `[2 1]` (exit 0) | `[2 1]` + trailing `nil` (exit 0) |
 | `explain jolt_ir_visitor_broken.cljc` (`:args`, `make-invoke`, `count-invoke-args`) | `true` / `true` / `true` (exit 0) | `true` / `true` / `true` (exit 0) |
 
-### 3. `light-cljs` Pipeline Comparison Matrix (`debug compile --optimize advanced`, helper counts via `--pseudo-names`)
+### 3. `light-cljs` Pipeline Comparison Matrix (`debug compile --optimize advanced`, call-site counts via `--pseudo-names`)
 
-| Variant | Compile time | Emitted JS (minified) | `rt$countSite` | `rt$bufToVector` | `rt$bufFiltervInPlace` | `rt$bufMapv` | `.length` | Node 32-elem (2000x median) |
+| Variant | Compile time | Emitted JS (minified) | `rt$countSite(` | `rt$bufToVector(` | `rt$bufFiltervInPlace(` | `rt$bufMapv(` | `.length` | Node 32-elem (2000x median) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Stock (`--no-katamari-opt`) | 11.2 ms | 116,033 B | 3 | 0 | 0 | 0 | 199 | 3.184 ms |
-| Katamari opt | 11.0 ms | 116,186 B | 0 | 2 | 2 | 2 | 202 | 2.539 ms |
+| Stock (`--no-katamari-opt`) | 10.6 ms | 116,033 B | 2 | 0 | 0 | 0 | 199 | 3.155 ms |
+| Katamari opt | 10.6 ms | 116,186 B | 0 | 1 | 1 | 1 | 202 | 2.562 ms |
 
-Helper counts above are total occurrences in `--pseudo-names` output (definitions, exports, and call sites); minified `--optimize advanced` output is used for byte sizes and Node timings. On the 32-element mixed input, Katamari opt reduced median runtime from `3.184 ms` to `2.539 ms` (~20.3% faster).
+Helper counts above are call-site invocations matching `(?<!function )\brt\$<name>\(` in `--pseudo-names` output; minified `--optimize advanced` output is used for byte sizes and Node timings. On the 32-element mixed input, Katamari opt reduced median runtime from `3.155 ms` to `2.562 ms` (~18.8% faster).
+
+### 4. `light-cljs` Jolt IR Visitor Comparison (`debug compile --optimize advanced`)
+
+| Variant | Compile time | Emitted JS (minified) | Node 24-node (2000x median) |
+| --- | --- | --- | --- |
+| Stock (`--no-katamari-opt`) | 11.6 ms | 120,912 B | 1.708 ms |
+| Katamari opt | 10.8 ms | 120,912 B | 1.680 ms |
 
 ### Follow-Up Notes
 

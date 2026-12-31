@@ -7,6 +7,7 @@
 (def version "0.1.0")
 
 (def ^:private registry* (atom {}))
+(defonce schema-epoch (atom 0))
 
 (defn- key-name [k]
   (cond
@@ -19,6 +20,7 @@
   "Register a named schema in the runtime registry."
   [name schema]
   (swap! registry* assoc (key-name name) schema)
+  (swap! schema-epoch inc)
   schema)
 
 (defn register-schema!

@@ -245,12 +245,21 @@
        (mismatch path schema x (str "unknown schema keyword " (pr-str schema))))
 
      (symbol? schema)
-     (let [rk (key-name schema)]
-       (if (contains? expanding rk)
-         (mismatch path schema x (str "unproductive recursive schema ref: " rk))
-         (if-let [resolved (lookup schema)]
-           (explain-mismatch resolved x path (conj expanding rk))
-           (mismatch path schema x (str "unknown schema ref: " rk)))))
+     (case schema
+       any? nil
+       nil? (when-not (nil? x) (mismatch path schema x "expected nil"))
+       boolean? (when-not (boolean? x) (mismatch path schema x "expected boolean"))
+       int? (when-not (int? x) (mismatch path schema x "expected int"))
+       number? (when-not (number? x) (mismatch path schema x "expected number"))
+       string? (when-not (string? x) (mismatch path schema x "expected string"))
+       keyword? (when-not (keyword? x) (mismatch path schema x "expected keyword"))
+       symbol? (when-not (symbol? x) (mismatch path schema x "expected symbol"))
+       (let [rk (key-name schema)]
+         (if (contains? expanding rk)
+           (mismatch path schema x (str "unproductive recursive schema ref: " rk))
+           (if-let [resolved (lookup schema)]
+             (explain-mismatch resolved x path (conj expanding rk))
+             (mismatch path schema x (str "unknown schema ref: " rk))))))
 
      (vector? schema)
      (if (empty? schema)

@@ -37,10 +37,24 @@
 (defn count-matches [s pat]
   (count (re-seq pat (or s ""))))
 
+(defn strip-fn-defs [js name]
+  ;; Remove `function rt$<name>(...)` header occurrences and property/export references,
+  ;; counting actual call sites `rt$<name>(`.
+  (let [re (re-pattern (str "(?<!function )\\brt\\$" name "\\("))]
+    (count (re-seq re (or js "")))))
+
 (defn find-jbc1-files [dir]
   (if (fs/exists? dir)
-    (->> (fs/glob dir "**.jbc1") (map str) vec)
+    (->> (fs/glob dir "**.jbc1") (map str) sort vec)
     []))
+
+(defn read-mtimes [paths]
+  (into {} (for [p paths] [p (str (fs/last-modified-time p))])))
+
+(defn backdate-mtimes! [paths seconds]
+  (let [t (.minusSeconds (java.time.Instant/now) seconds)]
+    (doseq [p paths]
+      (fs/set-last-modified-time p t))))
 
 (defn run-jvm-interop-section []
   (println "=== 1. JVM Interop Differential Probe ===")
@@ -58,8 +72,12 @@
         cold-res (sh-ms {:extra-env {"JOLT_CACHE_DIR" cache-dir "JOLT_AOT_CACHE" "1"}}
                         jolt-bin "--source-paths" ns-dir "-e" "(require 'demo.probe)")
         jbc1-files (find-jbc1-files cache-dir)
+        _ (when (seq jbc1-files) (backdate-mtimes! jbc1-files 10))
+        mtimes-before (read-mtimes jbc1-files)
         warm-res (sh-ms {:extra-env {"JOLT_CACHE_DIR" cache-dir "JOLT_AOT_CACHE" "1"}}
                         jolt-bin "--source-paths" ns-dir "-e" "(require 'demo.probe)")
+        mtimes-after (read-mtimes (find-jbc1-files cache-dir))
+        mtime-unchanged? (and (seq jbc1-files) (= mtimes-before mtimes-after))
         cold-warns (count-matches (:err cold-res) #"Reflection warning")
         warm-warns (count-matches (:err warm-res) #"Reflection warning")
         _ (fs/delete-tree cache-dir)
@@ -74,8 +92,8 @@
                      (str/trim (str/replace (:err jvm-amb) #"\s+" " "))
                      (:exit bj-amb)
                      (str/trim (str/replace (:err bj-amb) #"\s+" " "))))
-    (println (format "  Warm JBC1 cache:   files=%d cold_exit=%d warm_exit=%d cold_warns=%d warm_warns=%d"
-                     (count jbc1-files) (:exit cold-res) (:exit warm-res) cold-warns warm-warns))
+    (println (format "  Warm JBC1 cache:   files=%d mtime_unchanged=%s cold_exit=%d warm_exit=%d cold_warns=%d warm_warns=%d"
+                     (count jbc1-files) mtime-unchanged? (:exit cold-res) (:exit warm-res) cold-warns warm-warns))
     (println (format "  Blood Jolt startup (cold -e 1): %.1f ms"
                      (median (for [_ (range 5)] (:ms (sh-ms jolt-bin "-e" "1"))))))
     (println (format "  jvm_signatures.blood size: %d bytes"
@@ -91,6 +109,7 @@
     (check! (zero? (:exit cold-res)) (str "Cold cache require failed: " (:err cold-res)))
     (check! (zero? (:exit warm-res)) (str "Warm cache require failed: " (:err warm-res)))
     (check! (seq jbc1-files) "Expected at least one .jbc1 cache file after cold require")
+    (check! mtime-unchanged? "Expected .jbc1 cache mtimes to remain unchanged on warm require (real cache hit)")
     (check! (= cold-warns 3) (str "Expected 3 cold cache warnings, got " cold-warns))
     (check! (= warm-warns 3) (str "Expected 3 warm cache warnings, got " warm-warns))))
 
@@ -176,27 +195,27 @@
         (check! (zero? (:exit opt-pseudo)) (str "opt pseudo-names compile failed: " (:err opt-pseudo)))
         (when (zero? (:exit stock-c)) (spit stock-js stock-txt))
         (when (zero? (:exit opt-c)) (spit opt-js opt-txt))
-        (println (format "  stock (--no-katamari-opt): exit=%d compile=%.1f ms js=%d bytes rt$countSite=%d rt$bufToVector=%d rt$bufFiltervInPlace=%d rt$bufMapv=%d .length=%d"
+        (println (format "  stock (--no-katamari-opt): exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
                          (:exit stock-c) (:ms stock-c) (count stock-txt)
-                         (count-matches stock-pseudo-txt #"rt\$countSite")
-                         (count-matches stock-pseudo-txt #"rt\$bufToVector")
-                         (count-matches stock-pseudo-txt #"rt\$bufFiltervInPlace")
-                         (count-matches stock-pseudo-txt #"rt\$bufMapv")
+                         (strip-fn-defs stock-pseudo-txt "countSite")
+                         (strip-fn-defs stock-pseudo-txt "bufToVector")
+                         (strip-fn-defs stock-pseudo-txt "bufFiltervInPlace")
+                         (strip-fn-defs stock-pseudo-txt "bufMapv")
                          (count-matches stock-txt #"\.length")))
-        (println (format "  katamari opt:              exit=%d compile=%.1f ms js=%d bytes rt$countSite=%d rt$bufToVector=%d rt$bufFiltervInPlace=%d rt$bufMapv=%d .length=%d"
+        (println (format "  katamari opt:              exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
                          (:exit opt-c) (:ms opt-c) (count opt-txt)
-                         (count-matches opt-pseudo-txt #"rt\$countSite")
-                         (count-matches opt-pseudo-txt #"rt\$bufToVector")
-                         (count-matches opt-pseudo-txt #"rt\$bufFiltervInPlace")
-                         (count-matches opt-pseudo-txt #"rt\$bufMapv")
+                         (strip-fn-defs opt-pseudo-txt "countSite")
+                         (strip-fn-defs opt-pseudo-txt "bufToVector")
+                         (strip-fn-defs opt-pseudo-txt "bufFiltervInPlace")
+                         (strip-fn-defs opt-pseudo-txt "bufMapv")
                          (count-matches opt-txt #"\.length")))
         (when (and (zero? (:exit stock-pseudo)) (zero? (:exit opt-pseudo)))
-          (check! (>= (count-matches stock-pseudo-txt #"rt\$countSite") 1) "Expected rt$countSite >= 1 in stock pseudo-names JS")
-          (check! (zero? (count-matches stock-pseudo-txt #"rt\$bufToVector")) "Expected rt$bufToVector == 0 in stock pseudo-names JS")
-          (check! (zero? (count-matches opt-pseudo-txt #"rt\$countSite")) "Expected rt$countSite == 0 in katamari opt pseudo-names JS")
-          (check! (>= (count-matches opt-pseudo-txt #"rt\$bufToVector") 1) "Expected rt$bufToVector >= 1 in katamari opt pseudo-names JS")
-          (check! (>= (count-matches opt-pseudo-txt #"rt\$bufFiltervInPlace") 1) "Expected rt$bufFiltervInPlace >= 1 in katamari opt pseudo-names JS")
-          (check! (>= (count-matches opt-pseudo-txt #"rt\$bufMapv") 1) "Expected rt$bufMapv >= 1 in katamari opt pseudo-names JS"))
+          (check! (>= (strip-fn-defs stock-pseudo-txt "countSite") 1) "Expected rt$countSite call site >= 1 in stock pseudo-names JS")
+          (check! (zero? (strip-fn-defs stock-pseudo-txt "bufToVector")) "Expected rt$bufToVector call site == 0 in stock pseudo-names JS")
+          (check! (zero? (strip-fn-defs opt-pseudo-txt "countSite")) "Expected rt$countSite call site == 0 in katamari opt pseudo-names JS")
+          (check! (>= (strip-fn-defs opt-pseudo-txt "bufToVector") 1) "Expected rt$bufToVector call site >= 1 in katamari opt pseudo-names JS")
+          (check! (>= (strip-fn-defs opt-pseudo-txt "bufFiltervInPlace") 1) "Expected rt$bufFiltervInPlace call site >= 1 in katamari opt pseudo-names JS")
+          (check! (>= (strip-fn-defs opt-pseudo-txt "bufMapv") 1) "Expected rt$bufMapv call site >= 1 in katamari opt pseudo-names JS"))
         (when (and (zero? (:exit stock-c)) (zero? (:exit opt-c)))
           (spit driver-js
                 "import fs from 'node:fs';
@@ -236,10 +255,79 @@ console.log(JSON.stringify({ out: globalThis.__ktOut, bench: benchOut, median_ms
       (finally
         (fs/delete-tree tmp)))))
 
+(defn run-ir-visitor-matrix []
+  (println "\n=== 4. light-cljs Jolt IR Visitor Comparison ===")
+  (let [tmp (str (fs/create-temp-dir {:prefix "kt-ir-bench-"}))
+        src-file (str (fs/path tmp "visitor.cljs"))
+        stock-js (str (fs/path tmp "stock.js"))
+        opt-js   (str (fs/path tmp "opt.js"))
+        driver-js (str (fs/path tmp "driver.mjs"))
+        base-src (slurp ir-ok-file)
+        bench-src (-> base-src
+                      (str/replace #"\(ns\s+[^\)]+\)\s*" "")
+                      (str/replace
+                       "(prn (count-invoke-args nodes))"
+                       "(let [big-nodes (vec (apply concat (repeat 8 nodes)))]
+  (set! js/__ktOut (pr-str (count-invoke-args nodes)))
+  (set! js/__ktBench (fn [] (reduce + 0 (count-invoke-args big-nodes)))))"))]
+    (try
+      (spit src-file bench-src)
+      (let [stock-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file)
+            opt-c   (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" src-file)
+            stock-txt (if (zero? (:exit stock-c)) (:out stock-c) "")
+            opt-txt   (if (zero? (:exit opt-c)) (:out opt-c) "")]
+        (check! (zero? (:exit stock-c)) (str "ir visitor stock compile failed: " (:err stock-c)))
+        (check! (zero? (:exit opt-c)) (str "ir visitor opt compile failed: " (:err opt-c)))
+        (when (zero? (:exit stock-c)) (spit stock-js stock-txt))
+        (when (zero? (:exit opt-c)) (spit opt-js opt-txt))
+        (println (format "  stock (--no-katamari-opt): exit=%d compile=%.1f ms js=%d bytes"
+                         (:exit stock-c) (:ms stock-c) (count stock-txt)))
+        (println (format "  katamari opt:              exit=%d compile=%.1f ms js=%d bytes"
+                         (:exit opt-c) (:ms opt-c) (count opt-txt)))
+        (when (and (zero? (:exit stock-c)) (zero? (:exit opt-c)))
+          (spit driver-js
+                "import fs from 'node:fs';
+import { performance } from 'node:perf_hooks';
+const jsPath = process.argv[2];
+const code = fs.readFileSync(jsPath, 'utf8');
+const fn = new Function(code);
+globalThis.__ktOut = undefined;
+globalThis.__ktBench = undefined;
+fn();
+if (globalThis.__ktOut !== '[2 1]') {
+  console.error('unexpected output:', globalThis.__ktOut);
+  process.exit(1);
+}
+const benchOut = globalThis.__ktBench();
+if (benchOut !== 24) {
+  console.error('unexpected bench output:', benchOut);
+  process.exit(1);
+}
+const times = [];
+let sink = 0;
+for (let w = 0; w < 200; w++) { sink += globalThis.__ktBench(); }
+for (let r = 0; r < 7; r++) {
+  const t0 = performance.now();
+  for (let it = 0; it < 2000; it++) { sink += globalThis.__ktBench(); }
+  times.push(performance.now() - t0);
+}
+times.sort((a, b) => a - b);
+console.log(JSON.stringify({ out: globalThis.__ktOut, bench: benchOut, median_ms: Number(times[Math.floor(times.length / 2)].toFixed(3)), sink }));")
+          (let [s-run (sh-ms "node" driver-js stock-js)
+                o-run (sh-ms "node" driver-js opt-js)]
+            (println (format "  Node 24-node (2000x): stock=%s (exit %d) | opt=%s (exit %d)"
+                             (str/trim (:out s-run)) (:exit s-run)
+                             (str/trim (:out o-run)) (:exit o-run)))
+            (check! (zero? (:exit s-run)) (str "ir visitor stock Node run failed: " (:err s-run)))
+            (check! (zero? (:exit o-run)) (str "ir visitor opt Node run failed: " (:err o-run))))))
+      (finally
+        (fs/delete-tree tmp)))))
+
 (defn -main []
   (run-jvm-interop-section)
   (run-shared-contracts-section)
   (run-light-cljs-matrix)
+  (run-ir-visitor-matrix)
   (when (seq @failures)
     (binding [*out* *err*]
       (println (format "\nBENCHMARK VERIFICATION FAILED (%d checks)" (count @failures))))
