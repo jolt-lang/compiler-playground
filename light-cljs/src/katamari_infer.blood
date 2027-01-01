@@ -434,6 +434,18 @@ priv fn global_mutated(ctx: AnalysisCtx, fq: str, include_invalidated: bool) -> 
     false
 }
 
+// Index both core namespaces so unrelated writes do not slow down each call.
+priv fn flow_core_mutated(ctx: AnalysisCtx, c: light_cljs.core_fn_id.CoreFnId) -> bool {
+    if ctx.flow_mutated_core_fns.contains(c) { return true }
+    if ctx.flow_mutated_globals.is_empty() || ctx.core_globals.is_empty() { return false }
+    if ctx.core_globals.get_view(core_fn_dep_name(c)) is .Some(ids) {
+        for g in ids.view_of() {
+            if ctx.flow_mutated_globals.contains(g) { return true }
+        }
+    }
+    false
+}
+
 priv fn is_katamari_fn_mutated(ctx: AnalysisCtx, name: str) -> bool {
     global_mutated(ctx, "katamari.types/$name", true)
 }
@@ -452,8 +464,8 @@ priv fn katamari_validator_helpers() -> Vec<str> {
 }
 
 priv fn is_any_katamari_validator_mutated(ctx: AnalysisCtx) -> bool {
-    if is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, .IsNil)
-        || is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, .Deref)
+    if flow_core_mutated(ctx, .IsNil)
+        || flow_core_mutated(ctx, .Deref)
     {
         return true
     }
@@ -487,7 +499,7 @@ priv fn is_register_runtime_intact(ctx: AnalysisCtx) -> bool {
         .IsString, .IsKeyword, .IsSymbol
     ]
     for cf in core_ops {
-        if is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, cf) {
+        if flow_core_mutated(ctx, cf) {
             return false
         }
     }
@@ -1448,8 +1460,72 @@ priv struct KeyGetInfo {
     default_val: Option<light_cljs.ir.ExprId>
 }
 
+// Branches and loop iterations copy these bindings. Keep short scopes in
+// one contiguous buffer, and use indexed lookup for unusually large scopes.
+priv struct LocalValues {
+    entries: Vec<(light_cljs.ir.LocalId, katamari.types.domain.ValId)> = []
+    large: Map<light_cljs.ir.LocalId, katamari.types.domain.ValId> = Map.new()
+}
+
+priv fn LocalValues.lookup(v: LocalValues, id: light_cljs.ir.LocalId) -> Option<katamari.types.domain.ValId> {
+    if !v.large.is_empty() { return v.large.lookup(id) }
+    let n = v.entries.len()
+    while n > 0 {
+        n -= 1
+        if v.entries[n].0 == id { return .Some(v.entries[n].1) }
+    }
+    .None
+}
+
+priv fn LocalValues.insert(mut v: LocalValues, id: light_cljs.ir.LocalId, value: katamari.types.domain.ValId) {
+    if !v.large.is_empty() {
+        v.large.insert(id, value)
+        return
+    }
+    let n = v.entries.len()
+    while n > 0 {
+        n -= 1
+        if v.entries[n].0 == id {
+            v.entries[n] = (id, value)
+            return
+        }
+    }
+    if v.entries.len() < 32 {
+        v.entries.push((id, value))
+        return
+    }
+    for (k, val) in v.entries { v.large.insert(k, val) }
+    v.entries = []
+    v.large.insert(id, value)
+}
+
+test "katamari branch refinements stay local across small and large scopes" {
+    let bindings = LocalValues {}
+    let first = light_cljs.ir.LocalId { index: 0 }
+    let extra = light_cljs.ir.LocalId { index: 1 }
+    let narrowed = katamari.types.domain.ValId { index: 100 }
+    for i in 0..32 {
+        let id = light_cljs.ir.LocalId { index: 2 * i }
+        bindings.insert(id, katamari.types.domain.ValId { index: i.to_u32() })
+    }
+    let branch = bindings.clone()
+    branch.insert(first, narrowed)
+    branch.insert(extra, narrowed)
+    assert branch.lookup(first) == .Some(narrowed)
+    assert bindings.lookup(first) == .Some(katamari.types.domain.ValId { index: 0 })
+    assert bindings.lookup(extra).is_none()
+    let inner = branch.clone()
+    inner.insert(extra, katamari.types.domain.ValId { index: 101 })
+    assert inner.lookup(extra) != branch.lookup(extra)
+    assert branch.lookup(extra) == .Some(narrowed)
+    for i in 1..32 {
+        let id = light_cljs.ir.LocalId { index: 2 * i }
+        assert inner.lookup(id) == .Some(katamari.types.domain.ValId { index: i.to_u32() })
+    }
+}
+
 priv struct LocalEnv {
-    vals: Map<light_cljs.ir.LocalId, katamari.types.domain.ValId>
+    vals: LocalValues
     local_aliases: Map<light_cljs.ir.LocalId, light_cljs.ir.LocalId>
     key_aliases: Map<light_cljs.ir.LocalId, (light_cljs.ir.LocalId, str)>
     schema_names: Map<light_cljs.ir.LocalId, str>
@@ -1460,7 +1536,7 @@ priv struct LocalEnv {
 
 priv fn LocalEnv.empty() -> LocalEnv {
     LocalEnv {
-        vals: Map.new(),
+        vals: LocalValues {},
         local_aliases: Map.new(),
         key_aliases: Map.new(),
         schema_names: Map.new(),
@@ -1987,6 +2063,7 @@ priv struct AnalysisCtx {
     prog: light_cljs.ir.Program
     line_indexes: Vec<katamari.syntax.LineIndex>
     globals_by_name: Map<str, Vec<light_cljs.ir.GlobalId>>
+    core_globals: Map<str, Vec<light_cljs.ir.GlobalId>>
     inf: light_cljs.inference.Inference
     arena: katamari.types.domain.TypeArena
     registry: katamari.types.schema.SchemaRegistry
@@ -2537,7 +2614,7 @@ priv fn apply_schema_pred(
     } else if schema_name.starts_with("builtin:") {
         let bn = schema_name[8..schema_name.len()].clone()
         match core_fn_for_schema_name(bn) {
-            .Some(cf) if is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, cf) => .None
+            .Some(cf) if flow_core_mutated(ctx, cf) => .None
             _ => katamari.types.schema.builtin_pred_schema_opt(bn)
         }
     } else if schema_name.starts_with("ref:") {
@@ -2732,7 +2809,7 @@ priv fn extract_branch_refine(
             let facts = ctx.inf.facts()
             match ctx.prog.exprs[callee.index].kind {
                 .CoreFn(.Not) if arg_s.len() == 1 && facts.core_protocols_intact() && !facts.replaced(.Not) => {
-                    if is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, .Not) {
+                    if flow_core_mutated(ctx, .Not) {
                         return out
                     }
                     record_assumption(mut ctx, "core:not", "intact")
@@ -2770,7 +2847,7 @@ priv fn extract_branch_refine(
                     if prog_local_id(ctx.prog, arg_s[0]) is .Some(lid) {
                         let cur = lookup_local_val(ctx, env, lid)
                         if core == .IsSome {
-                            if is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, core) {
+                            if flow_core_mutated(ctx, core) {
                                 return out
                             }
                             record_assumption(mut ctx, "core:some?", "intact")
@@ -2780,7 +2857,7 @@ priv fn extract_branch_refine(
                             return out
                         }
                         if core_pred_refine(core) is .Some((yes_keep, no_remove)) {
-                            if is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, core) {
+                            if flow_core_mutated(ctx, core) {
                                 return out
                             }
                             record_assumption(mut ctx, "core:${core_fn_dep_name(core)}", "intact")
@@ -2969,7 +3046,7 @@ priv fn eval_pred_summary_of_expr(
             }
         }
         .CoreFn(c) => {
-            if ctx.inf.facts().replaced(c) || is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, c) {
+            if ctx.inf.facts().replaced(c) || flow_core_mutated(ctx, c) {
                 return .None
             }
             match core_pred_refine(c) {
@@ -3856,7 +3933,7 @@ priv fn eval_expr(
                 ctx.arena.any_id
             } else {
                 let op_name = ctx.core_ops[row].name.clone()
-                let op_mut = is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, cf)
+                let op_mut = flow_core_mutated(ctx, cf)
                     || (!ctx.flow_mutated_globals.is_empty() && (
                         global_mutated(ctx, "cljs.core/$op_name", false)
                         || global_mutated(ctx, "clojure.core/$op_name", false)
@@ -4855,7 +4932,7 @@ priv fn eval_call(
     match ctx.prog.exprs[callee.index].kind {
         .Keyword(kid) if args.len() == 1 || args.len() == 2 => eval_keyword_call(mut ctx, mut env, call_id, kid, args)
         .CoreFn(core) => {
-            if !facts.core_protocols_intact() || facts.replaced(core) || is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, core) {
+            if !facts.core_protocols_intact() || facts.replaced(core) || flow_core_mutated(ctx, core) {
                 for i in 0..args.len() { let _ = eval_expr(mut ctx, mut env, args[i]) }
                 if ctx.final_pass && !is_pure_data_ctor(core) {
                     verify_escaped_and_anon_check_deps(mut ctx, ctx.prog.exprs[call_id.index].span, ctx.prog.exprs[call_id.index].source_index)
@@ -6368,7 +6445,7 @@ priv fn eval_deferred_cb_obligations(
             let cal = unwrap_cb_target(ctx.prog, callee)
             if ctx.prog.exprs[cal.index].kind is .CoreFn(.Comp)
                 && facts.core_protocols_intact() && !facts.replaced(.Comp)
-                && !is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, .Comp)
+                && !flow_core_mutated(ctx, .Comp)
             {
                 let n = ctx.prog.expr_slice(c_args).len()
                 for si in 0..n {
@@ -6409,7 +6486,7 @@ priv fn eval_cb_expr_prefix(
             let cal = unwrap_cb_target(ctx.prog, callee)
             if ctx.prog.exprs[cal.index].kind is .CoreFn(.Comp)
                 && facts.core_protocols_intact() && !facts.replaced(.Comp)
-                && !is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, .Comp)
+                && !flow_core_mutated(ctx, .Comp)
             {
                 let _ = eval_cb_wrapper_prefix(mut ctx, mut env, callee)
                 record_assumption(mut ctx, "core:comp", "intact")
@@ -6583,7 +6660,7 @@ priv fn eval_callback_n(
     let facts = ctx.inf.facts()
     if ctx.prog.exprs[cb_cur.index].kind is .Call { callee, args: c_args }
         && facts.core_protocols_intact() && !facts.replaced(.Comp)
-        && !is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, .Comp)
+        && !flow_core_mutated(ctx, .Comp)
     {
         let cal = unwrap_cb_target(ctx.prog, callee)
         if ctx.prog.exprs[cal.index].kind is .CoreFn(.Comp) {
@@ -6627,7 +6704,7 @@ priv fn eval_callback_n(
     if arg_vals.len() != 1 {
         if ctx.prog.exprs[cb_cur.index].kind is .CoreFn(core)
             && facts.core_protocols_intact() && !facts.replaced(core)
-            && !is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, core)
+            && !flow_core_mutated(ctx, core)
             && is_strictly_unary_core_fn(core)
         {
             record_assumption(mut ctx, "core:${core_fn_dep_name(core)}", "intact")
@@ -6649,7 +6726,7 @@ priv fn eval_callback_n(
     if arg_vals.len() == 1 {
         let arg_val = arg_vals[0]
         match ctx.prog.exprs[cb_cur.index].kind {
-            .CoreFn(core) if facts.core_protocols_intact() && !facts.replaced(core) && !is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, core) => {
+            .CoreFn(core) if facts.core_protocols_intact() && !facts.replaced(core) && !flow_core_mutated(ctx, core) => {
                 match core {
                     .Identity => {
                         record_assumption(mut ctx, "core:identity", "intact")
@@ -6785,7 +6862,7 @@ priv fn eval_callback_n(
         let _ = check_sig_operand(mut ctx, cb_cur, "callback", "callable", lv, callable_mask, CLJS_EXC_TYPE)
     } else if ctx.prog.exprs[cb_cur.index].kind is .Local(lid) {
         let canon = resolve_local_alias(env, lid)
-        if env.vals.contains(lid) || env.vals.contains(canon) {
+        if env.vals.lookup(lid).is_some() || env.vals.lookup(canon).is_some() {
             let lv = lookup_local_val(ctx, env, lid)
             let _ = check_sig_operand(mut ctx, cb_cur, "callback", "callable", lv, callable_mask, CLJS_EXC_TYPE)
         }
@@ -8723,6 +8800,7 @@ priv fn run_katamari_core(
 
     // A write may affect every global with this qualified name. Build the
     // index once instead of constructing all names at every possible write.
+    let core_globals: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
     let globals_by_name: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
     for gi in 0..g_len {
         let gid = light_cljs.ir.GlobalId { index: gi }
@@ -8731,6 +8809,11 @@ priv fn run_katamari_core(
         let ids = globals_by_name.remove(key) ?? []
         ids.push(gid)
         globals_by_name.insert(key, move ids)
+        if gb.ns == "cljs.core" || gb.ns == "clojure.core" {
+            let core_ids = core_globals.remove(gb.name) ?? []
+            core_ids.push(gid)
+            core_globals.insert(gb.name.clone(), move core_ids)
+        }
         if light_cljs.ir.dynamic_global(prog, gid) {
             let _ = invalidated.insert(gid)
         }
@@ -9154,6 +9237,7 @@ priv fn run_katamari_core(
         line_indexes,
         track_checks: globals_by_name.contains("katamari.types/check"),
         globals_by_name,
+        core_globals,
         inf,
         arena,
         registry,
