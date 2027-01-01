@@ -84,4 +84,29 @@ mv "$work/fixed.cljs" "$work/demo/replay.cljs"
 release_replay fixed
 test ! -s "$work/fixed.warnings"
 test "$(node "$work/fixed.js")" = 2
+
+# An unchanged signed program can reuse its complete result. A metadata-only
+# edit must recheck the signature, even after a successful cached release.
+cat > "$work/demo/replay.cljs" <<'CLJS'
+(ns demo.replay (:require [katamari.types :as t]))
+(defn label {::t/sig [:-> :string :string]} [s] s)
+(defn make-invoke [] {:op :invoke :argv ["a" "b"]})
+(defn read-args [n] (if (= :invoke (:op n)) (count (:args n)) 0))
+(js/console.log (label "checked") (pr-str (read-args (make-invoke))))
+CLJS
+release_replay signed
+release_replay signed-warm
+grep -q 'ProducerConsumerMismatch.*demo.replay:4:' "$work/signed.warnings"
+grep -q '^cache.output.reused 1$' "$work/signed-warm.log"
+cmp "$work/signed.warnings" "$work/signed-warm.warnings"
+cmp "$work/signed.js" "$work/signed-warm.js"
+test "$(node "$work/signed-warm.js")" = 'checked 0'
+sed 's/:string :string/:string :int/' "$work/demo/replay.cljs" > "$work/bad.cljs"
+mv "$work/bad.cljs" "$work/demo/replay.cljs"
+for attempt in first retry; do
+  if light-cljs/target/light-cljs release --entry demo.replay --source-paths "$work" \
+    --cache-dir "$work/cache" --stats > "$work/$attempt.js" 2> "$work/$attempt.log"; then exit 1; fi
+  grep -q 'ContractMismatch.*label' "$work/$attempt.log"
+  test ! -s "$work/$attempt.js"
+done
 echo "Katamari output cache and warning replay checks passed"
