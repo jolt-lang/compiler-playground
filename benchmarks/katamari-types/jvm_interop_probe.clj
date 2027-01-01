@@ -27,6 +27,9 @@
 (defn as-chars [^chars x] (String/valueOf x))
 (defn encode [^String s enc] (.getBytes s enc))
 (defn encode-name [^String s ^String enc] (.getBytes s enc))
+(defn output-field [] System/out)
+(defn builder [^String s] (StringBuilder. s))
+(defn builder-length [^StringBuilder b] (.length b))
 
 (defn display [^String s]
   (if (.startsWith s "[C@") :array-identity s))
@@ -42,6 +45,8 @@
            (try (as-chars nil) (catch NullPointerException _ :npe))
            (try (String/valueOf nil) (catch NullPointerException _ :npe))])
 (prn :bytes [(seq (encode "ok" "UTF-8")) (seq (encode-name "ok" "UTF-8"))])
+(prn :members [(some? (output-field)) (builder-length (builder "abc"))
+               (try (builder nil) (catch Throwable e (.getSimpleName (class e))))])
 
 ;; Run separately with -e because the JVM compiler rejects this form.
 ;; (str (.append (StringBuilder.) (byte 97)))

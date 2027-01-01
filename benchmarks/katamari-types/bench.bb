@@ -3,7 +3,9 @@
 ;; Usage: bb benchmarks/katamari-types/bench.bb
 
 (require '[babashka.fs :as fs]
+         '[cheshire.core :as json]
          '[babashka.process :as p]
+         '[clojure.java.io :as io]
          '[clojure.string :as str])
 
 (def repo-root (-> *file* fs/file fs/canonicalize fs/parent fs/parent fs/parent str))
@@ -13,6 +15,14 @@
 (def ir-ok-file (str (fs/path repo-root "benchmarks/katamari-types/jolt_ir_visitor.cljc")))
 (def ir-bad-file (str (fs/path repo-root "benchmarks/katamari-types/jolt_ir_visitor_broken.cljc")))
 (def contracts-file (str (fs/path repo-root "benchmarks/katamari-types/contracts_shared.cljc")))
+(def jolt-core (fs/path repo-root "jolt/jolt-core/jolt"))
+
+;; Use the compiler's validator and both fixture constructors as an independent
+;; oracle. Loading the fixtures also runs their small example expressions.
+(load-file (str (fs/path jolt-core "ir.clj")))
+(binding [*out* (java.io.StringWriter.)]
+  (load-file ir-ok-file)
+  (load-file ir-bad-file))
 
 (def failures (atom []))
 
@@ -56,10 +66,13 @@
     (if (odd? n) (nth s (quot n 2))
         (/ (+ (nth s (dec (quot n 2))) (nth s (quot n 2))) 2.0))))
 
+(defn byte-count [s]
+  (alength (.getBytes ^String s "UTF-8")))
+
 (defn count-matches [s pat]
   (count (re-seq pat (or s ""))))
 
-(defn strip-fn-defs [js name]
+(defn count-call-sites [js name]
   ;; Remove `function rt$<name>(...)` header occurrences and property/export references,
   ;; counting actual call sites `rt$<name>(`.
   (let [re (re-pattern (str "(?<!function )\\brt\\$" name "\\("))]
@@ -77,6 +90,46 @@
   (let [t (.minusSeconds (java.time.Instant/now) seconds)]
     (doseq [p paths]
       (fs/set-last-modified-time p t))))
+
+;; Compare the call for each named function, including the JVM return type.
+;; Blood Jolt records the selected parameter descriptor in the dispatch key.
+(def member-probes
+  {"remove-value"   ["java/util/ArrayList.remove:(Ljava/lang/Object;)Z" "java.util.ArrayList.remove(Ljava/lang/Object;)"]
+   "remove-index"   ["java/util/ArrayList.remove:(I)Ljava/lang/Object;" "java.util.ArrayList.remove(I)"]
+   "append-object"  ["java/lang/StringBuilder.append:(Ljava/lang/Object;)Ljava/lang/StringBuilder;" "java.lang.StringBuilder.append(Ljava/lang/Object;)"]
+   "append-chars"   ["java/lang/StringBuilder.append:([C)Ljava/lang/StringBuilder;" "java.lang.StringBuilder.append([C)"]
+   "as-string"      ["java/lang/String.valueOf:(Ljava/lang/Object;)Ljava/lang/String;" "java.lang.String/valueOf(Ljava/lang/Object;)"]
+   "as-chars"       ["java/lang/String.valueOf:([C)Ljava/lang/String;" "java.lang.String/valueOf([C)"]
+   "encode-name"    ["java/lang/String.getBytes:(Ljava/lang/String;)[B" "java.lang.String.getBytes(Ljava/lang/String;)"]
+   "output-field"   ["Field java/lang/System.out:Ljava/io/PrintStream;" "getstatic java.lang.System/out"]
+   "builder"        ["java/lang/StringBuilder.\"<init>\":(Ljava/lang/String;)V" "java.lang.StringBuilder.<init>(Ljava/lang/String;)"]
+   "builder-length" ["java/lang/StringBuilder.length:()I" "java.lang.StringBuilder.length()"]})
+
+(defn check-member-selection []
+  (fs/with-temp-dir [classes {:prefix "kt-bytecode-"}]
+    (let [compile-form (str "(binding [*compile-path* " (pr-str (str classes))
+                            " *compile-files* true] (load-file " (pr-str probe-file) "))")
+          jvm (sh-ms "clojure" "-M" "-e" compile-form)
+          class-name #(str "jvm_interop_probe$" (str/replace % "-" "_"))
+          class-files (map #(str (fs/path classes (str (class-name %) ".class")))
+                           (conj (keys member-probes) "encode"))
+          bytecode (apply sh-ms "javap" "-c" class-files)
+          explain (sh-ms jolt-bin "explain" probe-file)
+          by-class (str/split (:out bytecode) #"(?m)^public final class ")
+          reports (str/split (:out explain) #"(?m)^=== ")
+          report (fn [name] (or (some #(when (str/starts-with? % (str name " ===")) %) reports) ""))
+          code (fn [name] (or (some #(when (str/starts-with? % (str (class-name name) " ")) %) by-class) ""))]
+      (doseq [run [jvm bytecode explain]] (check! (zero? (:exit run)) (:err run)))
+      (doseq [[name [jvm-member jolt-member]] member-probes]
+        (check! (str/includes? (code name) jvm-member) (str "Unexpected javap descriptor for " name))
+        (check! (str/includes? (report name) (str "direct-jvm: " jolt-member))
+                (str "Unexpected Blood Jolt descriptor for " name)))
+      (check! (and (str/includes? (code "encode") "clojure/lang/Reflector.invokeInstanceMethod")
+                   (str/includes? (report "encode") "reflective-jvm: .getBytes"))
+              "Unhinted String.getBytes must retain reflective selection")
+      (check! (str/includes? (report "remove-value") "mixed boxed Integer and Long")
+              "Missing integer representation warning for object removal")
+      (println "  Compared" (count member-probes) "direct members and one reflective call with javap"))))
 
 (defn run-jvm-interop-section []
   (println "=== 1. JVM Interop Differential Probe ===")
@@ -111,16 +164,16 @@
         _ (fs/delete-tree ns-dir)]
     (println (format "  JVM stdout:        %s (exit %d, %.1f ms, reflection warnings: %d)"
                      (str/trim (:out jvm)) (:exit jvm) (:ms jvm) jvm-warns))
-    (println (format "  Blood Jolt stdout: %s (exit %d, %.1f ms, reflection warnings: %d, peak RSS: %.1f MB)"
+    (println (format "  Blood Jolt stdout: %s (exit %d, %.1f ms, reflection warnings: %d, peak RSS: %.1f MiB)"
                      (str/trim (:out bj)) (:exit bj) (:ms bj) bj-warns (double (or bj-probe-rss 0.0))))
-    (println (format "  Blood Jolt explain peak RSS: %.1f MB" (double (or bj-exp-rss 0.0))))
+    (println (format "  Blood Jolt explain peak RSS: %.1f MiB" (double (or bj-exp-rss 0.0))))
     (println (format "  Stdout parity:     %s" (= (str/trim (:out jvm)) (str/trim (:out bj)))))
     (println (format "  Ambiguous (byte 97): JVM exit=%d (%s) | Blood Jolt exit=%d (%s)"
                      (:exit jvm-amb)
                      (str/trim (str/replace (:err jvm-amb) #"\s+" " "))
                      (:exit bj-amb)
                      (str/trim (str/replace (:err bj-amb) #"\s+" " "))))
-    (println (format "  Warm JBC1 cache:   files=%d mtime_unchanged=%s cold=%.1f ms (RSS %.1f MB) warm_med=%.1f ms cold_exit=%d warm_exit=%d cold_warns=%d warm_warns=%d"
+    (println (format "  Warm JBC1 cache:   files=%d mtime_unchanged=%s cold=%.1f ms (RSS %.1f MiB) warm_med=%.1f ms cold_exit=%d warm_exit=%d cold_warns=%d warm_warns=%d"
                      (count jbc1-files) mtime-unchanged? (:ms cold-res) (double (or (:rss-mb cold-res) 0.0)) warm-med-ms (:exit cold-res) (:exit warm-res) cold-warns warm-warns))
     (println (format "  Blood Jolt startup (cold -e 1): %.1f ms"
                      (median (for [_ (range 5)] (:ms (sh-ms jolt-bin "-e" "1"))))))
@@ -131,11 +184,20 @@
     (check! (= (str/trim (:out jvm)) (str/trim (:out bj))) "JVM vs Blood Jolt probe stdout mismatch")
     (check! (= jvm-warns 3) (str "Expected 3 JVM reflection warnings, got " jvm-warns))
     (check! (= bj-warns 3) (str "Expected 3 Blood Jolt reflection warnings, got " bj-warns))
-    (check! (= jvm-warns bj-warns) "JVM vs Blood Jolt reflection warning count mismatch")
-    (check! (not (zero? (:exit jvm-amb))) "JVM (byte 97) unexpectedly succeeded")
-    (check! (not (zero? (:exit bj-amb))) "Blood Jolt (byte 97) unexpectedly succeeded")
+    (let [locations #(mapv second (re-seq #"(?m)^Reflection warning, .*?:(\d+:\d+) -" (:err %)))]
+      (check! (and (= 3 (count (locations jvm)))
+                   (= (locations jvm) (locations bj) (locations cold-res) (locations warm-res)))
+              "Reflection warning source locations differ between the JVM and cold/warm Jolt"))
+    (doseq [[label result] [["JVM" jvm-amb] ["Blood Jolt" bj-amb]]]
+      (check! (and (not (zero? (:exit result)))
+                   (str/includes? (:err result) "More than one matching method found: append"))
+              (str label " did not report the ambiguous byte overload: " result)))
     (check! (zero? (:exit cold-res)) (str "Cold cache require failed: " (:err cold-res)))
-    (check! (zero? (:exit warm-res)) (str "Warm cache require failed: " (:err warm-res)))
+    (doseq [result warm-runs]
+      (check! (and (zero? (:exit result))
+                   (= (:out result) (:out cold-res) (:out jvm))
+                   (= 3 (count-matches (:err result) #"Reflection warning")))
+              (str "Warm cache output or warnings changed: " result)))
     (check! (seq jbc1-files) "Expected at least one .jbc1 cache file after cold require")
     (check! mtime-unchanged? "Expected .jbc1 cache mtimes to remain unchanged on warm require (real cache hit)")
     (check! (= cold-warns 3) (str "Expected 3 cold cache warnings, got " cold-warns))
@@ -148,7 +210,11 @@
 
 (defn run-shared-contracts-section []
   (println "\n=== 2. Shared Contracts & Jolt IR Visitor ===")
-  (let [bj-c (sh-ms jolt-bin contracts-file)
+  (let [callee (jolt.ir/local 'f)
+        args [(jolt.ir/const 1)]
+        ok-node (katamari-bench.jolt-ir-visitor/make-invoke callee args)
+        bad-node (katamari-bench.jolt-ir-visitor-broken/make-invoke callee args)
+        bj-c (sh-ms jolt-bin contracts-file)
         lc-c (sh-ms lcljs-bin contracts-file)
         bj-ir (sh-ms jolt-bin ir-ok-file)
         lc-ir (sh-ms lcljs-bin ir-ok-file)
@@ -171,27 +237,144 @@
                      (str/includes? lc-exp-txt "count-invoke-args")))
     (check! (zero? (:exit bj-c)) (str "Blood Jolt contracts_shared failed: " (:err bj-c)))
     (check! (zero? (:exit lc-c)) (str "light-cljs contracts_shared failed: " (:err lc-c)))
-    (check! (= (str/trim (:out bj-c)) "[\"0.1.0\" true false false false :rejected [\"A\" \"B\"] \"A\"]")
+    (check! (= (str/trim (:out bj-c)) "[\"0.1.0\" true false false false :rejected :rejected [\"A\" \"B\"] \"A\"]")
             (str "Unexpected Blood Jolt contracts_shared output: " (str/trim (:out bj-c))))
     (check! (cli-parity? (:out bj-c) (:out lc-c)) "contracts_shared parity mismatch")
+    (check! (and (contains? ok-node :extra-meta) (empty? (jolt.ir/node-problems ok-node)))
+            "Jolt IR should accept the extra metadata on the invoke node")
+    (check! (some #(str/includes? % ":args") (jolt.ir/node-problems bad-node))
+            "Jolt IR did not detect the missing :args field")
+    (doseq [[label bin res txt] [["Blood Jolt" jolt-bin bj-exp bj-exp-txt]
+                                ["light-cljs" lcljs-bin lc-exp lc-exp-txt]]]
+      (let [ex (sh-ms bin "explain" contracts-file)]
+        (check! (and (zero? (:exit ex)) (str/includes? (:out ex) "vector<string min=1>"))
+                (str label " did not infer a nonempty string vector for skus")))
+      (check! (and (zero? (:exit res))
+                   (re-find #"producer: .*make-invoke" txt)
+                   (re-find #"consumer: .*count-invoke-args" txt)
+                   (str/includes? txt ":args")
+                   (str/includes? txt ":argv"))
+              (str label " did not pair the missing :args lookup with its :argv producer")))
     (check! (zero? (:exit bj-ir)) (str "Blood Jolt jolt_ir_visitor failed: " (:err bj-ir)))
     (check! (zero? (:exit lc-ir)) (str "light-cljs jolt_ir_visitor failed: " (:err lc-ir)))
     (check! (= (str/trim (:out bj-ir)) "[2 1]")
             (str "Unexpected Blood Jolt jolt_ir_visitor output: " (str/trim (:out bj-ir))))
-    (check! (cli-parity? (:out bj-ir) (:out lc-ir)) "jolt_ir_visitor parity mismatch")
-    (check! (str/includes? bj-exp-txt ":args") "Blood Jolt explain missing :args")
-    (check! (str/includes? bj-exp-txt "make-invoke") "Blood Jolt explain missing make-invoke")
-    (check! (str/includes? bj-exp-txt "count-invoke-args") "Blood Jolt explain missing count-invoke-args")
-    (check! (str/includes? lc-exp-txt ":args") "light-cljs explain missing :args")
-    (check! (str/includes? lc-exp-txt "make-invoke") "light-cljs explain missing make-invoke")
-    (check! (str/includes? lc-exp-txt "count-invoke-args") "light-cljs explain missing count-invoke-args")))
+    (check! (cli-parity? (:out bj-ir) (:out lc-ir)) "jolt_ir_visitor parity mismatch")))
+
+(def event-src
+  "(defn event [x]
+     (if (string? x)
+       {:kind :label :value x}
+       {:kind :sample :value (bit-and (long x) 1023)}))")
+
+(def direct-src
+  (str "(ns demo.direct)\n" event-src "
+(defn classify [x]
+  (let [e (event x)]
+    (case (:kind e)
+      :label (count (:value e))
+      :sample (inc (:value e)))))
+(js/console.log (pr-str (mapv classify [42 \"one\" \"xy\" -1 \"\"])))"))
+
+(def producer-src
+  (str event-src "\n(def events (mapv event [42 \"one\" \"xy\" -1 \"\"]))"))
+
+(def consumer-src
+  "(defn label? [e] (= :label (:kind e)))
+(defn label-lengths [xs]
+  (->> xs (filterv label?) (mapv (fn [e] (count (:value e))))))
+(defn start [events]
+  [(label-lengths events)
+   (label-lengths [{:kind :label :value [1 2]}])
+   (mapv :kind events)])")
+
+(defn run-boundaries []
+  (println "\n=== Direct case, warm invalidation and an escaping vector ===")
+  (let [expected "[[3 2 0] [2] [:sample :label :label :sample :label]]"
+        session (sh-ms lcljs-bin "-e" producer-src "-e" (str consumer-src "\n(start events)"))]
+    (check! (and (zero? (:exit session)) (= expected (str/trim (:out session))))
+            (str "Separate producer and consumer evaluations failed: " session))
+    (fs/with-temp-dir [tmp {:prefix "kt-boundaries-"}]
+      (let [src (str (fs/create-dirs (fs/path tmp "src" "demo")))
+            file (fs/file src "direct.cljs")
+            driver (str (fs/path repo-root "light-cljs/tests/support/chunked_execution.mjs"))
+            build (fn [variant entry & flags]
+                    (apply sh-ms lcljs-bin "release" "--entry" entry
+                           "--source-paths" (str (fs/parent src)) "--pseudo-names"
+                           "--cache-dir" (str (fs/path tmp (str variant "-cache")))
+                           (concat (when (= variant "stock") ["--no-katamari-opt"]) flags)))]
+        (spit (fs/file src "producer.cljs")
+              (str "(ns demo.producer (:require [light.lazy :as lazy]))\n" producer-src "
+(def consume (lazy/loadable demo.consumer/start))
+(.then (lazy/load consume) (fn [f] (js/console.log (pr-str (f events)))))"))
+        (spit (fs/file src "consumer.cljs") (str "(ns demo.consumer)\n" consumer-src))
+        (doseq [variant ["stock" "opt"]]
+          (let [out (str (fs/path tmp variant))
+                compiled (build variant "demo.producer" "--out-dir" out)]
+            (check! (zero? (:exit compiled)) (str variant " split build failed: " (:err compiled)))
+            (when (zero? (:exit compiled))
+              (let [js (slurp (fs/file out "demo.consumer.js"))
+                    run (sh-ms "node" driver out "demo.producer.js")
+                    actual (when (zero? (:exit run)) (:stdout (json/parse-string (:out run) true)))]
+                (check! (= (str expected "\n") actual) (str variant " escaping vector mismatch: " run))
+                (check! (= 1 (count-call-sites js "countSite")) "Unknown payload must retain generic count")
+                (check! (zero? (count-call-sites js "bufToVector")) "Escaping vector cannot be reused")
+                (println " " variant "split consumer" (str/trim (or actual "")) "generic count retained")))))
+        ;; The changed producer reuses the optimized build's cache.
+        (doseq [[variant source output sites]
+                [["stock" direct-src "[43 3 2 1024 0]" 1]
+                 ["opt" direct-src "[43 3 2 1024 0]" 0]
+                 ["opt" (str/replace direct-src ":label :value x" ":label :value [1 2]")
+                  "[43 2 2 1024 2]" 1]]]
+          (spit file source)
+          (let [compiled (build variant "demo.direct")
+                js (:out compiled)
+                run (sh-ms {:in js} "node" "-")
+                count-sites (count-call-sites js "countSite")]
+            (check! (and (zero? (:exit compiled)) (str/blank? (:err compiled)))
+                    (str "Direct case compile failed: " (:err compiled)))
+            (check! (and (zero? (:exit run)) (= output (str/trim (:out run))) (= sites count-sites))
+                    (str "Wrong direct case result or lowering: " output " " run))
+            (println " " variant "direct case" (str/trim (:out run)) "count sites" count-sites)))))))
+
+(defn run-js [mode js]
+  (let [file (str (fs/path repo-root "benchmarks/katamari-types/measure.mjs"))
+        run (sh-ms {:in js} "node" "--expose-gc" file mode)]
+    (when-not (zero? (:exit run))
+      (throw (ex-info (str "Node " mode " failed") {:error (:err run)})))
+    (json/parse-string (:out run) true)))
+
+;; Same advanced compiler for every variant, with a fresh process per trial.
+(defn compile-sample [file & flags]
+  (let [args (into [lcljs-bin "debug" "compile" "--optimize" "advanced"] flags)
+        compile! (fn [runner more]
+                   (let [result (apply runner (conj (into args more) file))]
+                     (when-not (zero? (:exit result))
+                       (throw (ex-info (str "Compile failed for " file) {:error (:err result)})))
+                     result))
+        trials (repeatedly 5 #(compile! sh-ms []))
+        js (:out (first trials))
+        rss (:rss-mb (compile! sh-ms-rss []))]
+    (check! (every? #(= js (:out %)) trials) (str "Unstable JS for " file " " flags))
+    {:js js :pseudo (:out (compile! sh-ms ["--pseudo-names"]))
+     :compile-ms (median (map :ms trials)) :rss rss}))
+
+(defn run-samples [mode samples]
+  ;; Rotate the starting program, giving each variant every position once.
+  (let [n (count samples)
+        runs (for [i (range n)
+                   [label sample] (take n (drop i (cycle samples)))]
+               (assoc (run-js mode (:js sample)) :label label))
+        by-label (group-by :label runs)]
+    (doseq [[label {:keys [js compile-ms rss]}] samples]
+      (let [results (by-label label)]
+        (println (format "  %-15s compile=%.1f ms RSS=%s js=%d bytes Node=%.3f ms heap=%.0f B/call"
+                         label compile-ms (if rss (format "%.1f MiB" rss) "unavailable")
+                         (byte-count js) (median (map :ms results))
+                         (double (median (map :heapBytes results)))))))))
 
 (def pipeline-src
-  "(defn event [x]
-  (if (string? x)
-    {:kind :label :value x}
-    {:kind :sample :value (bit-and (long x) 1023)}))
-(defn label? [e] (= :label (:kind e)))
+  (str event-src "\n(defn label? [e] (= :label (:kind e)))
 (defn label-lengths [xs]
   (->> xs (mapv event) (filterv label?) (mapv (fn [e] (count (:value e))))))
 (let [sample-in [42 \"one\" \"xy\" -1 \"\"]
@@ -200,280 +383,124 @@
   (set! js/__ktOut (pr-str (label-lengths sample-in)))
   (set! js/__ktBenchOut (pr-str (label-lengths bench-in)))
   (set! js/__ktBenchSum (fn [v] (reduce + 0 v)))
-  (set! js/__ktBench (fn [] (label-lengths bench-in))))")
+  (set! js/__ktBench (fn [] (label-lengths bench-in))))"))
 
 (def dispatch-only-src
   (str/replace pipeline-src "(count (:value e))" "(.-length (:value e))"))
 
+(def guarded-src
+  (str/replace pipeline-src "(count (:value e))"
+               "(let [v (:value e)] (if (string? v) (.-length v) (count v)))"))
+
+;; Keep one string test per input and construct the same maps. Binding each
+;; key separately loses the producer's correlation in the abstract domain.
 (def per-key-union-src
   (str/replace
-   pipeline-src
-   "(defn event [x]\n  (if (string? x)\n    {:kind :label :value x}\n    {:kind :sample :value (bit-and (long x) 1023)}))"
-   "(defn event [x]\n  (let [k (if (string? x) :label :sample)\n        v (if (string? x) x (bit-and (long x) 1023))]\n    {:kind k :value v}))"))
+   pipeline-src event-src
+   "(defn event [x]
+      (let [label (string? x)
+            k (if label :label :sample)
+            v (if label x (bit-and (long x) 1023))]
+        {:kind k :value v}))"))
+
+(defn check-warm-release [tmp]
+  (let [src (fs/create-dirs (fs/path tmp "src" "demo"))
+        cache (str (fs/path tmp "cache"))
+        _ (spit (fs/file src "pipe.cljs") (str "(ns demo.pipe)\n" pipeline-src))
+        build #(sh-ms lcljs-bin "release" "--entry" "demo.pipe"
+                      "--source-paths" (str (fs/parent src)) "--cache-dir" cache)
+        cold (build)
+        files (count (fs/glob cache "**"))
+        runs (repeatedly 5 build)]
+    (check! (zero? (:exit cold)) (str "Cold release failed: " (:err cold)))
+    (check! (pos? files) "Release did not populate --cache-dir")
+    (check! (every? #(and (zero? (:exit %)) (= (:out cold) (:out %))) runs)
+            "Warm release failed or changed the output")
+    (println (format "  light-cljs release cache_entries=%d cold=%.1f ms warm=%.1f ms"
+                     files (:ms cold) (median (map :ms runs))))))
 
 (defn run-light-cljs-matrix []
-  (println "\n=== 3. light-cljs Pipeline Comparison Matrix ===")
-  (let [tmp (str (fs/create-temp-dir {:prefix "kt-lcljs-bench-"}))
-        src-file (str (fs/path tmp "pipe.cljs"))
-        disp-src-file (str (fs/path tmp "pipe_disp.cljs"))
-        union-src-file (str (fs/path tmp "pipe_union.cljs"))
-        noinf-js (str (fs/path tmp "noinf.js"))
-        stock-js (str (fs/path tmp "stock.js"))
-        disp-js  (str (fs/path tmp "disp.js"))
-        union-js (str (fs/path tmp "union.js"))
-        opt-js   (str (fs/path tmp "opt.js"))
-        driver-js (str (fs/path tmp "driver.mjs"))
-        warm-src-dir (str (fs/path tmp "src"))
-        warm-cache-dir (str (fs/path tmp "cache"))]
-    (try
-      (spit src-file pipeline-src)
-      (spit disp-src-file dispatch-only-src)
-      (spit union-src-file per-key-union-src)
-      (fs/create-dirs (fs/path warm-src-dir "demo"))
-      (spit (str (fs/path warm-src-dir "demo/pipe.cljs"))
-            (str "(ns demo.pipe)\n" pipeline-src))
-      (let [noinf-runs (vec (for [_ (range 5)] (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-infer" src-file)))
-            stock-runs (vec (for [_ (range 5)] (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file)))
-            opt-runs   (vec (for [_ (range 5)] (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" src-file)))
-            noinf-c (first noinf-runs)
-            stock-c (first stock-runs)
-            opt-c   (first opt-runs)
-            noinf-ms (median (map :ms noinf-runs))
-            stock-ms (median (map :ms stock-runs))
-            opt-ms   (median (map :ms opt-runs))
-            noinf-rss (:rss-mb (sh-ms-rss lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-infer" src-file))
-            stock-rss (:rss-mb (sh-ms-rss lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file))
-            opt-rss   (:rss-mb (sh-ms-rss lcljs-bin "debug" "compile" "--optimize" "advanced" src-file))
-            disp-c  (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" disp-src-file)
-            union-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" union-src-file)
-            stock-pseudo (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" "--no-katamari-opt" src-file)
-            disp-pseudo  (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" "--no-katamari-opt" disp-src-file)
-            union-pseudo (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" union-src-file)
-            opt-pseudo   (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" src-file)
-            warm-cold (sh-ms lcljs-bin "release" "--entry" "demo.pipe" "--source-paths" warm-src-dir "--cache-dir" warm-cache-dir)
-            warm-cache-files (if (fs/exists? warm-cache-dir) (vec (fs/glob warm-cache-dir "**")) [])
-            warm-runs (vec (for [_ (range 5)] (sh-ms lcljs-bin "release" "--entry" "demo.pipe" "--source-paths" warm-src-dir "--cache-dir" warm-cache-dir)))
-            warm-med-ms (median (map :ms warm-runs))
-            noinf-txt (if (zero? (:exit noinf-c)) (:out noinf-c) "")
-            stock-txt (if (zero? (:exit stock-c)) (:out stock-c) "")
-            disp-txt  (if (zero? (:exit disp-c)) (:out disp-c) "")
-            union-txt (if (zero? (:exit union-c)) (:out union-c) "")
-            opt-txt   (if (zero? (:exit opt-c)) (:out opt-c) "")
-            stock-pseudo-txt (if (zero? (:exit stock-pseudo)) (:out stock-pseudo) "")
-            disp-pseudo-txt  (if (zero? (:exit disp-pseudo)) (:out disp-pseudo) "")
-            union-pseudo-txt (if (zero? (:exit union-pseudo)) (:out union-pseudo) "")
-            opt-pseudo-txt   (if (zero? (:exit opt-pseudo)) (:out opt-pseudo) "")]
-        (check! (zero? (:exit noinf-c)) (str "no-infer compile failed: " (:err noinf-c)))
-        (check! (zero? (:exit stock-c)) (str "stock compile failed: " (:err stock-c)))
-        (check! (zero? (:exit disp-c)) (str "dispatch-only compile failed: " (:err disp-c)))
-        (check! (zero? (:exit union-c)) (str "per-key-union compile failed: " (:err union-c)))
-        (check! (zero? (:exit opt-c)) (str "opt compile failed: " (:err opt-c)))
-        (check! (zero? (:exit stock-pseudo)) (str "stock pseudo-names compile failed: " (:err stock-pseudo)))
-        (check! (zero? (:exit disp-pseudo)) (str "dispatch-only pseudo-names compile failed: " (:err disp-pseudo)))
-        (check! (zero? (:exit union-pseudo)) (str "per-key-union pseudo-names compile failed: " (:err union-pseudo)))
-        (check! (zero? (:exit opt-pseudo)) (str "opt pseudo-names compile failed: " (:err opt-pseudo)))
-        (check! (= noinf-txt stock-txt) "--no-katamari-infer JS did not match --no-katamari-opt byte-for-byte")
-        (check! (zero? (:exit warm-cold)) (str "light-cljs warm-cache cold release failed: " (:err warm-cold)))
-        (check! (seq warm-cache-files) "Expected light-cljs --cache-dir to be populated after cold release")
-        (check! (every? #(zero? (:exit %)) warm-runs) "light-cljs warm-cache release failed")
-        (check! (every? #(= (:out warm-cold) (:out %)) warm-runs) "light-cljs warm-cache release stdout mismatch")
-        (when (zero? (:exit noinf-c)) (spit noinf-js noinf-txt))
-        (when (zero? (:exit stock-c)) (spit stock-js stock-txt))
-        (when (zero? (:exit disp-c)) (spit disp-js disp-txt))
-        (when (zero? (:exit union-c)) (spit union-js union-txt))
-        (when (zero? (:exit opt-c)) (spit opt-js opt-txt))
-        (println (format "  no-infer (--no-katamari-infer):    exit=%d med=%.1f ms RSS=%.1f MB js=%d bytes eq_no_opt=%s"
-                         (:exit noinf-c) noinf-ms (double (or noinf-rss 0.0)) (count noinf-txt) (= noinf-txt stock-txt)))
-        (println (format "  stock (--no-katamari-opt):         exit=%d med=%.1f ms (infer_overhead=%.1f ms) RSS=%.1f MB js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
-                         (:exit stock-c) stock-ms (- stock-ms noinf-ms) (double (or stock-rss 0.0)) (count stock-txt)
-                         (strip-fn-defs stock-pseudo-txt "countSite")
-                         (strip-fn-defs stock-pseudo-txt "bufToVector")
-                         (strip-fn-defs stock-pseudo-txt "bufFiltervInPlace")
-                         (strip-fn-defs stock-pseudo-txt "bufMapv")
-                         (count-matches stock-txt #"\.length")))
-        (println (format "  dispatch-only (.-length, no-opt):  exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
-                         (:exit disp-c) (:ms disp-c) (count disp-txt)
-                         (strip-fn-defs disp-pseudo-txt "countSite")
-                         (strip-fn-defs disp-pseudo-txt "bufToVector")
-                         (strip-fn-defs disp-pseudo-txt "bufFiltervInPlace")
-                         (strip-fn-defs disp-pseudo-txt "bufMapv")
-                         (count-matches disp-txt #"\.length")))
-        (println (format "  per-key-union (opt, uncorrelated): exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
-                         (:exit union-c) (:ms union-c) (count union-txt)
-                         (strip-fn-defs union-pseudo-txt "countSite")
-                         (strip-fn-defs union-pseudo-txt "bufToVector")
-                         (strip-fn-defs union-pseudo-txt "bufFiltervInPlace")
-                         (strip-fn-defs union-pseudo-txt "bufMapv")
-                         (count-matches union-txt #"\.length")))
-        (println (format "  katamari opt:                      exit=%d med=%.1f ms RSS=%.1f MB js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
-                         (:exit opt-c) opt-ms (double (or opt-rss 0.0)) (count opt-txt)
-                         (strip-fn-defs opt-pseudo-txt "countSite")
-                         (strip-fn-defs opt-pseudo-txt "bufToVector")
-                         (strip-fn-defs opt-pseudo-txt "bufFiltervInPlace")
-                         (strip-fn-defs opt-pseudo-txt "bufMapv")
-                         (count-matches opt-txt #"\.length")))
-        (println (format "  light-cljs warm release (--cache-dir): cache_entries=%d cold=%.1f ms warm_med=%.1f ms cold_exit=%d"
-                         (count warm-cache-files) (:ms warm-cold) warm-med-ms (:exit warm-cold)))
-        (when (and (zero? (:exit stock-pseudo)) (zero? (:exit disp-pseudo)) (zero? (:exit union-pseudo)) (zero? (:exit opt-pseudo)))
-          (check! (= 1 (strip-fn-defs stock-pseudo-txt "countSite")) "Expected rt$countSite call site == 1 in stock pseudo-names JS")
-          (check! (zero? (strip-fn-defs stock-pseudo-txt "bufToVector")) "Expected rt$bufToVector call site == 0 in stock pseudo-names JS")
-          (check! (zero? (strip-fn-defs disp-pseudo-txt "countSite")) "Expected rt$countSite call site == 0 in dispatch-only pseudo-names JS")
-          (check! (zero? (strip-fn-defs disp-pseudo-txt "bufToVector")) "Expected rt$bufToVector call site == 0 in dispatch-only pseudo-names JS")
-          (check! (zero? (strip-fn-defs disp-pseudo-txt "bufFiltervInPlace")) "Expected rt$bufFiltervInPlace call site == 0 in dispatch-only pseudo-names JS")
-          (check! (= 1 (strip-fn-defs union-pseudo-txt "countSite")) "Expected rt$countSite call site == 1 in per-key-union pseudo-names JS")
-          (check! (zero? (strip-fn-defs opt-pseudo-txt "countSite")) "Expected rt$countSite call site == 0 in katamari opt pseudo-names JS")
-          (check! (>= (strip-fn-defs opt-pseudo-txt "bufToVector") 1) "Expected rt$bufToVector call site >= 1 in katamari opt pseudo-names JS")
-          (check! (>= (strip-fn-defs opt-pseudo-txt "bufFiltervInPlace") 1) "Expected rt$bufFiltervInPlace call site >= 1 in katamari opt pseudo-names JS")
-          (check! (>= (strip-fn-defs opt-pseudo-txt "bufMapv") 1) "Expected rt$bufMapv call site >= 1 in katamari opt pseudo-names JS"))
-        (when (and (zero? (:exit stock-c)) (zero? (:exit disp-c)) (zero? (:exit union-c)) (zero? (:exit opt-c)))
-          (spit driver-js
-                "import fs from 'node:fs';
-import { performance } from 'node:perf_hooks';
-const jsPath = process.argv[2];
-const code = fs.readFileSync(jsPath, 'utf8');
-const fn = new Function(code);
-globalThis.__ktOut = undefined;
-globalThis.__ktBenchOut = undefined;
-globalThis.__ktBenchSum = undefined;
-globalThis.__ktBench = undefined;
-fn();
-if (globalThis.__ktOut !== '[3 2 0]') {
-  console.error('unexpected output:', globalThis.__ktOut);
-  process.exit(1);
-}
-const expectedBenchOut = '[3 2 0 5 1 4 0 8 1 3 2 0 5 1 4 0 8 1]';
-if (globalThis.__ktBenchOut !== expectedBenchOut) {
-  console.error('unexpected bench output:', globalThis.__ktBenchOut);
-  process.exit(1);
-}
-const expectedBenchSum = 48;
-const times = [];
-let sink = 0;
-let last = null;
-for (let w = 0; w < 200; w++) { last = globalThis.__ktBench(); if (last == null) process.exit(2); sink += 1; }
-if (globalThis.__ktBenchSum(last) !== expectedBenchSum) {
-  console.error('unexpected warmup bench sum:', globalThis.__ktBenchSum(last));
-  process.exit(1);
-}
-for (let r = 0; r < 7; r++) {
-  const t0 = performance.now();
-  for (let it = 0; it < 2000; it++) { last = globalThis.__ktBench(); if (last == null) process.exit(2); sink += 1; }
-  times.push(performance.now() - t0);
-}
-const benchOut = globalThis.__ktBenchSum(last);
-if (benchOut !== expectedBenchSum) {
-  console.error('unexpected timed bench sum:', benchOut);
-  process.exit(1);
-}
-const allocPerCall = [];
-for (let r = 0; r < 5; r++) {
-  globalThis.gc();
-  const h0 = process.memoryUsage().heapUsed;
-  for (let it = 0; it < 200; it++) { last = globalThis.__ktBench(); if (last == null) process.exit(2); sink += 1; }
-  allocPerCall.push((process.memoryUsage().heapUsed - h0) / 200);
-}
-if (globalThis.__ktBenchSum(last) !== expectedBenchSum) {
-  console.error('unexpected alloc bench sum:', globalThis.__ktBenchSum(last));
-  process.exit(1);
-}
-times.sort((a, b) => a - b);
-allocPerCall.sort((a, b) => a - b);
-console.log(JSON.stringify({
-  out: globalThis.__ktOut,
-  bench: benchOut,
-  median_ms: Number(times[Math.floor(times.length / 2)].toFixed(3)),
-  alloc_b_per_call: Math.round(allocPerCall[Math.floor(allocPerCall.length / 2)]),
-  sink
-}));")
-          (let [s-run (sh-ms "node" "--expose-gc" driver-js stock-js)
-                d-run (sh-ms "node" "--expose-gc" driver-js disp-js)
-                u-run (sh-ms "node" "--expose-gc" driver-js union-js)
-                o-run (sh-ms "node" "--expose-gc" driver-js opt-js)]
-            (println (format "  Node 32-elem (2000x): stock=%s (exit %d) | dispatch-only=%s (exit %d) | per-key-union=%s (exit %d) | opt=%s (exit %d)"
-                             (str/trim (:out s-run)) (:exit s-run)
-                             (str/trim (:out d-run)) (:exit d-run)
-                             (str/trim (:out u-run)) (:exit u-run)
-                             (str/trim (:out o-run)) (:exit o-run)))
-            (check! (zero? (:exit s-run)) (str "stock Node run failed: " (:err s-run)))
-            (check! (zero? (:exit d-run)) (str "dispatch-only Node run failed: " (:err d-run)))
-            (check! (zero? (:exit u-run)) (str "per-key-union Node run failed: " (:err u-run)))
-            (check! (zero? (:exit o-run)) (str "opt Node run failed: " (:err o-run))))))
-      (finally
-        (fs/delete-tree tmp)))))
+  (println "\n=== 3. light-cljs pipeline (32 elements, 2000 calls per batch) ===")
+  (fs/with-temp-dir [tmp {:prefix "kt-lcljs-bench-"}]
+    (let [compile-src (fn [file src & flags]
+                        (let [path (str (fs/path tmp file))]
+                          (spit path src)
+                          (apply compile-sample path flags)))
+          noinf (compile-src "pipe.cljs" pipeline-src "--no-katamari-infer")
+          stock (compile-src "pipe.cljs" pipeline-src "--no-katamari-opt")
+          disp (compile-src "dispatch.cljs" dispatch-only-src "--no-katamari-opt")
+          union (compile-src "union.cljs" per-key-union-src)
+          guarded (compile-src "guard.cljs" guarded-src)
+          opt (compile-src "pipe.cljs" pipeline-src)]
+      (check! (= (:js noinf) (:js stock)) "Inference with optimizations off changed pipeline JS")
+      (doseq [[label {:keys [pseudo]} sites calls]
+              [["stock" stock 1 [32 18 3 0 0 0]]
+               ["dispatch-only" disp 0 [32 0 3 0 0 0]]
+               ["per-key" union 1 [32 18 0 1 1 1]]
+               ["guarded" guarded 1 [50 0 0 1 1 1]]
+               ["opt" opt 0 [32 0 0 1 1 1]]]]
+        (let [hits (run-js "counts" pseudo)
+              actual (mapv hits [:isString :countSite :persistentBang :bufToVector
+                                 :bufMapvInPlace :bufFiltervInPlace])
+              count-sites (count-call-sites pseudo "countSite")]
+          (check! (= sites count-sites) (str label " generic count sites " count-sites))
+          (check! (= calls actual) (str label " runtime counts " hits))
+          (println " " label "count sites" count-sites "calls" hits)))
+      (run-samples "pipeline" [["no-infer" noinf] ["stock" stock] ["dispatch-only" disp]
+                               ["per-key" union] ["guarded" guarded] ["opt" opt]])
+      (check-warm-release tmp))))
+
+(defn hints-visitor-source []
+  ;; Read the two portable definitions directly. Loading the full hints
+  ;; namespace would also load the Chez-specific host adapter.
+  (with-open [r (java.io.PushbackReader. (io/reader (fs/file jolt-core "analyzer/hints.clj")))]
+    (loop [forms []]
+      (let [form (read {:eof nil} r)]
+        (case (second form)
+          jvm-boolean-inlines (recur (conj forms form))
+          jvm-boolean-prim? (str/join "\n" (map pr-str (conj forms form)))
+          (if form
+            (recur forms)
+            (throw (ex-info "Missing jvm-boolean-prim? in Jolt's hints analyzer" {}))))))))
+
+(defn visitor-workload []
+  (let [x (jolt.ir/local 'x)
+        y (jolt.ir/const 1)
+        eq (jolt.ir/var-ref 'clojure.core '=)
+        nodes [y x (jolt.ir/invoke (jolt.ir/var-ref 'clojure.core 'nil?) [x])
+               (jolt.ir/invoke eq [y])
+               (assoc (jolt.ir/invoke eq [y y]) :extra-meta {:line 42})
+               (jolt.ir/invoke (jolt.ir/var-ref 'user '=) [y y])]]
+    (doseq [node nodes]
+      (check! (empty? (jolt.ir/node-problems node)) (str "Invalid visitor input " node)))
+    (str (hints-visitor-source)
+         "\n(def nodes '" (pr-str nodes) ")\n"
+         "(defn classify [xs]
+            (mapv (fn [node] (boolean (jvm-boolean-prim? node {:jprims {'x :boolean}}))) xs))\n")))
 
 (defn run-ir-visitor-matrix []
-  (println "\n=== 4. light-cljs Jolt IR Visitor Comparison ===")
-  (let [tmp (str (fs/create-temp-dir {:prefix "kt-ir-bench-"}))
-        src-file (str (fs/path tmp "visitor.cljs"))
-        stock-js (str (fs/path tmp "stock.js"))
-        opt-js   (str (fs/path tmp "opt.js"))
-        driver-js (str (fs/path tmp "driver.mjs"))
-        base-src (slurp ir-ok-file)
-        bench-src (-> base-src
-                      (str/replace #"\(ns\s+[^\)]+\)\s*" "")
-                      (str/replace
-                       "(prn (count-invoke-args nodes))"
-                       "(let [big-nodes (vec (apply concat (repeat 8 nodes)))]
-  (set! js/__ktOut (pr-str (count-invoke-args nodes)))
-  (set! js/__ktBench (fn [] (reduce + 0 (count-invoke-args big-nodes)))))"))]
-    (try
-      (spit src-file bench-src)
-      (let [noinf-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-infer" src-file)
-            stock-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file)
-            opt-c   (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" src-file)
-            noinf-txt (if (zero? (:exit noinf-c)) (:out noinf-c) "")
-            stock-txt (if (zero? (:exit stock-c)) (:out stock-c) "")
-            opt-txt   (if (zero? (:exit opt-c)) (:out opt-c) "")]
-        (check! (zero? (:exit noinf-c)) (str "ir visitor no-infer compile failed: " (:err noinf-c)))
-        (check! (zero? (:exit stock-c)) (str "ir visitor stock compile failed: " (:err stock-c)))
-        (check! (zero? (:exit opt-c)) (str "ir visitor opt compile failed: " (:err opt-c)))
-        (check! (= noinf-txt stock-txt) "ir visitor --no-katamari-infer JS did not match --no-katamari-opt byte-for-byte")
-        (when (zero? (:exit stock-c)) (spit stock-js stock-txt))
-        (when (zero? (:exit opt-c)) (spit opt-js opt-txt))
-        (println (format "  no-infer (--no-katamari-infer): exit=%d compile=%.1f ms js=%d bytes eq_no_opt=%s"
-                         (:exit noinf-c) (:ms noinf-c) (count noinf-txt) (= noinf-txt stock-txt)))
-        (println (format "  stock (--no-katamari-opt):      exit=%d compile=%.1f ms js=%d bytes"
-                         (:exit stock-c) (:ms stock-c) (count stock-txt)))
-        (println (format "  katamari opt:                   exit=%d compile=%.1f ms js=%d bytes"
-                         (:exit opt-c) (:ms opt-c) (count opt-txt)))
-        (when (and (zero? (:exit stock-c)) (zero? (:exit opt-c)))
-          (spit driver-js
-                "import fs from 'node:fs';
-import { performance } from 'node:perf_hooks';
-const jsPath = process.argv[2];
-const code = fs.readFileSync(jsPath, 'utf8');
-const fn = new Function(code);
-globalThis.__ktOut = undefined;
-globalThis.__ktBench = undefined;
-fn();
-if (globalThis.__ktOut !== '[2 1]') {
-  console.error('unexpected output:', globalThis.__ktOut);
-  process.exit(1);
-}
-const benchOut = globalThis.__ktBench();
-if (benchOut !== 24) {
-  console.error('unexpected bench output:', benchOut);
-  process.exit(1);
-}
-const times = [];
-let sink = 0;
-for (let w = 0; w < 200; w++) { sink += globalThis.__ktBench(); }
-for (let r = 0; r < 7; r++) {
-  const t0 = performance.now();
-  for (let it = 0; it < 2000; it++) { sink += globalThis.__ktBench(); }
-  times.push(performance.now() - t0);
-}
-times.sort((a, b) => a - b);
-console.log(JSON.stringify({ out: globalThis.__ktOut, bench: benchOut, median_ms: Number(times[Math.floor(times.length / 2)].toFixed(3)), sink }));")
-          (let [s-run (sh-ms "node" driver-js stock-js)
-                o-run (sh-ms "node" driver-js opt-js)]
-            (println (format "  Node 24-node (2000x): stock=%s (exit %d) | opt=%s (exit %d)"
-                             (str/trim (:out s-run)) (:exit s-run)
-                             (str/trim (:out o-run)) (:exit o-run)))
-            (check! (zero? (:exit s-run)) (str "ir visitor stock Node run failed: " (:err s-run)))
-            (check! (zero? (:exit o-run)) (str "ir visitor opt Node run failed: " (:err o-run))))))
-      (finally
-        (fs/delete-tree tmp)))))
+  (println "\n=== 4. Jolt analyzer jvm-boolean-prim? (24 nodes, 2000 calls per batch) ===")
+  (fs/with-temp-dir [tmp {:prefix "kt-ir-bench-"}]
+    (let [src-file (str (fs/path tmp "visitor.cljs"))
+          base-src (visitor-workload)
+          probe (str (fs/path tmp "visitor.cljc"))]
+      (spit probe (str base-src "(prn (classify nodes))\n"))
+      (doseq [bin [jolt-bin lcljs-bin]]
+        (let [res (sh-ms bin probe)]
+          (check! (and (zero? (:exit res))
+                       (cli-parity? "[false true true false true false]" (:out res)))
+                  (str bin " returned the wrong primitive classifications: " (:out res) (:err res)))))
+      (spit src-file
+            (str base-src
+                 "(let [big-nodes (vec (apply concat (repeat 4 nodes)))]
+                    (set! js/__ktOut (pr-str (classify nodes)))
+                    (set! js/__ktBench (fn [] (count (filterv identity (classify big-nodes))))))"))
+      (let [noinf (compile-sample src-file "--no-katamari-infer")
+            stock (compile-sample src-file "--no-katamari-opt")
+            opt (compile-sample src-file)]
+        (check! (= (:js noinf) (:js stock)) "Inference with optimizations off changed visitor JS")
+        (println "  Identical visitor JS for stock and opt" (= (:js stock) (:js opt)))
+        (run-samples "visitor" [["no-infer" noinf] ["stock" stock] ["opt" opt]])))))
 
 (defn run-blood-jolt-tier2-section []
   (println "\n=== 5. Blood Jolt Tier 2 entry_kw_facts Probe ===")
@@ -529,7 +556,9 @@ console.log(JSON.stringify({ out: globalThis.__ktOut, bench: benchOut, median_ms
 
 (defn -main []
   (run-jvm-interop-section)
+  (check-member-selection)
   (run-shared-contracts-section)
+  (run-boundaries)
   (run-light-cljs-matrix)
   (run-ir-visitor-matrix)
   (run-blood-jolt-tier2-section)

@@ -1,86 +1,175 @@
-# Katamari Types & JVM Interop Benchmarks
+# Katamari types and JVM interop
 
-Reproducible differential probes and microbenchmarks for
-[jolt-lang/compiler-playground#51](https://github.com/jolt-lang/compiler-playground/issues/51).
-
-## Fixtures
-
-- `jvm_interop_probe.clj` — JVM Clojure 1.12 vs Blood Jolt overload,
-  null-safety, UTF-16 length, and `*warn-on-reflection*` probe (with
-  `(.append (StringBuilder.) (byte 97))` checked separately for compile-time
-  ambiguity).
-- `jolt_ir_visitor.cljc` — IR visitor workload modeled on
-  `jolt/jolt-core/jolt/analyzer/hints.clj` and validated against
-  `jolt/jolt-core/jolt/ir.clj` required keys (extra fields remain valid).
-- `jolt_ir_visitor_broken.cljc` — Negative variant renaming `:args` to `:argv`
-  to verify paired producer+consumer diagnostics without annotations.
-- `contracts_shared.cljc` — Shared `katamari.types` contract fixture running
-  identically on Blood Jolt and `light-cljs`.
-
-## Running
+These probes cover [issue #51](https://github.com/jolt-lang/compiler-playground/issues/51).
+Run them from the repository root with Blood 0.0.26, Babashka, Node,
+the Clojure CLI and a JDK with `javap`.
 
 ```sh
 make bloodbuild light-cljs-build
 bb benchmarks/katamari-types/bench.bb
 ```
 
-## Recorded Results (Apple M3 Ultra, macOS, Node 26.12.1)
+The harness checks results, diagnostics, cache behavior, selected operations
+and executed calls. Timing differences never determine pass or fail.
+The numbers below are medians from three runs on an Apple M3 Ultra macOS VM
+with Node 26.12.1, Clojure 1.12.7 and OpenJDK 25.0.2.
 
-### 1. JVM Interop Differential Probe
+## What changed in the event pipeline
 
-| Metric | JVM Clojure | Blood Jolt |
-| --- | --- | --- |
-| Stdout parity (`remove-value`, `remove-index`, UTF-16 lengths, `append`, `valueOf`, `nil`, `bytes`) | baseline | Exact match (`true`) |
-| Reflection warnings (`*warn-on-reflection* true`) | 3 | 3 |
-| Warm JBC1 cache (`--source-paths` `require`, `files=1`, `mtime_unchanged=true`, cold / warm warnings) | n/a | 3 / 3 (`7.6 ms` cold, `12.0 MB` RSS / `3.9 ms` warm median of 5) |
-| Ambiguous `(.append (StringBuilder.) (byte 97))` | exit 1, `More than one matching method found: append` | exit 1, `More than one matching method found: append` |
-| End-to-end probe time / peak RSS | 408.4 ms | 6.2 ms / 11.2 MB |
-| Blood Jolt `explain jolt_ir_visitor_broken.cljc` peak RSS | n/a | 7.3 MB |
-| Cold startup (`-e 1`, median of 5) | n/a | 3.4 ms |
-| `jvm_signatures.blood` size | n/a | 90,453 bytes |
+The example maps inputs to tagged events, keeps labels with a named
+predicate and counts their payloads. Every variant returns `[3 2 0]` for
+`[42 "one" "xy" -1 ""]` and the same 18 lengths for the timed input.
 
-### 2. Shared Contracts & Jolt IR Visitor
+* **No inference** uses `--no-katamari-infer` on unannotated code.
+* **Stock** uses `--no-katamari-opt`. Inference runs and the emitted JS must
+  match the first variant byte for byte.
+* **Direct length** replaces the final `count` by `.-length` in the stock
+  source. This isolates dispatch on the known input.
+* **Per key** computes the tag and payload separately from one boolean.
+  The map loses their correlation. Private buffer reuse remains available.
+* **String guard** uses the private buffer with an explicit `string?` test,
+  direct length on success and generic `count` otherwise.
+* **Inferred** compiles the original source with advanced optimization.
+  The producer relates each tag to its payload, and `filterv` retains
+  only the variant selected by `label?`.
 
-| Workload | Blood Jolt | `light-cljs` |
-| --- | --- | --- |
-| `contracts_shared.cljc` | `["0.1.0" true false false false :rejected ["A" "B"] "A"]` (exit 0) | `["0.1.0" true false false false :rejected ["A" "B"] "A"]` + trailing `nil` (exit 0) |
-| `jolt_ir_visitor.cljc` | `[2 1]` (exit 0) | `[2 1]` + trailing `nil` (exit 0) |
-| `explain jolt_ir_visitor_broken.cljc` (`:args`, `make-invoke`, `count-invoke-args`) | `true` / `true` / `true` (exit 0) | `true` / `true` / `true` (exit 0) |
+| Variant | Compile (ms) | Peak RSS (MiB) | JS (bytes) | Node (ms per 2,000 calls) | Heap growth (bytes/call) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| No inference | 10.7 | 20.8 | 117,681 | 3.158 | 7,717 |
+| Stock | 12.2 | 21.6 | 117,681 | 3.167 | 7,725 |
+| Direct length | 12.3 | 21.7 | 117,630 | 3.028 | 7,714 |
+| Per key | 10.9 | 21.6 | 52,499 | 2.260 | 5,563 |
+| String guard | 11.1 | 21.7 | 52,508 | 2.141 | 5,563 |
+| Inferred | 10.9 | 21.6 | 52,433 | 2.138 | 5,563 |
 
-### 3. `light-cljs` Pipeline Comparison Matrix (`debug compile --optimize advanced`, call-site counts via `--pseudo-names`)
+The compiler uses the same advanced optimization level in every row.
+Compile time is the median of five new processes. Peak RSS comes from a
+separate run under `/usr/bin/time`. Sizes include the minified runtime
+retained by each program. Eliminating the transient-vector path also makes
+unused runtime code removable, so the size change depends on the application.
 
-| Variant | Compile time | Peak RSS | Emitted JS (minified) | `rt$countSite(` | `rt$bufToVector(` | `rt$bufFiltervInPlace(` | `rt$bufMapv(` | `.length` | Node 32-elem (2000x median) | Alloc / call (`--expose-gc`) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| No-infer (`--no-katamari-infer`, median of 5) | 10.2 ms | 21.1 MB | 116,528 B | n/a | n/a | n/a | n/a | n/a | n/a (byte-for-byte == stock) | n/a |
-| Stock (`--no-katamari-opt`, median of 5) | 11.1 ms (`+0.9 ms` infer) | 22.0 MB | 116,528 B | 1 | 0 | 0 | 0 | 202 | 3.160 ms | ~7,743 B |
-| Dispatch-only (`.-length`, `--no-katamari-opt`) | 10.8 ms | n/a | 116,477 B | 0 | 0 | 0 | 0 | 203 | 3.058 ms | ~7,717 B |
-| Per-key-union (opt, uncorrelated `:kind`/`:value`) | 11.1 ms | n/a | 116,731 B | 1 | 1 | 1 | 1 | 204 | 2.696 ms | ~6,612 B |
-| Katamari opt (median of 5) | 11.1 ms | 22.0 MB | 116,666 B | 0 | 1 | 1 | 1 | 205 | 2.598 ms | ~6,612 B |
+The [Node driver](measure.mjs) checks the example and the complete
+32-element input, warms up for 200 calls, then checks the result after
+each of seven timed batches of 2,000 calls. Each variant runs in a fresh
+process in every position in a rotating order. The table uses the median
+of those process medians. Heap growth is the median change in V8
+`heapUsed` over five batches of 200 calls, each starting after an explicit
+GC. Collection during a batch can affect this estimate. The counters below
+give a separate measure of how many vectors are finalized.
 
-Warm `light-cljs release --entry demo.pipe --cache-dir ...`: `cache_entries=9`, cold `13.3 ms`, warm median of 5 `3.6 ms` (exact stdout match).
+| Variant | Generic `count` sites | Executed generic counts | Executed `string?` tests | `persistent!` calls | Buffer conversions to vector |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 1 | 18 | 32 | 3 | 0 |
+| Direct length | 0 | 0 | 32 | 3 | 0 |
+| Per key | 1 | 18 | 32 | 0 | 1 |
+| String guard | 1 | 0 | 50 | 0 | 1 |
+| Inferred | 0 | 0 | 32 | 0 | 1 |
 
-Helper counts above are call-site invocations matching `(?<!function )\brt\$<name>\(` in `--pseudo-names` output; minified `--optimize advanced` output is used for byte sizes and Node timings. `--no-katamari-infer` skips inference completely on unannotated code and matches `--no-katamari-opt` byte-for-byte, isolating Katamari inference overhead at `+0.9 ms` compile time and `+0.9 MB` peak RSS on this fixture. The uncorrelated per-key-union variant keeps `:kind` in `#{:label :sample}` and `:value` in `string | int` without retaining their correlation, so `rt$countSite` stays `1` (vs `0` for correlated whole-map inference under Katamari opt). The benchmark thunk returns `(label-lengths bench-in)` directly without calling `count`, isolating dispatch (`rt$countSite` drops from `1` in stock and per-key-union to `0` in dispatch-only and Katamari opt) from private-buffer storage reuse (`rt$bufToVector`, `rt$bufFiltervInPlace`, and `rt$bufMapv`). Deterministically, private-buffer reuse eliminates two intermediate `PersistentVector` allocations per call (3 `PersistentVector`s in stock and dispatch-only vs 1 final `PersistentVector` + 1 reused private JS array in Katamari opt and per-key-union). On the 32-element mixed input, Katamari opt reduced median runtime from `3.160 ms` to `2.598 ms` (~17.8% faster vs stock, ~15.0% faster vs dispatch-only, ~3.6% faster vs per-key-union) and reduced the observed `heapUsed` delta per call from `~7,743 B` to `~6,612 B` (~14.6% less vs stock, ~14.3% less vs dispatch-only). The `--expose-gc` `heapUsed` figure is measured after the timing loop as the median of 5 trials of `globalThis.gc()`, `heapUsed`, 200 calls, and `heapUsed` delta divided by 200; treat it as approximate V8 young-gen heap growth subject to intervening GC heuristics rather than exact allocator byte accounting.
+The driver instruments a separate `--pseudo-names` build and resets its
+counters after initialization. Each of the last three rows runs
+`bufFiltervInPlace` and `bufMapvInPlace` once. All 32 original string tests
+are in the producer. Inference removes the 18 consumer tests used by the
+explicit guard.
 
-### 4. `light-cljs` Jolt IR Visitor Comparison (`debug compile --optimize advanced`)
+### Invalidated and escaping values
 
-| Variant | Compile time | Emitted JS (minified) | Node 24-node (2000x median) |
-| --- | --- | --- | --- |
-| No-infer (`--no-katamari-infer`) | 11.2 ms | 120,912 B | n/a (byte-for-byte == stock) |
-| Stock (`--no-katamari-opt`) | 11.6 ms | 120,912 B | 1.675 ms |
-| Katamari opt | 11.6 ms | 120,912 B | 1.666 ms |
+* A direct `case` returns `[43 3 2 1024 0]`. Its one generic count site
+  disappears. Changing label payloads to `[1 2]` with the same cache brings
+  back the generic site and produces `[43 2 2 1024 2]`.
+* The harness also runs separate producer and consumer evaluations and
+  passes the escaped vector between lazy ES modules sharing a runtime.
+  The consumer retains generic count, accepts a label with a vector payload
+  and leaves the original events intact. The results are
+  `[[3 2 0] [2] [:sample :label :label :sample :label]]` in both modes.
 
-### 5. Blood Jolt Tier 2 `entry_kw_facts` Probe
+## Public contracts and a real Jolt visitor
 
-| Variant | Output (`2 x 50,000` loop steps inside `::t/sig sum-n` + invalid `{:n "bad"}`) | Tier 2 Stats (`--stats`) | Wall time |
-| --- | --- | --- | --- |
-| `JOLT_TIER2_THRESHOLD=1` | `[4100000 :rejected]` (exit 0) | `promote_compiled=2`, `entries=2`, `steps=699916`, `katamari_kw_guards=2` | 222.2 ms |
-| `--no-tier2` | `[4100000 :rejected]` (exit 0) | n/a | 217.0 ms |
+[The shared contract fixture](contracts_shared.cljc) validates an order,
+rejects empty item vectors, invalid quantities and extra keys on closed
+lines, and exercises both explicit and dynamic signature checks. Both
+compilers infer `vector<string min=1>` for `skus` and print the same value.
 
-Production `check_live_static_form_with_locals` and `check_and_transform_top_level_form` feed `vm.load_state.katamari_entry_kw_facts` for both wrapper and `__kt_impl_G*` protos (cleared on redefinition), `collect_katamari_entry_kw_facts` in `blood-jolt/src/opt/runtime.blood` populates `gctx.entry_kw_facts`, and `pass_katamari_entry_kw_guards` in `blood-jolt/src/opt/optimize.blood` runs before `pass_speculate_int_params_rule_a` to emit guarded `GuardFixnum` nodes with valid deoptimization snapshots (rewriting downstream uses and preventing duplicate Rule A guards).
+```clojure
+["0.1.0" true false false false :rejected :rejected ["A" "B"] "A"]
+```
 
-### Follow-Up Notes
+[The invoke fixture](jolt_ir_visitor.cljc) returns `[2 1]`. The existing
+[Jolt IR validator](../../jolt/jolt-core/jolt/ir.clj) accepts its extra
+metadata and reports a missing `:args` in the
+[changed constructor](jolt_ir_visitor_broken.cljc). Both `explain` commands
+pair the `:argv` producer `make-invoke` with the `:args` consumer
+`count-invoke-args` without annotations.
 
-- Blood Jolt keeps live `::t/sig` calls routed through the validating Var boundary rather than pre-macro AST elision (preserving lexical shadowing, `with-redefs` / `alter-var-root` schema updates, metadata integrity, and macro hygiene).
-- Blood Jolt multi-value Coalton unpacked producer+consumer ABI (replacing the removed unwired single-value stub) remains follow-up work.
-- Blood Jolt helper-based `in-bounds?` BCE stays disabled in production until SSA operand-tracking helper extraction replaces the removed bytecode opcode scanner.
-- Blood Jolt represents scalar integers uniformly as `JVal` `fixnum` (`java.lang.Long`) rather than distinguishing boxed `java.lang.Integer` from `java.lang.Long` at runtime. As a pre-existing VM representation constraint, `(.remove (java.util.ArrayList. [1 8]) (identity (int 1)))` evaluates to `[true [8]]` in Blood Jolt vs `[false [1 8]]` in JVM Clojure.
+For timing, the harness reads `jvm-boolean-prim?` and its inline predicate
+set directly from [Jolt's analyzer](../../jolt/jolt-core/jolt/analyzer/hints.clj).
+It constructs and validates nodes through `jolt.ir`. Both targets classify
+the six nodes as `[false true true false true false]`. The timed workload
+finds 12 true results across 24 nodes.
+
+| Variant | Compile (ms) | Peak RSS (MiB) | JS (bytes) | Node (ms per 2,000 calls) | Heap growth (bytes/call) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| No inference | 10.8 | 21.1 | 122,842 | 5.413 | 1,911 |
+| Stock | 15.3 | 23.6 | 122,842 | 5.255 | 1,907 |
+| Inferred | 15.2 | 23.6 | 122,842 | 5.257 | 1,913 |
+
+All three visitor builds emitted byte-identical JavaScript. Inference
+with optimizations disabled added 4.5 ms and 2.5 MiB on the visitor and
+1.5 ms and 0.8 MiB on the pipeline. A separate `release` build of the
+pipeline took 13.3 ms cold and 3.6 ms warm with nine cache entries and
+unchanged JS across five reloads.
+
+**Decision.** The pipeline went from 3.167 ms to 2.138 ms per batch. Most
+of that gain appeared with private storage and generic dispatch alone.
+The explicit guard and the inferred version were essentially tied
+(2.141 ms and 2.138 ms). The missing-field diagnostic and removal of the
+payload tests are observable, but these results give no evidence of a
+general runtime gain on the visitor or across module boundaries. Keep
+storage selection and dispatch in each backend. Further expansion of the
+shared optimizer needs evidence from an application workload.
+
+## JVM member selection and caching
+
+The [interop probe](jvm_interop_probe.clj) checks both the return value
+and the mutated list for the two `remove` overloads. It also covers
+`StringBuilder.append`, `String.valueOf`, UTF-16 length, null arguments,
+encoding, a static field and a constructor. JVM Clojure and Blood Jolt
+agreed on stdout and on all three reflection warning positions. Both
+rejected the separate ambiguous `(byte 97)` call before execution.
+The harness compiles the probe to JVM classes and compares ten direct
+member selections and one reflective call with `javap -c` and `jolt explain`.
+
+| Measurement | Result |
+| --- | --- |
+| Probe wall time, JVM Clojure / Blood Jolt | 426.6 ms / 6.0 ms |
+| Blood Jolt peak RSS, probe / missing-field explanation | 11.1 MiB / 7.0 MiB |
+| Blood Jolt startup for `-e 1`, median of five fresh processes | 3.5 ms |
+| `require` with a fresh JBC1 cache / median of five hits | 7.4 ms / 4.1 ms |
+| Cold `require` peak RSS | 11.8 MiB |
+| [Signature resolver source](../../blood-jolt/src/comp/jvm_signatures.blood) | 92,947 bytes |
+
+The cold load created one cache entry. The harness backdates it and
+checks that the warm loads leave its modification time unchanged.
+The same output and all three warnings must replay. The probe times
+include process startup and the resolver size measures source bytes.
+
+**Boxed integers.** Blood Jolt uses one scalar integer representation.
+A list created with `[1 8]` on the JVM holds boxed longs. Removing
+`(identity (int 1))` through `remove(Object)` returns false there and
+leaves the list unchanged. Blood Jolt returns true and leaves `[8]`.
+The probe adds explicit integers on both sides to isolate overload
+selection. `jolt explain` flags the representation limit on object removal.
+
+## Blood Jolt Tier 2
+
+The harness runs a checked `sum-n` twice for 50,000 iterations each,
+then calls it with `{:n "bad"}`. Both Tier 2 and `--no-tier2` print
+`[4100000 :rejected]`. With `JOLT_TIER2_THRESHOLD=1`, statistics showed
+two promotions, two entries, 699,916 steps and two Katamari keyword
+guards. Wall times were 216.2 ms with Tier 2 and 214.0 ms without it.
+The counters establish execution of compiled code. This workload shows
+no speedup.
+
+The public Var still validates live signatures. Tier 2 uses guarded
+keyword facts with deoptimization snapshots. Multi-value unboxed
+calling conventions and bounds-check elimination across a Blood Jolt
+helper call remain follow-up experiments.
