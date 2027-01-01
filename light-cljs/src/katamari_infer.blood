@@ -1438,7 +1438,6 @@ priv struct LocalEnv {
     elem_schema_names: Map<light_cljs.ir.LocalId, str>
     field_origins: Map<light_cljs.ir.LocalId, (light_cljs.ir.LocalId, str)>
     in_bounds: Vec<(light_cljs.ir.LocalId, light_cljs.ir.LocalId, bool)>
-    local_fn_exprs: Map<light_cljs.ir.LocalId, light_cljs.ir.ExprId>
 }
 
 priv fn LocalEnv.empty() -> LocalEnv {
@@ -1449,8 +1448,7 @@ priv fn LocalEnv.empty() -> LocalEnv {
         schema_names: Map.new(),
         elem_schema_names: Map.new(),
         field_origins: Map.new(),
-        in_bounds: [],
-        local_fn_exprs: Map.new()
+        in_bounds: []
     }
 }
 
@@ -1497,14 +1495,7 @@ priv fn LocalEnv.clone_env(env: LocalEnv) -> LocalEnv {
     for i in 0..env.in_bounds.len() {
         in_bounds.push(env.in_bounds[i])
     }
-    let local_fn_exprs: Map<light_cljs.ir.LocalId, light_cljs.ir.ExprId> = Map.new()
-    let lfk = env.local_fn_exprs.keys_view()
-    for i in 0..lfk.len() {
-        if env.local_fn_exprs.lookup(lfk[i]) is .Some(fe) {
-            local_fn_exprs.insert(lfk[i], fe)
-        }
-    }
-    LocalEnv { vals, local_aliases, key_aliases, schema_names, elem_schema_names, field_origins, in_bounds, local_fn_exprs }
+    LocalEnv { vals, local_aliases, key_aliases, schema_names, elem_schema_names, field_origins, in_bounds }
 }
 
 priv fn resolve_local_alias(env: LocalEnv, lid: light_cljs.ir.LocalId) -> light_cljs.ir.LocalId {
@@ -2049,6 +2040,11 @@ priv struct AnalysisCtx {
     anonymous_check_deps: Vec<(str, str)> = []
     redefined_schemas: Set<str> = Set.new()
     comp_stage_vals: Map<light_cljs.ir.ExprId, Vec<(light_cljs.ir.ExprId, katamari.types.domain.ValId)>> = Map.new()
+    // LocalId identifies a binding across the entire IR. Keep the syntactic
+    // callback and its possible writes available after a let returns a closure.
+    // Flow-sensitive values and refinements stay in LocalEnv.
+    local_fn_exprs: Map<light_cljs.ir.LocalId, light_cljs.ir.ExprId> = Map.new()
+    local_writes: Map<light_cljs.ir.LocalId, Vec<SchemaWrite>> = Map.new()
     removed_schemas: Set<str> = Set.new()
     sig_ret_proven: Set<light_cljs.ir.GlobalId> = Set.new()
     sig_checked_in_final: Set<light_cljs.ir.GlobalId> = Set.new()
@@ -2111,10 +2107,7 @@ priv fn local_invalidate_schema_writes(mut ctx: AnalysisCtx, writes: [SchemaWrit
     } else {
         for wi in 0..writes.len() {
             match writes[wi] {
-                .All => {
-                    ctx.registry.entries.clear()
-                    return
-                }
+                .All => ctx.registry.entries.clear()
                 .Var(vn) => apply_var_write_to_ctx(mut ctx, vn, false)
                 .Schema(sn) => ctx.registry.remove(sn)
             }
@@ -2219,10 +2212,7 @@ priv fn invalidate_all_schemas(mut ctx: AnalysisCtx) {
 priv fn invalidate_schema_writes(mut ctx: AnalysisCtx, writes: [SchemaWrite]) {
     for wi in 0..writes.len() {
         match writes[wi] {
-            .All => {
-                invalidate_all_schemas(mut ctx)
-                return
-            }
+            .All => invalidate_all_schemas(mut ctx)
             .Var(vn) => apply_var_write_to_ctx(mut ctx, vn, true)
             .Schema(sn) => {
                 ctx.registry.remove(sn)
@@ -2264,12 +2254,37 @@ priv fn collect_writes_with_known(
     known_writes: Map<light_cljs.ir.GlobalId, Vec<SchemaWrite>>,
     mut out: Vec<SchemaWrite>
 ) {
+    let empty_locals: Map<light_cljs.ir.LocalId, Vec<SchemaWrite>> = Map.new()
+    collect_schema_writes(prog, root, known_writes, empty_locals, mut out)
+}
+
+// These are possible effects, so their order and multiplicity do not matter.
+// Deduplicate summaries at every use: (comp w w) must not double the work of
+// every subsequent alias. Use a work list so deep wrappers cannot hide writes.
+priv fn merge_schema_writes(mut out: Vec<SchemaWrite>, writes: [SchemaWrite]) {
+    for w in writes {
+        if !out.contains(w) { out.push(w.clone_val()) }
+    }
+}
+
+priv fn collect_schema_writes(
+    prog: light_cljs.ir.Program,
+    root: light_cljs.ir.ExprId,
+    known_writes: Map<light_cljs.ir.GlobalId, Vec<SchemaWrite>>,
+    local_writes: Map<light_cljs.ir.LocalId, Vec<SchemaWrite>>,
+    mut out: Vec<SchemaWrite>
+) {
     let stack: Vec<light_cljs.ir.ExprId> = [root]
     let children: Vec<light_cljs.ir.ExprId> = []
     while !stack.is_empty() {
         let cur = stack.pop() catch { std.NotFound { .. } => break }
         let kind = prog.exprs[cur.index].kind
         match kind {
+            .Local(lid) => {
+                if local_writes.get_view(lid) is .Some(ws) {
+                    merge_schema_writes(mut out, ws.view_of())
+                }
+            }
             .Call { callee, args } => {
                 if prog.exprs[callee.index].kind is .Global(g) {
                     if is_katamari_types_global(prog, g, "register!") || is_katamari_types_global(prog, g, "register-schema!") {
@@ -2301,9 +2316,7 @@ priv fn collect_writes_with_known(
                         continue
                     }
                     if known_writes.get_view(g) is .Some(ws) {
-                        for wi in 0..ws.len() {
-                            out.push(ws[wi].clone_val())
-                        }
+                        merge_schema_writes(mut out, ws.view_of())
                         let arg_s = prog.expr_slice(args)
                         for ai in 0..arg_s.len() {
                             stack.push(arg_s[ai])
@@ -2319,9 +2332,7 @@ priv fn collect_writes_with_known(
                 {
                     out.push(.All)
                 } else if known_writes.get_view(g) is .Some(ws) {
-                    for wi in 0..ws.len() {
-                        out.push(ws[wi].clone_val())
-                    }
+                    merge_schema_writes(mut out, ws.view_of())
                 }
             }
             .SetGlobal { target, value } => {
@@ -4021,30 +4032,17 @@ priv fn eval_expr(
                 let bi = bs[i]
                 let iv = eval_expr(mut ctx, mut b_env, bi.init)
                 b_env.vals.insert(bi.local, iv)
+                let writes: Vec<SchemaWrite> = []
+                collect_schema_writes(ctx.prog, bi.init, ctx.fn_schema_writes, ctx.local_writes, mut writes)
+                if !writes.is_empty() {
+                    ctx.local_writes.insert(bi.local, move writes)
+                }
                 if expr_is_builtin_coll(ctx, bi.init, 0u32) {
                     let _ = ctx.builtin_locals.insert(bi.local)
                 }
                 let ic = unwrap_meta_do(ctx.prog, bi.init)
-                let ic_cb = unwrap_cb_target(ctx.prog, bi.init)
-                if !ctx.inf.pinned(bi.local) {
-                    match ctx.prog.exprs[ic_cb.index].kind {
-                        .Fn(_) | .CoreFn(_) => b_env.local_fn_exprs.insert(bi.local, ic_cb)
-                        .Call { callee, .. } => {
-                            if ctx.prog.exprs[unwrap_cb_target(ctx.prog, callee).index].kind is .CoreFn(.Comp) {
-                                b_env.local_fn_exprs.insert(bi.local, ic_cb)
-                            }
-                        }
-                        .Local(src_l) => {
-                            let src_fn: Option<light_cljs.ir.ExprId> = match b_env.local_fn_exprs.lookup(src_l) {
-                                .Some(fe) => .Some(fe)
-                                .None => b_env.local_fn_exprs.lookup(resolve_local_alias(b_env, src_l))
-                            }
-                            if src_fn is .Some(fe) {
-                                b_env.local_fn_exprs.insert(bi.local, fe)
-                            }
-                        }
-                        _ => ()
-                    }
+                if !ctx.inf.pinned(bi.local) && known_callback_target(ctx, b_env, bi.init) is .Some(target) {
+                    ctx.local_fn_exprs.insert(bi.local, target)
                 }
                 if ctx.prog.exprs[ic.index].kind is .Local(src) {
                     if !ctx.inf.pinned(bi.local) && !ctx.inf.pinned(src) {
@@ -4119,7 +4117,7 @@ priv fn eval_expr(
             }
             let loop_entry_reg: Vec<katamari.types.schema.SchemaEntry> = {
                 let l_writes: Vec<SchemaWrite> = []
-                collect_writes_with_known(ctx.prog, body, ctx.fn_schema_writes, mut l_writes)
+                collect_schema_writes(ctx.prog, body, ctx.fn_schema_writes, ctx.local_writes, mut l_writes)
                 if ctx.register_escaped { l_writes.push(.All) }
                 if !l_writes.is_empty() {
                     local_invalidate_schema_writes(mut ctx, l_writes.view_of())
@@ -4311,7 +4309,7 @@ priv fn eval_expr(
             if !is_direct_def {
                 for mi in 0..ms.len() {
                     let ws: Vec<SchemaWrite> = []
-                    collect_writes_with_known(ctx.prog, ms[mi].body, ctx.fn_schema_writes, mut ws)
+                    collect_schema_writes(ctx.prog, ms[mi].body, ctx.fn_schema_writes, ctx.local_writes, mut ws)
                     for wi in 0..ws.len() {
                         if ws[wi] is .All { ctx.register_escaped = true }
                         ctx.escaped_writes.push(ws[wi].clone_val())
@@ -4517,7 +4515,7 @@ priv fn eval_expr(
             let td = ctx.prog.try_data(tid)
             let catch_entry_reg: Vec<katamari.types.schema.SchemaEntry> = {
                 let b_writes: Vec<SchemaWrite> = []
-                collect_writes_with_known(ctx.prog, td.body, ctx.fn_schema_writes, mut b_writes)
+                collect_schema_writes(ctx.prog, td.body, ctx.fn_schema_writes, ctx.local_writes, mut b_writes)
                 if ctx.register_escaped { b_writes.push(.All) }
                 if !b_writes.is_empty() {
                     local_invalidate_schema_writes(mut ctx, b_writes.view_of())
@@ -4925,7 +4923,9 @@ priv fn eval_call(
                 }
                 .Comp => {
                     if args.len() == 1 {
-                        return eval_expr(mut ctx, mut env, args[0])
+                        let sv = eval_expr(mut ctx, mut env, args[0])
+                        ctx.comp_stage_vals.insert(call_id, [(args[0], sv)])
+                        return sv
                     }
                     let stgs: Vec<(light_cljs.ir.ExprId, katamari.types.domain.ValId)> = []
                     for i in 0..args.len() {
@@ -5258,7 +5258,7 @@ priv fn eval_call(
                         }
                         let cb_cur = unwrap_cb_target(ctx.prog, args[0])
                         let cb_writes: Vec<SchemaWrite> = []
-                        collect_writes_with_known(ctx.prog, cb_cur, ctx.fn_schema_writes, mut cb_writes)
+                        collect_schema_writes(ctx.prog, cb_cur, ctx.fn_schema_writes, ctx.local_writes, mut cb_writes)
                         if ctx.register_escaped { cb_writes.push(.All) }
                         let pre_cb_reg = snapshot_registry_entries(ctx.registry)
                         let cb_entry_reg = filter_registry_entries(pre_cb_reg.view_of(), cb_writes.view_of())
@@ -5369,7 +5369,7 @@ priv fn eval_call(
                         return ctx.arena.never_id
                     }
                     let cb_writes: Vec<SchemaWrite> = []
-                    collect_writes_with_known(ctx.prog, cb_cur, ctx.fn_schema_writes, mut cb_writes)
+                    collect_schema_writes(ctx.prog, cb_cur, ctx.fn_schema_writes, ctx.local_writes, mut cb_writes)
                     if ctx.register_escaped { cb_writes.push(.All) }
                     let pre_cb_reg = snapshot_registry_entries(ctx.registry)
                     let cb_entry_reg = filter_registry_entries(pre_cb_reg.view_of(), cb_writes.view_of())
@@ -5428,7 +5428,7 @@ priv fn eval_call(
                     let elem_out = cd.elem
                     // Always evaluate the callback body under the multi-invocation registry state (`B5`/`B6`).
                     let cb_writes: Vec<SchemaWrite> = []
-                    collect_writes_with_known(ctx.prog, cb_cur, ctx.fn_schema_writes, mut cb_writes)
+                    collect_schema_writes(ctx.prog, cb_cur, ctx.fn_schema_writes, ctx.local_writes, mut cb_writes)
                     if ctx.register_escaped { cb_writes.push(.All) }
                     let pre_cb_reg = snapshot_registry_entries(ctx.registry)
                     let cb_entry_reg = filter_registry_entries(pre_cb_reg.view_of(), cb_writes.view_of())
@@ -5539,7 +5539,7 @@ priv fn eval_call(
                             } else {
                                 let aw: Vec<SchemaWrite> = []
                                 for ai in 0..args.len() {
-                                    collect_writes_with_known(ctx.prog, args[ai], ctx.fn_schema_writes, mut aw)
+                                    collect_schema_writes(ctx.prog, args[ai], ctx.fn_schema_writes, ctx.local_writes, mut aw)
                                 }
                                 if !aw.is_empty() { local_invalidate_schema_writes(mut ctx, aw.view_of()) }
                                 if !ctx.escaped_writes.is_empty() {
@@ -5564,7 +5564,7 @@ priv fn eval_call(
                     {
                         let aw: Vec<SchemaWrite> = []
                         for ai in 0..args.len() {
-                            collect_writes_with_known(ctx.prog, args[ai], ctx.fn_schema_writes, mut aw)
+                            collect_schema_writes(ctx.prog, args[ai], ctx.fn_schema_writes, ctx.local_writes, mut aw)
                         }
                         if !aw.is_empty() { local_invalidate_schema_writes(mut ctx, aw.view_of()) }
                         if !is_pure_data_ctor(core) && !ctx.escaped_writes.is_empty() {
@@ -5813,7 +5813,7 @@ priv fn eval_call(
                 } else {
                     let aw: Vec<SchemaWrite> = []
                     for ai in 0..args.len() {
-                        collect_writes_with_known(ctx.prog, args[ai], ctx.fn_schema_writes, mut aw)
+                        collect_schema_writes(ctx.prog, args[ai], ctx.fn_schema_writes, ctx.local_writes, mut aw)
                     }
                     if !aw.is_empty() {
                         local_invalidate_schema_writes(mut ctx, aw.view_of())
@@ -5968,9 +5968,9 @@ priv fn eval_call(
             }
             {
                 let cw: Vec<SchemaWrite> = []
-                collect_writes_with_known(ctx.prog, callee, ctx.fn_schema_writes, mut cw)
+                collect_schema_writes(ctx.prog, callee, ctx.fn_schema_writes, ctx.local_writes, mut cw)
                 for ai in 0..args.len() {
-                    collect_writes_with_known(ctx.prog, args[ai], ctx.fn_schema_writes, mut cw)
+                    collect_schema_writes(ctx.prog, args[ai], ctx.fn_schema_writes, ctx.local_writes, mut cw)
                 }
                 if !cw.is_empty() {
                     local_invalidate_schema_writes(mut ctx, cw.view_of())
@@ -6269,6 +6269,28 @@ priv fn coll_elem_val(
     }
 }
 
+// Resolve a callback after its initializer has been evaluated. Let and do
+// return their last expression. Following those edges must not rerun effects.
+priv fn known_callback_target(
+    ctx: AnalysisCtx,
+    env: LocalEnv,
+    expr: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprId> {
+    let cur = unwrap_cb_target(ctx.prog, expr)
+    while ctx.prog.exprs[cur.index].kind is .Let { body, .. } {
+        cur = unwrap_cb_target(ctx.prog, body)
+    }
+    match ctx.prog.exprs[cur.index].kind {
+        .Fn(_) | .CoreFn(_) => .Some(cur)
+        .Call { callee, .. } if ctx.prog.exprs[unwrap_cb_target(ctx.prog, callee).index].kind is .CoreFn(.Comp) => .Some(cur)
+        .Local(lid) => match ctx.local_fn_exprs.lookup(lid) {
+            .Some(target) => .Some(target)
+            .None => ctx.local_fn_exprs.lookup(resolve_local_alias(env, lid))
+        }
+        _ => .None
+    }
+}
+
 priv fn eval_callback_n(
     mut ctx: AnalysisCtx,
     mut env: LocalEnv,
@@ -6277,22 +6299,12 @@ priv fn eval_callback_n(
     arg_schema_names: [Option<str>],
     already_evaled: bool
 ) -> katamari.types.domain.ValId {
-    let cb_cur = unwrap_cb_target(ctx.prog, cb)
-    let came_from_local = false
-    let eff_evaled = already_evaled
-    if ctx.prog.exprs[cb_cur.index].kind is .Local(lid) {
-        came_from_local = true
-        if ctx.final_pass {
-            verify_escaped_and_anon_check_deps(mut ctx, ctx.prog.exprs[cb.index].span, ctx.prog.exprs[cb.index].source_index)
-        }
-        let fn_opt: Option<light_cljs.ir.ExprId> = match env.local_fn_exprs.lookup(lid) {
-            .Some(fe) => .Some(fe)
-            .None => env.local_fn_exprs.lookup(resolve_local_alias(env, lid))
-        }
-        if fn_opt is .Some(fe) {
-            cb_cur = unwrap_cb_target(ctx.prog, fe)
-            eff_evaled = true
-        }
+    let initial = unwrap_cb_target(ctx.prog, cb)
+    let cb_cur = known_callback_target(ctx, env, initial) ?? initial
+    let came_from_local = cb_cur != initial || ctx.prog.exprs[initial.index].kind is .Local(_)
+    let eff_evaled = already_evaled || cb_cur != initial
+    if came_from_local && ctx.final_pass {
+        verify_escaped_and_anon_check_deps(mut ctx, ctx.prog.exprs[cb.index].span, ctx.prog.exprs[cb.index].source_index)
     }
     if check_is_hole_call(ctx.prog, cb_cur) is .Some(tag) {
         let in_val = if !arg_vals.is_empty() { arg_vals[0] } else { ctx.arena.any_id }
@@ -6580,8 +6592,11 @@ priv fn eval_callback_n(
     } else if cb_literal_val_opt(ctx.prog, mut ctx.arena, cb_cur) is .Some(lv) {
         let _ = check_sig_operand(mut ctx, cb_cur, "callback", "callable", lv, callable_mask, CLJS_EXC_TYPE)
     } else if ctx.prog.exprs[cb_cur.index].kind is .Local(lid) {
-        let lv = lookup_local_val(ctx, env, lid)
-        let _ = check_sig_operand(mut ctx, cb_cur, "callback", "callable", lv, callable_mask, CLJS_EXC_TYPE)
+        let canon = resolve_local_alias(env, lid)
+        if env.vals.contains(lid) || env.vals.contains(canon) {
+            let lv = lookup_local_val(ctx, env, lid)
+            let _ = check_sig_operand(mut ctx, cb_cur, "callback", "callable", lv, callable_mask, CLJS_EXC_TYPE)
+        }
     }
     if ctx.final_pass && !came_from_local && !(ctx.prog.exprs[cb_cur.index].kind is .Keyword(_)) && !(ctx.prog.exprs[cb_cur.index].kind is .Global(_)) {
         verify_escaped_and_anon_check_deps(mut ctx, ctx.prog.exprs[cb_cur.index].span, ctx.prog.exprs[cb_cur.index].source_index)
@@ -7466,118 +7481,6 @@ priv fn inject_sig_wrappers(
     }
 }
 
-/// Wraps every `::t/sig` function defined in an interactive evaluation unit
-/// (`dev_session`, `eval_session`, `repl_session`) with always-active runtime
-/// `katamari.types/validate!` checks using a local closure to preserve function identity.
-priv fn collect_writes_with_known_and_locals(
-    prog: light_cljs.ir.Program,
-    root: light_cljs.ir.ExprId,
-    known_writes: Map<light_cljs.ir.GlobalId, Vec<SchemaWrite>>,
-    local_writes: Map<light_cljs.ir.LocalId, Vec<SchemaWrite>>,
-    mut out: Vec<SchemaWrite>,
-    depth: u32
-) {
-    if depth > 64 { return }
-    let kind = prog.exprs[root.index].kind
-    match kind {
-        .Local(lid) => {
-            if local_writes.get_view(lid) is .Some(ws) {
-                for wi in 0..ws.len() {
-                    out.push(ws[wi].clone_val())
-                }
-            }
-        }
-        .Fn(fid) => {
-            let ms = prog.fn_data(fid).methods.view_of()
-            for mi in 0..ms.len() {
-                collect_writes_with_known_and_locals(prog, ms[mi].body, known_writes, local_writes, mut out, depth + 1)
-            }
-        }
-        .Call { callee, args } => {
-            if prog.exprs[callee.index].kind is .Global(g) {
-                if is_katamari_types_global(prog, g, "register!") || is_katamari_types_global(prog, g, "register-schema!") {
-                    let arg_s = prog.expr_slice(args)
-                    if arg_s.len() == 2 {
-                        match prog.exprs[unwrap_meta_do(prog, arg_s[0]).index].kind {
-                            .Symbol(sid) => {
-                                let nm = named_literal_str(prog, sid, false)
-                                if nm.is_empty() { out.push(.All) } else { out.push(.Schema(nm)) }
-                            }
-                            .String(sid) => {
-                                match utf16_to_exact_str(prog.strings[sid.index]) {
-                                    .Some(nm) if !nm.is_empty() => out.push(.Schema(nm))
-                                    _ => out.push(.All)
-                                }
-                            }
-                            .Keyword(kid) => {
-                                let nm = named_literal_str(prog, kid, false)
-                                if nm.is_empty() { out.push(.All) } else { out.push(.Schema(nm)) }
-                            }
-                            _ => out.push(.All)
-                        }
-                    } else {
-                        out.push(.All)
-                    }
-                    for ai in 0..arg_s.len() {
-                        collect_writes_with_known_and_locals(prog, arg_s[ai], known_writes, local_writes, mut out, depth + 1)
-                    }
-                    return
-                }
-                if known_writes.get_view(g) is .Some(ws) {
-                    for wi in 0..ws.len() {
-                        out.push(ws[wi].clone_val())
-                    }
-                    let arg_s = prog.expr_slice(args)
-                    for ai in 0..arg_s.len() {
-                        collect_writes_with_known_and_locals(prog, arg_s[ai], known_writes, local_writes, mut out, depth + 1)
-                    }
-                    return
-                }
-            }
-            collect_writes_with_known_and_locals(prog, callee, known_writes, local_writes, mut out, depth + 1)
-            let arg_s = prog.expr_slice(args)
-            for ai in 0..arg_s.len() {
-                collect_writes_with_known_and_locals(prog, arg_s[ai], known_writes, local_writes, mut out, depth + 1)
-            }
-        }
-        .Global(g) => {
-            if is_katamari_types_global(prog, g, "register!")
-                || is_katamari_types_global(prog, g, "register-schema!")
-                || is_katamari_types_global(prog, g, "registry")
-            {
-                out.push(.All)
-            } else if known_writes.get_view(g) is .Some(ws) {
-                for wi in 0..ws.len() {
-                    out.push(ws[wi].clone_val())
-                }
-            }
-        }
-        .SetGlobal { target, value } => {
-            let t_cur = unwrap_meta_do(prog, target)
-            match prog.exprs[t_cur.index].kind {
-                .Global(g) => {
-                    let gb = prog.globals[g.index]
-                    out.push(.Var("${gb.ns}/${gb.name}"))
-                }
-                .CoreFn(cf) => {
-                    let nm = core_fn_dep_name(cf)
-                    out.push(.Var(nm.clone()))
-                    out.push(.Var("cljs.core/$nm"))
-                }
-                _ => ()
-            }
-            collect_writes_with_known_and_locals(prog, value, known_writes, local_writes, mut out, depth + 1)
-        }
-        _ => {
-            let children: Vec<light_cljs.ir.ExprId> = []
-            light_cljs.program_fragment.push_children_fast(prog, kind, mut children)
-            for ci in 0..children.len() {
-                collect_writes_with_known_and_locals(prog, children[ci], known_writes, local_writes, mut out, depth + 1)
-            }
-        }
-    }
-}
-
 priv fn collect_interactive_referenced_deps_with_locals(
     prog: light_cljs.ir.Program,
     id: light_cljs.ir.ExprId,
@@ -7723,7 +7626,7 @@ priv fn collect_interactive_nested_binding_breaks(
                     local_deps.insert(lid, move ld)
                 }
                 let lw: Vec<SchemaWrite> = []
-                collect_writes_with_known_and_locals(prog, init_id, known_g, local_writes, mut lw, 0)
+                collect_schema_writes(prog, init_id, known_g, local_writes, mut lw)
                 if !lw.is_empty() {
                     for wi in 0..lw.len() { escaped_writes.push(lw[wi].clone_val()) }
                     local_writes.insert(lid, move lw)
@@ -7739,7 +7642,7 @@ priv fn collect_interactive_nested_binding_breaks(
                 if !fd.is_empty() {
                     merge_deps_unique(mut escaped_deps, fd.view_of())
                 }
-                collect_writes_with_known_and_locals(prog, ms[mi].body, known_g, local_writes, mut escaped_writes, 0)
+                collect_schema_writes(prog, ms[mi].body, known_g, local_writes, mut escaped_writes)
                 let inner_lm: Set<str> = Set.new()
                 for m in local_mut.items_view() { let _ = inner_lm.insert(m.clone()) }
                 let inner_rc = local_reg_cleared
@@ -7816,7 +7719,7 @@ priv fn collect_interactive_nested_binding_breaks(
             }
             let arg_ws: Vec<SchemaWrite> = []
             for ai in 0..arg_s.len() {
-                collect_writes_with_known_and_locals(prog, arg_s[ai], known_g, local_writes, mut arg_ws, 0)
+                collect_schema_writes(prog, arg_s[ai], known_g, local_writes, mut arg_ws)
             }
             apply_nested_writes(arg_ws.view_of(), mut local_mut, mut local_reg_cleared)
             let is_pure_ctor = match prog.exprs[callee.index].kind {
@@ -7857,7 +7760,7 @@ priv fn collect_interactive_nested_binding_breaks(
                 }
             }
             let c_ws: Vec<SchemaWrite> = []
-            collect_writes_with_known_and_locals(prog, callee, known_g, local_writes, mut c_ws, 0)
+            collect_schema_writes(prog, callee, known_g, local_writes, mut c_ws)
             apply_nested_writes(c_ws.view_of(), mut local_mut, mut local_reg_cleared)
             if !is_pure_ctor && !escaped_writes.is_empty() {
                 apply_nested_writes(escaped_writes.view_of(), mut local_mut, mut local_reg_cleared)
@@ -7907,7 +7810,7 @@ priv fn scan_interactive_no_katamari_expr(
                     local_deps.insert(lid, move ld)
                 }
                 let lw: Vec<SchemaWrite> = []
-                collect_writes_with_known_and_locals(prog, init_id, known_g, local_writes, mut lw, 0)
+                collect_schema_writes(prog, init_id, known_g, local_writes, mut lw)
                 if !lw.is_empty() {
                     for wi in 0..lw.len() { form_escaped_writes.push(lw[wi].clone_val()) }
                     local_writes.insert(lid, move lw)
@@ -7955,7 +7858,7 @@ priv fn scan_interactive_no_katamari_expr(
                     .None => { let _ = ist.var_schemas.remove(fq) }
                 }
                 let ws: Vec<SchemaWrite> = []
-                collect_writes_with_known_and_locals(prog, init_id, known_g, local_writes, mut ws, 0)
+                collect_schema_writes(prog, init_id, known_g, local_writes, mut ws)
                 if !ws.is_empty() {
                     let ws_copy: Vec<SchemaWrite> = []
                     for wi in 0..ws.len() { ws_copy.push(ws[wi].clone_val()) }
@@ -7999,7 +7902,7 @@ priv fn scan_interactive_no_katamari_expr(
                 if !ref_deps.is_empty() {
                     merge_deps_unique(mut form_escaped_deps, ref_deps.view_of())
                 }
-                collect_writes_with_known_and_locals(prog, ms[mi].body, known_g, local_writes, mut form_escaped_writes, 0)
+                collect_schema_writes(prog, ms[mi].body, known_g, local_writes, mut form_escaped_writes)
             }
             .Ok(())
         }
@@ -8062,7 +7965,7 @@ priv fn scan_interactive_no_katamari_expr(
             }
             for ai in 0..arg_s.len() {
                 let aw: Vec<SchemaWrite> = []
-                collect_writes_with_known_and_locals(prog, arg_s[ai], known_g, local_writes, mut aw, 0)
+                collect_schema_writes(prog, arg_s[ai], known_g, local_writes, mut aw)
                 for wi in 0..aw.len() {
                     let is_all = aw[wi] is .All
                     apply_interactive_write(prog, mut ist, mut known_g, aw[wi].clone_val())
@@ -8111,7 +8014,7 @@ priv fn scan_interactive_no_katamari_expr(
                 }
             } else {
                 let cw: Vec<SchemaWrite> = []
-                collect_writes_with_known_and_locals(prog, callee, known_g, local_writes, mut cw, 0)
+                collect_schema_writes(prog, callee, known_g, local_writes, mut cw)
                 for wi in 0..cw.len() {
                     let is_all = cw[wi] is .All
                     apply_interactive_write(prog, mut ist, mut known_g, cw[wi].clone_val())
