@@ -65,6 +65,20 @@ grep -q 'ProducerConsumerMismatch.*demo.replay:3:' "$work/cold.warnings"
 grep -q '^cache.output.reused 1$' "$work/warm.log"
 cmp "$work/cold.warnings" "$work/warm.warnings"
 cmp "$work/cold.js" "$work/warm.js"
+
+# Both cold and cached releases report diagnostics before attempting output.
+release_dir() {
+  light-cljs/target/light-cljs release --entry demo.replay --source-paths "$work" \
+    --out-dir "$work/out" "$@"
+}
+release_dir --cache-dir "$work/cache" 2> "$work/prime.log"
+mv "$work/out" "$work/saved"
+touch "$work/out"
+if release_dir --cache-dir "$work/cache" 2> "$work/cached-error.log"; then exit 1; fi
+if release_dir --no-cache 2> "$work/cold-error.log"; then exit 1; fi
+grep -q 'ProducerConsumerMismatch.*demo.replay:3:' "$work/cold-error.log"
+cmp "$work/cold-error.log" "$work/cached-error.log"
+
 sed 's/:argv/:args/' "$work/demo/replay.cljs" > "$work/fixed.cljs"
 mv "$work/fixed.cljs" "$work/demo/replay.cljs"
 release_replay fixed
