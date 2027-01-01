@@ -87,11 +87,15 @@
       (not (identical? 0 (count-own-proto-markers obj))) true
       :else (recur (js/Object.getPrototypeOf obj)))))
 
+(defn- external-storage? [x]
+  (and (some? x) (true? (aget x (js/Symbol.for "light-cljs.external-storage")))))
+
 (defn- builtin-map? [x]
   (and (some? x)
        (or (instance? PersistentArrayMap x)
            (instance? PersistentHashMap x)
            (instance? ObjMap x))
+       (not (external-storage? x))
        (not (has-proto-marker? x))))
 
 (defn- explain-map-entries [reg schema entries closed? x path]
@@ -183,6 +187,7 @@
        (or (instance? PersistentVector x)
            (instance? Subvec x)
            (instance? MapEntry x))
+       (not (external-storage? x))
        (identical? 0 (count-own-proto-markers x))
        (let [proto (js/Object.getPrototypeOf x)]
          (and (some? proto)
@@ -191,25 +196,26 @@
               (not (has-proto-marker? (js/Object.getPrototypeOf proto)))))))
 
 (defn- mutable-array-seq? [x]
-  (let [ks (js/Object.getOwnPropertyNames x)
-        n (.-length ks)]
-    (or (loop [i 0
-               has-arr false
-               has-true false
-               has-indexed false]
-          (if (< i n)
-            (let [desc (js/Object.getOwnPropertyDescriptor x (aget ks i))
-                  v (when desc (.-value desc))]
-              (recur (inc i)
-                     (or has-arr (and (some? v) (or (js/Array.isArray v) (js/ArrayBuffer.isView v))))
-                     (or has-true (identical? v true))
-                     (or has-indexed (identical? v "indexed"))))
-            (and has-arr has-true has-indexed)))
-        (and (satisfies? IChunkedSeq x)
-             (let [cf (chunk-first x)]
-               (and (some? cf)
-                    (or (true? (aget cf (js/Symbol.for "light-cljs.external-array-chunk")))
-                        (has-proto-marker? cf))))))))
+  (or (external-storage? x)
+      (let [ks (js/Object.getOwnPropertyNames x)
+            n (.-length ks)]
+        (or (loop [i 0
+                   has-arr false
+                   has-true false
+                   has-indexed false]
+              (if (< i n)
+                (let [desc (js/Object.getOwnPropertyDescriptor x (aget ks i))
+                      v (when desc (.-value desc))]
+                  (recur (inc i)
+                         (or has-arr (and (some? v) (or (js/Array.isArray v) (js/ArrayBuffer.isView v))))
+                         (or has-true (identical? v true))
+                         (or has-indexed (identical? v "indexed"))))
+                (and has-arr has-true has-indexed)))
+            (and (satisfies? IChunkedSeq x)
+                 (let [cf (chunk-first x)]
+                   (and (some? cf)
+                        (or (external-storage? cf)
+                            (has-proto-marker? cf)))))))))
 
 (defn- builtin-sequential? [x]
   (and (some? x)
@@ -221,6 +227,7 @@
 (defn- builtin-set? [x]
   (and (some? x)
        (instance? PersistentHashSet x)
+       (not (external-storage? x))
        (not (has-proto-marker? x))))
 
 (defn- explain-vector-schema [reg schema items x path]
