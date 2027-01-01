@@ -478,28 +478,52 @@ console.log(JSON.stringify({ out: globalThis.__ktOut, bench: benchOut, median_ms
 (defn run-blood-jolt-tier2-section []
   (println "\n=== 5. Blood Jolt Tier 2 entry_kw_facts Probe ===")
   (let [tmp (str (fs/create-temp-dir {:prefix "kt-t2-"}))
+        cache-dir (str (fs/path tmp "jolt-cache"))
         src-file (str (fs/path tmp "t2.clj"))
         src "(ns kt.tier2.probe (:require [katamari.types :as t]))
 (t/def Rec [:map [:n :int]])
-(defn step {::t/sig [:-> Rec :int]} [r] (+ (:n r) 1))
+(defn sum-n {::t/sig [:-> Rec :int]} [r]
+  (loop [i 0 acc 0]
+    (if (< i 50000)
+      (recur (inc i) (+ acc (:n r)))
+      acc)))
 (let [r {:n 41}
-      s (loop [i 0 acc 0] (if (< i 50000) (recur (inc i) (+ acc (step r))) acc))
-      bad (try (step {:n \"bad\"}) (catch Exception _ :rejected))]
-  (prn [s bad]))"]
+      s (+ (sum-n r) (sum-n r))
+      bad (try (sum-n {:n \"bad\"}) (catch Exception _ :rejected))]
+  (prn [s bad]))"
+        parse-stat (fn [text k]
+                     (when-let [m (re-find (re-pattern (str "\\b" k "=(\\d+)")) text)]
+                       (Long/parseLong (second m))))]
     (try
       (spit src-file src)
-      (let [t2-on  (sh-ms {:extra-env {"JOLT_TIER2_THRESHOLD" "1"}} jolt-bin src-file)
-            t2-off (sh-ms jolt-bin "--no-tier2" src-file)]
-        (println (format "  Tier 2 (threshold=1): out=%s (exit %d, %.1f ms)"
+      (let [t2-on  (sh-ms {:extra-env {"JOLT_TIER2_THRESHOLD" "1"
+                                       "JOLT_CACHE_DIR" cache-dir}} jolt-bin "--stats" src-file)
+            t2-off (sh-ms {:extra-env {"JOLT_CACHE_DIR" cache-dir}} jolt-bin "--no-tier2" src-file)
+            combined (str (:out t2-on) "\n" (:err t2-on))
+            promoted (parse-stat combined "promote_compiled")
+            entries  (parse-stat combined "entries")
+            steps    (parse-stat combined "steps")
+            kw-guards (parse-stat combined "katamari_kw_guards")]
+        (println (format "  Tier 2 (threshold=1 --stats): out=%s (exit %d, %.1f ms)"
                          (str/trim (:out t2-on)) (:exit t2-on) (:ms t2-on)))
+        (println (format "  Tier 2 stats: promote_compiled=%s entries=%s steps=%s katamari_kw_guards=%s"
+                         promoted entries steps kw-guards))
         (println (format "  Tier 2 (--no-tier2):  out=%s (exit %d, %.1f ms)"
                          (str/trim (:out t2-off)) (:exit t2-off) (:ms t2-off)))
         (check! (zero? (:exit t2-on)) (str "Tier 2 run failed: " (:err t2-on)))
         (check! (zero? (:exit t2-off)) (str "No-Tier-2 run failed: " (:err t2-off)))
-        (check! (= (str/trim (:out t2-on)) "[2100000 :rejected]")
+        (check! (= (str/trim (:out t2-on)) "[4100000 :rejected]")
                 (str "Unexpected Tier 2 output: " (str/trim (:out t2-on))))
         (check! (= (str/trim (:out t2-on)) (str/trim (:out t2-off)))
-                "Tier 2 vs --no-tier2 output mismatch"))
+                "Tier 2 vs --no-tier2 output mismatch")
+        (check! (and promoted (>= promoted 1))
+                (str "Expected promote_compiled >= 1, got " promoted " from:\n" (:err t2-on)))
+        (check! (and entries (>= entries 1))
+                (str "Expected entries >= 1, got " entries " from:\n" (:err t2-on)))
+        (check! (and steps (>= steps 50000))
+                (str "Expected steps >= 50000, got " steps " from:\n" (:err t2-on)))
+        (check! (and kw-guards (>= kw-guards 1))
+                (str "Expected katamari_kw_guards >= 1, got " kw-guards " from:\n" (:err t2-on))))
       (finally
         (fs/delete-tree tmp)))))
 

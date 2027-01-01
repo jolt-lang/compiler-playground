@@ -225,6 +225,7 @@ pub struct StringBuilderData {
     pub buf_gen: u64
     pub detached_gen: u64
     pub detached_chars: Vec<u32>
+    pub backing_tail: Vec<u32>
 }
 
 // A NIO view keeps its array representative alive even after the array's
@@ -7242,12 +7243,31 @@ priv fn format_bigdec_str(heap: jolt.vm.heap.Heap, unscaled: jolt.vm.value.JVal,
 // 1. java.lang.StringBuilder / StringBuffer
 // ============================================================================
 
-priv fn sb_grow_cap(cur_cap: u32, needed: u32) -> u32 {
+pub fn sb_grow_cap(cur_cap: u32, needed: u32) -> u32 {
     if needed <= cur_cap {
         return cur_cap
     }
     let doubled = (cur_cap.to_u64() * 2 + 2).to_u32()
     if doubled >= needed { doubled } else { needed }
+}
+
+priv fn sb_consume_backing_tail(mut tail: Vec<u32>, k: u64) {
+    if k == 0u64 || tail.is_empty() { return }
+    if k >= tail.len() {
+        tail.clear()
+        return
+    }
+    let next: Vec<u32> = Vec.with_capacity(tail.len() - k)
+    for i in k..tail.len() { next.push(tail[i]) }
+    tail = move next
+}
+
+priv fn sb_prepend_backing_tail(mut tail: Vec<u32>, slice: [u32]) {
+    if slice.is_empty() { return }
+    let next: Vec<u32> = Vec.with_capacity(slice.len() + tail.len())
+    for ch in slice { next.push(ch) }
+    for ch in tail { next.push(ch) }
+    tail = move next
 }
 
 pub fn sb_grow_cap_gen(mut heap: jolt.vm.heap.Heap, u: u64, needed: u32) {
@@ -7257,9 +7277,13 @@ pub fn sb_grow_cap_gen(mut heap: jolt.vm.heap.Heap, u: u64, needed: u32) {
         if heap.nio.string_builders[u].detached_gen != 0u64
             && heap.nio.string_builders[u].buf_gen == heap.nio.string_builders[u].detached_gen
         {
-            let snap: Vec<u32> = Vec.with_capacity(heap.nio.string_builders[u].chars.len())
+            let cur_len = heap.nio.string_builders[u].chars.len()
+            let tail_len = heap.nio.string_builders[u].backing_tail.len()
+            let snap: Vec<u32> = Vec.with_capacity(cur_len + tail_len)
             for ch in heap.nio.string_builders[u].chars { snap.push(ch) }
+            for ch in heap.nio.string_builders[u].backing_tail { snap.push(ch) }
             heap.nio.string_builders[u].detached_chars = move snap
+            heap.nio.string_builders[u].backing_tail.clear()
         }
         heap.nio.string_builders[u].cap = new_cap
         heap.nio.string_builders[u].buf_gen += 1u64
@@ -7276,13 +7300,131 @@ pub fn sb_begin_reentrant(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVa
     }
     heap.nio.string_builders[u].detached_gen = g
     heap.nio.string_builders[u].detached_chars.clear()
+    heap.nio.string_builders[u].backing_tail.clear()
     .Ok((g, heap.nio.string_builders[u].cap))
+}
+
+pub fn sb_reentrant_start_aliased_insert(
+    mut heap: jolt.vm.heap.Heap,
+    sb_val: jolt.vm.value.JVal,
+    dst_u: u64,
+    ins_len: u64
+) -> Result<(u64, u32), str> {
+    let (g, cap) = sb_begin_reentrant(mut heap, sb_val)?
+    let u = sb_get_idx(heap, sb_val)?
+    let old_u = heap.nio.string_builders[u].chars.len()
+    let total_u = old_u + ins_len
+    let buf: Vec<u32> = Vec.with_capacity(total_u)
+    for i in 0..dst_u { buf.push(heap.nio.string_builders[u].chars[i]) }
+    for i in 0..ins_len {
+        let src_i = dst_u + i
+        let unit = if src_i < old_u { heap.nio.string_builders[u].chars[src_i] } else { 0u32 }
+        buf.push(unit)
+    }
+    for i in dst_u..old_u { buf.push(heap.nio.string_builders[u].chars[i]) }
+    for i in 0..old_u { heap.nio.string_builders[u].chars[i] = buf[i] }
+    let tail: Vec<u32> = Vec.with_capacity(total_u - old_u)
+    for i in old_u..total_u { tail.push(buf[i]) }
+    heap.nio.string_builders[u].backing_tail = move tail
+    .Ok((g, cap))
+}
+
+pub fn sb_reentrant_write_unit(
+    mut heap: jolt.vm.heap.Heap,
+    sb_val: jolt.vm.value.JVal,
+    saved_gen: u64,
+    pos: u64,
+    ch: u32
+) -> Result<(), str> {
+    let u = sb_get_idx(heap, sb_val)?
+    if heap.nio.string_builders[u].buf_gen == saved_gen {
+        let cur_len = heap.nio.string_builders[u].chars.len()
+        if pos < cur_len {
+            heap.nio.string_builders[u].chars[pos] = ch
+        } else {
+            let ti = pos - cur_len
+            while heap.nio.string_builders[u].backing_tail.len() <= ti {
+                heap.nio.string_builders[u].backing_tail.push(0u32)
+            }
+            heap.nio.string_builders[u].backing_tail[ti] = ch
+        }
+    } else {
+        while heap.nio.string_builders[u].detached_chars.len() <= pos {
+            heap.nio.string_builders[u].detached_chars.push(0u32)
+        }
+        heap.nio.string_builders[u].detached_chars[pos] = ch
+    }
+    .Ok(())
+}
+
+pub fn sb_commit_reentrant(
+    mut heap: jolt.vm.heap.Heap,
+    sb_val: jolt.vm.value.JVal,
+    saved_gen: u64,
+    saved_cap: u32,
+    final_len: u64,
+    repeat_opt: Option<(u64, u64, u64)>
+) -> Result<(), str> {
+    let u = sb_get_idx(heap, sb_val)?
+    let detached_happened = heap.nio.string_builders[u].buf_gen != saved_gen
+    let buf: Vec<u32> = if detached_happened {
+        std.mem.replace(mut heap.nio.string_builders[u].detached_chars, [])
+    } else {
+        let cur_len = heap.nio.string_builders[u].chars.len()
+        let tail_len = heap.nio.string_builders[u].backing_tail.len()
+        let out: Vec<u32> = Vec.with_capacity(if cur_len + tail_len > final_len { cur_len + tail_len } else { final_len })
+        for ch in heap.nio.string_builders[u].chars { out.push(ch) }
+        for ch in heap.nio.string_builders[u].backing_tail { out.push(ch) }
+        move out
+    }
+    if buf.len() < final_len {
+        buf.reserve(final_len - buf.len())
+        while buf.len() < final_len { buf.push(0u32) }
+    }
+    if buf.len() > final_len { buf.truncate(final_len) }
+    if repeat_opt is .Some((base, cs_len, rep_count)) && rep_count >= 2u64 && cs_len > 0u64 {
+        for r in 1..rep_count {
+            for j in 0..cs_len {
+                let dst = base + r * cs_len + j
+                let src = base + j
+                if dst < buf.len() && src < buf.len() {
+                    buf[dst] = buf[src]
+                }
+            }
+        }
+    }
+    heap.nio.string_builders[u].chars = move buf
+    heap.nio.string_builders[u].cap = saved_cap
+    heap.nio.string_builders[u].detached_gen = 0u64
+    heap.nio.string_builders[u].detached_chars.clear()
+    heap.nio.string_builders[u].backing_tail.clear()
+    if detached_happened {
+        heap.nio.string_builders[u].buf_gen += 1u64
+    }
+    .Ok(())
+}
+
+pub fn sb_install_predetached(
+    mut heap: jolt.vm.heap.Heap,
+    sb_val: jolt.vm.value.JVal,
+    move buf: Vec<u32>,
+    new_cap: u32
+) -> Result<(), str> {
+    let u = sb_get_idx(heap, sb_val)?
+    heap.nio.string_builders[u].chars = move buf
+    heap.nio.string_builders[u].cap = new_cap
+    heap.nio.string_builders[u].detached_gen = 0u64
+    heap.nio.string_builders[u].detached_chars.clear()
+    heap.nio.string_builders[u].backing_tail.clear()
+    heap.nio.string_builders[u].buf_gen += 1u64
+    .Ok(())
 }
 
 pub fn sb_end_reentrant_cleanup(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVal) {
     if sb_get_idx(heap, sb_val) is .Ok(u) {
         heap.nio.string_builders[u].detached_gen = 0u64
         heap.nio.string_builders[u].detached_chars.clear()
+        heap.nio.string_builders[u].backing_tail.clear()
     }
 }
 
@@ -7290,7 +7432,7 @@ pub fn sb_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: str, is_bu
     let chars: Vec<u32> = []
     jolt.vm.intern.push_str_utf16_units(mut chars, init)
     let cap = (chars.len() + 16).to_u32()
-    let pidx = alloc_string_builder_slot(mut heap, mut store, StringBuilderData { chars: move chars, cap, buf_gen: 0u64, detached_gen: 0u64, detached_chars: [] })
+    let pidx = alloc_string_builder_slot(mut heap, mut store, StringBuilderData { chars: move chars, cap, buf_gen: 0u64, detached_gen: 0u64, detached_chars: [], backing_tail: [] })
     let cid = if is_buffer { jolt.rt.jvm_classes.CLS_STRING_BUFFER } else { jolt.rt.jvm_classes.CLS_STRING_BUILDER }
     let kind = if is_buffer { JVM_KIND_STRING_BUFFER } else { JVM_KIND_STRING_BUILDER }
     alloc_jvm_obj(mut heap, cid, kind, pidx)
@@ -7300,7 +7442,7 @@ pub fn sb_new_with_cap(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, cap: i6
     if cap < 0 {
         return .Err("NegativeArraySizeException: $cap")
     }
-    let pidx = alloc_string_builder_slot(mut heap, mut store, StringBuilderData { chars: [], cap: cap.to_u32(), buf_gen: 0u64, detached_gen: 0u64, detached_chars: [] })
+    let pidx = alloc_string_builder_slot(mut heap, mut store, StringBuilderData { chars: [], cap: cap.to_u32(), buf_gen: 0u64, detached_gen: 0u64, detached_chars: [], backing_tail: [] })
     let cid = if is_buffer { jolt.rt.jvm_classes.CLS_STRING_BUFFER } else { jolt.rt.jvm_classes.CLS_STRING_BUILDER }
     let kind = if is_buffer { JVM_KIND_STRING_BUFFER } else { JVM_KIND_STRING_BUILDER }
     .Ok(alloc_jvm_obj(mut heap, cid, kind, pidx))
@@ -7328,18 +7470,34 @@ pub fn sb_append_str(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVal, te
 
 pub fn sb_append_u16_units(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVal, units: [u16]) -> Result<(), str> {
     let u = sb_get_idx(heap, sb_val)?
+    let need = (heap.nio.string_builders[u].chars.len() + units.len()).to_u32()
+    sb_grow_cap_gen(mut heap, u, need)
     for cu in units {
         heap.nio.string_builders[u].chars.push(cu.to_u32())
     }
-    let need = heap.nio.string_builders[u].chars.len().to_u32()
-    sb_grow_cap_gen(mut heap, u, need)
+    if heap.nio.string_builders[u].detached_gen != 0u64
+        && heap.nio.string_builders[u].buf_gen == heap.nio.string_builders[u].detached_gen
+    {
+        sb_consume_backing_tail(mut heap.nio.string_builders[u].backing_tail, units.len())
+    }
     .Ok(())
 }
 
 priv fn sb_push_str(mut heap: jolt.vm.heap.Heap, u: u64, text: str) {
-    jolt.vm.intern.push_str_utf16_units(mut heap.nio.string_builders[u].chars, text)
-    let need = heap.nio.string_builders[u].chars.len().to_u32()
+    let before = heap.nio.string_builders[u].chars.len()
+    let units: Vec<u32> = []
+    jolt.vm.intern.push_str_utf16_units(mut units, text)
+    let added = units.len()
+    let need = (before + added).to_u32()
     sb_grow_cap_gen(mut heap, u, need)
+    for ch in units {
+        heap.nio.string_builders[u].chars.push(ch)
+    }
+    if heap.nio.string_builders[u].detached_gen != 0u64
+        && heap.nio.string_builders[u].buf_gen == heap.nio.string_builders[u].detached_gen
+    {
+        sb_consume_backing_tail(mut heap.nio.string_builders[u].backing_tail, added)
+    }
 }
 
 pub fn sb_len(heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVal) -> Result<u64, str> {
@@ -7546,13 +7704,19 @@ pub fn sb_repeat_codepoint(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JV
     let units: Vec<u32> = []
     jolt.vm.intern.push_cp_utf16_units(mut units, cp.to_u32())
     let n = count.to_u64()
+    let added = n * units.len()
+    let need = (heap.nio.string_builders[u].chars.len() + added).to_u32()
+    sb_grow_cap_gen(mut heap, u, need)
     for _ in 0..n {
         for cu in units {
             heap.nio.string_builders[u].chars.push(cu)
         }
     }
-    let need = heap.nio.string_builders[u].chars.len().to_u32()
-    sb_grow_cap_gen(mut heap, u, need)
+    if heap.nio.string_builders[u].detached_gen != 0u64
+        && heap.nio.string_builders[u].buf_gen == heap.nio.string_builders[u].detached_gen
+    {
+        sb_consume_backing_tail(mut heap.nio.string_builders[u].backing_tail, added)
+    }
     .Ok(sb_val)
 }
 
@@ -7576,13 +7740,19 @@ pub fn sb_repeat_str(mut heap: jolt.vm.heap.Heap, store: JvmStore, sb_val: jolt.
         return .Err("ClassCastException: expected CharSequence")
     }
     let n = count.to_u64()
+    let added = n * units.len()
+    let need = (heap.nio.string_builders[u].chars.len() + added).to_u32()
+    sb_grow_cap_gen(mut heap, u, need)
     for _ in 0..n {
         for cu in units {
             heap.nio.string_builders[u].chars.push(cu)
         }
     }
-    let need = heap.nio.string_builders[u].chars.len().to_u32()
-    sb_grow_cap_gen(mut heap, u, need)
+    if heap.nio.string_builders[u].detached_gen != 0u64
+        && heap.nio.string_builders[u].buf_gen == heap.nio.string_builders[u].detached_gen
+    {
+        sb_consume_backing_tail(mut heap.nio.string_builders[u].backing_tail, added)
+    }
     .Ok(sb_val)
 }
 
@@ -8044,6 +8214,18 @@ pub fn sb_delete(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVal, start:
     let end = if end_in > len { len } else { end_in }
     if start < 0 || start > len || start > end {
         return .Err("StringIndexOutOfBoundsException")
+    }
+    if end > start
+        && heap.nio.string_builders[u].detached_gen != 0u64
+        && heap.nio.string_builders[u].buf_gen == heap.nio.string_builders[u].detached_gen
+    {
+        let del_len = (end - start).to_u64()
+        let len_u = len.to_u64()
+        let vac: Vec<u32> = Vec.with_capacity(del_len)
+        for vi in (len_u - del_len)..len_u {
+            vac.push(heap.nio.string_builders[u].chars[vi])
+        }
+        sb_prepend_backing_tail(mut heap.nio.string_builders[u].backing_tail, vac.view_of())
     }
     let next: Vec<u32> = []
     let i: i64 = 0
@@ -8509,12 +8691,26 @@ pub fn sb_set_length(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVal, ne
     let target = new_len.to_u64()
     let cur = heap.nio.string_builders[u].chars.len()
     if target < cur {
+        if heap.nio.string_builders[u].detached_gen != 0u64
+            && heap.nio.string_builders[u].buf_gen == heap.nio.string_builders[u].detached_gen
+        {
+            let trunc_slice: Vec<u32> = Vec.with_capacity(cur - target)
+            for ti in target..cur {
+                trunc_slice.push(heap.nio.string_builders[u].chars[ti])
+            }
+            sb_prepend_backing_tail(mut heap.nio.string_builders[u].backing_tail, trunc_slice.view_of())
+        }
         heap.nio.string_builders[u].chars.truncate(target)
-    } else {
+    } else if target > cur {
+        sb_grow_cap_gen(mut heap, u, target.to_u32())
         while heap.nio.string_builders[u].chars.len() < target {
             heap.nio.string_builders[u].chars.push(0u32)
         }
-        sb_grow_cap_gen(mut heap, u, target.to_u32())
+        if heap.nio.string_builders[u].detached_gen != 0u64
+            && heap.nio.string_builders[u].buf_gen == heap.nio.string_builders[u].detached_gen
+        {
+            sb_consume_backing_tail(mut heap.nio.string_builders[u].backing_tail, target - cur)
+        }
     }
     .Ok(jolt.vm.value.JVal.nil())
 }

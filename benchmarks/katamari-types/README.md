@@ -37,7 +37,7 @@ bb benchmarks/katamari-types/bench.bb
 | End-to-end probe time / peak RSS | 408.4 ms | 6.2 ms / 11.2 MB |
 | Blood Jolt `explain jolt_ir_visitor_broken.cljc` peak RSS | n/a | 7.3 MB |
 | Cold startup (`-e 1`, median of 5) | n/a | 3.4 ms |
-| `jvm_signatures.blood` size | n/a | 89,832 bytes |
+| `jvm_signatures.blood` size | n/a | 90,453 bytes |
 
 ### 2. Shared Contracts & Jolt IR Visitor
 
@@ -71,12 +71,12 @@ Helper counts above are call-site invocations matching `(?<!function )\brt\$<nam
 
 ### 5. Blood Jolt Tier 2 `entry_kw_facts` Probe
 
-| Variant | Output (`50,000` calls + invalid `{:n "bad"}`) | Wall time |
-| --- | --- | --- |
-| `JOLT_TIER2_THRESHOLD=1` | `[2100000 :rejected]` (exit 0) | 347.3 ms |
-| `--no-tier2` | `[2100000 :rejected]` (exit 0) | 330.1 ms |
+| Variant | Output (`2 x 50,000` loop steps inside `::t/sig sum-n` + invalid `{:n "bad"}`) | Tier 2 Stats (`--stats`) | Wall time |
+| --- | --- | --- | --- |
+| `JOLT_TIER2_THRESHOLD=1` | `[4100000 :rejected]` (exit 0) | `promote_compiled=2`, `entries=2`, `steps=699916`, `katamari_kw_guards=2` | 222.2 ms |
+| `--no-tier2` | `[4100000 :rejected]` (exit 0) | n/a | 217.0 ms |
 
-Production `check_live_static_form_with_locals` and `check_and_transform_top_level_form` feed `vm.load_state.katamari_entry_kw_facts` for both wrapper and `__kt_impl_G*` protos (cleared on redefinition), and `collect_katamari_entry_kw_facts` in `blood-jolt/src/opt/runtime.blood` injects guarded `PiRefine` hints into Tier 2 compilation.
+Production `check_live_static_form_with_locals` and `check_and_transform_top_level_form` feed `vm.load_state.katamari_entry_kw_facts` for both wrapper and `__kt_impl_G*` protos (cleared on redefinition), `collect_katamari_entry_kw_facts` in `blood-jolt/src/opt/runtime.blood` populates `gctx.entry_kw_facts`, and `pass_katamari_entry_kw_guards` in `blood-jolt/src/opt/optimize.blood` runs before `pass_speculate_int_params_rule_a` to emit guarded `GuardFixnum` nodes with valid deoptimization snapshots (rewriting downstream uses and preventing duplicate Rule A guards).
 
 ### Follow-Up Notes
 

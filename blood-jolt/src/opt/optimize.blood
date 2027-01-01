@@ -41,6 +41,7 @@ pub struct OptPassTimings {
     pub loop_ns: u64
     pub rep_ns: u64
     pub lifted_closures: u64
+    pub katamari_kw_guards: u64 = 0u64
 }
 
 pub fn OptPassTimings.empty() -> OptPassTimings {
@@ -54,6 +55,7 @@ pub fn OptPassTimings.empty() -> OptPassTimings {
         loop_ns: 0u64
         rep_ns: 0u64
         lifted_closures: 0u64
+        katamari_kw_guards: 0u64
     }
 }
 
@@ -209,6 +211,13 @@ priv fn run_pre_rep_passes(
         ensure_apply_fwd(mut w)
         timings.canon_ns += (std.perf.now_ns() - t_c3)
     }
+
+    // Pass 3a: guard Katamari-validated entry keyword integer projections before Rule A
+    // so downstream uses rewrite to the guarded node and Rule A never duplicates the guard.
+    let t_kw = std.perf.now_ns()
+    pass_katamari_entry_kw_guards(mut w, gctx, mut timings)
+    ensure_apply_fwd(mut w)
+    timings.canon_ns += (std.perf.now_ns() - t_kw)
 
     // Pass 3b: speculative fixnum guards for untyped int params & direct-native call results.
     // When group signatures are present, seed CallDirectNative return facts after Rule A so
@@ -4495,11 +4504,131 @@ priv fn is_dyn_cmp_op(op: jolt.opt.ir.Opcode) -> bool {
     }
 }
 
+priv fn pass_katamari_entry_kw_guards(
+    mut w: WorkIr,
+    gctx: GroupOptContext,
+    mut timings: OptPassTimings
+) {
+    if gctx.entry_kw_facts.is_empty() || w.blk_nodes.is_empty() { return }
+    let entry_regs: Vec<u32> = []
+    let guarded_enids: Set<u32> = Set.new()
+    let insert_pos: u64 = 0u64
+    for ni in 0..w.blk_nodes[0].len() {
+        let nid = w.blk_nodes[0][ni]
+        let n = w.nodes[nid.to_u64()]
+        if is_dead(n) { continue }
+        if n.op is .EntryReg {
+            entry_regs.push(nid)
+        }
+        if is_entry_load_op(n.op) {
+            insert_pos = ni + 1u64
+        }
+        if n.op is .GuardFixnum {
+            let _ = guarded_enids.insert(w_canon(w, n.a))
+        }
+    }
+    let to_guard: Vec<u32> = []
+    for hi in 0..gctx.entry_kw_facts.len() {
+        let hint = gctx.entry_kw_facts[hi]
+        if !(hint.fact.tag is .Int) { continue }
+        for ni in 0..w.blk_nodes[0].len() {
+            let enid = w.blk_nodes[0][ni]
+            let en = w.nodes[enid.to_u64()]
+            if is_dead(en) || !(w.facts[enid.to_u64()].tag is .Any) { continue }
+            if (en.op is .EntryCollectionVal) && en.aux.to_u64() < w.entry_binds.len() {
+                let eb = w.entry_binds[en.aux.to_u64()]
+                if (eb.kind is .KeywordGet) && eb.id0 == hint.kw_id && eb.owner_bind.to_u64() < w.entry_binds.len() {
+                    let ob = w.entry_binds[eb.owner_bind.to_u64()]
+                    if (ob.kind is .VmReg) && ob.id0 == hint.param_idx.to_u32() && !guarded_enids.contains(enid) {
+                        to_guard.push(enid)
+                        let _ = guarded_enids.insert(enid)
+                    }
+                }
+            }
+        }
+    }
+    if to_guard.is_empty() { return }
+    let (entry_go, entry_gs) = if !entry_regs.is_empty() {
+        make_entry_guard_snapshot(mut w, entry_regs)
+    } else {
+        (jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+    }
+    let rewrites: Map<u32, u32> = Map.new()
+    let guard_ids: Set<u32> = Set.new()
+    for pi in 0..to_guard.len() {
+        let enid = to_guard[pi]
+        let own_snap = w.node_snapshot[enid.to_u64()]
+        let (go, gs) = if own_snap != jolt.opt.ir.NO_ID {
+            (w.node_origin[enid.to_u64()], clone_snap_as_type_guard(mut w, own_snap))
+        } else {
+            (entry_go, entry_gs)
+        }
+        if gs == jolt.opt.ir.NO_ID { continue }
+        let gn = w_new_node(
+            mut w,
+            jolt.opt.ir.Node { op: .GuardFixnum, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: enid, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID },
+            fixnum_guard_fact(),
+            go,
+            gs
+        )
+        insert_at_pos(mut w, 0u64, insert_pos, gn)
+        insert_pos += 1u64
+        rewrites.insert(enid, gn)
+        guard_ids.insert(gn)
+        timings.katamari_kw_guards += 1u64
+    }
+    if rewrites.is_empty() { return }
+    for bi in 0..w.blk_nodes.len() {
+        for ni in 0..w.blk_nodes[bi].len() {
+            let nid = w.blk_nodes[bi][ni]
+            if guard_ids.contains(nid) { continue }
+            let n = w.nodes[nid.to_u64()]
+            if is_dead(n) { continue }
+            if is_varargs(n) {
+                for k in 0..n.b.to_u64() {
+                    let oi = n.a.to_u64() + k
+                    if oi < w.operands.len() {
+                        if rewrites.get_view(w_canon(w, w.operands[oi])) is .Some(gn) {
+                            w.operands[oi] = gn
+                        }
+                    }
+                }
+            } else {
+                if is_node_ref_a(n.op) && n.a != jolt.opt.ir.NO_ID {
+                    if rewrites.get_view(w_canon(w, n.a)) is .Some(gn) {
+                        w.nodes[nid.to_u64()].a = gn
+                    }
+                }
+                if is_node_ref_b(n.op) && n.b != jolt.opt.ir.NO_ID {
+                    if rewrites.get_view(w_canon(w, n.b)) is .Some(gn) {
+                        w.nodes[nid.to_u64()].b = gn
+                    }
+                }
+            }
+        }
+        for ei in 0..w.blk_edges[bi].len() {
+            for ai in 0..w.blk_edges[bi][ei].args.len() {
+                if rewrites.get_view(w_canon(w, w.blk_edges[bi][ei].args[ai])) is .Some(gn) {
+                    w.blk_edges[bi][ei].args[ai] = gn
+                }
+            }
+        }
+    }
+}
+
 priv fn pass_speculate_int_params_rule_a(mut w: WorkIr) {
     if w.blk_nodes.is_empty() { return }
 
     // Rule A: guard untyped EntryReg params (and EntryRecordField/EntryCollectionVal nodes) whose uses are all integer-compatible.
     let entry_regs: Vec<u32> = []
+    let already_guarded: Set<u32> = Set.new()
+    for ni in 0..w.blk_nodes[0].len() {
+        let nid = w.blk_nodes[0][ni]
+        let n = w.nodes[nid.to_u64()]
+        if !is_dead(n) && (n.op is .GuardFixnum) {
+            let _ = already_guarded.insert(w_canon(w, n.a))
+        }
+    }
     let candidates: Vec<u32> = []
     for ni in 0..w.blk_nodes[0].len() {
         let nid = w.blk_nodes[0][ni]
@@ -4507,10 +4636,13 @@ priv fn pass_speculate_int_params_rule_a(mut w: WorkIr) {
         if is_dead(n) { continue }
         if n.op is .EntryReg {
             entry_regs.push(nid)
-            if w.facts[nid.to_u64()].tag is .Any {
+            if (w.facts[nid.to_u64()].tag is .Any) && !already_guarded.contains(nid) {
                 candidates.push(nid)
             }
-        } else if ((n.op is .EntryRecordField) || (n.op is .EntryCollectionVal)) && (w.facts[nid.to_u64()].tag is .Any) {
+        } else if ((n.op is .EntryRecordField) || (n.op is .EntryCollectionVal))
+            && (w.facts[nid.to_u64()].tag is .Any)
+            && !already_guarded.contains(nid)
+        {
             candidates.push(nid)
         }
     }
@@ -5308,42 +5440,6 @@ priv fn pass_abs_interp(
     }
 
     let max_iters: u32 = (w.rpo.len().to_u32() + 1u32) * (cfg.max_widening_rounds + 6u32)
-    // Inject validated Katamari entry keyword hints ONLY as guarded PiRefine nodes
-    // inside the entry block right AFTER their proving GuardFixnum node (never at pos 0,
-    // and never claiming a narrower range than the guard actually proves).
-    if !gctx.entry_kw_facts.is_empty() && !w.blk_nodes.is_empty() {
-        let pending_hints: Vec<(u64, u32)> = []
-        for hi in 0..gctx.entry_kw_facts.len() {
-            let hint = gctx.entry_kw_facts[hi]
-            for ni in 0..w.blk_nodes[0].len() {
-                let enid = w.blk_nodes[0][ni]
-                let en = w.nodes[enid.to_u64()]
-                if (en.op is .EntryCollectionVal) && en.aux.to_u64() < w.entry_binds.len() {
-                    let eb = w.entry_binds[en.aux.to_u64()]
-                    if (eb.kind is .KeywordGet) && eb.id0 == hint.kw_id && eb.owner_bind.to_u64() < w.entry_binds.len() {
-                        let ob = w.entry_binds[eb.owner_bind.to_u64()]
-                        if (ob.kind is .VmReg) && ob.id0 == hint.param_idx.to_u32() {
-                            if hint.fact.tag is .Int && w.node_snapshot[enid.to_u64()] != jolt.opt.ir.NO_ID {
-                                pending_hints.push((ni, enid))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let inserted: u64 = 0u64
-        for pi in 0..pending_hints.len() {
-            let (ni, enid) = pending_hints[pi]
-            let gs = clone_snap_as_type_guard(mut w, w.node_snapshot[enid.to_u64()])
-            let gfact = fixnum_guard_fact()
-            let gfix = w_new_node(mut w, jolt.opt.ir.Node { op: .GuardFixnum, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: enid, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID }, gfact, w.node_origin[enid.to_u64()], gs)
-            let gpos = ni + 1u64 + inserted
-            insert_at_pos(mut w, 0u64, gpos, gfix)
-            inserted += 1u64
-            let _ = emit_pi_refine_after_guard(mut w, 0u32, gpos + 1u64, enid, gfix, gfact)
-            inserted += 1u64
-        }
-    }
     let iters: u32 = 0u32
     let head: u64 = 0u64
     while head < queue.len() && iters < max_iters {

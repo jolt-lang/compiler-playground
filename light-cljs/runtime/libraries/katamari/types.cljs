@@ -60,7 +60,7 @@
 (defn- parse-int-opts [opts]
   (if (map? opts) opts {}))
 
-(declare explain-mismatch-in)
+(declare explain-mismatch-in mutable-array-seq?)
 
 (defn- count-own-proto-markers [obj]
   (let [obj-to-str (.-toString (.-prototype js/Object))
@@ -148,29 +148,35 @@
                   (mismatch (conj path k) sub-schema nil
                             (str "missing required key " (pr-str k))))))))))))
 
-(defn- explain-seq-items [reg schema elem-schema x path]
+(defn- explain-seq-items [reg schema eschema x path check-spine?]
   (let [indexed? (satisfies? IIndexed x)
         first-err (when (satisfies? ISeq x)
-                    (let [xs0 (seq x)
-                          fv (first x)]
-                      (when (or xs0 (some? fv))
-                        (when-not (and xs0 (identical? fv (first xs0)))
-                          (explain-mismatch-in reg elem-schema fv (conj path 0) #{})))))]
+                    (let [xs0 (seq x)]
+                      (cond
+                        (and check-spine? xs0 (or (mutable-array-seq? xs0) (has-proto-marker? xs0)))
+                        (mismatch path schema x "custom sequential implementation not supported for constrained :sequential schema")
+                        :else
+                        (let [fv (first x)]
+                          (when (or xs0 (some? fv))
+                            (when-not (and xs0 (identical? fv (first xs0)))
+                              (explain-mismatch-in reg eschema fv (conj path 0) #{})))))))]
     (or first-err
         (loop [i 0
                xs (seq x)]
           (when xs
-            (let [elem (first xs)]
-              (if-let [err (explain-mismatch-in reg elem-schema elem (conj path i) #{})]
-                err
-                (if indexed?
-                  (let [nth-v (nth x i)]
-                    (if (identical? nth-v elem)
-                      (recur (inc i) (next xs))
-                      (if-let [err (explain-mismatch-in reg elem-schema nth-v (conj path i) #{})]
-                        err
-                        (recur (inc i) (next xs)))))
-                  (recur (inc i) (next xs))))))))))
+            (if (and check-spine? (or (mutable-array-seq? xs) (has-proto-marker? xs)))
+              (mismatch path schema x "custom sequential implementation not supported for constrained :sequential schema")
+              (let [elem (first xs)]
+                (if-let [err (explain-mismatch-in reg eschema elem (conj path i) #{})]
+                  err
+                  (if indexed?
+                    (let [nth-v (nth x i)]
+                      (if (identical? nth-v elem)
+                        (recur (inc i) (next xs))
+                        (if-let [err (explain-mismatch-in reg eschema nth-v (conj path i) #{})]
+                          err
+                          (recur (inc i) (next xs)))))
+                    (recur (inc i) (next xs)))))))))))
 
 (defn- builtin-vector? [x]
   (and (some? x)
@@ -187,18 +193,39 @@
 (defn- mutable-array-seq? [x]
   (let [ks (js/Object.getOwnPropertyNames x)
         n (.-length ks)]
-    (loop [i 0
-           has-arr false
-           has-true false
-           has-indexed false]
-      (if (< i n)
-        (let [desc (js/Object.getOwnPropertyDescriptor x (aget ks i))
-              v (when desc (.-value desc))]
-          (recur (inc i)
-                 (or has-arr (and (some? v) (or (js/Array.isArray v) (js/ArrayBuffer.isView v))))
-                 (or has-true (identical? v true))
-                 (or has-indexed (identical? v "indexed"))))
-        (and has-arr has-true has-indexed)))))
+    (or (loop [i 0
+               has-arr false
+               has-true false
+               has-indexed false]
+          (if (< i n)
+            (let [desc (js/Object.getOwnPropertyDescriptor x (aget ks i))
+                  v (when desc (.-value desc))]
+              (recur (inc i)
+                     (or has-arr (and (some? v) (or (js/Array.isArray v) (js/ArrayBuffer.isView v))))
+                     (or has-true (identical? v true))
+                     (or has-indexed (identical? v "indexed"))))
+            (and has-arr has-true has-indexed)))
+        (and (satisfies? IChunkedSeq x)
+             (not (loop [i 0]
+                    (if (< i n)
+                      (let [desc (js/Object.getOwnPropertyDescriptor x (aget ks i))
+                            v (when desc (.-value desc))]
+                        (if (instance? PersistentVector v)
+                          true
+                          (recur (inc i))))
+                      false)))
+             (let [cf (chunk-first x)]
+               (when (some? cf)
+                 (let [cks (js/Object.getOwnPropertyNames cf)
+                       cn (.-length cks)]
+                   (loop [i 0]
+                     (if (< i cn)
+                       (let [desc (js/Object.getOwnPropertyDescriptor cf (aget cks i))
+                             v (when desc (.-value desc))]
+                         (if (and (some? v) (or (js/Array.isArray v) (js/ArrayBuffer.isView v)))
+                           true
+                           (recur (inc i))))
+                       false)))))))))
 
 (defn- builtin-sequential? [x]
   (and (some? x)
@@ -307,17 +334,17 @@
                   (recur (next xs) (inc i))))))))
 
       :sequential
-      (let [eschema (nth schema 1)]
+      (let [eschema (nth schema 1)
+            constrained? (not (or (= eschema :any) (= eschema :infer) (= eschema 'any?)))]
         (cond
           (not (sequential? x))
           (mismatch path schema x "expected sequential collection")
 
-          (and (not (builtin-sequential? x))
-               (not (or (= eschema :any) (= eschema :infer) (= eschema 'any?))))
+          (and constrained? (not (builtin-sequential? x)))
           (mismatch path schema x "custom sequential implementation not supported for constrained :sequential schema")
 
           :else
-          (explain-seq-items reg schema eschema x path)))
+          (explain-seq-items reg schema eschema x path constrained?)))
 
       :maybe
       (when-not (nil? x)
