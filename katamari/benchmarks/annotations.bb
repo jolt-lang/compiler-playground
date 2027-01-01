@@ -23,7 +23,7 @@
     :mlit :mzip :mmerge :mselect :mrec :slit :sstr :sjoin :sreplace
     :klit :kmake :rnew :hiccup :dyn-hashmap :argc :or-local :assoc-in-trie})
 
-(defn- supported? [nodes params]
+(defn- supported? [nodes params caller-ns]
   (let [numeric? #(or (= :lit (:op %))
                       (and (= :local (:op %)) (contains? params (:name %))))]
     (every? (fn [{:keys [op x xs a b i v]}]
@@ -34,6 +34,9 @@
                 ;; These forms index a literal vector with (mod i n).
                 (:case-lit :kpick :const-lookup :multi :isa) (numeric? i)
                 :nth (and (= :vlit (:op v)) (numeric? i))
+                ;; The two compilers know the record factories installed
+                ;; in the current namespace. Imported factories may be opaque.
+                :rassoc (and (= :rnew (:op x)) (= caller-ns (first (:r x))))
                 (:case :condp) (numeric? x)
                 (ordinary-ops op)))
             nodes)))
@@ -52,7 +55,7 @@
            :when (not rest)]
        {:ref ref :arity (count params)
         :role (cond (apis ref) :api (kernels ref) :kernel :else :private)
-        :supported? (supported? (node-seq body) (set params))}))))
+        :supported? (supported? (node-seq body) (set params) (first ref))}))))
 
 (defn- external-calls [model node-seq]
   (set (for [[[caller _] f] (:fns model)
