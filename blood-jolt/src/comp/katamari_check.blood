@@ -735,7 +735,7 @@ priv fn all_tracked_core_names() -> Vec<str> {
         "not", "=", "not=", "<", "<=", ">", ">=",
         "count", "first", "second", "nth", "get", "assoc", "dissoc", "contains?", "conj", "vec", "vector", "subvec",
         "seq", "next", "rest", "keys", "set", "map", "some", "boolean",
-        "inc", "dec", "+", "-", "*", "bit-and", "long", "int", "str",
+        "inc", "dec", "+", "-", "*", "mod", "bit-and", "long", "int", "str",
         "swap!", "reset!", "deref", "name", "namespace",
         "mapv", "filterv", "apply", "when-first",
         "->", "->>", "some->", "some->>", "cond->", "cond->>", "as->", "doto",
@@ -750,7 +750,7 @@ priv fn is_tracked_core_name(s: str) -> bool {
         | "not" | "=" | "not=" | "<" | "<=" | ">" | ">="
         | "count" | "first" | "second" | "nth" | "get" | "assoc" | "dissoc" | "contains?" | "conj" | "vec" | "vector" | "subvec"
         | "seq" | "next" | "rest" | "keys" | "set" | "map" | "some" | "boolean"
-        | "inc" | "dec" | "+" | "-" | "*" | "bit-and" | "long" | "int" | "str"
+        | "inc" | "dec" | "+" | "-" | "*" | "mod" | "bit-and" | "long" | "int" | "str"
         | "swap!" | "reset!" | "deref" | "name" | "namespace"
         | "mapv" | "filterv" | "apply" | "when-first"
         | "->" | "->>" | "some->" | "some->>" | "cond->" | "cond->>" | "as->" | "doto"
@@ -987,6 +987,17 @@ priv fn bj_mark_persistent_redef(mut st: KatamariCheckState, name: str) {
     let _ = st.persistent_redefined_vars.insert(name.clone())
 }
 
+// A namespace-local definition hides the unqualified core name. A write
+// to the core Var itself also invalidates fully qualified calls.
+priv fn note_core_shadow(mut st: KatamariCheckState, name: str) {
+    if !is_tracked_core_name(name) { return }
+    if st.current_ns == "clojure.core" {
+        bj_mark_persistent_redef(mut st, name)
+    } else {
+        let _ = st.excluded_core_vars.insert(name.clone())
+    }
+}
+
 priv fn bj_bump_local_var_ver(mut st: KatamariCheckState, name: str) {
     if st.seeding_replay { return }
     let fq = bj_resolve_sym_fqn(st, name)
@@ -1180,6 +1191,7 @@ priv fn parse_schema_in(
     let blocked: Set<str> = Set.new()
     for k in env.keys_view() { let _ = blocked.insert(k.clone()) }
     for r in st.redefined_vars.items_view() { let _ = blocked.insert(r.clone()) }
+    for r in st.excluded_core_vars.items_view() { let _ = blocked.insert(r.clone()) }
     if st.all_vars_mutated {
         for vk in st.var_schemas.keys_view() { let _ = blocked.insert(vk.clone()) }
         for pn in ["string?", "boolean?", "int?", "number?", "keyword?", "symbol?", "nil?", "any?"] {
@@ -3269,6 +3281,12 @@ priv fn infer_node_val_inner(
                     }
                     bj_join_registry(mut st.registry, branch_regs.view_of())
                     return out_v
+                }
+                if items.len() == 3 && is_core_active(st, env, hname, "mod") {
+                    bj_record_assumption(mut st, "core:mod", "intact")
+                    let a = infer_node_val(source, tree, items[1], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    let b = infer_node_val(source, tree, items[2], mut st, env, file, cur_fn_name, .None, input_name, input_arg)
+                    return st.arena.mod_result(a, b)
                 }
                 // Handle (bit-and x mask ...) — n-ary with CCE check (`R20-F6/F7`).
                 if is_core_active(st, env, hname, "bit-and") && items.len() >= 3 {
@@ -6205,6 +6223,35 @@ priv fn eval_user_fn_call(
     if st.call_stack.len() >= 8u64 || st.call_stack.contains(fn_name) {
         return st.arena.any_id
     }
+    // The wrapper validates inputs before entering a signed body. When a
+    // callback's input is unknown, re-running an explicit t/check against
+    // that unguarded input would reject a valid definition. Keep the call
+    // result unknown instead of relying on an unproved input contract.
+    if fdef.ret_schema.is_some() {
+        if arg_vals.len() != fdef.param_schemas.len() { return st.arena.any_id }
+        for i in 0..arg_vals.len() {
+            if !(katamari.types.check.check_subtype(st.arena, st.registry, arg_vals[i], fdef.param_schemas[i]) is .Ok) {
+                return st.arena.any_id
+            }
+        }
+    }
+    // Check operands at the definition with its declared parameters, not
+    // when specializing the body for an unrelated caller or callback.
+    let saved_signed = st.in_signed_fn
+    st.in_signed_fn = false
+    let result = eval_user_fn_body(source, tree, fn_name, fdef, arg_vals, mut st)
+    st.in_signed_fn = saved_signed
+    result
+}
+
+priv fn eval_user_fn_body(
+    source: str,
+    tree: katamari.syntax.SyntaxTree,
+    fn_name: str,
+    fdef: FnDefInfo,
+    arg_vals: [katamari.types.domain.ValId],
+    mut st: KatamariCheckState
+) -> katamari.types.domain.ValId {
     if fdef.tree_source != source {
         let features = katamari.syntax.Features.Pair { first: "clj", second: "cljs" }
         let .Ok(rtree) = (try katamari.syntax.parse(fdef.tree_source, move features)) else {
@@ -6567,9 +6614,7 @@ priv fn analyze_top_level_node(
         if node_sym_text(source, tree, items[1]) is .Some(vnm) {
             clear_var_summaries(mut st, vnm)
             bj_bump_local_var_ver(mut st, vnm)
-            if is_tracked_core_name(vnm) {
-                bj_mark_persistent_redef(mut st, vnm)
-            }
+            note_core_shadow(mut st, vnm)
             if items.len() >= 3 {
                 let init_idx: u64 = if items.len() >= 4
                     && tree.nodes[katamari.types.schema.strip_meta(tree, items[2]).index].kind is .String(_)
@@ -6616,9 +6661,7 @@ priv fn analyze_top_level_node(
         // Invalidate ALL prior summaries on redefinition (`H3`).
         clear_var_summaries(mut st, fn_name)
         bj_bump_local_var_ver(mut st, fn_name)
-        if is_tracked_core_name(fn_name) {
-            bj_mark_persistent_redef(mut st, fn_name)
-        }
+        note_core_shadow(mut st, fn_name)
         let name_metas = node_meta_ids(tree, name_node)
         let (sig_opt, name_warn) = extract_sig_schema_from_metas(source, tree, name_metas.view_of(), mut st, file, empty_meta_env)
         let sig_node_opt = bj_extract_sig_node_from_metas(source, tree, name_metas.view_of(), st)
@@ -8062,42 +8105,32 @@ priv fn form_mentions_checked_fn_or_redef(
     form: jolt.vm.value.JVal,
     ls: jolt.vm.load_state.VmLoadState
 ) -> bool {
-    if jolt.comp.form.is_symbol(heap, form) {
-        if is_sym_eq(heap, form, .None, "with-redefs") || is_sym_eq(heap, form, .Some("clojure.core"), "with-redefs")
-            || is_sym_eq(heap, form, .None, "with-redefs-fn") || is_sym_eq(heap, form, .Some("clojure.core"), "with-redefs-fn")
-            || is_sym_eq(heap, form, .None, "alter-var-root") || is_sym_eq(heap, form, .Some("clojure.core"), "alter-var-root")
-        {
+    if jolt.comp.form.symbol_spelling_id(heap, form) is .Some(id) {
+        let entry = heap.intern.sym_spellings.entries[id.to_u64()]
+        let nm = entry.name
+        if (nm == "with-redefs" || nm == "with-redefs-fn" || nm == "alter-var-root")
+            && (entry.ns.is_none() || entry.ns == .Some("clojure.core")) {
             return true
         }
-        if jolt.comp.form.symbol_parts(heap, form) is .Some((ns_o, nm)) {
-            let fq = match ns_o {
-                .Some(ns_s) => {
-                    let real_ns = ns_s.clone()
-                    if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(nid) {
-                        if env.namespaces[nid.to_u64()].aliases.lookup(ns_s) is .Some(tid) {
-                            if tid.to_u64() < env.namespaces.len() {
-                                real_ns = env.namespaces[tid.to_u64()].name.clone()
-                            }
-                        }
-                    }
-                    "$real_ns/$nm"
-                }
-                .None => {
-                    let r_fq = "$cur_ns/$nm"
-                    if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(nid) {
-                        if env.namespaces[nid.to_u64()].refers.lookup(nm) is .Some(vid) {
-                            let vu = vid.to_u64()
-                            if vu < env.vars.len() {
-                                r_fq = "${env.vars[vu].ns_name}/${env.vars[vu].name}"
-                            }
-                        }
-                    }
-                    r_fq
+        // Schema writes can enable this scan even when no checked function
+        // has dependencies. In that case only the mutation forms matter.
+        if ls.katamari_fn_check_deps.is_empty() { return false }
+        let nid = jolt.vm.var_ns.find_ns(env, cur_ns)
+        if entry.ns is .Some(ns_s) {
+            if nid is .Some(n) && env.namespaces[n.to_u64()].aliases.lookup(ns_s) is .Some(tid) {
+                if tid.to_u64() < env.namespaces.len() {
+                    return ls.katamari_fn_check_deps.contains("${env.namespaces[tid.to_u64()].name}/$nm")
                 }
             }
-            if ls.katamari_fn_check_deps.contains(fq) { return true }
+            return ls.katamari_fn_check_deps.contains("$ns_s/$nm")
         }
-        return false
+        if nid is .Some(n) && env.namespaces[n.to_u64()].refers.lookup(nm) is .Some(vid) {
+            let vu = vid.to_u64()
+            if vu < env.vars.len() {
+                return ls.katamari_fn_check_deps.contains("${env.vars[vu].ns_name}/${env.vars[vu].name}")
+            }
+        }
+        return ls.katamari_fn_check_deps.contains("$cur_ns/$nm")
     }
     if jolt.comp.form.is_list(heap, form) {
         let items = jolt.comp.form.seq_items(heap, form)
@@ -8147,6 +8180,7 @@ priv struct ReplayContext {
     t_aliases: Vec<str>
     t_vars: Set<str>
     redefined: Set<str>
+    excluded_core: Set<str>
     registry: katamari.types.schema.SchemaRegistry
     register_escaped: bool
     var_schemas: Map<str, katamari.types.schema.Schema>
@@ -8186,6 +8220,7 @@ priv fn replay_context(st: KatamariCheckState) -> ReplayContext {
         t_aliases: st.t_aliases.clone()
         t_vars: st.referred_t_vars.clone()
         redefined: st.redefined_vars.clone()
+        excluded_core: st.excluded_core_vars.clone()
         registry: st.registry.clone()
         register_escaped: st.register_escaped
         var_schemas: st.var_schemas.clone()
@@ -8339,7 +8374,7 @@ priv fn make_seeded_state(mut vm: jolt.vm.eval.Vm, ns_name: str, file: str) -> K
         let tracked = all_tracked_core_names()
         for cn in tracked {
             if jolt.vm.var_ns.find_var(vm.env, ns_name, cn).is_some() {
-                let _ = st.redefined_vars.insert(cn.clone())
+                let _ = st.excluded_core_vars.insert(cn.clone())
             }
         }
     }

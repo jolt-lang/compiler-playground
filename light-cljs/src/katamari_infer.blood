@@ -655,6 +655,7 @@ priv fn core_fn_dep_name(c: light_cljs.core_fn_id.CoreFnId) -> str {
         .Add => "+"
         .Subtract => "-"
         .Multiply => "*"
+        .Mod => "mod"
         .Comp => "comp"
         .Partial => "partial"
         .Constantly => "constantly"
@@ -2035,9 +2036,8 @@ priv struct LoopFrame {
     saw_recur: bool
 }
 
-// Facts read by the next inference round. All flow-local state is reseeded
-// before walking the program again. Signatures also carry reparsed schemas,
-// so signed programs keep the complete bounded iteration.
+// Facts read by the next inference round. Flow-local state is reseeded.
+// Signature changes are tracked separately when their schemas are reparsed.
 @derive(Eq)
 priv struct PropagationFacts {
     expr_elem_schema: Map<light_cljs.ir.ExprId, str>
@@ -2074,12 +2074,14 @@ priv struct AnalysisCtx {
     schema_global_names: Map<light_cljs.ir.GlobalId, str>
     schema_name_globals: Map<str, light_cljs.ir.GlobalId>
     sig_contracts: Map<light_cljs.ir.GlobalId, SigContract>
+    signature_changed: bool = false
     warn_on_masks: Map<light_cljs.ir.GlobalId, u32>
     pred_summaries: Map<light_cljs.ir.GlobalId, katamari.types.domain.PredSummary>
     helper_summaries: Map<light_cljs.ir.GlobalId, katamari.types.domain.HelperSummary>
     fn_param_builtin: Map<light_cljs.ir.GlobalId, Vec<bool>>
     fn_return_types: Map<light_cljs.ir.GlobalId, katamari.types.domain.ValId>
     loop_stack: Vec<LoopFrame>
+    method_recurs: Map<(light_cljs.ir.ExprId, light_cljs.ir.RecurTargetId), bool> = Map.new()
     closed: light_cljs.call_shapes_scan.ClosedFunctions
     enclosing_def: Option<light_cljs.ir.GlobalId>
     direct_def_fn: Option<light_cljs.ir.FnDataId>
@@ -2121,6 +2123,8 @@ priv struct AnalysisCtx {
     all_schemas_invalidated: bool = false
     clear_persisted_schemas: bool = false
     final_pass: bool
+    specializing_global: bool = false
+    inlined_call: bool = false
     no_katamari_opt: bool
     propagated: PropagationFacts
 }
@@ -3248,6 +3252,12 @@ priv fn ir_extract_vec_elem_name(prog: light_cljs.ir.Program, id: light_cljs.ir.
     .None
 }
 
+// The source definition owns operand diagnostics. Folding can expose
+// additional callback targets, so keep checking the caller's own operations.
+priv fn checking_signed_body(ctx: AnalysisCtx) -> bool {
+    ctx.final_pass && ctx.enclosing_sig_ret.is_some() && !ctx.specializing_global && !ctx.inlined_call
+}
+
 priv fn emit_sig_operand_error(
     mut ctx: AnalysisCtx,
     call_id: light_cljs.ir.ExprId,
@@ -3256,7 +3266,7 @@ priv fn emit_sig_operand_error(
     actual_val: katamari.types.domain.ValId,
     req_exc_mask: u32
 ) {
-    if !ctx.final_pass || ctx.enclosing_sig_ret.is_none() || (ctx.caught_exc_mask & req_exc_mask) == req_exc_mask { return }
+    if !checking_signed_body(ctx) || (ctx.caught_exc_mask & req_exc_mask) == req_exc_mask { return }
     if katamari.types.domain.is_never(ctx.arena, actual_val) { return }
     push_diag_unique(mut ctx, KatamariDiagnostic {
         kind: .CheckFailed,
@@ -3993,7 +4003,13 @@ priv fn eval_expr(
         .If { test_expr, yes, no } => eval_if(mut ctx, mut env, test_expr, yes, no)
         .Case { test_expr, branches, default_branch, .. } => eval_case(mut ctx, mut env, test_expr, branches, default_branch)
         .Fn(fid) => eval_fn(mut ctx, mut env, fid)
-        .Call { callee, args } => eval_call(mut ctx, mut env, id, callee, args)
+        .Call { callee, args } => {
+            let was_inlined = ctx.inlined_call
+            ctx.inlined_call = ctx.prog.exprs[callee.index].inlined_callee
+            let result = eval_call(mut ctx, mut env, id, callee, args)
+            ctx.inlined_call = was_inlined
+            result
+        }
         .Def { global, init, .. } => eval_def(mut ctx, mut env, global, init)
         .Try(tid) => eval_try(mut ctx, mut env, tid)
         .Recur { target, args, .. } => {
@@ -4705,13 +4721,20 @@ priv fn eval_def(
                         match move reparsed {
                             .Some(.Fn { args: def_args, ret: def_ret }) if def_args.len() == sc_mut.args.len() => {
                                 for pi in 0..def_args.len() {
-                                    sc_mut.args[pi].schema = def_args[pi].clone_val()
+                                    if sc_mut.args[pi].schema != def_args[pi] {
+                                        ctx.signature_changed = true
+                                        sc_mut.args[pi].schema = def_args[pi].clone_val()
+                                    }
                                 }
-                                sc_mut.ret = def_ret.view().clone_val()
+                                if sc_mut.ret_unresolved || sc_mut.ret != def_ret.view() {
+                                    ctx.signature_changed = true
+                                    sc_mut.ret = def_ret.view().clone_val()
+                                }
                                 sc_mut.ret_unresolved = false
                             }
                             _ => {
-                                if sc_mut.ret_has_dep && !(sc_mut.ret is .Infer) {
+                                if sc_mut.ret_has_dep && !(sc_mut.ret is .Infer) && !sc_mut.ret_unresolved {
+                                    ctx.signature_changed = true
                                     sc_mut.ret_unresolved = true
                                 }
                             }
@@ -4940,7 +4963,7 @@ priv fn eval_call(
                 return ctx.arena.any_id
             }
             match core {
-                .Str | .Get | .Assoc | .Dissoc | .Contains | .Count | .First | .Next | .Rest | .Seq | .Nth | .BitAnd | .Int | .Long | .Inc | .Dec | .Add | .Subtract | .Multiply | .Mapv | .Filterv | .Range | .Vec
+                .Str | .Get | .Assoc | .Dissoc | .Contains | .Count | .First | .Next | .Rest | .Seq | .Nth | .BitAnd | .Int | .Long | .Inc | .Dec | .Add | .Subtract | .Multiply | .Mod | .Mapv | .Filterv | .Range | .Vec
                 | .Comp | .Partial | .Constantly | .Complement | .Juxt | .Fnil | .Memoize
                 | .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual | .IsString | .IsInt | .IsNumber | .IsBoolean | .IsNil | .IsSome | .IsVector | .IsMap | .IsSet | .IsKeyword | .IsSymbol | .IsFn => {
                     record_assumption(mut ctx, "core:${core_fn_dep_name(core)}", "intact")
@@ -5037,6 +5060,11 @@ priv fn eval_call(
                     return ctx.arena.any_id
                 }
                 .Nth if args.len() == 2 || args.len() == 3 => return eval_nth_call(mut ctx, mut env, call_id, args)
+                .Mod if args.len() == 2 => {
+                    let a = eval_expr(mut ctx, mut env, args[0])
+                    let b = eval_expr(mut ctx, mut env, args[1])
+                    return ctx.arena.mod_result(a, b)
+                }
                 .BitAnd if args.len() == 2 => {
                     let av = eval_expr(mut ctx, mut env, args[0])
                     let bv = eval_expr(mut ctx, mut env, args[1])
@@ -6217,23 +6245,7 @@ priv fn eval_global_call(
                     c_empty_sn.push(.None)
                     c_empty_en.push(.None)
                 }
-                ctx.inlining_depth += 1
-                let prev_def = ctx.enclosing_def
-                let prev_nm = ctx.enclosing_sig_name.clone()
-                ctx.enclosing_def = .Some(g)
-                ctx.enclosing_sig_name = ctx.prog.globals[g.index].name.clone()
-                let rv = eval_method_body(
-                    mut ctx,
-                    LocalEnv.empty(),
-                    method,
-                    arg_vals.view_of(),
-                    c_empty_sn.view_of(),
-                    c_empty_en.view_of()
-                )
-                ctx.enclosing_def = prev_def
-                ctx.enclosing_sig_name = prev_nm
-                ctx.inlining_depth -= 1
-                return if method.asynchronous { ctx.arena.any_id } else { rv }
+                return eval_global_method(mut ctx, g, method, arg_vals.view_of(), c_empty_sn.view_of(), c_empty_en.view_of())
             }
         }
     }
@@ -6278,6 +6290,51 @@ priv fn eval_other_call(
     ctx.arena.any_id
 }
 
+// A named callee owns its signature and warning policy. Operand checks
+// run once with the declared parameters. A callback specialization can
+// see an unknown element even when its declared parameter is precise.
+priv fn eval_global_method(
+    mut ctx: AnalysisCtx,
+    g: light_cljs.ir.GlobalId,
+    method: light_cljs.ir.FnMethod,
+    args: [katamari.types.domain.ValId],
+    schema_names: [Option<str>],
+    elem_schemas: [Option<str>]
+) -> katamari.types.domain.ValId {
+    // Unknown callback inputs still pass through the signature wrapper.
+    // Only specialize explicit checks for inputs proved to reach the body.
+    if ctx.sig_contracts.get_view(g) is .Some(sc) {
+        if sc.args.len() != args.len() { return ctx.arena.any_id }
+        for pi in 0..args.len() {
+            if !(katamari.types.check.check_subtype(ctx.arena, ctx.registry, args[pi], sc.args[pi].schema) is .Ok) {
+                return ctx.arena.any_id
+            }
+        }
+    }
+    let prev_def = ctx.enclosing_def
+    let prev_nm = std.mem.replace(mut ctx.enclosing_sig_name, "")
+    let prev_ret = std.mem.replace(mut ctx.enclosing_sig_ret, .None)
+    let prev_warn = ctx.enclosing_warn_mask
+    let prev_specializing = ctx.specializing_global
+    ctx.specializing_global = true
+    ctx.enclosing_def = .Some(g)
+    ctx.enclosing_sig_name = ctx.prog.globals[g.index].name.clone()
+    ctx.enclosing_sig_ret = match ctx.sig_contracts.get_view(g) {
+        .Some(sc) => .Some(sc.ret.clone_val())
+        .None => .None
+    }
+    ctx.enclosing_warn_mask = ctx.warn_on_masks.lookup(g) ?? 0
+    ctx.inlining_depth += 1
+    let rv = eval_method_body(mut ctx, LocalEnv.empty(), method, args, schema_names, elem_schemas)
+    ctx.inlining_depth -= 1
+    ctx.enclosing_def = prev_def
+    ctx.enclosing_sig_name = prev_nm
+    ctx.enclosing_sig_ret = prev_ret
+    ctx.enclosing_warn_mask = prev_warn
+    ctx.specializing_global = prev_specializing
+    if method.asynchronous { ctx.arena.any_id } else { rv }
+}
+
 priv fn eval_method_body(
     mut ctx: AnalysisCtx,
     base_env: LocalEnv,
@@ -6290,7 +6347,17 @@ priv fn eval_method_body(
     for pi in 0..method.params.len() {
         cur_vals.push(if pi < init_args.len() { init_args[pi] } else { ctx.arena.any_id })
     }
-    if expr_has_recur_target(ctx.prog, method.body, method.target) {
+    // The body is fixed throughout all rounds and call specializations.
+    let key = (method.body, method.target)
+    let recurs = match ctx.method_recurs.lookup(key) {
+        .Some(found) => found
+        .None => {
+            let found = expr_has_recur_target(ctx.prog, method.body, method.target)
+            ctx.method_recurs.insert(key, found)
+            found
+        }
+    }
+    if recurs {
         let saved_final = ctx.final_pass
         ctx.final_pass = false
         let converged = for iter in 0..8 {
@@ -6612,7 +6679,7 @@ priv fn eval_callback_n(
                 }
             }
         }
-        if sel_mi.is_none() && ctx.final_pass && ctx.enclosing_sig_ret.is_some() && (ctx.caught_exc_mask & CLJS_EXC_ERROR) != CLJS_EXC_ERROR {
+        if sel_mi.is_none() && checking_signed_body(ctx) && (ctx.caught_exc_mask & CLJS_EXC_ERROR) != CLJS_EXC_ERROR {
             push_diag_unique(mut ctx, KatamariDiagnostic {
                 kind: .CheckFailed,
                 is_error: true,
@@ -6708,7 +6775,7 @@ priv fn eval_callback_n(
             && is_strictly_unary_core_fn(core)
         {
             record_assumption(mut ctx, "core:${core_fn_dep_name(core)}", "intact")
-            if ctx.final_pass && ctx.enclosing_sig_ret.is_some() && (ctx.caught_exc_mask & CLJS_EXC_ERROR) != CLJS_EXC_ERROR {
+            if checking_signed_body(ctx) && (ctx.caught_exc_mask & CLJS_EXC_ERROR) != CLJS_EXC_ERROR {
                 push_diag_unique(mut ctx, KatamariDiagnostic {
                     kind: .CheckFailed,
                     is_error: true,
@@ -6823,14 +6890,11 @@ priv fn eval_callback_n(
                         sn_init.push(if pi < arg_schema_names.len() { arg_schema_names[pi].clone() } else { .None })
                         en_init.push(.None)
                     }
-                    ctx.inlining_depth += 1
-                    let rv = eval_method_body(mut ctx, LocalEnv.empty(), method, pass_args.view_of(), sn_init.view_of(), en_init.view_of())
-                    ctx.inlining_depth -= 1
-                    return if method.asynchronous { ctx.arena.any_id } else { rv }
+                    return eval_global_method(mut ctx, g, method, pass_args.view_of(), sn_init.view_of(), en_init.view_of())
                 }
                 if ctx.prog.exprs[unwrap_meta_do(ctx.prog, init_id).index].kind is .Fn(_)
                     && unwrap_fn_for_arity(ctx.prog, init_id, arg_vals.len()).is_none()
-                    && ctx.final_pass && ctx.enclosing_sig_ret.is_some()
+                    && checking_signed_body(ctx)
                     && (ctx.caught_exc_mask & CLJS_EXC_ERROR) != CLJS_EXC_ERROR
                 {
                     push_diag_unique(mut ctx, KatamariDiagnostic {
@@ -9323,6 +9387,7 @@ priv fn run_katamari_core(
         let converged = false
         for round in 0..5 {
             let final_pass = converged || round == 4
+            ctx.signature_changed = false
             restore_registry_entries(mut ctx.registry, seed_entries.view_of())
             ctx.var_schemas = Map.new()
             for vk in seed_var_schemas_snap.keys_view() {
@@ -9377,8 +9442,8 @@ priv fn run_katamari_core(
             let env = LocalEnv.empty()
             let _ = eval_expr(mut ctx, mut env, ctx.prog.root)
             if final_pass { break }
-            if ctx.sig_contracts.is_empty() && round < 3 {
-                converged = previous is .Some(last) && last == ctx.propagated
+            if round < 3 {
+                converged = !ctx.signature_changed && previous is .Some(last) && last == ctx.propagated
                 if !converged { previous = .Some(ctx.propagated.clone()) }
             }
         }
