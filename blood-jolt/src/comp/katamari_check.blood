@@ -1115,6 +1115,11 @@ priv fn is_core_active(
     hname: str,
     core_name: str
 ) -> bool {
+    // Most calls test several possible core operations. Reject unrelated
+    // spellings before consulting the lexical environment and Var versions.
+    if hname != core_name && (!hname.starts_with("clojure.core/") || hname[13..hname.len()] != core_name) {
+        return false
+    }
     if st.all_vars_mutated
         || env.contains(hname)
         || st.redefined_vars.contains(hname)
@@ -1134,7 +1139,7 @@ priv fn is_core_active(
         }
         return true
     }
-    hname == "clojure.core/$core_name"
+    true
 }
 
 priv fn invalidate_all_var_knowledge(mut st: KatamariCheckState) {
@@ -7148,17 +7153,9 @@ pub fn analyze_source_program_named(src: str, file: str) -> AnalysisReport {
 // ============================================================================
 
 priv fn is_sym_eq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, ns_want: Option<str>, name_want: str) -> bool {
-    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
-        if nm != name_want { return false }
-        return match ns_want {
-            .None => ns_o.is_none()
-            .Some(nw) => match ns_o {
-                .Some(no) => no == nw
-                .None => false
-            }
-        }
-    }
-    false
+    let .Some(id) = jolt.comp.form.symbol_spelling_id(heap, v) else { return false }
+    let entry = heap.intern.sym_spellings.entries[id.to_u64()]
+    entry.name == name_want && entry.ns == ns_want
 }
 
 priv fn resolve_katamari_ns_matches(env: jolt.vm.var_ns.VmEnv, cur_ns: str, sym_ns: str) -> bool {
@@ -7192,29 +7189,65 @@ priv fn collect_katamari_aliases(env: jolt.vm.var_ns.VmEnv, cur_ns: str) -> Vec<
     move out
 }
 
-priv fn is_t_head_resolved(env: jolt.vm.var_ns.VmEnv, heap: jolt.vm.heap.Heap, cur_ns: str, v: jolt.vm.value.JVal, name_want: str) -> bool {
-    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
-        return match ns_o {
-            .Some(ns_s) => nm == name_want && resolve_katamari_ns_matches(env, cur_ns, ns_s)
-            .None => {
-                if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(nid) {
-                    let ns_obj = env.namespaces[nid.to_u64()]
-                    let vid_opt: Option<u32> = match ns_obj.mappings.lookup(nm) {
-                        .Some(vid) => .Some(vid)
-                        .None => ns_obj.refers.lookup(nm)
-                    }
-                    if vid_opt is .Some(vid) {
-                        let vu = vid.to_u64()
-                        return vu < env.vars.len()
-                            && env.vars[vu].ns_name == "katamari.types"
-                            && env.vars[vu].name == name_want
-                    }
-                }
-                false
-            }
+// A qualified symbol or metadata keyword can be used before require. Aliases
+// and renamed refers, on the other hand, require a namespace object. Removed
+// namespaces can still have live aliases or Vars, so defer to resolution then.
+// Check this on the actual heap, including after macroexpansion and image load.
+priv fn may_reference_katamari(env: jolt.vm.var_ns.VmEnv, heap: jolt.vm.heap.Heap) -> bool {
+    env.ns_by_name.contains("katamari.types")
+        || env.ns_by_name.len() != env.namespaces.len()
+        || heap.intern.sym_spellings.seen_qualifiers.contains("katamari.types")
+        || heap.intern.keywords.seen_qualifiers.contains("katamari.types")
+}
+
+@derive(Copy, Eq)
+priv enum KatamariHead {
+    Other
+    Def
+    Register
+    Check
+    Hole
+    RegistryAtom
+}
+
+priv fn katamari_head_name(name: str) -> KatamariHead {
+    match name {
+        "def" => .Def
+        "register!" | "register-schema!" => .Register
+        "check" => .Check
+        "hole" => .Hole
+        "registry*" | "schema-epoch" => .RegistryAtom
+        _ => .Other
+    }
+}
+
+// Resolve once, borrowing the spelling. For a renamed refer the Var's actual
+// name, not the local spelling, determines which operation this is.
+priv fn katamari_head(env: jolt.vm.var_ns.VmEnv, heap: jolt.vm.heap.Heap, cur_ns: str, v: jolt.vm.value.JVal) -> KatamariHead {
+    let .Some(id) = jolt.comp.form.symbol_spelling_id(heap, v) else { return .Other }
+    let entry = heap.intern.sym_spellings.entries[id.to_u64()]
+    if entry.ns is .Some(ns_s) {
+        let head = katamari_head_name(entry.name)
+        if head != .Other && resolve_katamari_ns_matches(env, cur_ns, ns_s) { return head }
+        return .Other
+    }
+    // The expander reserves bare def, even in a namespace with a Var named
+    // def. In particular a defn expansion inside katamari.types is an ordinary
+    // definition, not a schema registration. Qualified and renamed uses remain.
+    if entry.name == "def" { return .Other }
+    let .Some(nid) = jolt.vm.var_ns.find_ns(env, cur_ns) else { return .Other }
+    let ns_obj = env.namespaces[nid.to_u64()]
+    let vid_opt: Option<u32> = match ns_obj.mappings.lookup(entry.name) {
+        .Some(vid) => .Some(vid)
+        .None => ns_obj.refers.lookup(entry.name)
+    }
+    if vid_opt is .Some(vid) {
+        let vu = vid.to_u64()
+        if vu < env.vars.len() && env.vars[vu].ns_name == "katamari.types" {
+            return katamari_head_name(env.vars[vu].name)
         }
     }
-    false
+    .Other
 }
 
 priv fn find_meta_key_val(env: jolt.vm.var_ns.VmEnv, heap: jolt.vm.heap.Heap, cur_ns: str, m: jolt.vm.value.JVal, key_name: str) -> Option<jolt.vm.value.JVal> {
@@ -7514,7 +7547,7 @@ priv fn collect_nested_check_line_cols(
         if items.is_empty() { return }
         let head = items[0]
         if is_sym_eq(heap, head, .None, "quote") { return }
-        if !is_sym_shadowed(heap, head, locals) && is_t_head_resolved(env, heap, cur_ns, head, "check") && items.len() >= 2 {
+        if !is_sym_shadowed(heap, head, locals) && katamari_head(env, heap, cur_ns, head) == .Check && items.len() >= 2 {
             out.push(form_meta_line_col(heap, form))
             for ai in 1..items.len() {
                 collect_nested_check_line_cols(env, heap, cur_ns, items[ai], locals, mut out)
@@ -7610,53 +7643,65 @@ priv fn collect_nested_check_line_cols(
 }
 
 priv fn is_loc_meta_key(heap: jolt.vm.heap.Heap, k: jolt.vm.value.JVal) -> bool {
-    match jolt.comp.form.keyword_parts(heap, k) {
-        .Some((.None, "line")) | .Some((.None, "column")) | .Some((.None, "end-line")) | .Some((.None, "end-column")) | .Some((.None, "file")) => true
+    if !k.is_keyword() { return false }
+    let id = k.as_keyword_id().to_u64()
+    if id >= heap.intern.keywords.entries.len() { return false }
+    let entry = heap.intern.keywords.entries[id]
+    entry.ns.is_none() && match entry.name {
+        "line" | "column" | "end-line" | "end-column" | "file" => true
         _ => false
     }
 }
 
-priv fn pr_str_with_expr_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
-    let prefix = ""
+// Retain replayable source for functions defined before the first checked
+// form. Append into one buffer, including non-location metadata at every
+// level. Quoted data uses the ordinary reader/printer rules.
+priv fn append_expr_source(mut out: std.bytes.Bytes, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
     let m = jolt.vm.ops.coll_meta(heap, v)
     if !m.is_nil() && jolt.comp.form.is_map(heap, m) {
-        let entries: Vec<str> = []
+        let started = false
         for pair in jolt.vm.ops.map_entries_raw(heap, m) {
-            if !is_loc_meta_key(heap, pair.0) {
-                entries.push("${pr_str_with_expr_meta(heap, pair.0)} ${pr_str_with_expr_meta(heap, pair.1)}")
-            }
+            if is_loc_meta_key(heap, pair.0) { continue }
+            if started { out.push_byte(' ') } else { out.push_str("^{"); started = true }
+            append_expr_source(mut out, heap, pair.0)
+            out.push_byte(' ')
+            append_expr_source(mut out, heap, pair.1)
         }
-        if !entries.is_empty() {
-            prefix = "^{${std.text.join(entries, " ")}} "
+        if started { out.push_str("} ") }
+    }
+    let list = jolt.comp.form.is_list(heap, v)
+    if list || jolt.comp.form.is_vector(heap, v) || jolt.comp.form.is_set(heap, v) {
+        let items = coll_items_jval(heap, v)
+        if list && !items.is_empty() && is_sym_eq(heap, items[0], .None, "quote") {
+            jolt.rt.print_read.append_pr_str(mut out, heap, v)
+            return
         }
-    }
-    if jolt.comp.form.is_list(heap, v) {
-        let items = jolt.comp.form.seq_items(heap, v)
-        if !items.is_empty() && is_sym_eq(heap, items[0], .None, "quote") {
-            return "${prefix}${jolt.rt.print_read.pr_str(heap, v)}"
+        let set = jolt.comp.form.is_set(heap, v)
+        out.push_str(if list { "(" } else if set { "#{" } else { "[" })
+        for i in 0..items.len() {
+            if i > 0 { out.push_byte(' ') }
+            append_expr_source(mut out, heap, items[i])
         }
-        let parts: Vec<str> = []
-        for it in items { parts.push(pr_str_with_expr_meta(heap, it)) }
-        return "${prefix}(${std.text.join(parts, " ")})"
-    }
-    if jolt.comp.form.is_vector(heap, v) {
-        let parts: Vec<str> = []
-        for it in jolt.comp.form.seq_items(heap, v) { parts.push(pr_str_with_expr_meta(heap, it)) }
-        return "${prefix}[${std.text.join(parts, " ")}]"
-    }
-    if jolt.comp.form.is_set(heap, v) {
-        let parts: Vec<str> = []
-        for it in coll_items_jval(heap, v) { parts.push(pr_str_with_expr_meta(heap, it)) }
-        return "${prefix}#{${std.text.join(parts, " ")}}"
-    }
-    if jolt.comp.form.is_map(heap, v) {
-        let parts: Vec<str> = []
-        for pair in jolt.vm.ops.map_entries_raw(heap, v) {
-            parts.push("${pr_str_with_expr_meta(heap, pair.0)} ${pr_str_with_expr_meta(heap, pair.1)}")
+        out.push_byte(if list { ')' } else if set { '}' } else { ']' })
+    } else if jolt.comp.form.is_map(heap, v) {
+        out.push_byte('{')
+        let pairs = jolt.vm.ops.map_entries_raw(heap, v)
+        for i in 0..pairs.len() {
+            if i > 0 { out.push_str(", ") }
+            append_expr_source(mut out, heap, pairs[i].0)
+            out.push_byte(' ')
+            append_expr_source(mut out, heap, pairs[i].1)
         }
-        return "${prefix}{${std.text.join(parts, ", ")}}"
+        out.push_byte('}')
+    } else {
+        jolt.rt.print_read.append_pr_str(mut out, heap, v)
     }
-    "${prefix}${jolt.rt.print_read.pr_str(heap, v)}"
+}
+
+priv fn pr_str_with_expr_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    let out = std.bytes.Bytes.new()
+    append_expr_source(mut out, heap, v)
+    out.to_str() ?? ""
 }
 
 priv fn find_nested_hole_resolved(
@@ -7681,7 +7726,7 @@ priv fn find_nested_hole_resolved(
         if is_sym_eq(heap, head, .None, "quote") {
             return .None
         }
-        if !is_sym_shadowed(heap, head, locals) && is_t_head_resolved(env, heap, cur_ns, head, "hole") && items.len() >= 1 {
+        if !is_sym_shadowed(heap, head, locals) && katamari_head(env, heap, cur_ns, head) == .Hole && items.len() >= 1 {
             let tag = if items.len() >= 2 { jolt.rt.print_read.str_val(heap, items[1]) } else { ":hole" }
             return .Some((tag, form))
         }
@@ -7700,14 +7745,14 @@ priv fn find_nested_hole_resolved(
             let stride: u64 = if is_cond_t { 2 } else { 1 }
             while si < items.len() {
                 if jolt.comp.form.is_symbol(heap, items[si]) && !is_sym_shadowed(heap, items[si], locals)
-                    && is_t_head_resolved(env, heap, cur_ns, items[si], "hole")
+                    && katamari_head(env, heap, cur_ns, items[si]) == .Hole
                 {
                     return .Some((":hole", items[si]))
                 }
                 if jolt.comp.form.is_list(heap, items[si]) {
                     let se = jolt.comp.form.seq_items(heap, items[si])
                     if se.len() == 1 && !is_sym_shadowed(heap, se[0], locals)
-                        && is_t_head_resolved(env, heap, cur_ns, se[0], "hole")
+                        && katamari_head(env, heap, cur_ns, se[0]) == .Hole
                     {
                         return .Some((":hole", items[si]))
                     }
@@ -7878,27 +7923,18 @@ priv fn form_mentions_katamari_resolved(
         }
     }
     if jolt.comp.form.is_symbol(heap, form) {
-        return is_t_head_resolved(env, heap, cur_ns, form, "register!")
-            || is_t_head_resolved(env, heap, cur_ns, form, "register-schema!")
-            || is_t_head_resolved(env, heap, cur_ns, form, "hole")
-            || is_t_head_resolved(env, heap, cur_ns, form, "check")
-            || (cur_ns != "katamari.types" && (
-                is_t_head_resolved(env, heap, cur_ns, form, "registry*")
-                || is_t_head_resolved(env, heap, cur_ns, form, "schema-epoch")
-            ))
+        return match katamari_head(env, heap, cur_ns, form) {
+            .Register | .Hole | .Check => true
+            .RegistryAtom => cur_ns != "katamari.types"
+            _ => false
+        }
     }
     if jolt.comp.form.is_list(heap, form) {
         let items = jolt.comp.form.seq_items(heap, form)
         if items.is_empty() { return false }
         if is_sym_eq(heap, items[0], .None, "quote") { return false }
-        if is_t_head_resolved(env, heap, cur_ns, items[0], "def")
-            || is_t_head_resolved(env, heap, cur_ns, items[0], "check")
-            || is_t_head_resolved(env, heap, cur_ns, items[0], "hole")
-            || is_t_head_resolved(env, heap, cur_ns, items[0], "register!")
-            || is_t_head_resolved(env, heap, cur_ns, items[0], "register-schema!")
-        {
-            return true
-        }
+        // All other operations are also recognized as ordinary symbol uses below.
+        if katamari_head(env, heap, cur_ns, items[0]) == .Def { return true }
         if items.len() >= 2 && is_defn_head(heap, items[0]) {
             if find_meta_key_val(env, heap, cur_ns, jolt.vm.ops.coll_meta(heap, items[1]), "sig").is_some() {
                 return true
@@ -7963,8 +7999,7 @@ priv fn form_mentions_katamari_atom_resolved(
         }
     }
     if jolt.comp.form.is_symbol(heap, form) {
-        return is_t_head_resolved(env, heap, cur_ns, form, "registry*")
-            || is_t_head_resolved(env, heap, cur_ns, form, "schema-epoch")
+        return katamari_head(env, heap, cur_ns, form) == .RegistryAtom
     }
     if jolt.comp.form.is_list(heap, form) {
         let items = jolt.comp.form.seq_items(heap, form)
@@ -8011,7 +8046,7 @@ priv fn form_mentions_katamari_or_checked(
     form: jolt.vm.value.JVal,
     ls: jolt.vm.load_state.VmLoadState
 ) -> bool {
-    if form_mentions_katamari_resolved(env, heap, cur_ns, form) { return true }
+    if may_reference_katamari(env, heap) && form_mentions_katamari_resolved(env, heap, cur_ns, form) { return true }
     if ls.katamari_fn_check_deps.is_empty() && ls.katamari_var_schemas.is_empty() && ls.katamari_fn_writes.is_empty() { return false }
     form_mentions_checked_fn_or_redef(env, heap, cur_ns, form, ls)
 }
@@ -8420,7 +8455,7 @@ pub fn check_expanded_nested_form(
             col
         })
     }
-    if form_mentions_katamari_atom_resolved(vm.env, vm.heap, ns_name, form) {
+    if may_reference_katamari(vm.env, vm.heap) && form_mentions_katamari_atom_resolved(vm.env, vm.heap, ns_name, form) {
         vm.load_state.katamari_registry_escaped = true
         vm.load_state.katamari_schemas.clear()
         vm.load_state.katamari_schema_epoch = -1i64
@@ -8764,7 +8799,7 @@ pub fn check_and_transform_top_level_form(
         vm.load_state.katamari_schema_epoch = -1i64
         vm.load_state.katamari_last_registry_sig = cur_reg_sig.clone()
     }
-    if form_mentions_katamari_atom_resolved(vm.env, vm.heap, ns_name, form) {
+    if may_reference_katamari(vm.env, vm.heap) && form_mentions_katamari_atom_resolved(vm.env, vm.heap, ns_name, form) {
         vm.load_state.katamari_registry_escaped = true
         vm.load_state.katamari_schemas.clear()
         vm.load_state.katamari_schema_epoch = -1i64
@@ -8832,9 +8867,9 @@ pub fn check_and_transform_top_level_form(
         // Record static `(t/def Name Schema)` / `(t/register! Name Schema)` / `(t/register-schema! Name Schema)`
         // schemas on `vm.load_state`; invalidate on dynamic/computed registration (`B5`),
         // and still check nested obligations inside the RHS schema expression (`B6`).
-        let is_schema_def = is_t_head_resolved(vm.env, vm.heap, ns_name, items[0], "def")
-        let is_schema_reg = is_t_head_resolved(vm.env, vm.heap, ns_name, items[0], "register!")
-            || is_t_head_resolved(vm.env, vm.heap, ns_name, items[0], "register-schema!")
+        let head = katamari_head(vm.env, vm.heap, ns_name, items[0])
+        let is_schema_def = head == .Def
+        let is_schema_reg = head == .Register
         if (is_schema_def || is_schema_reg) && items.len() >= 3 {
             let sname_opt = extract_jval_schema_reg_name(vm.heap, items[1], is_schema_def, is_schema_reg)
             if is_schema_reg {
