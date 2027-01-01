@@ -1011,6 +1011,17 @@
         (is (nil? (:error live)))
         (is (= 4 (:reloadSeq live) @counter))
         (is (= ["a, b" 2 54] ((juxt :names :ns-count :compiler-ms) ev)))))
+    (testing "a hot reload timeout has no delivery latency"
+      (let [[_ live] (watch-bench/collect-reloads! (queue) first-ev
+                       (assoc opts :client {:q (queue {:type :eof})} :expected-seq (atom 0)))]
+        (is (= "Hot reload timeout" (:error live)))
+        (is (nil? (watch-bench/elapsed-ms 0 live)))))
+    (testing "disk-only recovery also waits for the second file"
+      (let [q (queue (compile-event "b" 20))
+            [ev] (watch-bench/collect-reloads! q first-ev (assoc opts :expected-seq (atom 0)))]
+        (is (nil? (:reason ev)))
+        (is (= 2 (:ns-count ev)))
+        (is (.isEmpty q))))
     (testing "an intermediate error or an incomplete burst is a failure even without a live client"
       (doseq [q [(queue {:type :error :line "bad edit"} (compile-event "b" 31))
                  (queue (compile-event "a" 10)) (queue {:type :eof})]]

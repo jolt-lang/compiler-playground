@@ -320,6 +320,9 @@ rl.on('line', (line) => {
                       #(or (#{"reload-page" "cmd-error" "load"} (:type %))
                            (and (= "eval" (:type %)) (= idx (:id %)))))))
 
+(defn elapsed-ms [t-write event]
+  (when-let [t (:ts-ns event)] (/ (- t t-write) 1e6)))
+
 (defn collect-reloads!
   "Pair each compiler event with its hot reload. File saves can straddle
   several polls. Use one deadline for the whole edit, even on a slow host."
@@ -448,7 +451,8 @@ rl.on('line', (line) => {
                     (throw (ex-info "Unexpected reload-page between edits" {:step idx})))))
               (let [{:keys [tier expect-error edits expected burst-gap-ms desc]} step
                     distinct-paths (count (distinct (map :path edits)))
-                    burst-names (when (= tier :multi-file-burst) (keep #(file-ns (:path %)) edits))
+                    ;; Error recovery may fix one file and change a second.
+                    burst-names (when (> distinct-paths 1) (map #(file-ns (:path %)) edits))
                     t-write (System/nanoTime)
                     deadline (+ t-write (* timeout-ms 1000000))
                     remaining-ms #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
@@ -457,7 +461,7 @@ rl.on('line', (line) => {
                   ;; Expect compile/syntax error without crashing watcher.
                   (let [er (poll-until wq (remaining-ms) #(#{:error :recompiled} (:type %)))
                         ev (:event er)
-                        total-ms (when ev (/ (- (:ts-ns ev) t-write) 1e6))
+                        total-ms (elapsed-ms t-write ev)
                         ;; Drain trailing lines of multi-line diagnostic.
                         trailing (drain-queue! wq 80)
                         err-lines (vec (keep :line (cons ev trailing)))
@@ -504,10 +508,10 @@ rl.on('line', (line) => {
                                           {:client client :stream stream :boot? boot?
                                            :expected-seq expected-seq :idx idx :remaining-ms remaining-ms
                                            :burst-names burst-names :expected expected :distinct-paths distinct-paths})
-                            total-ms (/ (- (:ts-ns ev) t-write) 1e6)
+                            total-ms (elapsed-ms t-write ev)
                             comp-ms (double (:compiler-ms ev))
                             detect-ms (max 0.0 (- total-ms comp-ms))
-                            hot-ms (when hot-ev (/ (- (:ts-ns hot-ev) t-write) 1e6))
+                            hot-ms (elapsed-ms t-write hot-ev)
                             live-got (when (and hot-ev (:results hot-ev)) (parse-results-map (:results hot-ev)))
                             live-ok? (or (not client) (and (nil? (:error hot-ev)) (= live-got expected)))
                             run-disk? (case verify-disk
