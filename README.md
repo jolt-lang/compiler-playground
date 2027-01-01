@@ -7,7 +7,7 @@ A playground for experimenting with [Jolt](https://github.com/jolt-lang/jolt),
 
 - `jolt/` — Copy of [`jolt-lang/jolt`](https://github.com/jolt-lang/jolt) managed as a `git subtree`.
 - [`blood-jolt/`](blood-jolt/README.md) — Blood compiler and VM, imported from the Jolt spike at `e3b0ca279` with its project history.
-- [`katamari/`](katamari/README.md) — Portable reader and runtime primitives used by both Blood compilers.
+- [`katamari/`](katamari/README.md) — Portable reader, runtime primitives and [optional type contracts](katamari/README.md#checking-a-function) for both Blood compilers. The [differential probes and benchmarks](benchmarks/katamari-types/README.md) exercise both targets.
 - [`light-cljs/`](light-cljs/README.md) — ClojureScript compiler, embedded JavaScript VM and browser compilers, synced with the standalone repository.
 - [`code-generators/generated-project/`](code-generators/generated-project/README.md) — Profiled Clojure workloads, independent oracles, reload and watch-stream checks.
 - [`benchmarks/`](benchmarks/blood-gate/README.md) — Comparisons against Chez Jolt and a pinned Blood Jolt baseline.

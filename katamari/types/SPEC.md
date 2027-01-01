@@ -106,15 +106,16 @@ widening soundly to `:any` (and marking `exact = false` for negative-branch narr
   path, expected schema, actual value, and producer span when recorded.
 - `::t/sig` — metadata attaching a function schema `[:-> Arg... Ret]` at a definition boundary.
   Unchecked callers entering a `::t/sig` boundary remain guarded unless statically proven.
-- `t/hole` — typed hole query returning `"{in} -> ?"` when return is `:infer`/absent, or
-  `"{in} -> out"` plus candidate required field accessors matching `out` when concrete.
+- `t/hole` — stops compilation and reports a typed hole. The query shows
+  `"{in} -> ?"` when the result is inferred, or `"{in} -> out"` with candidate
+  required field accessors when the result is known.
 
 ## 5. Preservation Property
 
 For every supported expression `e`, concrete runtime value `v`, and abstract state `S`:
 if `v ∈ γ(S)` and `e` evaluates under `v` to `v'`, then `v' ∈ γ(transfer(e, S))`.
 
-Equivalently, across joins and widenings:
+Joins and widenings must also satisfy the upper-bound laws
 `a ⊑ (a ⊔ b)`, `b ⊑ (a ⊔ b)`, `a ⊑ (a ∇ b)`, and `b ⊑ (a ∇ b)`.
 
 ## 6. Soundness Argument per Supported Operation
@@ -142,7 +143,32 @@ invalidated and fall back to checked dynamic dispatch until re-analyzed.
 
 ## 8. JVM Overload Rule
 
-On JVM-compatible hosts, static type inference may select an overload only when the inferred
-argument types prove a unique unambiguous overload matching runtime resolution (and when
-no `Object`/boxed fallback could select a different target). Otherwise dispatch stays dynamic
-and emits a `:dynamic-interop` diagnostic when enabled.
+Blood Jolt resolves a member using the static classes, hints and casts of the
+original Clojure form. An unhinted argument to `.remove` on a statically known
+`ArrayList` selects `remove(Object)`. An explicit `(int x)` selects
+`remove(int)`. The first removes a matching element and returns a boolean.
+The second removes the element at that index and returns it. These operations
+can change different elements before a result is available.
+
+Lowering must preserve the selected descriptor. A more precise value at an
+inlined call site may optimize that operation, but cannot choose another
+overload or retry a mutation. A definite ambiguity is a source error.
+Unresolved calls keep dynamic dispatch. `*warn-on-reflection*` controls JVM
+reflection warnings. The signature table covers a subset of the JDK, so
+missing entries and unsupported target behavior cannot establish a checked
+result. The resolver profile is part of the bytecode cache identity.
+
+## 9. Target boundaries
+
+The public contract uses the target's own integers and collection operations.
+String lengths count UTF-16 code units. The light-cljs emitter can use a
+string's `.length` when the payload is proven to be a string and core dispatch
+is intact. Private buffers require a built-in input and a single live use for
+each intermediate vector. The compiler evaluates callbacks in the original
+order and finishes one eager stage before starting the next.
+
+Blood Jolt keeps validation at the public Var boundary. Tier 2 may use
+validated keyword facts after a guard with a deoptimization snapshot.
+Redefinition invalidates the affected facts. A successful validation or
+predicate only justifies facts about the value that was checked. A fresh
+read of mutable state needs fresh evidence.

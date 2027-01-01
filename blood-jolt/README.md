@@ -3,10 +3,17 @@
 Experimental Blood-hosted Jolt compiler, explicit-stack Scheme-style register bytecode VM (Tier 0), Sparkplug-style ARM64/x86-64 baseline JIT (Tier 1), and experimental optimizing SSA IR -> ARM64 compiler spike (`compile`, `src/opt/`).
 
 Build, check, test, and run from this directory with **Blood `0.0.26`**, a C compiler and libffi.
-The [workspace](../workspace.blood) resolves the shared reader, numbers
-and regex code from [Katamari](../katamari/README.md).
+The [workspace](../workspace.blood) resolves the shared reader, numbers,
+regex code and [type contracts](../katamari/README.md#checking-a-function)
+from Katamari.
 On macOS the Command Line Tools SDK supplies libffi. On Ubuntu install `libffi-dev`.
 Git dependencies also need `git` for uncached checkouts.
+
+Use `jolt explain FILE` to inspect inferred results, checked boundaries,
+selected JVM descriptors and calls that still use reflection. Set
+`(set! *warn-on-reflection* true)` in source to enable reflection warnings.
+The [interop probe](../benchmarks/katamari-types/README.md) compares
+selection, warnings, mutations and exceptions with JVM Clojure.
 
 ```sh
 blood pkg fetch

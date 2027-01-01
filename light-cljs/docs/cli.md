@@ -22,6 +22,7 @@ light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
 light-cljs [OPTIONS] FILE [ARG ...]
 light-cljs [OPTIONS] - [ARG ...]
 light-cljs repl [OPTIONS]
+light-cljs explain [FILE|-|-e EXPR] [FLAGS]
 
 # Internal pipeline tools (tests, compiler debugging)
 light-cljs debug lex|parse [FILE|-|-e EXPR]
@@ -497,6 +498,26 @@ The speedup depends on how much work can run independently. See the [OSS applica
 See [docs/compiler-concurrency.md](compiler-concurrency.md#the-scheduler).
 
 ---
+
+## Inferred types and emitted operations
+
+`light-cljs explain` analyzes a source file, standard input or an expression.
+It defaults to advanced optimization. Each report includes inferred values,
+evidence, storage, emitted operations and checks that remain. The compiler
+can report a mismatched map key at both its constructor and its use, even
+when the source has no contracts.
+
+```sh
+light-cljs explain -e '(defn describe [x] (count (str x)))'
+light-cljs explain --no-katamari-opt -e '(defn describe [x] (count (str x)))'
+```
+
+Use `--no-katamari-opt` to keep analysis while disabling its code generation
+changes. On unannotated programs, `--no-katamari-infer` also skips that
+analysis for baseline comparisons. Set `(set! *warn-on-infer* true)` in
+source to report unresolved JavaScript interop. Set it back to `false`
+to silence subsequent warnings. The warning setting leaves emitted code
+unchanged.
 
 ## Developer tools (`debug`, internal)
 

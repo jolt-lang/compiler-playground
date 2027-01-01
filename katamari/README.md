@@ -1,7 +1,7 @@
 # Katamari
 
 Katamari is the portable compiler code shared by Blood Jolt and light-cljs.
-Both packages build without a runtime, host services or FFI. The root
+All three packages build without a runtime, host services or FFI. The root
 [Blood workspace](../workspace.blood) pins one toolchain and resolves the
 libraries by package name. Chez Jolt remains an independent reference.
 
@@ -44,9 +44,51 @@ unit counts and stream the same operations into a packed representation.
 The matcher reports UTF-16 positions. Jolt maps those positions back to
 its own string indices. See [source and license details](THIRD_PARTY_NOTICES.md).
 
+### Checking a function
+
+Both compilers infer facts from ordinary code. For example, a predicate
+that tests a map's `:kind` can select which payload types survive a
+`filterv`. The producer must establish the relationship between the tag
+and the payload. A caller can still pass a map with the same tag and a
+different payload.
+
+To check a single function, require `katamari.types` and put `::t/sig`
+on its definition. Save this example as `orders.cljc`.
+
+```clojure
+(ns shop.core (:require [katamari.types :as t]))
+
+(t/def Line [:map [:sku :string]])
+(t/def Order [:map [:items [:vector {:min 1} Line]]])
+
+(defn skus {::t/sig [:-> Order :infer]} [order]
+  (mapv (fn [line] (:sku line)) (:items order)))
+
+(prn (skus {:items [{:sku "A"}]}))
+```
+
+Run `jolt explain orders.cljc` or `light-cljs explain orders.cljc`.
+Both infer `vector<string min=1>` for `skus`. Replace `:infer` with
+`[:vector :string]` to check the result type as well. With that signature,
+replacing the callback with `(t/hole :project)` asks for a projection from
+`Line` to a string. A hole stops compilation.
+
+Use `(t/check Order x)` where the compiler must prove that `x` is an order.
+Use `(t/valid? Order x)` to branch on a runtime test, or
+`(t/validate! Order x)` to get the original value back or throw an
+exception. Validation stays active in release builds. Dynamic callers
+of `skus` must also pass the input check.
+
+The [checked subset and boundary rules](types/SPEC.md) describe schema
+version `0.1.0`. To migrate declarations, require `katamari.types.malli`
+separately and pass a data form to `import-schema` or source text to
+`import-source`. Review `:emitted-source` and the paths in `:findings`
+before using a translation. Neither compiler loads Malli to interpret a
+Katamari schema.
+
 ## Checking changes
 
-Run `blood test katamari/syntax/src/ katamari/prims/src/` from the
+Run `blood test katamari/syntax/src/ katamari/prims/src/ katamari/types/src/` from the
 light-cljs root. In [compiler-playground](https://github.com/jolt-lang/compiler-playground#blood-workspace),
 run `make katamari-test` and `make katamari-smoke` from the playground root
 to test the libraries and exercise both native CLIs on the same input.
