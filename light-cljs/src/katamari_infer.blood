@@ -78,6 +78,7 @@ pub struct KatamariInteractiveState {
     pub var_versions: Map<str, u64> = Map.new()
     pub map_field_elem_names: Map<str, Map<str, str>> = Map.new()
     pub any_specify: bool = false
+    record_owners: Map<str, str> = Map.new()
 }
 
 pub fn KatamariInteractiveState.new() -> KatamariInteractiveState {
@@ -101,6 +102,36 @@ priv fn bump_var_version_map(mut m: Map<str, u64>, fq: str) {
 
 priv fn lookup_var_version_map(m: Map<str, u64>, fq: str) -> u64 {
     m.lookup(fq) ?? 1u64
+}
+
+// Namespace reloads replace only that file's bindings. Keep the same
+// transaction boundary for record facts, including the versions used
+// by escaped checks. Dependencies loaded during the edit keep their facts.
+pub fn KatamariInteractiveState.take_record_bindings(
+    mut ist: KatamariInteractiveState, ns_name: str, names: Set<str>
+) -> Vec<(str, str, u64)> {
+    let saved: Vec<(str, str, u64)> = []
+    if !ist.record_owners.is_empty() {
+        for name in names.items_view() {
+            let fq = "$ns_name/$name"
+            if ist.record_owners.remove(fq) is .Some(owner) {
+                saved.push((fq.clone(), move owner, lookup_var_version_map(ist.var_versions, fq)))
+            }
+        }
+    }
+    saved
+}
+
+pub fn KatamariInteractiveState.restore_record_bindings(
+    mut ist: KatamariInteractiveState, ns_name: str, defined: Set<str>, saved: [(str, str, u64)]
+) {
+    for name in defined.items_view() {
+        let _ = ist.record_owners.remove("$ns_name/$name")
+    }
+    for binding in saved {
+        ist.record_owners.insert(binding.0.clone(), binding.1.clone())
+        ist.var_versions.insert(binding.0.clone(), binding.2)
+    }
 }
 
 pub struct KatamariEmitPlan {
@@ -8227,6 +8258,7 @@ priv fn scan_interactive_no_katamari_expr(
                 let gb = prog.globals[global.index]
                 let fq = "${gb.ns}/${gb.name}"
                 bump_var_version_map(mut ist.var_versions, fq)
+                let _ = ist.record_owners.remove(fq)
                 let _ = ist.fn_writes.remove(fq)
                 let _ = ist.fn_check_deps.remove(fq)
                 let _ = known_g.remove(global)
@@ -8459,12 +8491,52 @@ priv fn scan_interactive_no_katamari(
     scan_interactive_no_katamari_expr(prog, prog.root, mut ist, mut known_g, bv, mut local_deps, mut local_writes, mut form_escaped_deps, mut form_escaped_writes, 0)
 }
 
+// Watch and REPL builds analyze one form at a time. Only persist
+// declarations executed at the top level, keyed by name across arenas.
+priv fn remember_interactive_records(
+    prog: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId,
+    mut ist: KatamariInteractiveState
+) {
+    match prog.exprs[id.index].kind {
+        .Do(sp) => for child in prog.expr_slice(sp) {
+            remember_interactive_records(prog, child, mut ist)
+        }
+        // A single do can both declare a record and replace a factory.
+        .Def { global, init, .. } => {
+            if init.to_opt().is_some() {
+                let gb = prog.globals[global.index]
+                let _ = ist.record_owners.remove("${gb.ns}/${gb.name}")
+            }
+        }
+        .DefType(dtid) => {
+            let dt = prog.def_type_data(dtid)
+            let owner = prog.globals[dt.global.index]
+            let layout = dt.layout.view()
+            for target in [layout.constructor, layout.map_constructor, Option.Some(dt.global)] {
+                if target is .Some(g) {
+                    let gb = prog.globals[g.index]
+                    let fq = "${gb.ns}/${gb.name}"
+                    bump_var_version_map(mut ist.var_versions, fq)
+                    if dt.record {
+                        ist.record_owners.insert(fq, "${owner.ns}/${owner.name}")
+                    } else {
+                        let _ = ist.record_owners.remove(fq)
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
 pub fn wrap_interactive_program_with_schemas(
     mut prog: light_cljs.ir.Program,
     mut ist: KatamariInteractiveState
 ) -> Result<(), str> {
     if !has_katamari_annotations(prog) {
         scan_interactive_no_katamari(prog, mut ist)?;
+        if !prog.extra_def_types.is_empty() { remember_interactive_records(prog, prog.root, mut ist) }
         return .Ok(())
     }
     // Run static checking (t/check, t/hole, ::t/sig return & shape) before execution (`C5`).
@@ -8531,7 +8603,7 @@ pub fn wrap_interactive_program_with_schemas(
     }
     let ctx = run_katamari_core(
         move orig, move inf, move closed, move arena, [], true,
-        .Some(move seed), .Some(move seed_vs), .Some(move seed_fw), .Some(move seed_deps), ist.register_escaped, seed_mut.view_of(), .Some(move seed_vers), .Some(move seed_fnames), ist.any_specify
+        .Some(move seed), .Some(move seed_vs), .Some(move seed_fw), .Some(move seed_deps), ist.register_escaped, seed_mut.view_of(), .Some(move seed_vers), .Some(move seed_fnames), ist.any_specify, ist.record_owners
     )
     check_sig_contracts(mut ctx)
     let err_opt: Option<str> = .None
@@ -8585,6 +8657,7 @@ pub fn wrap_interactive_program_with_schemas(
         let gb = prog.globals[dg.index]
         let fq = "${gb.ns}/${gb.name}"
         bump_var_version_map(mut ist.var_versions, fq)
+        let _ = ist.record_owners.remove(fq)
         if out_vs.get_view(fq) is .Some(s) {
             ist.var_schemas.insert(fq.clone(), s.clone_val())
         } else {
@@ -8631,6 +8704,7 @@ pub fn wrap_interactive_program_with_schemas(
             ist.map_field_elem_names.insert(sk.clone(), move copy)
         }
     }
+    if !prog.extra_def_types.is_empty() { remember_interactive_records(prog, prog.root, mut ist) }
     if !plan.sig_wrappers.is_empty() {
         inject_sig_wrappers(mut prog, wrap_def_init, wrap_sigs, wrap_schema_globals, known_fqns, plan, true)
     }
@@ -8661,7 +8735,7 @@ pub fn check_and_wrap_dev_program(
     let arena = katamari.types.domain.TypeArena.new()
     let ctx = run_katamari_core(
         move orig, move inf, move closed, move arena, [], true,
-        .None, .None, .None, .None, false, [], .None, .None, false
+        .None, .None, .None, .None, false, [], .None, .None, false, Map.new()
     )
     check_sig_contracts(mut ctx)
     let has_err = for d in ctx.diagnostics {
@@ -8863,7 +8937,8 @@ priv fn run_katamari_core(
     seed_mutated_vars: [str],
     move seed_var_versions: Option<Map<str, u64>>,
     move seed_field_elem_names: Option<Map<str, Map<str, str>>>,
-    init_any_specify: bool
+    init_any_specify: bool,
+    seed_record_owners: Map<str, str>
 ) -> AnalysisCtx {
     let e_len = prog.exprs.len()
     let g_len = prog.globals.len()
@@ -8924,6 +8999,15 @@ priv fn run_katamari_core(
             let _ = invalidated.insert(gid)
         }
     }
+    for key in seed_record_owners.keys_view() {
+        let .Some(owner) = seed_record_owners.get_view(key) else { continue }
+        let .Some(ids) = globals_by_name.get_view(key) else { continue }
+        let .Some(owners) = globals_by_name.get_view(owner) else { continue }
+        if ids.len() == 1 && owners.len() == 1 && prog.record_constructors.contains(owners[0])
+            && !prog.globals[ids[0].index].unbound && !prog.globals[owners[0].index].unbound {
+            record_owners.insert(ids[0], .Some(owners[0]))
+        }
+    }
     // Pre-pass 0a: count defs, detect specify!, and record set!/binding/dynamic invalidations first
     // so single-eval `t/def` calls `(register! 'Name Name)` can resolve `Name`'s def init.
     let may_write = globals_by_name.contains("katamari.types/register!")
@@ -8948,7 +9032,7 @@ priv fn run_katamari_core(
                         // Several optimizer copies of the same expression can
                         // survive in the arena. They must agree on the owner.
                         let owner: Option<light_cljs.ir.GlobalId> = if dt.record { .Some(dt.global) } else { .None }
-                        if record_owners.contains(g) && record_owners.lookup(g) != .Some(owner) {
+                        if record_owners.lookup(g) is .Some(previous) && previous != owner {
                             record_owners.insert(g, .None)
                         } else {
                             record_owners.insert(g, owner)
@@ -9521,7 +9605,7 @@ pub fn analyze_pre_simplify(
     let pre_closed = light_cljs.call_shapes_scan.closed_functions(prog, ops, exports)
     let pre_inf = light_cljs.inference.Inference.new(prog, ops, move facts, pre_closed)
     let arena = katamari.types.domain.TypeArena.new()
-    let ctx = run_katamari_core(move prog, move pre_inf, move pre_closed, move arena, exports, true, .None, .None, .None, .None, false, [], .None, .None, false)
+    let ctx = run_katamari_core(move prog, move pre_inf, move pre_closed, move arena, exports, true, .None, .None, .None, .None, false, [], .None, .None, false, Map.new())
     check_sig_contracts(mut ctx)
     let out_prog = ctx.prog
     let out_facts = ctx.inf.into_facts()
@@ -9554,7 +9638,7 @@ pub fn analyze(
         }
         .None => katamari.types.domain.TypeArena.new()
     }
-    let ctx = run_katamari_core(move prog, move inf, move closed, move start_arena, exports, no_katamari_opt, .None, .None, .None, .None, false, [], .None, .None, false)
+    let ctx = run_katamari_core(move prog, move inf, move closed, move start_arena, exports, no_katamari_opt, .None, .None, .None, .None, false, [], .None, .None, false, Map.new())
 
     // Pass 4: private-buffer eager mapv/filterv chains.
     if !no_katamari_opt {
