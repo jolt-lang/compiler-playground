@@ -62,10 +62,37 @@
 
 (declare explain-mismatch-in)
 
+(defn- count-own-proto-markers [obj]
+  (let [obj-to-str (.-toString (.-prototype js/Object))
+        ks (js/Object.getOwnPropertyNames obj)
+        n (.-length ks)]
+    (loop [i 0
+           c 0]
+      (if (< i n)
+        (let [desc (js/Object.getOwnPropertyDescriptor obj (aget ks i))
+              v (when desc (.-value desc))
+              hit (and (some? v)
+                       (identical? "[object Symbol]" (.call obj-to-str v))
+                       (let [kf (js/Symbol.keyFor v)]
+                         (and (some? kf)
+                              (identical? "[object String]" (.call obj-to-str kf))
+                              (identical? 0 (.indexOf kf "light-cljs.protocol")))))]
+          (recur (inc i) (if hit (inc c) c)))
+        c))))
+
+(defn- has-proto-marker? [x]
+  (loop [obj x]
+    (cond
+      (nil? obj) false
+      (not (identical? 0 (count-own-proto-markers obj))) true
+      :else (recur (js/Object.getPrototypeOf obj)))))
+
 (defn- builtin-map? [x]
-  (or (instance? PersistentArrayMap x)
-      (instance? PersistentHashMap x)
-      (instance? ObjMap x)))
+  (and (some? x)
+       (or (instance? PersistentArrayMap x)
+           (instance? PersistentHashMap x)
+           (instance? ObjMap x))
+       (not (has-proto-marker? x))))
 
 (defn- explain-map-entries [reg schema entries closed? x path]
   (cond
@@ -146,9 +173,22 @@
                   (recur (inc i) (next xs))))))))))
 
 (defn- builtin-vector? [x]
-  (or (instance? PersistentVector x)
-      (instance? Subvec x)
-      (instance? MapEntry x)))
+  (and (some? x)
+       (or (instance? PersistentVector x)
+           (instance? Subvec x)
+           (instance? MapEntry x))
+       (identical? 0 (count-own-proto-markers x))
+       (let [proto (js/Object.getPrototypeOf x)]
+         (and (some? proto)
+              (let [pc (count-own-proto-markers proto)]
+                (or (identical? pc 0) (identical? pc 1)))
+              (not (has-proto-marker? (js/Object.getPrototypeOf proto)))))))
+
+(defn- builtin-sequential? [x]
+  (and (some? x)
+       (sequential? x)
+       (or (builtin-vector? x)
+           (not (has-proto-marker? x)))))
 
 (defn- explain-vector-schema [reg schema items x path]
   (if-not (vector? x)
@@ -170,12 +210,9 @@
         (mismatch path schema x (str "vector length " len " exceeds maximum " max-len))
 
         (and (not (builtin-vector? x))
-             (or (some? min-len)
+             (or (and (number? min-len) (pos? min-len))
                  (some? max-len)
-                 (not (or (= elem-schema :any) (= elem-schema :infer) (= elem-schema 'any?)))
-                 (satisfies? IReduce x)
-                 (satisfies? IIterable x)
-                 (satisfies? ISeq x)))
+                 (not (or (= elem-schema :any) (= elem-schema :infer) (= elem-schema 'any?)))))
         (mismatch path schema x "custom vector implementation not supported for constrained :vector schema")
 
         :else
@@ -245,9 +282,17 @@
                 (recur (next xs) (inc i)))))))
 
       :sequential
-      (if-not (sequential? x)
-        (mismatch path schema x "expected sequential collection")
-        (explain-seq-items reg schema (nth schema 1) x path))
+      (let [eschema (nth schema 1)]
+        (cond
+          (not (sequential? x))
+          (mismatch path schema x "expected sequential collection")
+
+          (and (not (builtin-sequential? x))
+               (not (or (= eschema :any) (= eschema :infer) (= eschema 'any?))))
+          (mismatch path schema x "custom sequential implementation not supported for constrained :sequential schema")
+
+          :else
+          (explain-seq-items reg schema eschema x path)))
 
       :maybe
       (when-not (nil? x)

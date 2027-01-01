@@ -16,6 +16,17 @@
     (symbol? k) (if-let [ns-s (namespace k)] (str ns-s "/" (name k)) (name k))
     :else (str k)))
 
+(defn- builtin-sequential? [x]
+  (or (instance? clojure.lang.PersistentVector x)
+      (instance? clojure.lang.MapEntry x)
+      (instance? clojure.lang.PersistentList x)
+      (instance? clojure.lang.PersistentList$EmptyList x)
+      (instance? clojure.lang.Cons x)
+      (instance? clojure.lang.LazySeq x)
+      (instance? clojure.lang.LongRange x)
+      (instance? clojure.lang.PersistentVector$ChunkedSeq x)
+      (instance? clojure.lang.PersistentQueue x)))
+
 (defn register!
   "Register a named schema in the runtime registry."
   [name schema]
@@ -183,7 +194,7 @@
                 n (count x)]
             (cond
               (and (not (builtin-vector? x))
-                   (or (some? lo)
+                   (or (and (number? lo) (pos? lo))
                        (some? hi)
                        (not (or (= eschema :any) (= eschema :infer) (= eschema 'any?)))))
               (mk-err path schema x "custom vector implementation not supported for constrained :vector schema")
@@ -229,19 +240,22 @@
         :sequential
         (if-not (sequential? x)
           (mk-err path schema x "expected sequential")
-          (let [eschema (nth schema 1)
-                iseq-err (when (instance? clojure.lang.ISeq x)
-                           (let [xs0 (seq x)
-                                 fv (first x)]
-                             (when (or xs0 (some? fv))
-                               (when-not (and xs0 (identical? fv (first xs0)))
-                                 (first-error-in reg eschema fv (conj path 0) #{})))))]
-            (or iseq-err
-                (loop [xs (seq x) i 0]
-                  (when xs
-                    (if-let [e (first-error-in reg eschema (first xs) (conj path i) #{})]
-                      e
-                      (recur (next xs) (inc i))))))))
+          (let [eschema (nth schema 1)]
+            (if (and (not (builtin-sequential? x))
+                     (not (or (= eschema :any) (= eschema :infer) (= eschema 'any?))))
+              (mk-err path schema x "custom sequential implementation not supported for constrained :sequential schema")
+              (let [iseq-err (when (instance? clojure.lang.ISeq x)
+                               (let [xs0 (seq x)
+                                     fv (first x)]
+                                 (when (or xs0 (some? fv))
+                                   (when-not (and xs0 (identical? fv (first xs0)))
+                                     (first-error-in reg eschema fv (conj path 0) #{})))))]
+                (or iseq-err
+                    (loop [xs (seq x) i 0]
+                      (when xs
+                        (if-let [e (first-error-in reg eschema (first xs) (conj path i) #{})]
+                          e
+                          (recur (next xs) (inc i))))))))))
 
         :maybe
         (when-not (nil? x)

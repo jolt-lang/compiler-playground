@@ -1586,6 +1586,10 @@ priv fn sb_append_reify_char_seq_rt(
     let .Some(ch_fn) = lookup_type_iface_method(vm, tid, "charAt") else {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ABSTRACT_METHOD_ERROR, "AbstractMethodError: CharSequence.charAt(int) not implemented"))
     }
+    let (saved_gen, saved_cap) = match jolt.rt.jvm_nio_util.sb_buf_gen_and_cap(vm.heap, recv) {
+        .Ok(gc) => gc
+        .Err(m) => return .Err(err_from_str_rt(mut vm, mut rt, m))
+    }
     let saved_prefix = match jolt.rt.jvm_nio_util.sb_snapshot_chars(vm.heap, recv) {
         .Ok(sp) => move sp
         .Err(m) => return .Err(err_from_str_rt(mut vm, mut rt, m))
@@ -1596,12 +1600,18 @@ priv fn sb_append_reify_char_seq_rt(
         let cv = call_with_host(mut vm, mut rt, ch_fn, [cs, jolt.vm.value.JVal.fixnum(start + i)])?
         let ch = char_seq_char_at_ret_rt(mut vm, cv)?
         written.push(ch)
-        if jolt.rt.jvm_nio_util.sb_write_unit_if_in_len(mut vm.heap, recv, old_len + i.to_u64(), ch) is .Err(m) {
-            return .Err(err_from_str_rt(mut vm, mut rt, m))
+        let same_buf = match jolt.rt.jvm_nio_util.sb_buf_gen_and_cap(vm.heap, recv) {
+            .Ok((cg, _)) => cg == saved_gen
+            .Err(_) => false
+        }
+        if same_buf {
+            if jolt.rt.jvm_nio_util.sb_write_unit_if_in_len(mut vm.heap, recv, old_len + i.to_u64(), ch) is .Err(m) {
+                return .Err(err_from_str_rt(mut vm, mut rt, m))
+            }
         }
         i += 1i64
     }
-    if jolt.rt.jvm_nio_util.sb_finalize_reify_append(mut vm.heap, recv, saved_prefix.view_of(), old_len, written.view_of()) is .Err(m) {
+    if jolt.rt.jvm_nio_util.sb_finalize_reify_append(mut vm.heap, recv, saved_gen, saved_cap, saved_prefix.view_of(), old_len, written.view_of()) is .Err(m) {
         return .Err(err_from_str_rt(mut vm, mut rt, m))
     }
     .Ok(.Some(recv))
@@ -1649,16 +1659,24 @@ priv fn sb_insert_reify_char_seq_rt(
     let .Some(ch_fn) = lookup_type_iface_method(vm, tid, "charAt") else {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ABSTRACT_METHOD_ERROR, "AbstractMethodError: CharSequence.charAt(int) not implemented"))
     }
-    if jolt.rt.jvm_nio_util.sb_prepare_insert_gap(mut vm.heap, recv, dst_i, ins_len) is .Err(m) {
-        return .Err(err_from_str_rt(mut vm, mut rt, m))
+    let shifted = match jolt.rt.jvm_nio_util.sb_prepare_insert_shift_keep_len(mut vm.heap, recv, dst_i, ins_len) {
+        .Ok(sh) => move sh
+        .Err(m) => return .Err(err_from_str_rt(mut vm, mut rt, m))
     }
-    // OpenJDK AbstractStringBuilder.putStringAt reads s.charAt(i) AFTER shifting destination in place.
+    // OpenJDK AbstractStringBuilder.putStringAt keeps logical length unchanged until all chars are read.
     let k = 0i64
     while k < ins_len {
         let cv = call_with_host(mut vm, mut rt, ch_fn, [cs, jolt.vm.value.JVal.fixnum(start + k)])?
         let ch = char_seq_char_at_ret_rt(mut vm, cv)?
-        jolt.rt.jvm_nio_util.sb_set_char_unit_at(mut vm.heap, recv, dst_i + k, ch)
+        let pos = dst_i + k
+        shifted[pos.to_u64()] = ch
+        if pos < cur_len {
+            jolt.rt.jvm_nio_util.sb_set_char_unit_at(mut vm.heap, recv, pos, ch)
+        }
         k += 1i64
+    }
+    if jolt.rt.jvm_nio_util.sb_finish_insert_keep_len(mut vm.heap, recv, cur_len.to_u64(), shifted.view_of()) is .Err(m) {
+        return .Err(err_from_str_rt(mut vm, mut rt, m))
     }
     .Ok(.Some(recv))
 }
@@ -12067,6 +12085,14 @@ priv fn invoke_method_rt(
             for a in rest { full_args.push(a) }
             return call_with_host(mut vm, mut rt, mfn, full_args)
         }
+        if mname == "isEmpty" && rest.is_empty() && is_instance_rt(vm, rt, recv, jolt.rt.jvm_classes.CLS_CHAR_SEQUENCE) {
+            let .Some(len_fn) = lookup_type_iface_method(vm, tid, "length") else {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ABSTRACT_METHOD_ERROR, "AbstractMethodError: CharSequence.length() not implemented"))
+            }
+            let lv = call_with_host(mut vm, mut rt, len_fn, [recv])?
+            let ln = char_seq_length_ret_rt(mut vm, lv)?
+            return .Ok(jolt.vm.value.JVal.bool_val(ln == 0i64))
+        }
         // Only treat as RecordInstance/DeftypeInstance field read when 0-arg (corpus_jvm #92)!
         if rest.is_empty() && mname == "toString" {
             let ou = recv.as_obj_id().to_u64()
@@ -12334,6 +12360,34 @@ priv fn invoke_method_rt(
                         }
                     }
                 }
+            } else if mname == "repeat" && rest.len() == 2 && mspec.sig != .Some("(II)") {
+                if !rest[0].is_nil()
+                    && !rest[0].is_string()
+                    && jolt.vm.var_ns.type_id_of_val(vm.heap, rest[0]) != jolt.vm.value.NO_ID
+                    && is_instance_rt(vm, rt, rest[0], jolt.rt.jvm_classes.CLS_CHAR_SEQUENCE)
+                {
+                    let tid_r = jolt.vm.var_ns.type_id_of_val(vm.heap, rest[0])
+                    let .Some(len_fn_r) = lookup_type_iface_method(vm, tid_r, "length") else {
+                        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ABSTRACT_METHOD_ERROR, "AbstractMethodError: CharSequence.length() not implemented"))
+                    }
+                    let lv_r = call_with_host(mut vm, mut rt, len_fn_r, [rest[0]])?
+                    let cs_len_r = char_seq_length_ret_rt(mut vm, lv_r)?
+                    if cs_len_r == 0i64 {
+                        rest[0] = jolt.vm.heap.alloc_string(mut vm.heap, "")
+                    } else {
+                        let .Some(ch_fn_r) = lookup_type_iface_method(vm, tid_r, "charAt") else {
+                            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ABSTRACT_METHOD_ERROR, "AbstractMethodError: CharSequence.charAt(int) not implemented"))
+                        }
+                        let units_r: Vec<u32> = Vec.with_capacity(cs_len_r.to_u64())
+                        let ri = 0i64
+                        while ri < cs_len_r {
+                            let cv_r = call_with_host(mut vm, mut rt, ch_fn_r, [rest[0], jolt.vm.value.JVal.fixnum(ri)])?
+                            units_r.push(char_seq_char_at_ret_rt(mut vm, cv_r)?)
+                            ri += 1i64
+                        }
+                        rest[0] = jolt.vm.heap.alloc_string(mut vm.heap, jolt.vm.intern.utf16_units_to_str(units_r.view_of()))
+                    }
+                }
             }
         }
     }
@@ -12351,6 +12405,16 @@ priv fn invoke_method_rt(
         }
         .Err(m) => {
             if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
+                let err_tid = jolt.vm.var_ns.type_id_of_val(vm.heap, recv)
+                if m.starts_with("NoSuchMethodError") && err_tid != jolt.vm.value.NO_ID {
+                    if is_instance_rt(vm, rt, recv, jolt.rt.jvm_classes.CLS_CHAR_SEQUENCE)
+                        && ((mname == "length" && rest.is_empty())
+                            || (mname == "charAt" && rest.len() == 1)
+                            || (mname == "subSequence" && rest.len() == 2))
+                    {
+                        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ABSTRACT_METHOD_ERROR, "AbstractMethodError: CharSequence.$mname not implemented"))
+                    }
+                }
                 let cls_nm = val_class_name_for_err(vm, rt, recv)
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(cls_nm, mname, rest.len())))
             }

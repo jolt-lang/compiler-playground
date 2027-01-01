@@ -688,8 +688,10 @@
 
                 (and (or (= head "defn") (= head "defn-")) (>= n 3))
                 (let [nm (node-raw (nth items 1))
-                      meta-schema (when (= (:kind (nth items 1)) :meta)
-                                    (find-malli-meta-schema (:meta (nth items 1))))
+                      meta-schema (loop [cur (nth items 1)]
+                                    (when (= (:kind cur) :meta)
+                                      (or (find-malli-meta-schema (:meta cur))
+                                          (recur (:target cur)))))
                       idx (if (and (< 2 n) (= (:kind (strip-meta (nth items 2))) :string)) 3 2)
                       has-attr (and (< idx n) (= (:kind (strip-meta (nth items idx))) :map))
                       attr-schema (when has-attr (find-malli-meta-schema (nth items idx)))
