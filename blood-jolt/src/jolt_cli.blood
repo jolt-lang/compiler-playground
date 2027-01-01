@@ -5582,6 +5582,190 @@ priv fn run_snapshot_cmd(
     }
 }
 
+priv fn explain_defn_has_param_hint(heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> bool {
+    let idx: u64 = 2
+    if idx < items.len() && items[idx].is_string() { idx += 1 }
+    if idx < items.len() && jolt.comp.form.is_map(heap, items[idx]) { idx += 1 }
+    if idx < items.len() && jolt.comp.form.is_vector(heap, items[idx]) {
+        for p in jolt.comp.form.seq_items(heap, items[idx]) {
+            let m = jolt.vm.ops.coll_meta(heap, p)
+            if !m.is_nil() {
+                for pair in jolt.vm.ops.map_entries_raw(heap, m) {
+                    if jolt.comp.form.is_bare_kw_eq(heap, pair.0, "tag") { return true }
+                }
+            }
+        }
+    } else {
+        for ci in idx..items.len() {
+            if jolt.comp.form.is_list(heap, items[ci]) {
+                let ar = jolt.comp.form.seq_items(heap, items[ci])
+                if !ar.is_empty() && jolt.comp.form.is_vector(heap, ar[0]) {
+                    for p in jolt.comp.form.seq_items(heap, ar[0]) {
+                        let m = jolt.vm.ops.coll_meta(heap, p)
+                        if !m.is_nil() {
+                            for pair in jolt.vm.ops.map_entries_raw(heap, m) {
+                                if jolt.comp.form.is_bare_kw_eq(heap, pair.0, "tag") { return true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn explain_compile_jvm_ops(
+    env_cfg: CliEnvConfig,
+    src: str,
+    path: str,
+    mut rep: jolt.comp.katamari_check.AnalysisReport
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
+    let bytes: [u8] = src
+    let tree = jolt.parser.parse_bytes(bytes) catch {
+        katamari.syntax.ParseError { .. } => return
+    }
+    let boot = boot_vm(env_cfg)
+    let vm = boot.vm
+    let rt = boot.rt
+    let cfg = CliLoaderConfig {
+        roots: []
+        cache: jolt.comp.cache.CacheConfig.disabled()
+        env_map: std.sys.Env.snapshot()
+        bundles: []
+        trace_init: false
+        opt_summaries_enabled: false
+        write_opt_summaries: false
+    }
+    let loader = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
+    let cur_ns = "user"
+    let has_sq = jolt.comp.form.tree_has_syntax_quote(tree)
+    let rctx = jolt.comp.form.ReadContext.for_file(cur_ns, path)
+    rctx.set_source_lines_only(bytes)
+    let findings_by_fn: Map<str, Vec<jolt.comp.jvm_signatures.ReflectionFinding>> = Map.new()
+    let fn_ns_by_name: Map<str, str> = Map.new()
+    let hinted_fns: Set<str> = Set.new()
+
+    for i in 0..tree.roots.len() {
+        rctx.current_ns = cur_ns.clone()
+        rctx.aliases.clear()
+        if jolt.vm.var_ns.find_ns(vm.env, cur_ns) is .Some(nid) {
+            let ns_obj = vm.env.namespaces[nid.to_u64()]
+            let akeys = ns_obj.aliases.keys_view()
+            for ai in 0..akeys.len() {
+                let ak = akeys[ai].clone()
+                if ns_obj.aliases.get_view(ak) is .Some(tid) {
+                    let tname = vm.env.namespaces[tid.to_u64()].name.clone()
+                    rctx.aliases.insert(move ak, move tname)
+                }
+            }
+        }
+        if has_sq {
+            jolt.comp.compiler.populate_read_ctx_imports(vm.env, cur_ns, mut rctx)
+        }
+        let rr = jolt.comp.form.convert_root(mut vm.heap, mut rctx, tree, tree.roots[i], bytes)
+        if !rr.diags.is_empty() || rr.forms.is_empty() { continue }
+        let form = rr.forms[0]
+        let rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, form)
+        if jolt.comp.form.is_list(vm.heap, form) {
+            let items = jolt.comp.form.seq_items(vm.heap, form)
+            if !items.is_empty() {
+                let is_dir = is_head_sym(vm.heap, items[0], "ns")
+                    || is_head_sym(vm.heap, items[0], "in-ns")
+                    || is_head_sym(vm.heap, items[0], "require")
+                    || is_head_sym(vm.heap, items[0], "refer-clojure")
+                    || is_head_sym(vm.heap, items[0], "alias")
+                let is_tdef = jolt.comp.form.symbol_name(vm.heap, items[0]) == .Some("def")
+                if is_dir {
+                    let _ = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form)
+                } else if (is_head_sym(vm.heap, items[0], "def")
+                    || is_tdef
+                    || is_head_sym(vm.heap, items[0], "defn")
+                    || is_head_sym(vm.heap, items[0], "defn-")) && items.len() >= 2
+                {
+                    if jolt.comp.form.symbol_name(vm.heap, items[1]) is .Some(nm) {
+                        let _ = jolt.vm.var_ns.intern_var(mut vm.env, cur_ns, nm)
+                        if is_head_sym(vm.heap, items[0], "defn") || is_head_sym(vm.heap, items[0], "defn-") {
+                            fn_ns_by_name.insert(nm.clone(), cur_ns.clone())
+                            if explain_defn_has_param_hint(vm.heap, items.view_of()) {
+                                hinted_fns.insert(nm.clone())
+                            }
+                            let comp_res = jolt.comp.compiler.compile_form_to_proto_full(
+                                mut vm, cur_ns, form, "__explain__", path, true, .ForcedOn
+                            ) { mut vm2, hid, hargs =>
+                                dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+                            }
+                            if comp_res is .Ok((_, fvec)) && !fvec.is_empty() {
+                                findings_by_fn.insert(nm.clone(), move fvec)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    }
+
+    let ekeys: Vec<str> = []
+    let raw_eks = rep.explains.keys_view()
+    for ei in 0..raw_eks.len() { ekeys.push(raw_eks[ei].clone()) }
+    for ek in ekeys {
+        let ops_opt: Option<view Vec<str>> = match vm.load_state.jvm_resolved_ops.get_view(ek) {
+            .Some(v) => .Some(v)
+            .None => match fn_ns_by_name.get_view(ek) {
+                .Some(fns) => vm.load_state.jvm_resolved_ops.get_view("$fns/$ek")
+                .None => .None
+            }
+        }
+        let f_opt = findings_by_fn.get_view(ek)
+        let has_ops = match ops_opt { .Some(v) => !v.is_empty(), .None => false }
+        let has_findings = match f_opt { .Some(v) => !v.is_empty(), .None => false }
+        if !has_ops && !has_findings { continue }
+        if rep.explains.remove(ek) is .Some(er) {
+            let has_direct = false
+            let has_refl = false
+            if ops_opt is .Some(ops) && !ops.is_empty() {
+                let op_list: Vec<str> = []
+                for op in ops { op_list.push(op.clone()) }
+                er.emitted_op = std.text.join(op_list, "; ")
+                for op in ops {
+                    if op.starts_with("direct-jvm:") {
+                        has_direct = true
+                        er.evidence.push("JVM overload resolved directly: $op")
+                    } else if op.starts_with("reflective-jvm:") {
+                        has_refl = true
+                        if !has_findings {
+                            er.remaining_checks.push("reflective JVM dispatch")
+                            er.check_reasons.push(op.clone())
+                        }
+                    }
+                }
+            }
+            if f_opt is .Some(fs) {
+                for rf in fs {
+                    has_refl = true
+                    er.remaining_checks.push("reflective JVM dispatch")
+                    let rmsg = if !rf.narrowing_note.is_empty() {
+                        "${rf.message} — ${rf.narrowing_note}"
+                    } else {
+                        rf.message.clone()
+                    }
+                    er.check_reasons.push(move rmsg)
+                }
+            }
+            if has_direct && hinted_fns.contains(ek) {
+                er.remaining_checks.push("runtime cast check on hinted receiver/arg")
+                er.check_reasons.push("dynamic callers pass Object; hinted JVM target/arg is checked at runtime")
+            }
+            if has_refl && er.emitted_op == "standard-call" {
+                er.emitted_op = "reflective-jvm"
+            }
+            rep.explains.insert(ek.clone(), move er)
+        }
+    }
+}
+
 pub fn run_jolt_cli_in_dir(
     args: Vec<str>,
     project_dir: str,
@@ -5604,6 +5788,7 @@ pub fn run_jolt_cli_in_dir(
             }
         }
         let rep = jolt.comp.katamari_check.analyze_source_program_named(src, path)
+        explain_compile_jvm_ops(env_cfg, src, path, mut rep)
         let has_err = false
         for d in rep.diagnostics {
             if d.is_error {

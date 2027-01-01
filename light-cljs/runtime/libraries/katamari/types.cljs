@@ -184,11 +184,33 @@
                 (or (identical? pc 0) (identical? pc 1)))
               (not (has-proto-marker? (js/Object.getPrototypeOf proto)))))))
 
+(defn- mutable-array-seq? [x]
+  (let [ks (js/Object.getOwnPropertyNames x)
+        n (.-length ks)]
+    (loop [i 0
+           has-arr false
+           has-true false
+           has-indexed false]
+      (if (< i n)
+        (let [desc (js/Object.getOwnPropertyDescriptor x (aget ks i))
+              v (when desc (.-value desc))]
+          (recur (inc i)
+                 (or has-arr (and (some? v) (or (js/Array.isArray v) (js/ArrayBuffer.isView v))))
+                 (or has-true (identical? v true))
+                 (or has-indexed (identical? v "indexed"))))
+        (and has-arr has-true has-indexed)))))
+
 (defn- builtin-sequential? [x]
   (and (some? x)
        (sequential? x)
+       (not (mutable-array-seq? x))
        (or (builtin-vector? x)
            (not (has-proto-marker? x)))))
+
+(defn- builtin-set? [x]
+  (and (some? x)
+       (instance? PersistentHashSet x)
+       (not (has-proto-marker? x))))
 
 (defn- explain-vector-schema [reg schema items x path]
   (if-not (vector? x)
@@ -275,11 +297,14 @@
       (if-not (set? x)
         (mismatch path schema x "expected set")
         (let [elem-schema (nth schema 1)]
-          (loop [xs (seq x) i 0]
-            (when xs
-              (if-let [err (explain-mismatch-in reg elem-schema (first xs) (conj path i) #{})]
-                err
-                (recur (next xs) (inc i)))))))
+          (if (and (not (builtin-set? x))
+                   (not (or (= elem-schema :any) (= elem-schema :infer) (= elem-schema 'any?))))
+            (mismatch path schema x "custom set implementation not supported for constrained :set schema")
+            (loop [xs (seq x) i 0]
+              (when xs
+                (if-let [err (explain-mismatch-in reg elem-schema (first xs) (conj path i) #{})]
+                  err
+                  (recur (next xs) (inc i))))))))
 
       :sequential
       (let [eschema (nth schema 1)]

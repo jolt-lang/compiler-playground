@@ -29,6 +29,28 @@
         dt-ms (/ (double (- (System/nanoTime) t0)) 1e6)]
     (assoc res :ms dt-ms)))
 
+(defn parse-rss-mb [err-text]
+  (cond
+    ;; macOS `/usr/bin/time -l`: bytes
+    (re-find #"(\d+)\s+maximum resident set size" err-text)
+    (let [[_ b] (re-find #"(\d+)\s+maximum resident set size" err-text)]
+      (/ (double (Long/parseLong b)) (* 1024.0 1024.0)))
+    ;; Linux `/usr/bin/time -v`: kilobytes
+    (re-find #"Maximum resident set size \(kbytes\):\s+(\d+)" err-text)
+    (let [[_ kb] (re-find #"Maximum resident set size \(kbytes\):\s+(\d+)" err-text)]
+      (/ (double (Long/parseLong kb)) 1024.0))
+    :else nil))
+
+(def macos? (str/includes? (str/lower-case (System/getProperty "os.name")) "mac"))
+
+(defn sh-ms-rss [& cmd]
+  (let [[opts args] (if (map? (first cmd)) [(first cmd) (rest cmd)] [{} cmd])
+        time-args (if macos? (concat ["/usr/bin/time" "-l"] args) (concat ["/usr/bin/time" "-v"] args))
+        t0 (System/nanoTime)
+        res (apply p/shell (merge {:out :string :err :string :continue true} opts) time-args)
+        dt-ms (/ (double (- (System/nanoTime) t0)) 1e6)]
+    (assoc res :ms dt-ms :rss-mb (parse-rss-mb (:err res)))))
+
 (defn median [xs]
   (let [s (sort xs) n (count s)]
     (if (odd? n) (nth s (quot n 2))
@@ -69,31 +91,37 @@
         _ (fs/create-dirs (fs/path ns-dir "demo"))
         _ (spit (str (fs/path ns-dir "demo/probe.clj"))
                 (str/replace (slurp probe-file) "(ns jvm-interop-probe)" "(ns demo.probe)"))
-        cold-res (sh-ms {:extra-env {"JOLT_CACHE_DIR" cache-dir "JOLT_AOT_CACHE" "1"}}
-                        jolt-bin "--source-paths" ns-dir "-e" "(require 'demo.probe)")
+        cold-res (sh-ms-rss {:extra-env {"JOLT_CACHE_DIR" cache-dir "JOLT_AOT_CACHE" "1"}}
+                          jolt-bin "--source-paths" ns-dir "-e" "(require 'demo.probe)")
         jbc1-files (find-jbc1-files cache-dir)
         _ (when (seq jbc1-files) (backdate-mtimes! jbc1-files 10))
         mtimes-before (read-mtimes jbc1-files)
-        warm-res (sh-ms {:extra-env {"JOLT_CACHE_DIR" cache-dir "JOLT_AOT_CACHE" "1"}}
-                        jolt-bin "--source-paths" ns-dir "-e" "(require 'demo.probe)")
+        warm-runs (vec (for [_ (range 5)]
+                         (sh-ms {:extra-env {"JOLT_CACHE_DIR" cache-dir "JOLT_AOT_CACHE" "1"}}
+                                jolt-bin "--source-paths" ns-dir "-e" "(require 'demo.probe)")))
+        warm-res (first warm-runs)
+        warm-med-ms (median (map :ms warm-runs))
         mtimes-after (read-mtimes (find-jbc1-files cache-dir))
         mtime-unchanged? (and (seq jbc1-files) (= mtimes-before mtimes-after))
         cold-warns (count-matches (:err cold-res) #"Reflection warning")
         warm-warns (count-matches (:err warm-res) #"Reflection warning")
+        bj-probe-rss (:rss-mb (sh-ms-rss jolt-bin probe-file))
+        bj-exp-rss (:rss-mb (sh-ms-rss jolt-bin "explain" ir-bad-file))
         _ (fs/delete-tree cache-dir)
         _ (fs/delete-tree ns-dir)]
     (println (format "  JVM stdout:        %s (exit %d, %.1f ms, reflection warnings: %d)"
                      (str/trim (:out jvm)) (:exit jvm) (:ms jvm) jvm-warns))
-    (println (format "  Blood Jolt stdout: %s (exit %d, %.1f ms, reflection warnings: %d)"
-                     (str/trim (:out bj)) (:exit bj) (:ms bj) bj-warns))
+    (println (format "  Blood Jolt stdout: %s (exit %d, %.1f ms, reflection warnings: %d, peak RSS: %.1f MB)"
+                     (str/trim (:out bj)) (:exit bj) (:ms bj) bj-warns (double (or bj-probe-rss 0.0))))
+    (println (format "  Blood Jolt explain peak RSS: %.1f MB" (double (or bj-exp-rss 0.0))))
     (println (format "  Stdout parity:     %s" (= (str/trim (:out jvm)) (str/trim (:out bj)))))
     (println (format "  Ambiguous (byte 97): JVM exit=%d (%s) | Blood Jolt exit=%d (%s)"
                      (:exit jvm-amb)
                      (str/trim (str/replace (:err jvm-amb) #"\s+" " "))
                      (:exit bj-amb)
                      (str/trim (str/replace (:err bj-amb) #"\s+" " "))))
-    (println (format "  Warm JBC1 cache:   files=%d mtime_unchanged=%s cold_exit=%d warm_exit=%d cold_warns=%d warm_warns=%d"
-                     (count jbc1-files) mtime-unchanged? (:exit cold-res) (:exit warm-res) cold-warns warm-warns))
+    (println (format "  Warm JBC1 cache:   files=%d mtime_unchanged=%s cold=%.1f ms (RSS %.1f MB) warm_med=%.1f ms cold_exit=%d warm_exit=%d cold_warns=%d warm_warns=%d"
+                     (count jbc1-files) mtime-unchanged? (:ms cold-res) (double (or (:rss-mb cold-res) 0.0)) warm-med-ms (:exit cold-res) (:exit warm-res) cold-warns warm-warns))
     (println (format "  Blood Jolt startup (cold -e 1): %.1f ms"
                      (median (for [_ (range 5)] (:ms (sh-ms jolt-bin "-e" "1"))))))
     (println (format "  jvm_signatures.blood size: %d bytes"
@@ -177,41 +205,87 @@
 (def dispatch-only-src
   (str/replace pipeline-src "(count (:value e))" "(.-length (:value e))"))
 
+(def per-key-union-src
+  (str/replace
+   pipeline-src
+   "(defn event [x]\n  (if (string? x)\n    {:kind :label :value x}\n    {:kind :sample :value (bit-and (long x) 1023)}))"
+   "(defn event [x]\n  (let [k (if (string? x) :label :sample)\n        v (if (string? x) x (bit-and (long x) 1023))]\n    {:kind k :value v}))"))
+
 (defn run-light-cljs-matrix []
   (println "\n=== 3. light-cljs Pipeline Comparison Matrix ===")
   (let [tmp (str (fs/create-temp-dir {:prefix "kt-lcljs-bench-"}))
         src-file (str (fs/path tmp "pipe.cljs"))
         disp-src-file (str (fs/path tmp "pipe_disp.cljs"))
+        union-src-file (str (fs/path tmp "pipe_union.cljs"))
+        noinf-js (str (fs/path tmp "noinf.js"))
         stock-js (str (fs/path tmp "stock.js"))
         disp-js  (str (fs/path tmp "disp.js"))
+        union-js (str (fs/path tmp "union.js"))
         opt-js   (str (fs/path tmp "opt.js"))
-        driver-js (str (fs/path tmp "driver.mjs"))]
+        driver-js (str (fs/path tmp "driver.mjs"))
+        warm-src-dir (str (fs/path tmp "src"))
+        warm-cache-dir (str (fs/path tmp "cache"))]
     (try
       (spit src-file pipeline-src)
       (spit disp-src-file dispatch-only-src)
-      (let [stock-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file)
+      (spit union-src-file per-key-union-src)
+      (fs/create-dirs (fs/path warm-src-dir "demo"))
+      (spit (str (fs/path warm-src-dir "demo/pipe.cljs"))
+            (str "(ns demo.pipe)\n" pipeline-src))
+      (let [noinf-runs (vec (for [_ (range 5)] (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-infer" src-file)))
+            stock-runs (vec (for [_ (range 5)] (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file)))
+            opt-runs   (vec (for [_ (range 5)] (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" src-file)))
+            noinf-c (first noinf-runs)
+            stock-c (first stock-runs)
+            opt-c   (first opt-runs)
+            noinf-ms (median (map :ms noinf-runs))
+            stock-ms (median (map :ms stock-runs))
+            opt-ms   (median (map :ms opt-runs))
+            noinf-rss (:rss-mb (sh-ms-rss lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-infer" src-file))
+            stock-rss (:rss-mb (sh-ms-rss lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file))
+            opt-rss   (:rss-mb (sh-ms-rss lcljs-bin "debug" "compile" "--optimize" "advanced" src-file))
             disp-c  (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" disp-src-file)
-            opt-c   (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" src-file)
+            union-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" union-src-file)
             stock-pseudo (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" "--no-katamari-opt" src-file)
             disp-pseudo  (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" "--no-katamari-opt" disp-src-file)
+            union-pseudo (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" union-src-file)
             opt-pseudo   (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--pseudo-names" src-file)
+            warm-cold (sh-ms lcljs-bin "release" "--entry" "demo.pipe" "--source-paths" warm-src-dir "--cache-dir" warm-cache-dir)
+            warm-cache-files (if (fs/exists? warm-cache-dir) (vec (fs/glob warm-cache-dir "**")) [])
+            warm-runs (vec (for [_ (range 5)] (sh-ms lcljs-bin "release" "--entry" "demo.pipe" "--source-paths" warm-src-dir "--cache-dir" warm-cache-dir)))
+            warm-med-ms (median (map :ms warm-runs))
+            noinf-txt (if (zero? (:exit noinf-c)) (:out noinf-c) "")
             stock-txt (if (zero? (:exit stock-c)) (:out stock-c) "")
             disp-txt  (if (zero? (:exit disp-c)) (:out disp-c) "")
+            union-txt (if (zero? (:exit union-c)) (:out union-c) "")
             opt-txt   (if (zero? (:exit opt-c)) (:out opt-c) "")
             stock-pseudo-txt (if (zero? (:exit stock-pseudo)) (:out stock-pseudo) "")
             disp-pseudo-txt  (if (zero? (:exit disp-pseudo)) (:out disp-pseudo) "")
+            union-pseudo-txt (if (zero? (:exit union-pseudo)) (:out union-pseudo) "")
             opt-pseudo-txt   (if (zero? (:exit opt-pseudo)) (:out opt-pseudo) "")]
+        (check! (zero? (:exit noinf-c)) (str "no-infer compile failed: " (:err noinf-c)))
         (check! (zero? (:exit stock-c)) (str "stock compile failed: " (:err stock-c)))
         (check! (zero? (:exit disp-c)) (str "dispatch-only compile failed: " (:err disp-c)))
+        (check! (zero? (:exit union-c)) (str "per-key-union compile failed: " (:err union-c)))
         (check! (zero? (:exit opt-c)) (str "opt compile failed: " (:err opt-c)))
         (check! (zero? (:exit stock-pseudo)) (str "stock pseudo-names compile failed: " (:err stock-pseudo)))
         (check! (zero? (:exit disp-pseudo)) (str "dispatch-only pseudo-names compile failed: " (:err disp-pseudo)))
+        (check! (zero? (:exit union-pseudo)) (str "per-key-union pseudo-names compile failed: " (:err union-pseudo)))
         (check! (zero? (:exit opt-pseudo)) (str "opt pseudo-names compile failed: " (:err opt-pseudo)))
+        (check! (= noinf-txt stock-txt) "--no-katamari-infer JS did not match --no-katamari-opt byte-for-byte")
+        (check! (zero? (:exit warm-cold)) (str "light-cljs warm-cache cold release failed: " (:err warm-cold)))
+        (check! (seq warm-cache-files) "Expected light-cljs --cache-dir to be populated after cold release")
+        (check! (every? #(zero? (:exit %)) warm-runs) "light-cljs warm-cache release failed")
+        (check! (every? #(= (:out warm-cold) (:out %)) warm-runs) "light-cljs warm-cache release stdout mismatch")
+        (when (zero? (:exit noinf-c)) (spit noinf-js noinf-txt))
         (when (zero? (:exit stock-c)) (spit stock-js stock-txt))
         (when (zero? (:exit disp-c)) (spit disp-js disp-txt))
+        (when (zero? (:exit union-c)) (spit union-js union-txt))
         (when (zero? (:exit opt-c)) (spit opt-js opt-txt))
-        (println (format "  stock (--no-katamari-opt):         exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
-                         (:exit stock-c) (:ms stock-c) (count stock-txt)
+        (println (format "  no-infer (--no-katamari-infer):    exit=%d med=%.1f ms RSS=%.1f MB js=%d bytes eq_no_opt=%s"
+                         (:exit noinf-c) noinf-ms (double (or noinf-rss 0.0)) (count noinf-txt) (= noinf-txt stock-txt)))
+        (println (format "  stock (--no-katamari-opt):         exit=%d med=%.1f ms (infer_overhead=%.1f ms) RSS=%.1f MB js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
+                         (:exit stock-c) stock-ms (- stock-ms noinf-ms) (double (or stock-rss 0.0)) (count stock-txt)
                          (strip-fn-defs stock-pseudo-txt "countSite")
                          (strip-fn-defs stock-pseudo-txt "bufToVector")
                          (strip-fn-defs stock-pseudo-txt "bufFiltervInPlace")
@@ -224,24 +298,34 @@
                          (strip-fn-defs disp-pseudo-txt "bufFiltervInPlace")
                          (strip-fn-defs disp-pseudo-txt "bufMapv")
                          (count-matches disp-txt #"\.length")))
-        (println (format "  katamari opt:                      exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
-                         (:exit opt-c) (:ms opt-c) (count opt-txt)
+        (println (format "  per-key-union (opt, uncorrelated): exit=%d compile=%.1f ms js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
+                         (:exit union-c) (:ms union-c) (count union-txt)
+                         (strip-fn-defs union-pseudo-txt "countSite")
+                         (strip-fn-defs union-pseudo-txt "bufToVector")
+                         (strip-fn-defs union-pseudo-txt "bufFiltervInPlace")
+                         (strip-fn-defs union-pseudo-txt "bufMapv")
+                         (count-matches union-txt #"\.length")))
+        (println (format "  katamari opt:                      exit=%d med=%.1f ms RSS=%.1f MB js=%d bytes calls(countSite=%d bufToVector=%d bufFiltervInPlace=%d bufMapv=%d) .length=%d"
+                         (:exit opt-c) opt-ms (double (or opt-rss 0.0)) (count opt-txt)
                          (strip-fn-defs opt-pseudo-txt "countSite")
                          (strip-fn-defs opt-pseudo-txt "bufToVector")
                          (strip-fn-defs opt-pseudo-txt "bufFiltervInPlace")
                          (strip-fn-defs opt-pseudo-txt "bufMapv")
                          (count-matches opt-txt #"\.length")))
-        (when (and (zero? (:exit stock-pseudo)) (zero? (:exit disp-pseudo)) (zero? (:exit opt-pseudo)))
+        (println (format "  light-cljs warm release (--cache-dir): cache_entries=%d cold=%.1f ms warm_med=%.1f ms cold_exit=%d"
+                         (count warm-cache-files) (:ms warm-cold) warm-med-ms (:exit warm-cold)))
+        (when (and (zero? (:exit stock-pseudo)) (zero? (:exit disp-pseudo)) (zero? (:exit union-pseudo)) (zero? (:exit opt-pseudo)))
           (check! (= 1 (strip-fn-defs stock-pseudo-txt "countSite")) "Expected rt$countSite call site == 1 in stock pseudo-names JS")
           (check! (zero? (strip-fn-defs stock-pseudo-txt "bufToVector")) "Expected rt$bufToVector call site == 0 in stock pseudo-names JS")
           (check! (zero? (strip-fn-defs disp-pseudo-txt "countSite")) "Expected rt$countSite call site == 0 in dispatch-only pseudo-names JS")
           (check! (zero? (strip-fn-defs disp-pseudo-txt "bufToVector")) "Expected rt$bufToVector call site == 0 in dispatch-only pseudo-names JS")
           (check! (zero? (strip-fn-defs disp-pseudo-txt "bufFiltervInPlace")) "Expected rt$bufFiltervInPlace call site == 0 in dispatch-only pseudo-names JS")
+          (check! (= 1 (strip-fn-defs union-pseudo-txt "countSite")) "Expected rt$countSite call site == 1 in per-key-union pseudo-names JS")
           (check! (zero? (strip-fn-defs opt-pseudo-txt "countSite")) "Expected rt$countSite call site == 0 in katamari opt pseudo-names JS")
           (check! (>= (strip-fn-defs opt-pseudo-txt "bufToVector") 1) "Expected rt$bufToVector call site >= 1 in katamari opt pseudo-names JS")
           (check! (>= (strip-fn-defs opt-pseudo-txt "bufFiltervInPlace") 1) "Expected rt$bufFiltervInPlace call site >= 1 in katamari opt pseudo-names JS")
           (check! (>= (strip-fn-defs opt-pseudo-txt "bufMapv") 1) "Expected rt$bufMapv call site >= 1 in katamari opt pseudo-names JS"))
-        (when (and (zero? (:exit stock-c)) (zero? (:exit disp-c)) (zero? (:exit opt-c)))
+        (when (and (zero? (:exit stock-c)) (zero? (:exit disp-c)) (zero? (:exit union-c)) (zero? (:exit opt-c)))
           (spit driver-js
                 "import fs from 'node:fs';
 import { performance } from 'node:perf_hooks';
@@ -303,13 +387,16 @@ console.log(JSON.stringify({
 }));")
           (let [s-run (sh-ms "node" "--expose-gc" driver-js stock-js)
                 d-run (sh-ms "node" "--expose-gc" driver-js disp-js)
+                u-run (sh-ms "node" "--expose-gc" driver-js union-js)
                 o-run (sh-ms "node" "--expose-gc" driver-js opt-js)]
-            (println (format "  Node 32-elem (2000x): stock=%s (exit %d) | dispatch-only=%s (exit %d) | opt=%s (exit %d)"
+            (println (format "  Node 32-elem (2000x): stock=%s (exit %d) | dispatch-only=%s (exit %d) | per-key-union=%s (exit %d) | opt=%s (exit %d)"
                              (str/trim (:out s-run)) (:exit s-run)
                              (str/trim (:out d-run)) (:exit d-run)
+                             (str/trim (:out u-run)) (:exit u-run)
                              (str/trim (:out o-run)) (:exit o-run)))
             (check! (zero? (:exit s-run)) (str "stock Node run failed: " (:err s-run)))
             (check! (zero? (:exit d-run)) (str "dispatch-only Node run failed: " (:err d-run)))
+            (check! (zero? (:exit u-run)) (str "per-key-union Node run failed: " (:err u-run)))
             (check! (zero? (:exit o-run)) (str "opt Node run failed: " (:err o-run))))))
       (finally
         (fs/delete-tree tmp)))))
@@ -331,17 +418,23 @@ console.log(JSON.stringify({
   (set! js/__ktBench (fn [] (reduce + 0 (count-invoke-args big-nodes)))))"))]
     (try
       (spit src-file bench-src)
-      (let [stock-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file)
+      (let [noinf-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-infer" src-file)
+            stock-c (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" "--no-katamari-opt" src-file)
             opt-c   (sh-ms lcljs-bin "debug" "compile" "--optimize" "advanced" src-file)
+            noinf-txt (if (zero? (:exit noinf-c)) (:out noinf-c) "")
             stock-txt (if (zero? (:exit stock-c)) (:out stock-c) "")
             opt-txt   (if (zero? (:exit opt-c)) (:out opt-c) "")]
+        (check! (zero? (:exit noinf-c)) (str "ir visitor no-infer compile failed: " (:err noinf-c)))
         (check! (zero? (:exit stock-c)) (str "ir visitor stock compile failed: " (:err stock-c)))
         (check! (zero? (:exit opt-c)) (str "ir visitor opt compile failed: " (:err opt-c)))
+        (check! (= noinf-txt stock-txt) "ir visitor --no-katamari-infer JS did not match --no-katamari-opt byte-for-byte")
         (when (zero? (:exit stock-c)) (spit stock-js stock-txt))
         (when (zero? (:exit opt-c)) (spit opt-js opt-txt))
-        (println (format "  stock (--no-katamari-opt): exit=%d compile=%.1f ms js=%d bytes"
+        (println (format "  no-infer (--no-katamari-infer): exit=%d compile=%.1f ms js=%d bytes eq_no_opt=%s"
+                         (:exit noinf-c) (:ms noinf-c) (count noinf-txt) (= noinf-txt stock-txt)))
+        (println (format "  stock (--no-katamari-opt):      exit=%d compile=%.1f ms js=%d bytes"
                          (:exit stock-c) (:ms stock-c) (count stock-txt)))
-        (println (format "  katamari opt:              exit=%d compile=%.1f ms js=%d bytes"
+        (println (format "  katamari opt:                   exit=%d compile=%.1f ms js=%d bytes"
                          (:exit opt-c) (:ms opt-c) (count opt-txt)))
         (when (and (zero? (:exit stock-c)) (zero? (:exit opt-c)))
           (spit driver-js
@@ -382,11 +475,40 @@ console.log(JSON.stringify({ out: globalThis.__ktOut, bench: benchOut, median_ms
       (finally
         (fs/delete-tree tmp)))))
 
+(defn run-blood-jolt-tier2-section []
+  (println "\n=== 5. Blood Jolt Tier 2 entry_kw_facts Probe ===")
+  (let [tmp (str (fs/create-temp-dir {:prefix "kt-t2-"}))
+        src-file (str (fs/path tmp "t2.clj"))
+        src "(ns kt.tier2.probe (:require [katamari.types :as t]))
+(t/def Rec [:map [:n :int]])
+(defn step {::t/sig [:-> Rec :int]} [r] (+ (:n r) 1))
+(let [r {:n 41}
+      s (loop [i 0 acc 0] (if (< i 50000) (recur (inc i) (+ acc (step r))) acc))
+      bad (try (step {:n \"bad\"}) (catch Exception _ :rejected))]
+  (prn [s bad]))"]
+    (try
+      (spit src-file src)
+      (let [t2-on  (sh-ms {:extra-env {"JOLT_TIER2_THRESHOLD" "1"}} jolt-bin src-file)
+            t2-off (sh-ms jolt-bin "--no-tier2" src-file)]
+        (println (format "  Tier 2 (threshold=1): out=%s (exit %d, %.1f ms)"
+                         (str/trim (:out t2-on)) (:exit t2-on) (:ms t2-on)))
+        (println (format "  Tier 2 (--no-tier2):  out=%s (exit %d, %.1f ms)"
+                         (str/trim (:out t2-off)) (:exit t2-off) (:ms t2-off)))
+        (check! (zero? (:exit t2-on)) (str "Tier 2 run failed: " (:err t2-on)))
+        (check! (zero? (:exit t2-off)) (str "No-Tier-2 run failed: " (:err t2-off)))
+        (check! (= (str/trim (:out t2-on)) "[2100000 :rejected]")
+                (str "Unexpected Tier 2 output: " (str/trim (:out t2-on))))
+        (check! (= (str/trim (:out t2-on)) (str/trim (:out t2-off)))
+                "Tier 2 vs --no-tier2 output mismatch"))
+      (finally
+        (fs/delete-tree tmp)))))
+
 (defn -main []
   (run-jvm-interop-section)
   (run-shared-contracts-section)
   (run-light-cljs-matrix)
   (run-ir-visitor-matrix)
+  (run-blood-jolt-tier2-section)
   (when (seq @failures)
     (binding [*out* *err*]
       (println (format "\nBENCHMARK VERIFICATION FAILED (%d checks)" (count @failures))))

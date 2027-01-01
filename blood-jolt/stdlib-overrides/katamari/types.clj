@@ -78,6 +78,9 @@
   (or (instance? clojure.lang.PersistentVector x)
       (instance? clojure.lang.MapEntry x)))
 
+(defn- builtin-set? [x]
+  (instance? clojure.lang.PersistentHashSet x))
+
 (defn- strict-scalar-eq? [expected x]
   (cond
     (nil? expected) (nil? x)
@@ -231,11 +234,14 @@
         (if-not (set? x)
           (mk-err path schema x "expected set")
           (let [eschema (nth schema 1)]
-            (loop [xs (seq x) i 0]
-              (when xs
-                (if-let [e (first-error-in reg eschema (first xs) (conj path i) #{})]
-                  e
-                  (recur (next xs) (inc i)))))))
+            (if (and (not (builtin-set? x))
+                     (not (or (= eschema :any) (= eschema :infer) (= eschema 'any?))))
+              (mk-err path schema x "custom set implementation not supported for constrained :set schema")
+              (loop [xs (seq x) i 0]
+                (when xs
+                  (if-let [e (first-error-in reg eschema (first xs) (conj path i) #{})]
+                    e
+                    (recur (next xs) (inc i))))))))
 
         :sequential
         (if-not (sequential? x)

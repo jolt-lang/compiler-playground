@@ -223,6 +223,8 @@ pub struct StringBuilderData {
     pub chars: Vec<u32>
     pub cap: u32
     pub buf_gen: u64
+    pub detached_gen: u64
+    pub detached_chars: Vec<u32>
 }
 
 // A NIO view keeps its array representative alive even after the array's
@@ -7248,12 +7250,39 @@ priv fn sb_grow_cap(cur_cap: u32, needed: u32) -> u32 {
     if doubled >= needed { doubled } else { needed }
 }
 
-priv fn sb_grow_cap_gen(mut heap: jolt.vm.heap.Heap, u: u64, needed: u32) {
+pub fn sb_grow_cap_gen(mut heap: jolt.vm.heap.Heap, u: u64, needed: u32) {
     let old_cap = heap.nio.string_builders[u].cap
     let new_cap = sb_grow_cap(old_cap, needed)
     if new_cap != old_cap {
+        if heap.nio.string_builders[u].detached_gen != 0u64
+            && heap.nio.string_builders[u].buf_gen == heap.nio.string_builders[u].detached_gen
+        {
+            let snap: Vec<u32> = Vec.with_capacity(heap.nio.string_builders[u].chars.len())
+            for ch in heap.nio.string_builders[u].chars { snap.push(ch) }
+            heap.nio.string_builders[u].detached_chars = move snap
+        }
         heap.nio.string_builders[u].cap = new_cap
         heap.nio.string_builders[u].buf_gen += 1u64
+    }
+}
+
+pub fn sb_begin_reentrant(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVal) -> Result<(u64, u32), str> {
+    let u = sb_get_idx(heap, sb_val)?
+    let g = if heap.nio.string_builders[u].buf_gen == 0u64 {
+        heap.nio.string_builders[u].buf_gen = 1u64
+        1u64
+    } else {
+        heap.nio.string_builders[u].buf_gen
+    }
+    heap.nio.string_builders[u].detached_gen = g
+    heap.nio.string_builders[u].detached_chars.clear()
+    .Ok((g, heap.nio.string_builders[u].cap))
+}
+
+pub fn sb_end_reentrant_cleanup(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVal) {
+    if sb_get_idx(heap, sb_val) is .Ok(u) {
+        heap.nio.string_builders[u].detached_gen = 0u64
+        heap.nio.string_builders[u].detached_chars.clear()
     }
 }
 
@@ -7261,7 +7290,7 @@ pub fn sb_new(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, init: str, is_bu
     let chars: Vec<u32> = []
     jolt.vm.intern.push_str_utf16_units(mut chars, init)
     let cap = (chars.len() + 16).to_u32()
-    let pidx = alloc_string_builder_slot(mut heap, mut store, StringBuilderData { chars: move chars, cap, buf_gen: 0u64 })
+    let pidx = alloc_string_builder_slot(mut heap, mut store, StringBuilderData { chars: move chars, cap, buf_gen: 0u64, detached_gen: 0u64, detached_chars: [] })
     let cid = if is_buffer { jolt.rt.jvm_classes.CLS_STRING_BUFFER } else { jolt.rt.jvm_classes.CLS_STRING_BUILDER }
     let kind = if is_buffer { JVM_KIND_STRING_BUFFER } else { JVM_KIND_STRING_BUILDER }
     alloc_jvm_obj(mut heap, cid, kind, pidx)
@@ -7271,7 +7300,7 @@ pub fn sb_new_with_cap(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, cap: i6
     if cap < 0 {
         return .Err("NegativeArraySizeException: $cap")
     }
-    let pidx = alloc_string_builder_slot(mut heap, mut store, StringBuilderData { chars: [], cap: cap.to_u32(), buf_gen: 0u64 })
+    let pidx = alloc_string_builder_slot(mut heap, mut store, StringBuilderData { chars: [], cap: cap.to_u32(), buf_gen: 0u64, detached_gen: 0u64, detached_chars: [] })
     let cid = if is_buffer { jolt.rt.jvm_classes.CLS_STRING_BUFFER } else { jolt.rt.jvm_classes.CLS_STRING_BUILDER }
     let kind = if is_buffer { JVM_KIND_STRING_BUFFER } else { JVM_KIND_STRING_BUILDER }
     .Ok(alloc_jvm_obj(mut heap, cid, kind, pidx))
@@ -7356,9 +7385,12 @@ pub fn sb_finalize_reify_append(
     let u = sb_get_idx(heap, sb_val)?
     let final_len = old_len + written.len()
     if heap.nio.string_builders[u].buf_gen != saved_gen {
+        let detached = std.mem.replace(mut heap.nio.string_builders[u].detached_chars, [])
+        heap.nio.string_builders[u].detached_gen = 0u64
+        let src_prefix = if !detached.is_empty() { detached.view_of() } else { saved_prefix }
         let rebuilt: Vec<u32> = Vec.with_capacity(final_len)
         for idx in 0..old_len {
-            let unit = if idx < saved_prefix.len() { saved_prefix[idx] } else { 0u32 }
+            let unit = if idx < src_prefix.len() { src_prefix[idx] } else { 0u32 }
             rebuilt.push(unit)
         }
         for unit in written {
@@ -7369,6 +7401,8 @@ pub fn sb_finalize_reify_append(
         heap.nio.string_builders[u].buf_gen += 1u64
         return .Ok(())
     }
+    heap.nio.string_builders[u].detached_gen = 0u64
+    heap.nio.string_builders[u].detached_chars.clear()
     let cur_len = heap.nio.string_builders[u].chars.len()
     if cur_len > final_len {
         heap.nio.string_builders[u].chars.truncate(final_len)
@@ -7435,17 +7469,64 @@ pub fn sb_prepare_insert_shift_keep_len(
 pub fn sb_finish_insert_keep_len(
     mut heap: jolt.vm.heap.Heap,
     sb_val: jolt.vm.value.JVal,
+    saved_gen: u64,
+    saved_cap: u32,
     old_len: u64,
+    dst_u: u64,
+    written: [u32],
     shifted: [u32]
 ) -> Result<(), str> {
     let u = sb_get_idx(heap, sb_val)?
-    if old_len < shifted.len() {
-        let i = old_len
-        while i < shifted.len() {
-            heap.nio.string_builders[u].chars.push(shifted[i])
-            i += 1
+    let total_u = shifted.len()
+    if heap.nio.string_builders[u].buf_gen != saved_gen {
+        let detached = std.mem.replace(mut heap.nio.string_builders[u].detached_chars, [])
+        heap.nio.string_builders[u].detached_gen = 0u64
+        let rebuilt: Vec<u32> = Vec.with_capacity(total_u)
+        let w_end = dst_u + written.len()
+        for idx in 0..total_u {
+            let unit: u32 = if idx >= dst_u && idx < w_end {
+                written[idx - dst_u]
+            } else if idx < old_len && idx < detached.len() {
+                detached[idx]
+            } else {
+                shifted[idx]
+            }
+            rebuilt.push(unit)
         }
+        heap.nio.string_builders[u].chars = move rebuilt
+        heap.nio.string_builders[u].cap = saved_cap
+        heap.nio.string_builders[u].buf_gen += 1u64
+        return .Ok(())
     }
+    heap.nio.string_builders[u].detached_gen = 0u64
+    heap.nio.string_builders[u].detached_chars.clear()
+    let cur_len = heap.nio.string_builders[u].chars.len()
+    let wi: u64 = 0u64
+    while wi < written.len() {
+        let pos = dst_u + wi
+        if pos < heap.nio.string_builders[u].chars.len() {
+            heap.nio.string_builders[u].chars[pos] = written[wi]
+        } else {
+            while heap.nio.string_builders[u].chars.len() < pos {
+                let fill_i = heap.nio.string_builders[u].chars.len()
+                let fv = if fill_i < total_u { shifted[fill_i] } else { 0u32 }
+                heap.nio.string_builders[u].chars.push(fv)
+            }
+            heap.nio.string_builders[u].chars.push(written[wi])
+        }
+        wi += 1u64
+    }
+    let now_len = heap.nio.string_builders[u].chars.len()
+    if now_len < total_u {
+        let i = now_len
+        while i < total_u {
+            heap.nio.string_builders[u].chars.push(shifted[i])
+            i += 1u64
+        }
+    } else if now_len > total_u {
+        heap.nio.string_builders[u].chars.truncate(total_u)
+    }
+    let _ = cur_len
     let need = heap.nio.string_builders[u].chars.len().to_u32()
     sb_grow_cap_gen(mut heap, u, need)
     .Ok(())
@@ -7454,6 +7535,9 @@ pub fn sb_finish_insert_keep_len(
 pub fn sb_repeat_codepoint(mut heap: jolt.vm.heap.Heap, sb_val: jolt.vm.value.JVal, cp: i64, count: i64) -> Result<jolt.vm.value.JVal, str> {
     if count < 0 {
         return .Err("IllegalArgumentException: count is negative: $count")
+    }
+    if count == 0 {
+        return .Ok(sb_val)
     }
     if cp < 0 || cp > 0x10_ffff {
         return .Err("IllegalArgumentException: Not a valid Unicode code point: $cp")

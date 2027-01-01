@@ -69,6 +69,7 @@ pub struct KatamariInteractiveState {
     pub register_escaped: bool
     pub mutated_vars: Set<str> = Set.new()
     pub var_versions: Map<str, u64> = Map.new()
+    pub map_field_elem_names: Map<str, Map<str, str>> = Map.new()
 }
 
 pub fn KatamariInteractiveState.new() -> KatamariInteractiveState {
@@ -79,7 +80,8 @@ pub fn KatamariInteractiveState.new() -> KatamariInteractiveState {
         fn_check_deps: Map.new(),
         register_escaped: false,
         mutated_vars: Set.new(),
-        var_versions: Map.new()
+        var_versions: Map.new(),
+        map_field_elem_names: Map.new()
     }
 }
 
@@ -384,7 +386,10 @@ priv fn katamari_validator_helpers() -> Vec<str> {
         "explain-mismatch-in", "explain-mismatch", "mismatch",
         "parse-int-opts", "explain-map-entries", "explain-seq-items",
         "explain-vector-schema", "explain-vector-form", "explain-map-schema",
-        "builtin-vector?", "key-name", "registry", "snapshot-registry"
+        "strict-scalar-eq?", "count-own-proto-markers", "has-proto-marker?",
+        "mutable-array-seq?", "builtin-map?", "builtin-vector?",
+        "builtin-sequential?", "builtin-set?",
+        "key-name", "lookup", "resolve-ref", "registry", "snapshot-registry"
     ]
 }
 
@@ -1949,7 +1954,7 @@ priv struct AnalysisCtx {
     explains: Vec<katamari.types.explain.ExplainReport>
     inlining_depth: u32
     fn_body_depth: u32 = 0
-    try_depth: u32 = 0
+    caught_exc_mask: u32 = 0u32
     fn_schema_writes: Map<light_cljs.ir.GlobalId, Vec<SchemaWrite>> = Map.new()
     escaped_writes: Vec<SchemaWrite> = []
     var_schemas: Map<str, katamari.types.schema.Schema> = Map.new()
@@ -2545,6 +2550,9 @@ priv fn apply_pred_to_val(
     pred: katamari.types.domain.PredSummary,
     arg_val: katamari.types.domain.ValId
 ) -> (katamari.types.domain.ValId, katamari.types.domain.ValId) {
+    if !ctx.inf.facts().core_protocols_intact() {
+        return (arg_val, arg_val)
+    }
     match pred {
         .SchemaPred { schema_name, exact_neg, .. } => apply_schema_pred(mut ctx, arg_val, schema_name, exact_neg)
         _ => katamari.types.domain.apply_pred_summary(mut ctx.arena, pred, arg_val)
@@ -2906,18 +2914,47 @@ priv fn format_producer_label(prog: light_cljs.ir.Program, origin: Option<katama
     }
 }
 
+const CLJS_EXC_ERROR: u32 = 1u32
+const CLJS_EXC_TYPE: u32 = 2u32
+const CLJS_EXC_ALL: u32 = 3u32
+
+priv fn cljs_catch_exc_mask(prog: light_cljs.ir.Program, cls_opt: Option<light_cljs.ir.ExprId>) -> u32 {
+    let .Some(ce_in) = cls_opt else { return CLJS_EXC_ALL }
+    let ce = unwrap_meta_do(prog, ce_in)
+    match prog.exprs[ce.index].kind {
+        .Keyword(kid) => if named_literal_str(prog, kid, true) == ":default" { CLJS_EXC_ALL } else { 0u32 }
+        .Global(g) => match prog.globals[g.index].name {
+            "Error" | "Object" => CLJS_EXC_ALL
+            "TypeError" => CLJS_EXC_TYPE
+            _ => 0u32
+        }
+        .Property { property, .. } => match prog.extra_str(property) {
+            "Error" | "Object" => CLJS_EXC_ALL
+            "TypeError" => CLJS_EXC_TYPE
+            _ => 0u32
+        }
+        .Symbol(sid) => match named_literal_str(prog, sid, false) {
+            "Error" | "js/Error" | "Object" | "js/Object" => CLJS_EXC_ALL
+            "TypeError" | "js/TypeError" => CLJS_EXC_TYPE
+            _ => 0u32
+        }
+        _ => 0u32
+    }
+}
+
 priv fn check_sig_operand(
     mut ctx: AnalysisCtx,
     call_id: light_cljs.ir.ExprId,
     op_name: str,
     expected: str,
     actual_val: katamari.types.domain.ValId,
-    valid_mask: u32
+    valid_mask: u32,
+    req_exc_mask: u32
 ) {
     let b = ctx.arena.nodes[actual_val.index.to_u64()].bits.bits
     let bad = b & (valid_mask ^ 0xFFFF_FFFFu32)
-    if b != 0u32 && b != katamari.types.domain.BIT_ANY && bad != 0u32 {
-        emit_sig_operand_error(mut ctx, call_id, op_name, expected, actual_val)
+    if b != 0u32 && bad != 0u32 {
+        emit_sig_operand_error(mut ctx, call_id, op_name, expected, actual_val, req_exc_mask)
     }
 }
 
@@ -2960,9 +2997,10 @@ priv fn emit_sig_operand_error(
     call_id: light_cljs.ir.ExprId,
     op_name: str,
     expected: str,
-    actual_val: katamari.types.domain.ValId
+    actual_val: katamari.types.domain.ValId,
+    req_exc_mask: u32
 ) {
-    if !ctx.final_pass || ctx.enclosing_sig_ret.is_none() || ctx.try_depth != 0u32 { return }
+    if !ctx.final_pass || ctx.enclosing_sig_ret.is_none() || (ctx.caught_exc_mask & req_exc_mask) == req_exc_mask { return }
     if katamari.types.domain.is_never(ctx.arena, actual_val) { return }
     push_diag_unique(mut ctx, KatamariDiagnostic {
         kind: .CheckFailed,
@@ -4265,10 +4303,14 @@ priv fn eval_expr(
                 filter_registry_entries(ctx.registry.entries.view_of(), b_writes.view_of())
             }
             let branch_regs: Vec<Vec<katamari.types.schema.SchemaEntry>> = [snapshot_registry_entries(ctx.registry)]
-            let has_catches = !td.catches.is_empty()
-            if has_catches { ctx.try_depth += 1u32 }
+            let saved_caught = ctx.caught_exc_mask
+            let try_exc: u32 = 0u32
+            for ci in 0..td.catches.len() {
+                try_exc = try_exc | cljs_catch_exc_mask(ctx.prog, td.catches[ci].class)
+            }
+            ctx.caught_exc_mask = saved_caught | try_exc
             let acc = eval_expr(mut ctx, mut env, td.body)
-            if has_catches { ctx.try_depth -= 1u32 }
+            ctx.caught_exc_mask = saved_caught
             branch_regs.push(snapshot_registry_entries(ctx.registry))
             for ci in 0..td.catches.len() {
                 restore_registry_entries(mut ctx.registry, catch_entry_reg.view_of())
@@ -4439,6 +4481,9 @@ priv fn eval_call(
             let recv_val = eval_expr(mut ctx, mut env, args[0])
             let has_def = args.len() == 2
             let def_val = if has_def { eval_expr(mut ctx, mut env, args[1]) } else { ctx.arena.nil_id }
+            if !facts.core_protocols_intact() {
+                return ctx.arena.any_id
+            }
             if ctx.final_pass && !has_def {
                 emit_missing_key_diag(mut ctx, call_id, args[0], recv_val, key)
             }
@@ -4446,7 +4491,16 @@ priv fn eval_call(
             // If receiver has a registered schema ref and field is [:vector Line], propagate elem schema name.
             if prog_local_id(ctx.prog, args[0]) is .Some(lid) {
                 if env.schema_names.get_view(lid) is .Some(sn) {
-                    if ctx.registry.resolve_ref(sn) is .Some(.Map { fields, .. }) {
+                    let elem_nm_opt: Option<str> = match ctx.map_field_elem_names.get_view(sn) {
+                        .Some(fmap) => match fmap.get_view(key) {
+                            .Some(en) => .Some(en.to_owned())
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    if elem_nm_opt is .Some(en) {
+                        ctx.expr_elem_schema.insert(call_id, en)
+                    } else if ctx.registry.resolve_ref(sn) is .Some(.Map { fields, .. }) {
                         for f in fields {
                             if f.key == key {
                                 if f.schema is .Vector { elem, .. } {
@@ -4477,6 +4531,12 @@ priv fn eval_call(
                 _ => ()
             }
             match core {
+                .Str => {
+                    for i in 0..args.len() {
+                        let _ = eval_expr(mut ctx, mut env, args[i])
+                    }
+                    return ctx.arena.string_id
+                }
                 .Get if args.len() == 2 || args.len() == 3 => {
                     let recv_val = eval_expr(mut ctx, mut env, args[0])
                     let _ = eval_expr(mut ctx, mut env, args[1])
@@ -4486,6 +4546,15 @@ priv fn eval_call(
                         if ctx.final_pass && !has_def {
                             emit_missing_key_diag(mut ctx, call_id, args[0], recv_val, key)
                         }
+                        if prog_local_id(ctx.prog, args[0]) is .Some(lid) {
+                            if env.schema_names.get_view(lid) is .Some(sn) {
+                                if ctx.map_field_elem_names.get_view(sn) is .Some(fmap) {
+                                    if fmap.get_view(key) is .Some(en) {
+                                        ctx.expr_elem_schema.insert(call_id, en.to_owned())
+                                    }
+                                }
+                            }
+                        }
                         return eval_key_lookup_val(mut ctx.arena, recv_val, key, has_def, def_val)
                     }
                     return ctx.arena.any_id
@@ -4493,12 +4562,16 @@ priv fn eval_call(
                 .Assoc if args.len() >= 3 && (args.len() % 2) == 1 => {
                     let cur = eval_expr(mut ctx, mut env, args[0])
                     let assoc_ok_mask = katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_MAP | katamari.types.domain.BIT_VECTOR | katamari.types.domain.BIT_RECORD | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
-                    check_sig_operand(mut ctx, call_id, "assoc", "associative or nil", cur, assoc_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "assoc", "associative or nil", cur, assoc_ok_mask, CLJS_EXC_ERROR)
                     let i: u64 = 1
                     while i + 1 < args.len() {
-                        let _ = eval_expr(mut ctx, mut env, args[i])
+                        let kv = eval_expr(mut ctx, mut env, args[i])
                         let vv = eval_expr(mut ctx, mut env, args[i + 1])
                         let cv = ctx.arena.nodes[cur.index.to_u64()].clone_val()
+                        if (cv.bits.bits & katamari.types.domain.BIT_VECTOR) != 0u32 {
+                            let vec_key_mask = katamari.types.domain.BIT_INT | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
+                            check_sig_operand(mut ctx, call_id, "assoc (vector key)", "int", kv, vec_key_mask, CLJS_EXC_ERROR)
+                        }
                         if cv.bits.bits == katamari.types.domain.BIT_MAP {
                             if !cv.builtin_coll {
                                 cur = ctx.arena.bits_val(katamari.types.domain.TypeBits.map())
@@ -4542,7 +4615,7 @@ priv fn eval_call(
                 .Dissoc if args.len() >= 2 => {
                     let cur = eval_expr(mut ctx, mut env, args[0])
                     let dissoc_ok_mask = katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_MAP | katamari.types.domain.BIT_RECORD | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
-                    check_sig_operand(mut ctx, call_id, "dissoc", "map or nil", cur, dissoc_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "dissoc", "map or nil", cur, dissoc_ok_mask, CLJS_EXC_ERROR)
                     for i in 1..args.len() {
                         let _ = eval_expr(mut ctx, mut env, args[i])
                         let cv = ctx.arena.nodes[cur.index.to_u64()].clone_val()
@@ -4604,7 +4677,7 @@ priv fn eval_call(
                     let av = eval_expr(mut ctx, mut env, args[0])
                     let node = ctx.arena.nodes[av.index.to_u64()]
                     let countable_ok_mask = katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_STRING | katamari.types.domain.COLL_MASK | katamari.types.domain.BIT_RECORD | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST | katamari.types.domain.BIT_FN
-                    check_sig_operand(mut ctx, call_id, "count", "countable or nil", av, countable_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "count", "countable or nil", av, countable_ok_mask, CLJS_EXC_ERROR)
                     if ctx.final_pass && katamari.types.explain.warn_category_enabled(ctx.enclosing_warn_mask, katamari.types.explain.WARN_GENERIC_DISPATCH) {
                         let b = node.bits.bits
                         if b != katamari.types.domain.BIT_STRING && b != katamari.types.domain.BIT_VECTOR {
@@ -4639,7 +4712,7 @@ priv fn eval_call(
                     let node = ctx.arena.nodes[av.index.to_u64()]
                     let b = node.bits.bits
                     let seqable_ok_mask = katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_STRING | katamari.types.domain.COLL_MASK | katamari.types.domain.BIT_RECORD | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST | katamari.types.domain.BIT_FN
-                    check_sig_operand(mut ctx, call_id, "first", "seqable or nil", av, seqable_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "first", "seqable or nil", av, seqable_ok_mask, CLJS_EXC_ERROR)
                     let seq_nil = katamari.types.domain.BIT_VECTOR | katamari.types.domain.BIT_LIST | katamari.types.domain.BIT_SEQ | katamari.types.domain.BIT_NIL
                     if (b & seq_nil) != b {
                         return ctx.arena.any_id
@@ -4661,7 +4734,7 @@ priv fn eval_call(
                 .Next | .Rest | .Seq if args.len() == 1 => {
                     let av = eval_expr(mut ctx, mut env, args[0])
                     let seqable_ok_mask = katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_STRING | katamari.types.domain.COLL_MASK | katamari.types.domain.BIT_RECORD | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST | katamari.types.domain.BIT_FN
-                    check_sig_operand(mut ctx, call_id, core_fn_dep_name(core), "seqable or nil", av, seqable_ok_mask)
+                    check_sig_operand(mut ctx, call_id, core_fn_dep_name(core), "seqable or nil", av, seqable_ok_mask, CLJS_EXC_ERROR)
                     return ctx.arena.any_id
                 }
                 .Nth if args.len() == 2 || args.len() == 3 => {
@@ -4670,8 +4743,8 @@ priv fn eval_call(
                     let def_v = if args.len() == 3 { eval_expr(mut ctx, mut env, args[2]) } else { ctx.arena.nil_id }
                     let idx_coll_mask = katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_STRING | katamari.types.domain.BIT_VECTOR | katamari.types.domain.BIT_LIST | katamari.types.domain.BIT_SEQ | katamari.types.domain.BIT_RECORD | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST | katamari.types.domain.BIT_FN
                     let num_ok_mask = katamari.types.domain.BIT_NUMBER | katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
-                    check_sig_operand(mut ctx, call_id, "nth", "indexed collection or nil", cv, idx_coll_mask)
-                    check_sig_operand(mut ctx, call_id, "nth", "number", iv, num_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "nth", "indexed collection or nil", cv, idx_coll_mask, CLJS_EXC_ERROR)
+                    check_sig_operand(mut ctx, call_id, "nth", "number", iv, num_ok_mask, CLJS_EXC_ERROR)
                     // Check in-bounds proof for 2-arg (nth xs i).
                     if ctx.final_pass && args.len() == 2 && !ctx.no_katamari_opt
                         && facts.core_protocols_intact() && !facts.replaced(.Nth) && !facts.replaced(.Count) {
@@ -4711,8 +4784,8 @@ priv fn eval_call(
                     let an = ctx.arena.nodes[av.index.to_u64()]
                     let bn = ctx.arena.nodes[bv.index.to_u64()]
                     let num_ok_mask = katamari.types.domain.BIT_NUMBER | katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
-                    check_sig_operand(mut ctx, call_id, "bit-and", "number", av, num_ok_mask)
-                    check_sig_operand(mut ctx, call_id, "bit-and", "number", bv, num_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "bit-and", "number", av, num_ok_mask, CLJS_EXC_ERROR)
+                    check_sig_operand(mut ctx, call_id, "bit-and", "number", bv, num_ok_mask, CLJS_EXC_ERROR)
                     let a_exact_int = an.bits.bits == katamari.types.domain.BIT_INT && an.int_range.known && an.int_range.lo == an.int_range.hi
                     let b_exact_int = bn.bits.bits == katamari.types.domain.BIT_INT && bn.int_range.known && bn.int_range.lo == bn.int_range.hi
                     if b_exact_int {
@@ -4748,7 +4821,7 @@ priv fn eval_call(
                     let av = eval_expr(mut ctx, mut env, args[0])
                     let anode = ctx.arena.nodes[av.index.to_u64()]
                     let num_ok_mask = katamari.types.domain.BIT_NUMBER | katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
-                    check_sig_operand(mut ctx, call_id, "inc", "number", av, num_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "inc", "number", av, num_ok_mask, CLJS_EXC_ERROR)
                     if ctx.final_pass {
                         emit_arith_string_diag(mut ctx, call_id, "inc", args[0], av)
                         if katamari.types.explain.warn_category_enabled(ctx.enclosing_warn_mask, katamari.types.explain.WARN_BOXED_MATH)
@@ -4783,7 +4856,7 @@ priv fn eval_call(
                     let av = eval_expr(mut ctx, mut env, args[0])
                     let anode = ctx.arena.nodes[av.index.to_u64()]
                     let num_ok_mask = katamari.types.domain.BIT_NUMBER | katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
-                    check_sig_operand(mut ctx, call_id, "dec", "number", av, num_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "dec", "number", av, num_ok_mask, CLJS_EXC_ERROR)
                     if ctx.final_pass {
                         emit_arith_string_diag(mut ctx, call_id, "dec", args[0], av)
                         if katamari.types.explain.warn_category_enabled(ctx.enclosing_warn_mask, katamari.types.explain.WARN_BOXED_MATH)
@@ -4813,8 +4886,8 @@ priv fn eval_call(
                     let an = ctx.arena.nodes[av.index.to_u64()]
                     let bn = ctx.arena.nodes[bv.index.to_u64()]
                     let num_ok_mask = katamari.types.domain.BIT_NUMBER | katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
-                    check_sig_operand(mut ctx, call_id, "+", "number", av, num_ok_mask)
-                    check_sig_operand(mut ctx, call_id, "+", "number", bv, num_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "+", "number", av, num_ok_mask, CLJS_EXC_ERROR)
+                    check_sig_operand(mut ctx, call_id, "+", "number", bv, num_ok_mask, CLJS_EXC_ERROR)
                     if ctx.final_pass {
                         emit_arith_string_diag(mut ctx, call_id, "+", args[0], av)
                         emit_arith_string_diag(mut ctx, call_id, "+", args[1], bv)
@@ -4852,8 +4925,8 @@ priv fn eval_call(
                     let an = ctx.arena.nodes[av.index.to_u64()]
                     let bn = ctx.arena.nodes[bv.index.to_u64()]
                     let num_ok_mask = katamari.types.domain.BIT_NUMBER | katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
-                    check_sig_operand(mut ctx, call_id, "-", "number", av, num_ok_mask)
-                    check_sig_operand(mut ctx, call_id, "-", "number", bv, num_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "-", "number", av, num_ok_mask, CLJS_EXC_ERROR)
+                    check_sig_operand(mut ctx, call_id, "-", "number", bv, num_ok_mask, CLJS_EXC_ERROR)
                     if ctx.final_pass {
                         emit_arith_string_diag(mut ctx, call_id, "-", args[0], av)
                         emit_arith_string_diag(mut ctx, call_id, "-", args[1], bv)
@@ -4869,8 +4942,8 @@ priv fn eval_call(
                     let av = eval_expr(mut ctx, mut env, args[0])
                     let bv = eval_expr(mut ctx, mut env, args[1])
                     let num_ok_mask = katamari.types.domain.BIT_NUMBER | katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
-                    check_sig_operand(mut ctx, call_id, "*", "number", av, num_ok_mask)
-                    check_sig_operand(mut ctx, call_id, "*", "number", bv, num_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "*", "number", av, num_ok_mask, CLJS_EXC_ERROR)
+                    check_sig_operand(mut ctx, call_id, "*", "number", bv, num_ok_mask, CLJS_EXC_ERROR)
                     return ctx.arena.bits_val(katamari.types.domain.TypeBits.number())
                 }
                 .Mapv if args.len() == 2 => {
@@ -4878,7 +4951,13 @@ priv fn eval_call(
                     let cb_evaled = eval_cb_expr_prefix(mut ctx, mut env, args[0])
                     let coll_v = eval_expr(mut ctx, mut env, args[1])
                     let seqable_ok_mask = katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_STRING | katamari.types.domain.COLL_MASK | katamari.types.domain.BIT_RECORD | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST | katamari.types.domain.BIT_FN
-                    check_sig_operand(mut ctx, call_id, "mapv", "seqable or nil", coll_v, seqable_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "mapv", "seqable or nil", coll_v, seqable_ok_mask, CLJS_EXC_ERROR)
+                    let cb_cur_chk = unwrap_meta_do(ctx.prog, args[0])
+                    if cb_evaled && check_is_hole_call(ctx.prog, cb_cur_chk).is_none() && args[0].index < ctx.expr_types.len() {
+                        let cb_val = ctx.expr_types[args[0].index]
+                        let callable_mask = katamari.types.domain.BIT_FN | katamari.types.domain.BIT_KEYWORD | katamari.types.domain.BIT_SYMBOL | katamari.types.domain.BIT_MAP | katamari.types.domain.BIT_SET | katamari.types.domain.BIT_VECTOR | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
+                        check_sig_operand(mut ctx, call_id, "mapv (callback)", "callable", cb_val, callable_mask, CLJS_EXC_TYPE)
+                    }
                     let cnode = ctx.arena.nodes[coll_v.index.to_u64()].clone_val()
                     let reduce_trusted = is_reduce_trusted(cnode, facts)
                     let (elem_in, min_len, max_len): (katamari.types.domain.ValId, u64, Option<u64>) = if reduce_trusted {
@@ -5001,7 +5080,13 @@ priv fn eval_call(
                     let cb_evaled = eval_cb_expr_prefix(mut ctx, mut env, args[0])
                     let coll_v = eval_expr(mut ctx, mut env, args[1])
                     let seqable_ok_mask = katamari.types.domain.BIT_NIL | katamari.types.domain.BIT_STRING | katamari.types.domain.COLL_MASK | katamari.types.domain.BIT_RECORD | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST | katamari.types.domain.BIT_FN
-                    check_sig_operand(mut ctx, call_id, "filterv", "seqable or nil", coll_v, seqable_ok_mask)
+                    check_sig_operand(mut ctx, call_id, "filterv", "seqable or nil", coll_v, seqable_ok_mask, CLJS_EXC_ERROR)
+                    let cb_cur_chk = unwrap_meta_do(ctx.prog, args[0])
+                    if cb_evaled && check_is_hole_call(ctx.prog, cb_cur_chk).is_none() && args[0].index < ctx.expr_types.len() {
+                        let cb_val = ctx.expr_types[args[0].index]
+                        let callable_mask = katamari.types.domain.BIT_FN | katamari.types.domain.BIT_KEYWORD | katamari.types.domain.BIT_SYMBOL | katamari.types.domain.BIT_MAP | katamari.types.domain.BIT_SET | katamari.types.domain.BIT_VECTOR | katamari.types.domain.BIT_OBJECT | katamari.types.domain.BIT_HOST
+                        check_sig_operand(mut ctx, call_id, "filterv (callback)", "callable", cb_val, callable_mask, CLJS_EXC_TYPE)
+                    }
                     let cnode = ctx.arena.nodes[coll_v.index.to_u64()].clone_val()
                     let reduce_trusted = is_reduce_trusted(cnode, facts)
                     let cd = if reduce_trusted {
@@ -5473,7 +5558,7 @@ priv fn eval_call(
                 return local_schema_to_valtype(mut ctx.arena, ctx.registry, sc.ret)
             }
             // Apply polymorphic helper summary directly at call site!
-            if !ctx.flow_mutated_globals.contains(g) && ctx.helper_summaries.get_view(g) is .Some(hs) && arg_vals.len() == 1 {
+            if facts.core_protocols_intact() && !ctx.flow_mutated_globals.contains(g) && ctx.helper_summaries.get_view(g) is .Some(hs) && arg_vals.len() == 1 {
                 let hgb = ctx.prog.globals[g.index]
                 let hfq = "${hgb.ns}/${hgb.name}"
                 let hver = lookup_var_version_map(ctx.var_versions, hfq)
@@ -5739,7 +5824,7 @@ priv fn eval_callback_1(
             verify_fn_check_deps(mut ctx, g, ctx.prog.exprs[cb.index].span, ctx.prog.exprs[cb.index].source_index)
         }
         if !ctx.invalidated_globals.contains(g) {
-            if ctx.helper_summaries.get_view(g) is .Some(hs) {
+            if ctx.inf.facts().core_protocols_intact() && ctx.helper_summaries.get_view(g) is .Some(hs) {
                 return katamari.types.domain.apply_helper_summary(mut ctx.arena, hs, arg_val)
             }
             if ctx.global_def_init.lookup(g) is .Some(init_id) {
@@ -7387,9 +7472,24 @@ pub fn wrap_interactive_program_with_schemas(
     }
     let seed_mut: Vec<str> = []
     for mv in ist.mutated_vars.items_view() { seed_mut.push(mv.clone()) }
+    let seed_fnames: Map<str, Map<str, str>> = Map.new()
+    let fnks = ist.map_field_elem_names.keys_view()
+    for fi in 0..fnks.len() {
+        let sk = fnks[fi]
+        if ist.map_field_elem_names.get_view(sk) is .Some(fmap) {
+            let copy: Map<str, str> = Map.new()
+            let fks = fmap.keys_view()
+            for ki in 0..fks.len() {
+                if fmap.get_view(fks[ki]) is .Some(ev) {
+                    copy.insert(fks[ki].clone(), ev.to_owned())
+                }
+            }
+            seed_fnames.insert(sk.clone(), move copy)
+        }
+    }
     let ctx = run_katamari_core(
         move orig, move inf, move closed, move arena, [], true,
-        .Some(move seed), .Some(move seed_vs), .Some(move seed_fw), .Some(move seed_deps), ist.register_escaped, seed_mut.view_of(), .Some(move seed_vers)
+        .Some(move seed), .Some(move seed_vs), .Some(move seed_fw), .Some(move seed_deps), ist.register_escaped, seed_mut.view_of(), .Some(move seed_vers), .Some(move seed_fnames)
     )
     check_sig_contracts(mut ctx)
     let err_opt: Option<str> = .None
@@ -7412,6 +7512,7 @@ pub fn wrap_interactive_program_with_schemas(
     let out_deps = ctx.fn_check_deps
     let out_reg_escaped = ctx.register_escaped
     let out_perm_mut = ctx.permanent_mutated_vars
+    let out_fnames = ctx.map_field_elem_names
     let known_fqns: Set<str> = Set.new()
     for k in out_vs.keys_view() { let _ = known_fqns.insert(k.clone()) }
     for k in ist.var_schemas.keys_view() { let _ = known_fqns.insert(k.clone()) }
@@ -7467,6 +7568,20 @@ pub fn wrap_interactive_program_with_schemas(
     for pm in out_perm_mut.items_view() {
         let _ = ist.mutated_vars.insert(pm.clone())
     }
+    let ofks = out_fnames.keys_view()
+    for fi in 0..ofks.len() {
+        let sk = ofks[fi]
+        if out_fnames.get_view(sk) is .Some(fmap) {
+            let copy: Map<str, str> = Map.new()
+            let fks = fmap.keys_view()
+            for ki in 0..fks.len() {
+                if fmap.get_view(fks[ki]) is .Some(ev) {
+                    copy.insert(fks[ki].clone(), ev.to_owned())
+                }
+            }
+            ist.map_field_elem_names.insert(sk.clone(), move copy)
+        }
+    }
     if !plan.sig_wrappers.is_empty() {
         inject_sig_wrappers(mut prog, wrap_def_init, wrap_sigs, wrap_schema_globals, known_fqns, plan, true)
     }
@@ -7497,7 +7612,7 @@ pub fn check_and_wrap_dev_program(
     let arena = katamari.types.domain.TypeArena.new()
     let ctx = run_katamari_core(
         move orig, move inf, move closed, move arena, [], true,
-        .None, .None, .None, .None, false, [], .None
+        .None, .None, .None, .None, false, [], .None, .None
     )
     check_sig_contracts(mut ctx)
     let has_err = for d in ctx.diagnostics {
@@ -7568,10 +7683,16 @@ priv fn build_explains(mut ctx: AnalysisCtx) {
             }
             light_cljs.program_fragment.push_children_fast(ctx.prog, ctx.prog.exprs[cur.index].kind, mut pending)
         }
-        if has_string_len {
+        if has_string_len && !ctx.no_katamari_opt {
             evidence.push("proven string count -> .length")
         }
-        let op = if has_buf {
+        let op = if ctx.no_katamari_opt {
+            if has_string_len {
+                "standard (rt$$countSite; --no-katamari-opt)"
+            } else {
+                "standard (--no-katamari-opt)"
+            }
+        } else if has_buf {
             if has_string_len {
                 "bufToVector/bufFiltervInPlace/bufMapvInPlace + .length"
             } else {
@@ -7588,10 +7709,14 @@ priv fn build_explains(mut ctx: AnalysisCtx) {
             .Some(rv) => "fn -> ${katamari.types.domain.format(ctx.arena, rv)}"
             .None => katamari.types.domain.format(ctx.arena, gval)
         }
-        let private_storage = has_buf || !ctx.exported_globals.contains(g)
+        let private_storage = (has_buf && !ctx.no_katamari_opt) || !ctx.exported_globals.contains(g)
         let esc_reason = if private_storage { "" } else { "exported or escaping binding" }
         let rem_checks: Vec<str> = []
         let chk_reasons: Vec<str> = []
+        if ctx.no_katamari_opt && has_string_len {
+            rem_checks.push("rt$$countSite (katamari opt disabled)")
+            chk_reasons.push("--no-katamari-opt disabled lowering")
+        }
         if ctx.emit_plan.sig_wrappers.contains(g) {
             rem_checks.push("t/validate! boundary check")
             chk_reasons.push("dynamic or unproved caller")
@@ -7654,7 +7779,8 @@ priv fn run_katamari_core(
     move seed_fn_check_deps: Option<Map<str, Vec<(str, str)>>>,
     init_register_escaped: bool,
     seed_mutated_vars: [str],
-    move seed_var_versions: Option<Map<str, u64>>
+    move seed_var_versions: Option<Map<str, u64>>,
+    move seed_field_elem_names: Option<Map<str, Map<str, str>>>
 ) -> AnalysisCtx {
     let e_len = prog.exprs.len()
     let g_len = prog.globals.len()
@@ -7869,7 +7995,10 @@ priv fn run_katamari_core(
         }
     }
     // Pre-pass 1a: populate var_schemas and declared map->field->elem names from single-def globals.
-    let map_field_elem_names: Map<str, Map<str, str>> = Map.new()
+    let map_field_elem_names: Map<str, Map<str, str>> = match move seed_field_elem_names {
+        .Some(m) => move m
+        .None => Map.new()
+    }
     let empty_mut_vs: Set<light_cljs.ir.GlobalId> = Set.new()
     for _pass in 0..8 {
         let added_any = false
@@ -8155,7 +8284,7 @@ priv fn run_katamari_core(
         explains: [],
         inlining_depth: 0,
         fn_body_depth: 0,
-        try_depth: 0,
+        caught_exc_mask: 0u32,
         fn_schema_writes,
         var_schemas,
         schema_expr_names,
@@ -8322,7 +8451,7 @@ pub fn analyze_pre_simplify(
     let pre_closed = light_cljs.call_shapes_scan.closed_functions(prog, ops, exports)
     let pre_inf = light_cljs.inference.Inference.new(prog, ops, move facts, pre_closed)
     let arena = katamari.types.domain.TypeArena.new()
-    let ctx = run_katamari_core(move prog, move pre_inf, move pre_closed, move arena, exports, true, .None, .None, .None, .None, false, [], .None)
+    let ctx = run_katamari_core(move prog, move pre_inf, move pre_closed, move arena, exports, true, .None, .None, .None, .None, false, [], .None, .None)
     check_sig_contracts(mut ctx)
     let out_prog = ctx.prog
     let out_facts = ctx.inf.into_facts()
@@ -8365,7 +8494,7 @@ pub fn analyze(
         }
         .None => katamari.types.domain.TypeArena.new()
     }
-    let ctx = run_katamari_core(move prog, move inf, move closed, move start_arena, exports, no_katamari_opt, .None, .None, .None, .None, false, [], .None)
+    let ctx = run_katamari_core(move prog, move inf, move closed, move start_arena, exports, no_katamari_opt, .None, .None, .None, .None, false, [], .None, .None)
 
     // Pass 4: private-buffer eager mapv/filterv chains.
     if !no_katamari_opt {
