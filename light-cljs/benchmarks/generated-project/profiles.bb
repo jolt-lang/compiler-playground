@@ -2,8 +2,8 @@
 (ns generated-project.profiles
   "Colorado-hunt-code-style composable workload profiles for generate.bb.
 
-  A full hunt code has 7 positional 2-character segments (14 chars, optional hyphens):
-    M<0-3> D<0-3> B<0-3> P<0-3> U<0-3> G<0-3> R<0-3>
+  The seven calibrated axes and optional type annotation level (hyphens optional):
+    M<0-3> D<0-3> B<0-3> P<0-3> U<0-3> G<0-3> R<0-3> [A<0-3>]
   Example: M2D2B2P2U3G2R3 (or M2-D2-B2-P2-U3-G2-R3).
   Partial codes like M0D3P0U3 override those segments over the calibrated baseline
   M1D1B1P1U1G1R1 (or over --preset NAME when both are supplied).
@@ -14,10 +14,19 @@
   (226.7k SLOC, 1,152 files)."
   (:require [clojure.string :as str]))
 
-(def axis-order [:M :D :B :P :U :G :R])
+(def axis-order [:M :D :B :P :U :G :R :A])
 
 (def axis-meta
-  {:M {:name "Macros"
+  {:A {:name "Type Annotations"
+       :levels {0 {:label "Type Hater"
+                   :desc "No signatures, rely on inference"}
+                1 {:label "Type Microdoser"
+                   :desc "Sign namespace boundaries (~10% of eligible functions)"}
+                2 {:label "Type Respecter"
+                   :desc "Add public APIs and kernels (~50% of eligible functions)"}
+                3 {:label "Type Maxxer"
+                   :desc "Sign all eligible functions, including private helpers"}}}
+   :M {:name "Macros"
        :levels {0 {:label "Macro Hater"
                    :desc "0 custom defmacros, 0 macro namespaces (reitit-core, bb-cli, honeysql)"}
                 1 {:label "Macro Light"
@@ -85,6 +94,10 @@
 
 (def presets
   {"calibrated"        {:code "M1D1B1P1U1G1R1" :desc "Empirical ecosystem median across 100+ CLJS libraries"}
+   "type-hater"          {:code "M1D1B1P1U1G1R1A0" :desc (get-in axis-meta [:A :levels 0 :desc])}
+   "type-microdoser"     {:code "M1D1B1P1U1G1R1A1" :desc (get-in axis-meta [:A :levels 1 :desc])}
+   "type-respecter"      {:code "M1D1B1P1U1G1R1A2" :desc (get-in axis-meta [:A :levels 2 :desc])}
+   "type-maxxer"         {:code "M1D1B1P1U1G1R1A3" :desc (get-in axis-meta [:A :levels 3 :desc])}
    "macro-hater"       {:code "M0D1B2P0U0G1R1" :desc "Zero custom macros, zero protocols/defmethods, idiomatic map/fn code (reitit-core, bb-cli, honeysql)"}
    "macro-maxxer"      {:code "M3D1B1P2U1G2R2" :desc "Heavy codegen, recursive & arity-unrolling macros + macro hub (SCI, persistent-sorted-set, encore)"}
    "data-vegan"        {:code "M1D0B0P2U0G1R0" :desc "Near-zero data literals; scalar, deftype & numeric focus, 0 defmethods (cljs-bean, persistent-sorted-set)"}
@@ -102,7 +115,7 @@
                         :desc "Live watch-mode chaos stream: balanced macros/data/protocols/defmethods + 25 semantic, burst, revert & error-recovery edits"}})
 
 (defn format-code [segments]
-  (apply str (for [k axis-order] (str (name k) (get segments k 1)))))
+  (apply str (for [k axis-order :when (or (not= k :A) (contains? segments :A))] (str (name k) (get segments k 1)))))
 
 (defn parse-code
   "Parse a Colorado-style hunt code string (e.g. \"M2D3B2P2U3G2R3\", \"M2-D3-B2-P2-U3-G2-R3\",
@@ -114,7 +127,7 @@
    (let [cleaned (-> s str/trim str/upper-case (str/replace #"[-_\s]+" ""))]
      (when (or (odd? (count cleaned)) (empty? cleaned))
        (throw (ex-info (str "Invalid hunt code " (pr-str s)
-                            ": expected pairs of [MDBPUGR][0-3], e.g. M2D3B2P2U3G2R3 or M0D3P0U3")
+                            ": expected pairs of [MDBPUGRA][0-3], e.g. M2D3B2P2U3G2R3 or M0D3P0U3")
                        {:code s})))
      (loop [pairs (partition 2 cleaned) seen #{} acc (merge baseline-code base)]
        (if-let [[ch dg] (first pairs)]
@@ -122,7 +135,7 @@
                lvl (- (int dg) (int \0))]
            (when-not (contains? axis-meta axis)
              (throw (ex-info (str "Unknown axis " ch " in hunt code " (pr-str s)
-                                  "; valid axes are M, D, B, P, U, G, R")
+                                  "; valid axes are M, D, B, P, U, G, R, A")
                              {:code s :axis ch})))
            (when-not (<= 0 lvl 3)
              (throw (ex-info (str "Invalid level " dg " for axis " (name axis) " in " (pr-str s)
@@ -217,7 +230,7 @@
          (when (:preset profile) (str " (preset: " (:preset profile) ")"))
          " — "
          (str/join ", "
-                   (for [k axis-order]
+                   (for [k axis-order :when (contains? segs k)]
                      (str (name k) (segs k) "=" (get-in axis-meta [k :levels (segs k) :label])))))))
 
 (defn codes-help []
@@ -226,7 +239,7 @@
    (concat
     ["Colorado-style Workload Hunt Codes (--code / --preset)"
      "======================================================"
-     "Format: M<0-3>D<0-3>B<0-3>P<0-3>U<0-3>G<0-3>R<0-3> (hyphens optional, e.g. M2-D2-B2-P2-U3-G2-R3)."
+     "Format: M<0-3>D<0-3>B<0-3>P<0-3>U<0-3>G<0-3>R<0-3>[A<0-3>] (hyphens optional, e.g. M2-D2-B2-P2-U3-G2-R3)."
      "Partial codes (e.g. --code M0D3P0U3) override those segments over baseline M1D1B1P1U1G1R1"
      "(or over --preset NAME when both are supplied)."
      ""

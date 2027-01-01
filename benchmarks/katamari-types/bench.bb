@@ -5,6 +5,7 @@
 (require '[babashka.fs :as fs]
          '[cheshire.core :as json]
          '[babashka.process :as p]
+         '[clojure.edn :as edn]
          '[clojure.java.io :as io]
          '[clojure.string :as str])
 
@@ -554,6 +555,27 @@
       (finally
         (fs/delete-tree tmp)))))
 
+(defn check-annotation-probe []
+  (fs/with-temp-dir [tmp {:prefix "katamari-probe-test-"}]
+    (let [report (str (fs/path tmp "sites.edn"))
+          script (str (fs/path repo-root "benchmarks/katamari-types/annotations.bb"))]
+      (p/check (p/sh "bb" script "--codes" "A0,A1,A3" "--seeds" "42" "--lines" "1k"
+                     "--isolate" "--out" report))
+      (let [rows (:results (edn/read-string (slurp report)))]
+        (doseq [backend [:blood :light]
+                :let [[control boundaries all] (filter #(= backend (:backend %)) rows)
+                      sites (:isolated all)]]
+          (check! (and (= :accepted (:status control) (:status boundaries))
+                       (= (:checksum control) (:checksum boundaries)))
+                  (str backend " boundary annotations changed the control"))
+          (check! (and (seq sites)
+                       (= (get-in all [:annotations :candidates]) (count sites) (count (set (map :site sites))))
+                       (every? #(case (:status %)
+                                  :accepted (= (:checksum %) (:checksum control))
+                                  :rejected (seq (:first-error %))
+                                  false) sites))
+                  (str backend " missing or invalid individual signature results")))))))
+
 (defn -main []
   (run-jvm-interop-section)
   (check-member-selection)
@@ -562,6 +584,7 @@
   (run-light-cljs-matrix)
   (run-ir-visitor-matrix)
   (run-blood-jolt-tier2-section)
+  (check-annotation-probe)
   (when (seq @failures)
     (binding [*out* *err*]
       (println (format "\nBENCHMARK VERIFICATION FAILED (%d checks)" (count @failures))))

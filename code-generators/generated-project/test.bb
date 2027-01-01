@@ -18,6 +18,8 @@
 (alias 'gen 'generated-project.generate)
 (alias 'features 'generated-project.features)
 (alias 'oracle 'generated-project.oracle)
+(load-file (str (fs/file (fs/parent gen/annotations-file) "annotations_test.bb")))
+(alias 'annotation-tests 'generated-project.annotations-test)
 (alias 'prof 'generated-project.profiles)
 (load-file (str (fs/path kit "profile-sweep.bb")))
 (alias 'sweep 'generated-project.profile-sweep)
@@ -189,12 +191,18 @@
     (assert! (= "M2D2B2P2U3G2R3" (:code (prof/resolve-profile {:preset "spa-penpot"}))) "preset")
     (assert! (= "M0D2B2P2U0G2R3J2" (:code (prof/resolve-profile {:preset "spa-penpot" :code "M0U0J2"}))) "override")
     (assert! (= "M1D1B1P1U1G1R1J2" (:code (prof/resolve-profile {:preset "jolt-fibers"}))) "jolt preset")
-    (assert! (= [:M :D :B :P :U :G :R :J :T :C :S :F :E :V] prof/axis-order)
+    (assert! (= [:M :D :B :P :U :G :R :J :T :C :S :F :E :V :A] prof/axis-order)
              "canonical segment order")
     (assert! (= (set prof/axis-order) (set (keys prof/axis-meta))) "axis inventory")
-    (assert! (= 26 (count prof/presets)) "preset inventory")
+    (assert! (= 30 (count prof/presets)) "preset inventory")
     (assert! (= 8 (count prof/expanded-presets)) "expanded sweep")
     (assert! (empty? (:extensions (prof/resolve-profile {:preset "calibrated"}))) "implicit mix")
+    (assert! (empty? (:extensions (prof/resolve-profile {:code "A3"}))) "A must not enable runtime features")
+    (assert! (annotation-tests/check-levels 2) "annotation levels")
+    (let [p (gen/project (gen/parse-options ["unused" "--code" "A1F0" "--seed" "42" "--lines" "8k"]))
+          roles (get-in p [:annotations :by-role])]
+      (assert! (pos? (:api roles 0)) "A1 can use cross-namespace APIs when F0 unrolls worker runs")
+      (assert! (= #{:api :boundary} (set (keys roles))) "A1 stays at namespace boundaries"))
     (assert! (= {:T 3 :C 3} (:extensions (prof/resolve-profile {:code "c3-t3"}))) "partial override")
     (assert! (= {:T 0 :F 2 :E 1}
                 (:extensions (prof/resolve-profile {:preset "transducer-evangelist" :code "E1-T0"})))
@@ -202,7 +210,7 @@
     (doseq [level (range 4)]
       (let [pairs (map #(str (name %) level) prof/axis-order)
             segs (prof/parse-code (str/join "-" (reverse pairs)))]
-        (assert! (= (apply str pairs) (prof/format-code segs)) "canonical 14-axis code")
+        (assert! (= (apply str pairs) (prof/format-code segs)) "canonical 15-axis code")
         (assert! (every? #(seq (get-in prof/axis-meta [% :levels level :label])) prof/axis-order)
                  "missing level label")))
     (doseq [[preset {:keys [code]}] prof/presets]
@@ -248,7 +256,7 @@
                                   "spa-penpot" "dsl-malli" "engine-datascript"
                                   "jolt-fibers" "jolt-runtime-maxxer"] prof/expanded-presets)
               codes ["T1C1S1F1E1V1" "T2C2S2F2E2V2" "T3-C3" "C0E0J3R3" "T0C3S3E0" "S0F0V3U3"
-                     "C0S0E2F0V2" "C0S0E3J3" "T1F0" "T2F0" "T3F0C3"]]
+                     "C0S0E2F0V2" "C0S0E3J3" "T1F0" "T2F0" "T3F0C3" "A1V2" "A2D3B3" "A3M3" "A3G3"]]
           (println (format "4. End-to-end oracle + AOT-cache parity across %d presets and %d mixed codes..."
                            (count test-presets) (count codes)))
           (doseq [code codes]
@@ -261,16 +269,18 @@
                   ow (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "--workers" "42" "2")))
                   op (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "--pipelines" "42" "2")))]
               (when chez
-                (run-binary-check d chez o1 o2 ow op))
+                (run-binary-check d (reload/chez-command d chez) o1 o2 ow op))
               (when blood
                 (run-binary-check d blood o1 o2 ow op))
               (println (format "   OK %-20s (42,1=%d  7,3=%d  work=%d  pipe=%d)" preset o1 o2 ow op)))))
 
         (println "5. Testing watch-stream semantic mutations & AOT cache invalidation...")
-        (doseq [[preset steps] [["watch-chaos" "8"] ["the-unspeakable" "12"]]
+        (doseq [[preset steps seed] [["watch-chaos" "8" "42"] ["the-unspeakable" "12" "42"]
+                                     ["type-maxxer" "15" "2"]]
                 :let [d (fs/path tmp (str "wstream-" preset))]]
-          (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d) "--seed" "42" "--lines" "3k"
-                 "--preset" preset "--watch-steps" steps "--watch-errors")
+          (apply sh-ok "bb" (str (fs/path kit "generate.bb")) (str d) "--seed" seed "--lines" "3k"
+                 "--preset" preset "--watch-steps" steps "--watch-errors"
+                 (when (= preset "type-maxxer") ["--code" "R3"]))
           (let [cmd (cond-> ["bb" (str (fs/path kit "reload-bench.bb")) (str d) "--watch-stream"]
                       blood (into ["--blood" blood])
                       chez (into ["--chez" chez]))]

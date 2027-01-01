@@ -12,7 +12,7 @@ checks correctness and does not fail on timing ratios.
 ## Quick start
 
 ```sh
-# List all 14 axes and 26 named presets:
+# List all 15 axes and 30 named presets
 bb code-generators/generated-project/generate.bb --list-codes
 
 # Generate a single profiled workload:
@@ -37,7 +37,7 @@ bb code-generators/generated-project/profile-sweep.bb \
 bb code-generators/generated-project/test.bb --chez jolt --blood target/blood-jolt/jolt
 ```
 
-## The 14 hunt-code axes
+## The 15 hunt-code axes
 
 Each pair sets one level from 0 to 3. The order is flexible and hyphens are
 optional. A partial code overrides the chosen preset or the calibrated
@@ -64,6 +64,36 @@ and eight-axis codes retain their original spelling after normalization.
 | `F` | Higher-Order & Call-Shape | Direct-Call Luddite | Lambda Enjoyer | Point-Free Apologist | Closure-Factory Sicko |
 | `E` | Exceptions & Dynamic Scope | Happy-Path Purist | Boundary Catcher | `ex-info` Connoisseur | Stack-Unwind Doomer |
 | `V` | Validation & Spec/Schema | Trust-Me-Bro Purist | `:pre`/`:post` Microdoser | Schema Respecter | Spec Zealot |
+| `A` | Type annotations | Type Hater | Type Microdoser | Type Respecter | Type Maxxer |
+
+### Type annotations
+
+Use the same seed, size and other axes to compare levels. The generator adds
+`::kt/sig` to the rendered definitions after it builds the model. The generated
+bodies, workload graph and oracle stay the same. Omitting `A` keeps old codes
+and presets unchanged. `V` independently controls runtime validation workloads.
+
+| Code | Preset | Signed functions |
+| --- | --- | --- |
+| `A0` | `type-hater` | None |
+| `A1` | `type-microdoser` | Worker and group `run` functions, then APIs called across namespaces, up to about 10% |
+| `A2` | `type-respecter` | About 50%, keeping A1 and prioritizing public APIs and kernels |
+| `A3` | `type-maxxer` | Every eligible definition, including private helpers |
+
+```sh
+bb code-generators/generated-project/profile-sweep.bb --codes A0,A1,A2,A3 --lines 50k --seed 42 --strict
+bb code-generators/generated-project/generate.bb /tmp/typed --code A1V2 --seed 42 --lines 5k
+bb code-generators/generated-project/generate.bb /tmp/edits --code A3R3 --watch-steps 15 --watch-errors
+```
+
+The default `checked` mode selects single fixed-arity integer functions with
+bodies in the [supported subset](../../katamari/benchmarks/annotations.bb).
+Parameters use `:int` and returns use `:infer`. The `:annotations` entry in
+`manifest.edn` lists candidates, eligible definitions and signed counts by role.
+Use the [acceptance probe](../../benchmarks/katamari-types/README.md#annotation-coverage)
+to include arbitrary bodies or require `:int` returns. Those runs can produce
+type errors. The sweeps automatically use `jolt -A:chez` for signed projects
+so only Chez sees the empty metadata namespace. Blood loads Katamari itself.
 
 ### Expanded presets
 

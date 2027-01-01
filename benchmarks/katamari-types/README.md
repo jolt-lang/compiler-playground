@@ -174,6 +174,54 @@ keyword facts with deoptimization snapshots. Multi-value unboxed
 calling conventions and bounds-check elimination across a Blood Jolt
 helper call remain follow-up experiments.
 
+## Annotation coverage
+
+Run the [Jolt](../../code-generators/generated-project/README.md#type-annotations)
+and [light-cljs](../../light-cljs/benchmarks/generated-project/README.md#type-annotations)
+profile sweeps with `--codes A0,A1,A2,A3` to measure the cost of checking more
+functions. Add `A2D3B3`, `A3M3`, `A3G3` or `A3R3` to exercise data-heavy code,
+macros, large namespaces or reloads. Use `--reload` to time the reload plan.
+Jolt also accepts `A1V2`.
+
+Both generators choose sites deterministically from the same seeded program.
+The candidates are worker and group entry points and single fixed-arity
+integer functions in the model. Macros, variadic definitions and multi-arity
+definitions are outside the denominator. The default `checked` mode uses a
+[static subset of operations](../../katamari/benchmarks/annotations.bb) for
+which the checker can establish operand types. It never compiles a project
+to decide which sites to keep. `A1` signs up to a tenth of eligible functions
+at namespace boundaries. `A2` keeps those sites and targets half, prioritizing
+APIs and kernels. Both targets round up. `A3` signs the entire eligible set.
+
+For a separate measure of checker coverage, run the following from the
+repository root after building both CLIs.
+
+```sh
+bb benchmarks/katamari-types/annotations.bb --out /tmp/annotations.edn
+bb benchmarks/katamari-types/annotations.bb --codes A0,A1,A2,A3,A3G3 --seeds 1,7,42 --lines 5k
+bb benchmarks/katamari-types/annotations.bb --backend light --codes A3 --annotation-return int
+bb benchmarks/katamari-types/annotations.bb --codes A3 --isolate --out /tmp/sites.edn
+```
+
+This suite uses `--annotation-mode probe`, so every candidate is eligible
+regardless of its body. The default signature is `[:-> :int :infer]` for a
+unary function. `--annotation-return int` changes the proof required at the
+return without changing selection. Each result counts **whole projects**
+accepted for a given backend and code. Accepted programs must match
+`bb oracle.bb 42 3`. A type rejection records the first diagnostic, while
+crashes, runtime failures and checksum mismatches fail the run. Blood can
+stop at the first rejected form, so diagnostic counts across compilers
+are not comparable. To inspect a rejection, run the corresponding generator
+with the reported seed, size and code plus `--annotation-mode probe` and the
+same return setting. The generated README includes the run commands.
+
+For a finer measure, `--isolate` first removes all signatures while retaining
+the imports and verifies that control. It then restores one signature at a
+time and verifies each successful build against the same oracle. The report
+identifies each site by namespace and function name. Use small projects for
+this mode because it adds a build per signed function. Two signatures that
+work independently can still interact when enabled together.
+
 ## Measuring compilation on larger projects
 
 The [OSS suite](../../light-cljs/benchmarks/oss-apps/README.md) stages pinned

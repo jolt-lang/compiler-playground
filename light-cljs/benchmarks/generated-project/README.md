@@ -115,11 +115,11 @@ ClojureScript applications and isolate specific compiler or runtime bottlenecks,
 pass a composable **Colorado-hunt-code-style** profile string (`--code`) or a
 named preset (`--preset`).
 
-A full hunt code has **7 positional 2-character segments** (14 characters,
-optional hyphens, case-insensitive):
+The seven calibrated segments accept an optional annotation level. Codes
+are case-insensitive and hyphens are optional.
 
 ```text
-M<0-3> D<0-3> B<0-3> P<0-3> U<0-3> G<0-3> R<0-3>
+M<0-3> D<0-3> B<0-3> P<0-3> U<0-3> G<0-3> R<0-3> [A<0-3>]
 ```
 
 Partial codes (e.g. `--code P3U0` or `--code M0D3`) override only those axes on
@@ -127,7 +127,7 @@ top of the empirical baseline `M1D1B1P1U1G1R1`—or on top of `--preset NAME` wh
 both are supplied:
 
 ```sh
-# Print the full axis matrix and all 14 presets:
+# Print the full axis matrix and all 19 presets
 bb benchmarks/generated-project/generate.bb --list-codes
 
 # Generate calibrated presets or custom hunt-code combinations:
@@ -147,7 +147,7 @@ stateless+stateful `transduce` chain (`map`, `filter`, `keep`, `mapcat`,
 also kept active across all behavior levels (`B0`–`B3`), and `watch-stream.bb`
 includes a `:pipeline-value` mutation tier for live-editing these pipelines.
 
-### The 7 Axes
+### The 8 Axes
 
 | Axis | Meaning | `0` | `1` (baseline) | `2` | `3` |
 | --- | --- | --- | --- | --- | --- |
@@ -158,12 +158,40 @@ includes a `:pipeline-value` mutation tier for live-editing these pipelines.
 | **`U`** | Multimethods | **Defmethod Hater**: 0 `defmulti`, 0 `defmethod`, 0 `derive`/`isa?` | **Multimethods Light**: ~55% of workers define a small `defmulti` (2–4 arms) | **Defmethod Respecter**: pervasive per-worker `defmulti` + cross-ns `defmethod`s & `derive` | **Defmethod Maxxer**: shared hub `workload.common/dispatch-visit` accumulating 30–150+ `defmethod` arms across workers + deep `derive` trees |
 | **`G`** | Graph & File Sizes | **Flat Leaf Grid**: depth `<=2`, 0–1 deps/worker, uniform file sizes | **Layered DAG**: depth ~6–10, 2–4 deps/worker, mild 0.6×–1.6× spread | **Heavy-Tail Hub-and-Spoke**: power-law file sizes, central hubs (55% fan-in), deep spine | **Monolith + Wide Façade**: 3×–6× core monoliths (75% fan-in) + wide barrel façades |
 | **`R`** | Reload & State | **Static Pure Batch**: minimal state, no `reload-plan.edn` | **Standard Interactive**: light `defonce`/atom + 5-step `reload-plan.edn` | **Stateful Reactive**: `defonce` registries, `^:dev/before+after-load` hooks + 10-step `reload-plan.edn` | **Extensive Reload Maxxer**: `defonce` + `^:dev/once` + lifecycle hooks + 20-step multi-tier `reload-plan.edn` & `reload-bench.bb` |
+| **`A`** | Type annotations | **Type Hater** | **Type Microdoser** | **Type Respecter** | **Type Maxxer** |
+
+### Type annotations
+
+With a fixed seed and workload, `A0` leaves the calibrated sources unchanged.
+`A1` signs worker and group `run` functions, then APIs called across namespaces,
+up to about 10% of eligible definitions. `A2` keeps those sites and prioritizes public APIs and kernels to reach
+about 50%. `A3` signs all eligible definitions, including private helpers.
+The generator adds `::kt/sig` after building the model, preserving the
+function bodies, workload graph and oracle. Shadow sees an empty
+`katamari.types` namespace on its own classpath.
+
+```sh
+bb benchmarks/generated-project/profile-sweep.bb --light target/light-cljs --codes A0,A1,A2,A3 --lines 50k --seed 42
+bb benchmarks/generated-project/generate.bb /tmp/typed --code A3G3 --lines 5k
+bb benchmarks/generated-project/generate.bb /tmp/edits --code A3R3 --watch-steps 15 --watch-errors
+```
+
+The default `checked` mode selects single fixed-arity integer functions with
+supported bodies. Parameters use `:int` and returns use `:infer`. See
+`:annotations` in `manifest.edn` for candidates, eligible definitions and
+signed counts by role. Use `--annotation-mode probe` to include arbitrary
+candidate bodies or `--annotation-return int` to require integer return
+proofs. Both options can expose type errors.
 
 ### Named Presets (`--preset`)
 
 | Preset | Hunt Code | Real-World Calibration |
 | --- | --- | --- |
 | `calibrated` | `M1D1B1P1U1G1R1` | Empirical ecosystem median across 100+ CLJS libraries |
+| `type-hater` | `M1D1B1P1U1G1R1A0` | Unannotated control |
+| `type-microdoser` | `M1D1B1P1U1G1R1A1` | Boundary signatures |
+| `type-respecter` | `M1D1B1P1U1G1R1A2` | Public APIs and kernels |
+| `type-maxxer` | `M1D1B1P1U1G1R1A3` | All eligible definitions |
 | `macro-hater` | `M0D1B2P0U0G1R1` | Zero custom macros, zero protocols/defmethods (`reitit-core`, `babashka/cli`, `honeysql`) |
 | `macro-maxxer` | `M3D1B1P2U1G2R2` | Heavy codegen, recursive & arity-unrolling macros + macro hub (SCI, `persistent-sorted-set`, `encore`) |
 | `data-vegan` | `M1D0B0P2U0G1R0` | Near-zero data literals; scalar, `deftype` & numeric focus, 0 defmethods (`cljs-bean`, `persistent-sorted-set`) |

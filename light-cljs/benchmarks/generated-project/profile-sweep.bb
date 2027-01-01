@@ -132,6 +132,7 @@
       (fs/delete-tree dir))
     {:label label
      :code hunt-code
+     :annotations (:annotations manifest)
      :loc loc
      :workers (:worker-namespaces manifest)
      :j1-ms (median (map :ms j1-samples))
@@ -151,9 +152,11 @@
                         (:lines opts) (:seed opts) j (:runs opts)))
     (.append sb (format "| Profile | Hunt Code | LOC | Clean `j=1` (ms) | Clean `j=%d` (ms) | Speedup | Peak RSS `j=%d` (MB) | Gzip (KB) | Node 1-iter (ms) | Node /iter (ms) |\n" j j))
     (.append sb "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n")
-    (doseq [{:keys [label code loc j1-ms jN-ms jN-rss-mb gz-kb rt-1-ms rt-iter-ms]} rows]
-      (.append sb (format "| `%s` | `%s` | %,d | %.0f | %.0f | %.2fx | %.1f | %.1f | %.1f | %.2f |\n"
-                          label code loc j1-ms jN-ms (/ j1-ms (max 0.1 jN-ms)) jN-rss-mb gz-kb rt-1-ms rt-iter-ms)))
+    (doseq [{:keys [label code loc j1-ms jN-ms jN-rss-mb gz-kb rt-1-ms rt-iter-ms annotations]} rows
+            :let [code-label (str "`" code "`" (when annotations
+                                            (str " (" (:signed annotations) "/" (:eligible annotations) " signed)")))]]
+      (.append sb (format "| `%s` | %s | %,d | %.0f | %.0f | %.2fx | %.1f | %.1f | %.1f | %.2f |\n"
+                          label code-label loc j1-ms jN-ms (/ j1-ms (max 0.1 jN-ms)) jN-rss-mb gz-kb rt-1-ms rt-iter-ms)))
     (when (some :reload rows)
       (.append sb "\n## Reload Tiers (release, median ms)\n\n")
       (.append sb "| Profile | Hunt Code | Cold | Warm-0 | Leaf comment | Leaf body | Mid body | Hub body | Macro edit |\n")

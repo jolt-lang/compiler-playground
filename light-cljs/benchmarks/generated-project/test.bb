@@ -20,6 +20,8 @@
 (alias 'gen 'generated-project.generate)
 (alias 'prof 'generated-project.profiles)
 (alias 'oracle 'generated-project.oracle)
+(load-file (str (fs/file (fs/parent gen/annotations-file) "annotations_test.bb")))
+(alias 'annotation-tests 'generated-project.annotations-test)
 (alias 'waste 'generated-project.check-waste)
 (alias 'compare 'generated-project.compare)
 (alias 'growth 'generated-project.growth)
@@ -792,8 +794,8 @@
     (is (= "M0D1B1P3U0G1R1"
            (prof/format-code (prof/parse-code "M0P3U0"))))
     (is (nil? (prof/resolve-profile {}))))
-  (testing "all 15 named presets resolve cleanly and support --code overlays"
-    (is (= 15 (count prof/presets)))
+  (testing "all 19 named presets resolve cleanly and support --code overlays"
+    (is (= 19 (count prof/presets)))
     (doseq [[nm {:keys [code]}] prof/presets]
       (let [p (prof/resolve-profile {:preset nm})]
         (is (= code (:code p)) nm)
@@ -811,6 +813,18 @@
     (doseq [args [["out" "--code"] ["out" "--preset"] ["out" "--preset" "does-not-exist"]
                   ["out" "--code" "Z9"] ["out" "--shape" "re-frame" "--code" "M0"]]]
       (is (thrown? Exception (gen/parse-options args)) (pr-str args)))))
+
+(deftest type-annotation-levels
+  (is (annotation-tests/check-levels 6))
+  (with-project
+    (gen/parse-options ["unused" "--code" "A3M0" "--lines" "3k" "--seed" "42"])
+    (fn [dir manifest]
+      (is (pos? (get-in manifest [:annotations :signed])))
+      (is (= ["src" "shadow-support"] (:paths (edn/read-string (slurp (fs/file dir "deps.edn"))))))
+      (is (= ["src"] (:source-paths (edn/read-string (slurp (fs/file dir "light-cljs.edn"))))))
+      (when-let [binary (:light options)]
+        (command dir binary "release" "bench" "--no-cache" "--jobs" "1")
+        (check-results dir (edn/read-string (slurp (fs/file dir "model.edn"))) "run-light.mjs")))))
 
 (deftest profile-axis-invariants
   (let [gen-p (fn [extra]
