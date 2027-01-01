@@ -338,6 +338,44 @@
                     (str "Wrong direct case result or lowering: " output " " run))
             (println " " variant "direct case" (str/trim (:out run)) "count sites" count-sites)))))))
 
+(defn check-cached-leaf-edits []
+  (let [event "(defn event [x] {:x x :extra 567890})"
+        project "(defn project [m] (:x m))"]
+    ;; Editing just the final namespace must preserve both protocol
+    ;; extensions and the agreement on storage across a callback boundary.
+    (doseq [[label prefix leaf expected]
+            [["ILookup" "(extend-type PersistentArrayMap ILookup (-lookup ([_ k] 999) ([_ k nf] 999)))"
+              "(defn main [x] (let [m {:x x :unused %d}] (:x m)))" "999"]
+             ["producer" event
+              (str project "\n(defn main [m] (pr-str [(:x m) (mapv project (mapv lib/event [1 %d]))]))")
+              "[nil [1 %d]]"]
+             ["consumer" project
+              (str event "\n(defn main [m] (pr-str [{:x m :extra 567890} (mapv lib/project (mapv event [1 %d]))]))")
+              "[{:x 3, :extra 567890} [1 %d]]"]]]
+      (fs/with-temp-dir [tmp {:prefix "kt-leaf-"}]
+        (let [src (fs/create-dirs (fs/path tmp "src" "demo"))
+              opts {:dir tmp}]
+          (spit (fs/file tmp "package.json") "{\"type\":\"module\"}")
+          ;; Keep enough forms in the prefix for incremental leaf preparation.
+          (spit (fs/file src "lib.cljs")
+                (str "(ns demo.lib)\n" prefix "\n" (apply str (repeat 20 "(js/Math.sin 1)\n"))))
+          (doseq [[build n] [[:cold 2] [:incremental 23] [:uncached 23]]]
+            (spit (fs/file src "main.cljs")
+                  (str "(ns demo.main (:require [demo.lib :as lib]))\n" (format leaf n) "\n"))
+            (let [res (apply sh-ms opts lcljs-bin "release" "--entry" "demo.main"
+                             "--export" "default=demo.main/main" "--source-paths" "src"
+                             "--out-dir" "out" "--stats"
+                             (if (= build :uncached) ["--no-cache"] ["--cache-dir" "cache"]))]
+              (check! (zero? (:exit res)) (str label " " build " compilation failed " (:err res)))
+              (when (= build :incremental)
+                (check! (re-find #"(?m)^cache\.hits [1-9]" (:err res)) (str "Expected cached " label)))
+              (when (zero? (:exit res))
+                (let [run (sh-ms opts "node" "--input-type=module" "-e"
+                                 "import main from './out/demo.main.js'; console.log(main(3))")]
+                  (check! (and (zero? (:exit run)) (= (format expected n) (str/trim (:out run))))
+                          (str label " " build " expected " (format expected n)
+                               ", got " (:out run) (:err run))))))))))))
+
 (defn run-js [mode js]
   (let [file (str (fs/path repo-root "benchmarks/katamari-types/measure.mjs"))
         run (sh-ms {:in js} "node" "--expose-gc" file mode)]
@@ -435,14 +473,14 @@
           opt (compile-src "pipe.cljs" pipeline-src)]
       (check! (= (:js noinf) (:js stock)) "Inference with optimizations off changed pipeline JS")
       (doseq [[label {:keys [pseudo]} sites calls]
-              [["stock" stock 1 [32 18 3 0 0 0]]
-               ["dispatch-only" disp 0 [32 0 3 0 0 0]]
-               ["per-key" union 1 [32 18 0 1 1 1]]
-               ["guarded" guarded 1 [50 0 0 1 1 1]]
-               ["opt" opt 0 [32 0 0 1 1 1]]]]
+              [["stock" stock 1 [32 18 32 50 3 0 0 0]]
+               ["dispatch-only" disp 0 [32 0 32 50 3 0 0 0]]
+               ["per-key" union 1 [32 18 0 0 0 1 1 1]]
+               ["guarded" guarded 1 [50 0 0 0 0 1 1 1]]
+               ["opt" opt 0 [32 0 0 0 0 1 1 1]]]]
         (let [hits (run-js "counts" pseudo)
-              actual (mapv hits [:isString :countSite :persistentBang :bufToVector
-                                 :bufMapvInPlace :bufFiltervInPlace])
+              actual (mapv hits [:isString :countSite :arrayMapOfLiteral :getSite
+                                 :persistentBang :bufToVector :bufMapvInPlace :bufFiltervInPlace])
               count-sites (count-call-sites pseudo "countSite")]
           (check! (= sites count-sites) (str label " generic count sites " count-sites))
           (check! (= calls actual) (str label " runtime counts " hits))
@@ -503,22 +541,22 @@
         (println "  Identical visitor JS for stock and opt" (= (:js stock) (:js opt)))
         (run-samples "visitor" [["no-infer" noinf] ["stock" stock] ["opt" opt]])))))
 
-(defn run-blood-jolt-tier2-section []
-  (println "\n=== 5. Blood Jolt Tier 2 entry_kw_facts Probe ===")
+(defn run-entry-probe [projection]
+  (println "  Reading" projection)
   (let [tmp (str (fs/create-temp-dir {:prefix "kt-t2-"}))
         cache-dir (str (fs/path tmp "jolt-cache"))
         src-file (str (fs/path tmp "t2.clj"))
-        src "(ns kt.tier2.probe (:require [katamari.types :as t]))
-(t/def Rec [:map [:n :int]])
+        src (str "(ns kt.tier2.probe (:require [katamari.types :as t]))
+(t/def Rec [:map [:probe/n :int]])
 (defn sum-n {::t/sig [:-> Rec :int]} [r]
   (loop [i 0 acc 0]
     (if (< i 50000)
-      (recur (inc i) (+ acc (:n r)))
+      (recur (inc i) (+ acc " projection "))
       acc)))
-(let [r {:n 41}
+(let [r {:n 9 :other/n 11 :probe/n 41}
       s (+ (sum-n r) (sum-n r))
-      bad (try (sum-n {:n \"bad\"}) (catch Exception _ :rejected))]
-  (prn [s bad]))"
+      bad (try (sum-n {:probe/n \"bad\"}) (catch Exception _ :rejected))]
+  (prn [s bad]))")
         parse-stat (fn [text k]
                      (when-let [m (re-find (re-pattern (str "\\b" k "=(\\d+)")) text)]
                        (Long/parseLong (second m))))]
@@ -555,6 +593,41 @@
       (finally
         (fs/delete-tree tmp)))))
 
+(defn run-blood-jolt-tier2-section []
+  (println "\n=== 5. Blood Jolt Tier 2 entry_kw_facts Probe ===")
+  (doseq [projection ["(:probe/n r)" "(get r :probe/n)"]]
+    (run-entry-probe projection)))
+
+(defn run-map-loops []
+  (println "\n=== 6. Blood Jolt private map loops (500,000 iterations) ===")
+  (fs/with-temp-dir [dir {:prefix "kt-map-loops-"}]
+    (fs/create-dirs (fs/path dir "src"))
+    (spit (fs/file dir "deps.edn") "{:paths [\"src\"]}")
+    (fs/copy (fs/path repo-root "benchmarks/katamari-types/map_loops.clj")
+             (fs/path dir "src/map_loops.clj"))
+    (let [opts {:dir (str dir) :extra-env {"JOLT_CACHE_DIR" (str (fs/path dir "cache"))}}
+          compiled (sh-ms opts jolt-bin "compile" "--stats" "--dump-ir=hir,lir" "-m" "map-loops")
+          plain (sh-ms opts jolt-bin "--no-tier2" "-m" "map-loops")]
+      (doseq [[label run] [["no-tier2" plain] ["compiled" compiled]]]
+        (check! (zero? (:exit run)) (str label " map loops failed " (:err run)))
+        (let [rows (mapv edn/read-string (str/split-lines (:out run)))]
+          (check! (= 12 (count rows)) (str label " incomplete loop samples"))
+          (doseq [[i [n a b c]] (map-indexed vector rows)]
+            (check! (= n (+ 500000 i)) (str label " unexpected input " n))
+            (check! (= (* n n) a b c) (str label " loop results " [n a b c])))
+          (when (= 12 (count rows))
+            (let [ms (fn [col] (/ (median (map #(nth % col) (drop 5 rows))) 1e6))]
+              (println (format "  %-10s two fields %.3f ms, tagged %.3f ms, scalar %.3f ms"
+                               label (ms 4) (ms 5) (ms 6)))))))
+      (let [ir (:err compiled)
+            protos (set (map second (re-seq #"(?m)^lir fn proto=(\d+)" ir)))
+            entries (some-> (re-find #"\bentries=(\d+) steps=" ir) second parse-long)]
+        ;; The scalar control alone can produce a successful compilation.
+        (check! (>= (count protos) 3) "Expected native code for all three loop bodies")
+        (check! (>= (or entries 0) 36) "Expected all twelve calls of each loop to enter Tier 2")
+        (check! (not (re-find #"\b(make_map|get_kw_ic|i64\.and)\b" ir))
+                "Map construction, lookup or the unused bit mask survived in the loop IR")))))
+
 (defn check-annotation-probe []
   (fs/with-temp-dir [tmp {:prefix "katamari-probe-test-"}]
     (let [report (str (fs/path tmp "sites.edn"))
@@ -581,9 +654,11 @@
   (check-member-selection)
   (run-shared-contracts-section)
   (run-boundaries)
+  (check-cached-leaf-edits)
   (run-light-cljs-matrix)
   (run-ir-visitor-matrix)
   (run-blood-jolt-tier2-section)
+  (run-map-loops)
   (check-annotation-probe)
   (when (seq @failures)
     (binding [*out* *err*]

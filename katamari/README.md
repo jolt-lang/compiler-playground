@@ -86,6 +86,47 @@ separately and pass a data form to `import-schema` or source text to
 before using a translation. Neither compiler loads Malli to interpret a
 Katamari schema.
 
+## When a map can stay private
+
+Both compilers can avoid allocating a temporary map when they can account
+for its uses. For example, this function can keep `x` and `(inc x)` in
+separate locals. The two `n` keys have different namespaces.
+
+```clojure
+(defn adjacent-sum [x]
+  (let [pair {:left/n x :right/n (inc x) :label :sample}]
+    (+ (:left/n pair) (get pair :right/n))))
+```
+
+The unused label can disappear. Replacing it with a call that can throw or
+have a side effect still runs that call in source order. Returning `pair` or
+passing it to an unknown function keeps a persistent map.
+
+In light-cljs, a private `mapv` pipeline can carry just the fields that its
+filters and final projection read. It still evaluates each eager stage in
+order. The result is a normal vector. `--no-katamari-opt` keeps the checks
+and disables those storage choices. Extending an unrelated protocol no
+longer disables every optimization. A change that can affect a lookup or
+reduction still rules out the corresponding shortcut.
+
+Blood Jolt can also use a known integer field across a call boundary. An
+observed argument suggests a runtime guard. If the guard fails, execution
+resumes in the VM. The observation cannot satisfy a type check or remove
+a public signature's validation. See the
+[benchmark and boundary cases](https://github.com/jolt-lang/compiler-playground/tree/main/benchmarks/katamari-types).
+
+## Reusing light-cljs checks
+
+During inference, the compiler can skip a previously analyzed initializer
+or call when the facts it read are unchanged. The final pass still checks
+the program and collects diagnostics.
+
+An unchanged release can reuse its entire output, including warnings, even
+when functions have signatures. This requires the same compiler, build
+options and ordered input artifacts. Changing a signature alone triggers
+checking again. A failed check never populates the output cache. Partial
+rebuilds of programs with signatures still require full checking.
+
 ## Checking changes
 
 Run `blood test katamari/syntax/src/ katamari/prims/src/ katamari/types/src/` from the

@@ -9,11 +9,11 @@ const source = readFileSync(0, "utf8");
 
 function countCalls() {
   const hits = {
-    isString: 0, countSite: 0, persistentBang: 0,
+    isString: 0, countSite: 0, persistentBang: 0, arrayMapOfLiteral: 0, getSite: 0,
     bufToVector: 0, bufMapvInPlace: 0, bufFiltervInPlace: 0,
   };
   const js = source
-    .replace(/\brt\$(countSite|isString)\(/g, (_, name) => "(hits." + name + "++, rt$" + name + ")(")
+    .replace(/\brt\$(countSite|isString|arrayMapOfLiteral|getSite)\(/g, (_, name) => "(hits." + name + "++, rt$" + name + ")(")
     .replace(
       /function (persistentBang|bufToVector|bufMapvInPlace|bufFiltervInPlace)\([^)]*\)\s*\{/g,
       (header, name) => header + " hits." + name + "++;",

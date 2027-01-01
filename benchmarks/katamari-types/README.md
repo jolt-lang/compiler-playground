@@ -31,16 +31,17 @@ predicate and counts their payloads. Every variant returns `[3 2 0]` for
   direct length on success and generic `count` otherwise.
 * **Inferred** compiles the original source with advanced optimization.
   The producer relates each tag to its payload, and `filterv` retains
-  only the variant selected by `label?`.
+  only the variant selected by `label?`. The private pipeline passes the
+  tag and payload as fields without constructing persistent event maps.
 
 | Variant | Compile (ms) | Peak RSS (MiB) | JS (bytes) | Node (ms per 2,000 calls) | Heap growth (bytes/call) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| No inference | 10.8 | 20.8 | 117,681 | 3.140 | 7,728 |
-| Stock | 11.5 | 21.7 | 117,681 | 3.139 | 7,722 |
-| Direct length | 11.0 | 21.7 | 117,630 | 3.021 | 7,717 |
-| Per key | 10.4 | 21.7 | 52,499 | 2.250 | 5,563 |
-| String guard | 10.4 | 21.7 | 52,508 | 2.143 | 5,563 |
-| Inferred | 10.3 | 21.7 | 52,433 | 2.124 | 5,563 |
+| No inference | 10.4 | 20.7 | 117,681 | 3.154 | 7,717 |
+| Stock | 11.3 | 21.9 | 117,681 | 3.152 | 7,718 |
+| Direct length | 11.2 | 21.9 | 117,630 | 3.027 | 7,715 |
+| Per key | 10.3 | 21.9 | 41,394 | 1.900 | 2,486 |
+| String guard | 10.3 | 21.9 | 41,407 | 1.804 | 2,486 |
+| Inferred | 10.2 | 21.8 | 41,333 | 1.802 | 2,489 |
 
 The compiler uses the same advanced optimization level in every row.
 Compile time is the median of five new processes. Peak RSS comes from a
@@ -54,22 +55,27 @@ each of seven timed batches of 2,000 calls. Each variant runs in a fresh
 process in every position in a rotating order. The table uses the median
 of those process medians. Heap growth is the median change in V8
 `heapUsed` over five batches of 200 calls, each starting after an explicit
-GC. Collection during a batch can affect this estimate. The counters below
-give a separate measure of how many vectors are finalized.
+GC. Collection during a batch can affect this estimate. These counters
+show the operations executed on one 32-element input.
 
-| Variant | Generic `count` sites | Executed generic counts | Executed `string?` tests | `persistent!` calls | Buffer conversions to vector |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Stock | 1 | 18 | 32 | 3 | 0 |
-| Direct length | 0 | 0 | 32 | 3 | 0 |
-| Per key | 1 | 18 | 32 | 0 | 1 |
-| String guard | 1 | 0 | 50 | 0 | 1 |
-| Inferred | 0 | 0 | 32 | 0 | 1 |
+| Variant | Generic `count` sites | Generic counts | `string?` tests | Map literals | Generic field reads | `persistent!` calls | Buffer conversions to vector |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 1 | 18 | 32 | 32 | 50 | 3 | 0 |
+| Direct length | 0 | 0 | 32 | 32 | 50 | 3 | 0 |
+| Per key | 1 | 18 | 32 | 0 | 0 | 0 | 1 |
+| String guard | 1 | 0 | 50 | 0 | 0 | 0 | 1 |
+| Inferred | 0 | 0 | 32 | 0 | 0 | 0 | 1 |
 
 The driver instruments a separate `--pseudo-names` build and resets its
 counters after initialization. Each of the last three rows runs
 `bufFiltervInPlace` and `bufMapvInPlace` once. All 32 original string tests
 are in the producer. Inference removes the 18 consumer tests used by the
 explicit guard.
+
+The map counters measure calls to `arrayMapOfLiteral` and `getSite`. The
+filter reads 32 tags and the projection reads 18 payloads. The compiler
+can use private JavaScript fields for these reads because all uses are
+known. A private object can still be allocated for each event.
 
 ### Invalidated and escaping values
 
@@ -81,6 +87,11 @@ explicit guard.
   The consumer retains generic count, accepts a label with a vector payload
   and leaves the original events intact. The results are
   `[[3 2 0] [2] [:sample :label :label :sample :label]]` in both modes.
+* A cached namespace can extend `ILookup` or define only one side of a
+  producer and consumer pair. The harness edits the last namespace in
+  each of these three projects and compares the result with a clean
+  build. The custom lookup must still return `999`. Both callbacks must
+  agree on how to read each event across the namespace boundary.
 
 ## Public contracts and a real Jolt visitor
 
@@ -108,24 +119,23 @@ finds 12 true results across 24 nodes.
 
 | Variant | Compile (ms) | Peak RSS (MiB) | JS (bytes) | Node (ms per 2,000 calls) | Heap growth (bytes/call) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| No inference | 10.9 | 21.1 | 122,842 | 5.377 | 1,906 |
-| Stock | 11.8 | 22.0 | 122,842 | 5.294 | 1,909 |
-| Inferred | 11.9 | 22.0 | 122,842 | 5.265 | 1,905 |
+| No inference | 10.7 | 21.0 | 122,842 | 5.336 | 1,912 |
+| Stock | 11.7 | 22.1 | 122,842 | 5.235 | 1,911 |
+| Inferred | 11.7 | 22.1 | 122,842 | 5.256 | 1,911 |
 
-All three visitor builds emitted byte-identical JavaScript. Inference
-with optimizations disabled added 0.9 ms and 0.9 MiB on the visitor and
-0.7 ms and 0.9 MiB on the pipeline. A separate `release` build of the
-pipeline took 12.8 ms cold and 3.7 ms warm with nine cache entries and
-unchanged JS across five reloads.
+All three visitor builds emitted byte-identical JavaScript. Enabling
+inference with optimizations disabled added 1.0 ms to compilation on
+the visitor and 0.9 ms on the pipeline. A separate `release` build of
+the pipeline took 12.4 ms cold and 3.8 ms warm with nine cache entries. All
+five reloads emitted identical JavaScript.
 
-**Decision.** The pipeline went from 3.139 ms to 2.124 ms per batch. Most
-of that gain appeared with private storage and generic dispatch alone.
-The explicit guard and the inferred version were essentially tied
-(2.143 ms and 2.124 ms). The missing-field diagnostic and removal of the
-payload tests are observable, but these results give no evidence of a
-general runtime gain on the visitor or across module boundaries. Keep
-storage selection and dispatch in each backend. Further expansion of the
-shared optimizer needs evidence from an application workload.
+For the event pipeline, the inferred build took 42.8% less time per batch
+than stock, with about 68% less measured heap growth per call.
+The per-key version gets most of that improvement despite retaining
+all 18 generic counts. The explicit guard and the inferred version took
+1.804 ms and 1.802 ms. This workload benefits from private storage.
+The visitor saw no change in generated code and the cross-module
+consumer still has to check payloads.
 
 ## JVM member selection and caching
 
@@ -140,10 +150,10 @@ member selections and one reflective call with `javap -c` and `jolt explain`.
 
 | Measurement | Result |
 | --- | --- |
-| Probe wall time, JVM Clojure / Blood Jolt | 416.2 ms / 5.3 ms |
-| Blood Jolt peak RSS, probe / missing-field explanation | 11.0 MiB / 7.3 MiB |
-| Blood Jolt startup for `-e 1`, median of five fresh processes | 3.8 ms |
-| `require` with a fresh JBC1 cache / median of five hits | 8.6 ms / 4.4 ms |
+| Probe wall time, JVM Clojure / Blood Jolt | 416.2 ms / 5.7 ms |
+| Blood Jolt peak RSS, probe / missing-field explanation | 11.2 MiB / 7.3 MiB |
+| Blood Jolt startup for `-e 1`, median of five fresh processes | 3.7 ms |
+| `require` with a fresh JBC1 cache / median of five hits | 7.4 ms / 4.1 ms |
 | Cold `require` peak RSS | 11.8 MiB |
 | [Signature resolver source](../../blood-jolt/src/comp/jvm_signatures.blood) | 92,947 bytes |
 
@@ -161,18 +171,40 @@ selection. `jolt explain` flags the representation limit on object removal.
 
 ## Blood Jolt Tier 2
 
-The harness runs a checked `sum-n` twice for 50,000 iterations each,
-then calls it with `{:n "bad"}`. Both Tier 2 and `--no-tier2` print
-`[4100000 :rejected]`. With `JOLT_TIER2_THRESHOLD=1`, statistics showed
-two promotions, two entries, 699,916 steps and two Katamari keyword
-guards. Wall times were 10.0 ms with Tier 2 and 6.7 ms without it.
-The counters establish execution of compiled code. This workload shows
-no speedup.
+The checked function reads `:probe/n` in a map that also contains `:n`
+and `:other/n`. The harness runs the function twice for 50,000 iterations
+each, then calls it with a string value. Both modes must return
+`[4100000 :rejected]`.
+The harness sets `JOLT_TIER2_THRESHOLD=1` and checks the runtime counters.
+These wall times include startup and promotion.
 
-The public Var still validates live signatures. Tier 2 uses guarded
-keyword facts with deoptimization snapshots. Multi-value unboxed
-calling conventions and bounds-check elimination across a Blood Jolt
-helper call remain follow-up experiments.
+| Read | Tier 2 (ms) | Tier 2 off (ms) | Native entries | Steps | Keyword guards |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `(:probe/n r)` | 9.9 | 6.7 | 2 | 699,916 | 2 |
+| `(get r :probe/n)` | 9.2 | 6.7 | 2 | 899,910 | 2 |
+
+Both probes entered native code. At this trip count the cost of
+compiling the loop outweighed the savings from the guarded reads.
+The public Var still checks the live signature on entry.
+
+The [private map loops](map_loops.clj) separate steady-state runtime from
+startup. All three functions compute n². Each process runs 12 trials with
+n from 500,000 to 500,011. The table uses the last seven timings in each
+process. The harness checks every result and inspects the compiler IR for
+three native bodies, no map construction or lookup, and no bit mask from
+the unused field in the tagged producer.
+
+| Implementation | Tier 2 off (ms) | Compiled (ms) |
+| --- | ---: | ---: |
+| Two fields, both read | 16.798 | 0.281 |
+| Tagged producer, one unused field | 20.865 | 0.273 |
+| Arithmetic only | 1.504 | 0.273 |
+
+The compiled loops can use the same arithmetic as the scalar control.
+A guarded field read across a call still checks the observed input and
+can return to the VM on a mismatch. A map passed to unknown code must
+retain its persistent representation. Values with observable effects
+still run in source order even when their fields are unused.
 
 ## Annotation coverage
 
@@ -262,6 +294,8 @@ exercise both inference and output caching.
 
 The cold build runs analysis, preparation and emission. The prime build
 populates a fresh cache. The unchanged build should replay the same warnings
-and report zero time in application preparation. The
-[CLI smoke test](../../ci/katamari-smoke.sh) also checks that correcting a
-missing field invalidates the warning and updates the emitted program.
+and report zero time in application preparation. Repeat with
+`--code A3` on the generation command to exercise signatures.
+The [CLI smoke test](../../ci/katamari-smoke.sh) also changes only signature
+metadata, checks that the invalid program fails twice, and verifies that
+correcting a missing field clears its warning and updates the program.
