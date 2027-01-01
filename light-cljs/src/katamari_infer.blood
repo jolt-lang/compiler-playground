@@ -360,7 +360,8 @@ priv fn expr_i64_lit(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> O
     }
 }
 
-priv fn expr_span(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId, label: str) -> katamari.types.domain.SourceSpan {
+priv fn expr_span(ctx: AnalysisCtx, id: light_cljs.ir.ExprId, label: str) -> katamari.types.domain.SourceSpan {
+    let prog = ctx.prog
     let sp = prog.exprs[id.index].span
     let src_idx = prog.exprs[id.index].source_index
     let file = if src_idx < prog.namespaces.len() {
@@ -369,8 +370,7 @@ priv fn expr_span(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId, label: 
         "source"
     }
     let (ln, col): (u32, u32) = if src_idx < prog.source_texts.len() && !prog.source_texts[src_idx].is_empty() {
-        let li = katamari.syntax.LineIndex.new(prog.source_texts[src_idx])
-        match li.line_column(sp.start) {
+        match ctx.line_indexes[src_idx].line_column(sp.start) {
             .Some((l, c)) => (l.to_u32(), c.to_u32())
             .None => (1u32, 1u32)
         }
@@ -423,11 +423,19 @@ priv fn is_katamari_types_global(prog: light_cljs.ir.Program, g: light_cljs.ir.G
     gb.ns == "katamari.types" && gb.name == name
 }
 
-priv fn is_katamari_fn_mutated(ctx: AnalysisCtx, name: str) -> bool {
-    if find_global_by_ns_name(ctx.prog, "katamari.types", name) is .Some(kg) {
-        return ctx.invalidated_globals.contains(kg) || ctx.flow_mutated_globals.contains(kg)
+priv fn global_mutated(ctx: AnalysisCtx, fq: str, include_invalidated: bool) -> bool {
+    if ctx.globals_by_name.get_view(fq) is .Some(ids) {
+        for g in ids.view_of() {
+            if ctx.flow_mutated_globals.contains(g) || (include_invalidated && ctx.propagated.invalidated_globals.contains(g)) {
+                return true
+            }
+        }
     }
     false
+}
+
+priv fn is_katamari_fn_mutated(ctx: AnalysisCtx, name: str) -> bool {
+    global_mutated(ctx, "katamari.types/$name", true)
 }
 
 priv fn katamari_validator_helpers() -> Vec<str> {
@@ -1462,52 +1470,6 @@ priv fn LocalEnv.empty() -> LocalEnv {
     }
 }
 
-priv fn LocalEnv.clone_env(env: LocalEnv) -> LocalEnv {
-    let vals: Map<light_cljs.ir.LocalId, katamari.types.domain.ValId> = Map.new()
-    let vk = env.vals.keys_view()
-    for i in 0..vk.len() {
-        if env.vals.lookup(vk[i]) is .Some(v) { vals.insert(vk[i], v) }
-    }
-    let local_aliases: Map<light_cljs.ir.LocalId, light_cljs.ir.LocalId> = Map.new()
-    let ak = env.local_aliases.keys_view()
-    for i in 0..ak.len() {
-        if env.local_aliases.lookup(ak[i]) is .Some(v) { local_aliases.insert(ak[i], v) }
-    }
-    let key_aliases: Map<light_cljs.ir.LocalId, (light_cljs.ir.LocalId, str)> = Map.new()
-    let kk = env.key_aliases.keys_view()
-    for i in 0..kk.len() {
-        if env.key_aliases.get_view(kk[i]) is .Some(pair) {
-            key_aliases.insert(kk[i], (pair.0, pair.1.clone()))
-        }
-    }
-    let schema_names: Map<light_cljs.ir.LocalId, str> = Map.new()
-    let sk = env.schema_names.keys_view()
-    for i in 0..sk.len() {
-        if env.schema_names.get_view(sk[i]) is .Some(s) {
-            schema_names.insert(sk[i], s.to_owned())
-        }
-    }
-    let elem_schema_names: Map<light_cljs.ir.LocalId, str> = Map.new()
-    let ek = env.elem_schema_names.keys_view()
-    for i in 0..ek.len() {
-        if env.elem_schema_names.get_view(ek[i]) is .Some(s) {
-            elem_schema_names.insert(ek[i], s.to_owned())
-        }
-    }
-    let field_origins: Map<light_cljs.ir.LocalId, (light_cljs.ir.LocalId, str)> = Map.new()
-    let fk = env.field_origins.keys_view()
-    for i in 0..fk.len() {
-        if env.field_origins.get_view(fk[i]) is .Some(pair) {
-            field_origins.insert(fk[i], (pair.0, pair.1.clone()))
-        }
-    }
-    let in_bounds: Vec<(light_cljs.ir.LocalId, light_cljs.ir.LocalId, bool)> = []
-    for i in 0..env.in_bounds.len() {
-        in_bounds.push(env.in_bounds[i])
-    }
-    LocalEnv { vals, local_aliases, key_aliases, schema_names, elem_schema_names, field_origins, in_bounds }
-}
-
 priv fn resolve_local_alias(env: LocalEnv, lid: light_cljs.ir.LocalId) -> light_cljs.ir.LocalId {
     let cur = lid
     let steps: u64 = 0
@@ -1997,19 +1959,40 @@ priv struct LoopFrame {
     saw_recur: bool
 }
 
+// Facts read by the next inference round. All flow-local state is reseeded
+// before walking the program again. Signatures also carry reparsed schemas,
+// so signed programs keep the complete bounded iteration.
+@derive(Eq)
+priv struct PropagationFacts {
+    expr_elem_schema: Map<light_cljs.ir.ExprId, str>
+    global_types: Map<light_cljs.ir.GlobalId, katamari.types.domain.ValId>
+    flow_def_init: Map<light_cljs.ir.GlobalId, light_cljs.ir.ExprId>
+    invalidated_globals: Set<light_cljs.ir.GlobalId>
+    fn_param_joins: Map<light_cljs.ir.GlobalId, Vec<katamari.types.domain.ValId>>
+    builtin_locals: Set<light_cljs.ir.LocalId>
+    any_specify_in_prog: bool = false
+    map_field_elem_names: Map<str, Map<str, str>> = Map.new()
+    fn_check_deps: Map<light_cljs.ir.GlobalId, Vec<(str, str)>> = Map.new()
+    escaped_checked_fns: Set<light_cljs.ir.GlobalId> = Set.new()
+    redefined_schemas: Set<str> = Set.new()
+    comp_stage_vals: Map<light_cljs.ir.ExprId, Vec<(light_cljs.ir.ExprId, katamari.types.domain.ValId)>> = Map.new()
+    // LocalId identifies a binding across the entire IR. Keep the syntactic
+    // callback and its possible writes available after a let returns a closure.
+    // Flow-sensitive values and refinements stay in LocalEnv.
+    local_fn_exprs: Map<light_cljs.ir.LocalId, light_cljs.ir.ExprId> = Map.new()
+    local_writes: Map<light_cljs.ir.LocalId, Vec<SchemaWrite>> = Map.new()
+}
+
 priv struct AnalysisCtx {
     prog: light_cljs.ir.Program
+    line_indexes: Vec<katamari.syntax.LineIndex>
     globals_by_name: Map<str, Vec<light_cljs.ir.GlobalId>>
     inf: light_cljs.inference.Inference
     arena: katamari.types.domain.TypeArena
     registry: katamari.types.schema.SchemaRegistry
     expr_types: Vec<katamari.types.domain.ValId>
-    expr_elem_schema: Map<light_cljs.ir.ExprId, str>
-    global_types: Map<light_cljs.ir.GlobalId, katamari.types.domain.ValId>
     global_def_init: Map<light_cljs.ir.GlobalId, light_cljs.ir.ExprId>
-    flow_def_init: Map<light_cljs.ir.GlobalId, light_cljs.ir.ExprId>
     global_def_count: Vec<u32>
-    invalidated_globals: Set<light_cljs.ir.GlobalId>
     exported_globals: Set<light_cljs.ir.GlobalId>
     schema_global_names: Map<light_cljs.ir.GlobalId, str>
     schema_name_globals: Map<str, light_cljs.ir.GlobalId>
@@ -2017,11 +2000,8 @@ priv struct AnalysisCtx {
     warn_on_masks: Map<light_cljs.ir.GlobalId, u32>
     pred_summaries: Map<light_cljs.ir.GlobalId, katamari.types.domain.PredSummary>
     helper_summaries: Map<light_cljs.ir.GlobalId, katamari.types.domain.HelperSummary>
-    fn_param_joins: Map<light_cljs.ir.GlobalId, Vec<katamari.types.domain.ValId>>
     fn_param_builtin: Map<light_cljs.ir.GlobalId, Vec<bool>>
-    builtin_locals: Set<light_cljs.ir.LocalId>
     fn_return_types: Map<light_cljs.ir.GlobalId, katamari.types.domain.ValId>
-    fn_param_seeded: Set<light_cljs.ir.GlobalId>
     loop_stack: Vec<LoopFrame>
     closed: light_cljs.call_shapes_scan.ClosedFunctions
     enclosing_def: Option<light_cljs.ir.GlobalId>
@@ -2036,26 +2016,22 @@ priv struct AnalysisCtx {
     inlining_depth: u32
     fn_body_depth: u32 = 0
     caught_exc_mask: u32 = 0u32
-    any_specify_in_prog: bool = false
     core_ops: Vec<light_cljs.core_operations.Operation> = []
     fn_schema_writes: Map<light_cljs.ir.GlobalId, Vec<SchemaWrite>> = Map.new()
     escaped_writes: Vec<SchemaWrite> = []
+    local_var_prefix: u64 = 0
+    global_var_prefix: u64 = 0
+    // Negative results depend on the set of effects learned for local functions.
+    no_writes_at: Vec<u64>
+    local_write_version: u64 = 1
+    track_checks: bool
+    literal_defs: Map<(light_cljs.ir.GlobalId, light_cljs.ir.ExprId), katamari.types.domain.ValId> = Map.new()
     var_schemas: Map<str, katamari.types.schema.Schema> = Map.new()
     schema_expr_names: Map<str, str> = Map.new()
-    map_field_elem_names: Map<str, Map<str, str>> = Map.new()
-    fn_check_deps: Map<light_cljs.ir.GlobalId, Vec<(str, str)>> = Map.new()
     persisted_fn_check_deps: Map<str, Vec<(str, str)>> = Map.new()
-    escaped_checked_fns: Set<light_cljs.ir.GlobalId> = Set.new()
     active_closure_deps: Vec<Vec<(str, str)>> = []
     active_proof_assumptions: Vec<Vec<(str, str)>> = []
     anonymous_check_deps: Vec<(str, str)> = []
-    redefined_schemas: Set<str> = Set.new()
-    comp_stage_vals: Map<light_cljs.ir.ExprId, Vec<(light_cljs.ir.ExprId, katamari.types.domain.ValId)>> = Map.new()
-    // LocalId identifies a binding across the entire IR. Keep the syntactic
-    // callback and its possible writes available after a let returns a closure.
-    // Flow-sensitive values and refinements stay in LocalEnv.
-    local_fn_exprs: Map<light_cljs.ir.LocalId, light_cljs.ir.ExprId> = Map.new()
-    local_writes: Map<light_cljs.ir.LocalId, Vec<SchemaWrite>> = Map.new()
     removed_schemas: Set<str> = Set.new()
     sig_ret_proven: Set<light_cljs.ir.GlobalId> = Set.new()
     sig_checked_in_final: Set<light_cljs.ir.GlobalId> = Set.new()
@@ -2068,8 +2044,8 @@ priv struct AnalysisCtx {
     all_schemas_invalidated: bool = false
     clear_persisted_schemas: bool = false
     final_pass: bool
-    round_num: u32
     no_katamari_opt: bool
+    propagated: PropagationFacts
 }
 
 priv fn local_invalidate_all_schemas(mut ctx: AnalysisCtx) {
@@ -2084,7 +2060,7 @@ priv fn mark_written_globals(mut ctx: AnalysisCtx, fq: str, permanent: bool) {
     if ctx.globals_by_name.get_view(fq) is .Some(ids) {
         for gid in ids.view_of() {
             let _ = ctx.flow_mutated_globals.insert(gid)
-            if permanent { let _ = ctx.invalidated_globals.insert(gid) }
+            if permanent { let _ = ctx.propagated.invalidated_globals.insert(gid) }
         }
     }
 }
@@ -2138,7 +2114,7 @@ priv fn merge_deps_unique(mut out: Vec<(str, str)>, src: [(str, str)]) {
 }
 
 priv fn record_assumption(mut ctx: AnalysisCtx, key: str, fmt: str) {
-    if ctx.active_proof_assumptions.is_empty() { return }
+    if !ctx.track_checks || ctx.expr_types.is_empty() || ctx.active_proof_assumptions.is_empty() { return }
     let pi = ctx.active_proof_assumptions.len() - 1
     push_dep_unique(mut ctx.active_proof_assumptions[pi], key, fmt)
 }
@@ -2155,17 +2131,18 @@ priv fn record_deps_to_active(mut ctx: AnalysisCtx, deps: [(str, str)]) {
         let ci = ctx.active_closure_deps.len() - 1
         merge_deps_unique(mut ctx.active_closure_deps[ci], deps)
     } else if ctx.enclosing_def is .Some(fn_g) {
-        let prev = ctx.fn_check_deps.remove(fn_g) ?? []
+        let prev = ctx.propagated.fn_check_deps.remove(fn_g) ?? []
         merge_deps_unique(mut prev, deps)
-        ctx.fn_check_deps.insert(fn_g, move prev)
+        ctx.propagated.fn_check_deps.insert(fn_g, move prev)
     }
 }
 
 priv fn lookup_global_check_deps(ctx: AnalysisCtx, g: light_cljs.ir.GlobalId) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    if ctx.fn_check_deps.get_view(g) is .Some(ds) {
+    if ctx.propagated.fn_check_deps.get_view(g) is .Some(ds) {
         merge_deps_unique(mut out, ds.view_of())
     }
+    if ctx.persisted_fn_check_deps.is_empty() { return out }
     let gb = ctx.prog.globals[g.index]
     let fq = "${gb.ns}/${gb.name}"
     if ctx.persisted_fn_check_deps.get_view(fq) is .Some(pds) {
@@ -2202,7 +2179,7 @@ priv fn verify_escaped_and_anon_check_deps(
 ) {
     if !ctx.final_pass { return }
     let efs: Vec<light_cljs.ir.GlobalId> = []
-    for ef in ctx.escaped_checked_fns.items_view() { efs.push(ef) }
+    for ef in ctx.propagated.escaped_checked_fns.items_view() { efs.push(ef) }
     for ef in efs {
         verify_fn_check_deps(mut ctx, ef, span, src_idx)
     }
@@ -2212,7 +2189,7 @@ priv fn verify_escaped_and_anon_check_deps(
 priv fn invalidate_all_schemas(mut ctx: AnalysisCtx) {
     for ei in 0..ctx.registry.entries.len() {
         let enm = ctx.registry.entries[ei].name.clone()
-        let _ = ctx.redefined_schemas.insert(enm.clone())
+        let _ = ctx.propagated.redefined_schemas.insert(enm.clone())
         let _ = ctx.removed_schemas.insert(enm)
     }
     ctx.registry.entries.clear()
@@ -2227,7 +2204,7 @@ priv fn invalidate_schema_writes(mut ctx: AnalysisCtx, writes: [SchemaWrite]) {
             .Var(vn) => apply_var_write_to_ctx(mut ctx, vn, true)
             .Schema(sn) => {
                 ctx.registry.remove(sn)
-                let _ = ctx.redefined_schemas.insert(sn.clone())
+                let _ = ctx.propagated.redefined_schemas.insert(sn.clone())
                 let _ = ctx.removed_schemas.insert(sn.clone())
             }
         }
@@ -2278,6 +2255,12 @@ priv fn merge_schema_writes(mut out: Vec<SchemaWrite>, writes: [SchemaWrite]) {
     }
 }
 
+priv fn collect_expr_writes(mut ctx: AnalysisCtx, root: light_cljs.ir.ExprId, mut out: Vec<SchemaWrite>) {
+    if ctx.no_writes_at.is_empty() || ctx.no_writes_at[root.index] == ctx.local_write_version { return }
+    collect_schema_writes(ctx.prog, root, ctx.fn_schema_writes, ctx.propagated.local_writes, mut out)
+    if out.is_empty() { ctx.no_writes_at[root.index] = ctx.local_write_version }
+}
+
 // Escaped functions can run at any unknown call. Reuse their bounded
 // effect summary across call sites instead of cloning it at every visit.
 priv fn invalidate_call_writes(
@@ -2288,16 +2271,27 @@ priv fn invalidate_call_writes(
 ) {
     let writes: Vec<SchemaWrite> = []
     if callee is .Some(c) {
-        collect_schema_writes(ctx.prog, c, ctx.fn_schema_writes, ctx.local_writes, mut writes)
+        collect_expr_writes(mut ctx, c, mut writes)
     }
     for arg in args {
-        collect_schema_writes(ctx.prog, arg, ctx.fn_schema_writes, ctx.local_writes, mut writes)
+        collect_expr_writes(mut ctx, arg, mut writes)
     }
     if !writes.is_empty() { local_invalidate_schema_writes(mut ctx, writes.view_of()) }
-    if may_call_escaped && !ctx.escaped_writes.is_empty() {
-        let escaped = std.mem.take(mut ctx.escaped_writes)
-        local_invalidate_schema_writes(mut ctx, escaped.view_of())
-        ctx.escaped_writes = move escaped
+    if may_call_escaped {
+        // Var invalidations are monotone until a definition restores a schema.
+        // At top level the effect is permanent, including in nested functions.
+        // Always replay registry effects because branch joins restore entries.
+        let top = ctx.fn_body_depth == 0u32
+        let start = if top { ctx.global_var_prefix } else { ctx.local_var_prefix }
+        if start < ctx.escaped_writes.len() {
+            let escaped = std.mem.take(mut ctx.escaped_writes)
+            local_invalidate_schema_writes(mut ctx, escaped[start..escaped.len()])
+            let end = start
+            while end < escaped.len() && escaped[end] is .Var(_) { end += 1 }
+            ctx.local_var_prefix = end
+            if top { ctx.global_var_prefix = end }
+            ctx.escaped_writes = move escaped
+        }
     }
     if ctx.register_escaped { local_invalidate_all_schemas(mut ctx) }
 }
@@ -2480,7 +2474,7 @@ priv fn join_registry_entries(mut ctx: AnalysisCtx, branches: [Vec<katamari.type
                 kept.push(katamari.types.schema.SchemaEntry { name: nm.clone(), schema: move cs })
             }
         } else {
-            let _ = ctx.redefined_schemas.insert(nm.clone())
+            let _ = ctx.propagated.redefined_schemas.insert(nm.clone())
             let _ = ctx.removed_schemas.insert(nm.clone())
         }
     }
@@ -2492,8 +2486,7 @@ priv fn push_diag_unique(mut ctx: AnalysisCtx, move d: KatamariDiagnostic) {
     if ctx.seen_diags.insert(move key) {
         let diag = d
         if diag.source_index < ctx.prog.source_texts.len() && !ctx.prog.source_texts[diag.source_index].is_empty() {
-            let li = katamari.syntax.LineIndex.new(ctx.prog.source_texts[diag.source_index])
-            if li.line_column(diag.span.start) is .Some((ln, col)) {
+            if ctx.line_indexes[diag.source_index].line_column(diag.span.start) is .Some((ln, col)) {
                 diag.line = ln.to_u32()
                 diag.col = col.to_u32()
             }
@@ -2503,23 +2496,11 @@ priv fn push_diag_unique(mut ctx: AnalysisCtx, move d: KatamariDiagnostic) {
 }
 
 priv fn join_expr_type(mut ctx: AnalysisCtx, id: light_cljs.ir.ExprId, val: katamari.types.domain.ValId) {
+    // Only the final pass consumes expression facts. Earlier rounds propagate
+    // globals and parameters directly and would discard these joins.
     if id.index >= ctx.expr_types.len() { return }
     let prev = ctx.expr_types[id.index]
-    if prev == ctx.arena.never_id {
-        ctx.expr_types[id.index] = val
-    } else if ctx.final_pass {
-        // In final pass record the precise current evaluation (avoiding polluting narrowed lambda bodies if re-visited).
-        let joined = katamari.types.domain.join(mut ctx.arena, prev, val)
-        ctx.expr_types[id.index] = joined
-    } else {
-        ctx.expr_types[id.index] = katamari.types.domain.join(mut ctx.arena, prev, val)
-    }
-}
-
-priv fn set_expr_type(mut ctx: AnalysisCtx, id: light_cljs.ir.ExprId, val: katamari.types.domain.ValId) {
-    if id.index < ctx.expr_types.len() {
-        ctx.expr_types[id.index] = val
-    }
+    ctx.expr_types[id.index] = katamari.types.domain.join(mut ctx.arena, prev, val)
 }
 
 priv fn apply_schema_pred(
@@ -2545,13 +2526,7 @@ priv fn apply_schema_pred(
         }
     } else if schema_name.starts_with("var:") {
         let fq = schema_name[4..schema_name.len()].clone()
-        let mutated = match ctx.globals_by_name.get_view(fq) {
-            .Some(ids) => for g in ids.view_of() {
-                if ctx.flow_mutated_globals.contains(g) { break true }
-            } else { false }
-            .None => false
-        }
-        if mutated {
+        if global_mutated(ctx, fq, false) {
             .None
         } else {
             match ctx.var_schemas.get_view(fq) {
@@ -2819,7 +2794,7 @@ priv fn extract_branch_refine(
                     out
                 }
                 .Global(g) => {
-                    if ctx.invalidated_globals.contains(g) || ctx.flow_mutated_globals.contains(g) { return out }
+                    if ctx.propagated.invalidated_globals.contains(g) || ctx.flow_mutated_globals.contains(g) { return out }
                     if is_katamari_types_global(ctx.prog, g, "valid?") && arg_s.len() == 2 {
                         if is_any_katamari_validator_mutated(ctx) { return out }
                         if prog_local_id(ctx.prog, arg_s[1]) is .Some(lid) {
@@ -2987,7 +2962,7 @@ priv fn eval_pred_summary_of_expr(
     let cur = unwrap_meta_do(ctx.prog, pred_expr)
     match ctx.prog.exprs[cur.index].kind {
         .Global(g) => {
-            if ctx.invalidated_globals.contains(g) { return .None }
+            if ctx.propagated.invalidated_globals.contains(g) { return .None }
             match ctx.pred_summaries.get_view(g) {
                 .Some(ps) => .Some(clone_pred_summary(ps))
                 .None => .None
@@ -3277,7 +3252,7 @@ priv fn emit_arith_string_diag(
     if (av.bits.bits & katamari.types.domain.BIT_NUMBER) != 0 { return }
     let prod_span = match av.origin {
         .Some(s) => s.clone_val()
-        .None => expr_span(ctx.prog, arg_id, "string value")
+        .None => expr_span(ctx, arg_id, "string value")
     }
     let prod_name = format_producer_label(ctx.prog, av.origin, "string literal")
     let is_seven = av.atoms.contains_exact(.String, "7") && !av.atoms.open_str && av.atoms.items.len() == 1
@@ -3286,7 +3261,7 @@ priv fn emit_arith_string_diag(
     } else {
         "JS + coercion concatenates strings instead of numeric arithmetic"
     }
-    let cons_span = expr_span(ctx.prog, call_id, op_name)
+    let cons_span = expr_span(ctx, call_id, op_name)
     let diag = katamari.types.check.ProducerConsumerDiag {
         producer_span: prod_span,
         consumer_span: cons_span,
@@ -3333,11 +3308,11 @@ priv fn emit_missing_key_diag(
         .Some(s) => s.clone_val()
         .None => match rv.origin {
             .Some(s) => s.clone_val()
-            .None => expr_span(ctx.prog, recv_id, "map producer")
+            .None => expr_span(ctx, recv_id, "map producer")
         }
     }
     let prod_name = format_producer_label(ctx.prog, md.alts[0].origin, "map literal")
-    let cons_span = expr_span(ctx.prog, call_id, "($key ...)")
+    let cons_span = expr_span(ctx, call_id, "($key ...)")
     let cons_name = if ctx.enclosing_sig_name.is_empty() { "consumer" } else { ctx.enclosing_sig_name.clone() }
     let diag = katamari.types.check.ProducerConsumerDiag {
         producer_span: prod_span,
@@ -3583,9 +3558,9 @@ priv fn verify_fn_check_deps(
     span: katamari.tokenizer.Span,
     src_idx: u64
 ) {
-    if !ctx.final_pass { return }
+    if !ctx.final_pass || (ctx.propagated.fn_check_deps.is_empty() && ctx.persisted_fn_check_deps.is_empty()) { return }
     let empty_bv: Set<str> = Set.new()
-    let reason_opt: Option<str> = match ctx.fn_check_deps.get_view(g) {
+    let reason_opt: Option<str> = match ctx.propagated.fn_check_deps.get_view(g) {
         .Some(deps) => check_deps_broken(ctx.prog, deps.view_of(), ctx.var_schemas, ctx.var_versions, ctx.registry, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, empty_bv)
         .None => .None
     }
@@ -3867,7 +3842,8 @@ priv fn eval_expr(
                 .None => ctx.arena.bits_val(katamari.types.domain.TypeBits.string())
             }
             let label = if ctx.enclosing_sig_name.is_empty() { "string literal" } else { ctx.enclosing_sig_name.clone() }
-            ctx.arena.with_origin(v, expr_span(ctx.prog, id, label))
+            let origin = expr_span(ctx, id, label)
+            ctx.arena.with_origin(v, origin)
         }
         .Keyword(kid) => ctx.arena.exact_atom(.Keyword, named_literal_str(ctx.prog, kid, true))
         .Symbol(sid) => ctx.arena.exact_atom(.Symbol, named_literal_str(ctx.prog, sid, false))
@@ -3880,10 +3856,11 @@ priv fn eval_expr(
                 ctx.arena.any_id
             } else {
                 let op_name = ctx.core_ops[row].name.clone()
-                let op_mut = ctx.flow_mutated_core_fns.contains(cf)
-                    || (find_global_by_ns_name(ctx.prog, "cljs.core", op_name) is .Some(cg) && ctx.flow_mutated_globals.contains(cg))
-                    || (find_global_by_ns_name(ctx.prog, "clojure.core", op_name) is .Some(cg2) && ctx.flow_mutated_globals.contains(cg2))
-                    || is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, cf)
+                let op_mut = is_core_pred_mutated(ctx.prog, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, cf)
+                    || (!ctx.flow_mutated_globals.is_empty() && (
+                        global_mutated(ctx, "cljs.core/$op_name", false)
+                        || global_mutated(ctx, "clojure.core/$op_name", false)
+                    ))
                 if !facts.core_protocols_intact() || facts.replaced(cf) || op_mut {
                     ctx.arena.any_id
                 } else {
@@ -3919,7 +3896,7 @@ priv fn eval_expr(
                 katamari.types.domain.TypeBits.set(),
                 katamari.types.domain.CollDomain { elem, min_len: 0, max_len: .None }
             )
-            if ctx.any_specify_in_prog || !ctx.inf.facts().core_protocols_intact() {
+            if ctx.propagated.any_specify_in_prog || !ctx.inf.facts().core_protocols_intact() {
                 raw
             } else {
                 ctx.arena.mark_builtin_coll(raw)
@@ -3928,7 +3905,7 @@ priv fn eval_expr(
         .Let { bindings, body } => eval_let(mut ctx, mut env, bindings, body)
         .Loop { bindings, body, target, .. } => eval_loop(mut ctx, mut env, bindings, body, target)
         .LetFn { bindings, body } => {
-            let b_env = LocalEnv.clone_env(env)
+            let b_env = env.clone()
             let bs = ctx.prog.local_init_slice(bindings)
             for i in 0..bs.len() {
                 let iv = eval_expr(mut ctx, mut b_env, bs[i].init)
@@ -4017,7 +3994,7 @@ priv fn eval_expr(
                 let _ = eval_expr(mut ctx, mut env, et.methods[mi].method.body)
             }
             if et.instance {
-                ctx.any_specify_in_prog = true
+                ctx.propagated.any_specify_in_prog = true
                 if prog_local_id(ctx.prog, et.target) is .Some(tlid) {
                     env.vals.insert(tlid, ctx.arena.any_id)
                 }
@@ -4086,9 +4063,8 @@ priv fn eval_global(
         }
     }
     let gb = ctx.prog.globals[g.index]
-    let fq = "${gb.ns}/${gb.name}"
-    if ctx.fn_check_deps.contains(g) || ctx.persisted_fn_check_deps.contains(fq) {
-        let _ = ctx.escaped_checked_fns.insert(g)
+    if ctx.propagated.fn_check_deps.contains(g) || (!ctx.persisted_fn_check_deps.is_empty() && ctx.persisted_fn_check_deps.contains("${gb.ns}/${gb.name}")) {
+        let _ = ctx.propagated.escaped_checked_fns.insert(g)
     }
     let gdeps = lookup_global_check_deps(ctx, g)
     if !gdeps.is_empty() {
@@ -4097,7 +4073,7 @@ priv fn eval_global(
     if ctx.final_pass {
         verify_fn_check_deps(mut ctx, g, expr.span, expr.source_index)
     }
-    if ctx.global_types.lookup(g) is .Some(gv) { gv } else { ctx.arena.any_id }
+    if ctx.propagated.global_types.lookup(g) is .Some(gv) { gv } else { ctx.arena.any_id }
 }
 
 @inline(never)
@@ -4120,20 +4096,20 @@ priv fn eval_vector(
         for i in 0..items.len() {
             let iv = eval_expr(mut ctx, mut env, items[i])
             elem = katamari.types.domain.join(mut ctx.arena, elem, iv)
-            if ctx.expr_elem_schema.get_view(items[i]) is .Some(s) {
+            if ctx.propagated.expr_elem_schema.get_view(items[i]) is .Some(s) {
                 if elem_sch.is_empty() { elem_sch = s.to_owned() }
                 else if elem_sch != s { same_sch = false }
             }
         }
         if same_sch && !elem_sch.is_empty() {
-            ctx.expr_elem_schema.insert(id, move elem_sch)
+            ctx.propagated.expr_elem_schema.insert(id, move elem_sch)
         }
         ctx.arena.coll_val(
             katamari.types.domain.TypeBits.vector(),
             katamari.types.domain.CollDomain { elem, min_len: items.len(), max_len: .Some(items.len()) }
         )
     }
-    if ctx.any_specify_in_prog || !ctx.inf.facts().core_protocols_intact() {
+    if ctx.propagated.any_specify_in_prog || !ctx.inf.facts().core_protocols_intact() {
         raw
     } else {
         ctx.arena.mark_builtin_coll(raw)
@@ -4149,6 +4125,7 @@ priv fn eval_map(
 ) -> katamari.types.domain.ValId {
     let items = ctx.prog.expr_slice(sp)
     let entries: Vec<katamari.types.domain.MapEntry> = []
+    let positions: Map<str, u64> = Map.new()
     let closed = true
     let extra = ctx.arena.never_id
     let i: u64 = 0
@@ -4156,13 +4133,10 @@ priv fn eval_map(
         let kv = eval_expr(mut ctx, mut env, items[i])
         let vv = eval_expr(mut ctx, mut env, items[i + 1])
         if expr_keyword_text(ctx.prog, items[i]) is .Some(k) {
-            let replaced = for ei in 0..entries.len() {
-                if entries[ei].key == k {
-                    entries[ei].state = .Required(vv)
-                    break true
-                }
-            } else { false }
-            if !replaced {
+            if positions.lookup(k) is .Some(ei) {
+                entries[ei].state = .Required(vv)
+            } else {
+                positions.insert(k.clone(), entries.len())
                 entries.push(katamari.types.domain.MapEntry { key: k, state: .Required(vv) })
             }
         } else {
@@ -4186,10 +4160,10 @@ priv fn eval_map(
     }
     entries.sort_by { a, b => katamari.types.domain.cmp_str(a.key, b.key) }
     let label = if ctx.enclosing_sig_name.is_empty() { "map literal" } else { ctx.enclosing_sig_name.clone() }
-    let orig = expr_span(ctx.prog, id, label)
+    let orig = expr_span(ctx, id, label)
     let alt = katamari.types.domain.MapAlt { closed, entries, extra_val: extra, origin: .Some(orig) }
     let raw = ctx.arena.map_val(katamari.types.domain.MapDomain { alts: [alt] })
-    if ctx.any_specify_in_prog || !ctx.inf.facts().core_protocols_intact() {
+    if ctx.propagated.any_specify_in_prog || !ctx.inf.facts().core_protocols_intact() {
         raw
     } else {
         ctx.arena.mark_builtin_coll(raw)
@@ -4203,23 +4177,30 @@ priv fn eval_let(
     bindings: light_cljs.ir.LocalInitSpan,
     body: light_cljs.ir.ExprId
 ) -> katamari.types.domain.ValId {
-    let b_env = LocalEnv.clone_env(env)
+    let b_env = env.clone()
     let bs = ctx.prog.local_init_slice(bindings)
     for i in 0..bs.len() {
         let bi = bs[i]
         let iv = eval_expr(mut ctx, mut b_env, bi.init)
         b_env.vals.insert(bi.local, iv)
         let writes: Vec<SchemaWrite> = []
-        collect_schema_writes(ctx.prog, bi.init, ctx.fn_schema_writes, ctx.local_writes, mut writes)
+        collect_expr_writes(mut ctx, bi.init, mut writes)
         if !writes.is_empty() {
-            ctx.local_writes.insert(bi.local, move writes)
+            let changed = match ctx.propagated.local_writes.get_view(bi.local) {
+                .Some(old) => old != writes
+                .None => true
+            }
+            if changed {
+                ctx.local_write_version += 1
+                ctx.propagated.local_writes.insert(bi.local, move writes)
+            }
         }
         if expr_is_builtin_coll(ctx, bi.init, 0u32) {
-            let _ = ctx.builtin_locals.insert(bi.local)
+            let _ = ctx.propagated.builtin_locals.insert(bi.local)
         }
         let ic = unwrap_meta_do(ctx.prog, bi.init)
         if !ctx.inf.pinned(bi.local) && known_callback_target(ctx, b_env, bi.init) is .Some(target) {
-            ctx.local_fn_exprs.insert(bi.local, target)
+            ctx.propagated.local_fn_exprs.insert(bi.local, target)
         }
         if ctx.prog.exprs[ic.index].kind is .Local(src) {
             if !ctx.inf.pinned(bi.local) && !ctx.inf.pinned(src) {
@@ -4273,9 +4254,9 @@ priv fn eval_let(
                 }
             }
         }
-        if ctx.expr_elem_schema.get_view(ic) is .Some(es) {
+        if ctx.propagated.expr_elem_schema.get_view(ic) is .Some(es) {
             b_env.elem_schema_names.insert(bi.local, es.to_owned())
-        } else if ctx.expr_elem_schema.get_view(bi.init) is .Some(es2) {
+        } else if ctx.propagated.expr_elem_schema.get_view(bi.init) is .Some(es2) {
             b_env.elem_schema_names.insert(bi.local, es2.to_owned())
         }
     }
@@ -4293,7 +4274,7 @@ priv fn eval_loop(
     let bs = ctx.prog.local_init_slice(bindings)
     let params: Vec<light_cljs.ir.LocalId> = []
     let cur_vals: Vec<katamari.types.domain.ValId> = []
-    let init_env = LocalEnv.clone_env(env)
+    let init_env = env.clone()
     for i in 0..bs.len() {
         let iv = eval_expr(mut ctx, mut init_env, bs[i].init)
         init_env.vals.insert(bs[i].local, iv)
@@ -4302,7 +4283,7 @@ priv fn eval_loop(
     }
     let loop_entry_reg: Vec<katamari.types.schema.SchemaEntry> = {
         let l_writes: Vec<SchemaWrite> = []
-        collect_schema_writes(ctx.prog, body, ctx.fn_schema_writes, ctx.local_writes, mut l_writes)
+        collect_expr_writes(mut ctx, body, mut l_writes)
         if ctx.register_escaped { l_writes.push(.All) }
         if !l_writes.is_empty() {
             local_invalidate_schema_writes(mut ctx, l_writes.view_of())
@@ -4313,7 +4294,7 @@ priv fn eval_loop(
     ctx.final_pass = false
     let converged = for iter in 0..8 {
         restore_registry_entries(mut ctx.registry, loop_entry_reg.view_of())
-        let l_env = LocalEnv.clone_env(env)
+        let l_env = env.clone()
         let frame_args: Vec<katamari.types.domain.ValId> = []
         let frame_params: Vec<light_cljs.ir.LocalId> = []
         for i in 0..params.len() {
@@ -4354,7 +4335,7 @@ priv fn eval_loop(
     }
     ctx.final_pass = saved_final
     restore_registry_entries(mut ctx.registry, loop_entry_reg.view_of())
-    let f_env = LocalEnv.clone_env(env)
+    let f_env = env.clone()
     let final_params: Vec<light_cljs.ir.LocalId> = []
     let final_args: Vec<katamari.types.domain.ValId> = []
     for i in 0..params.len() {
@@ -4381,7 +4362,7 @@ priv fn eval_if(
     let _ = eval_expr(mut ctx, mut env, test_expr)
     let ref_info = extract_branch_refine(mut ctx, env, test_expr)
     let yes_dead = false
-    let y_env = LocalEnv.clone_env(env)
+    let y_env = env.clone()
     for p in ref_info.yes {
         if katamari.types.domain.is_never(ctx.arena, p.1) {
             yes_dead = true
@@ -4395,7 +4376,7 @@ priv fn eval_if(
         y_env.in_bounds.push(b)
     }
     let no_dead = false
-    let n_env = LocalEnv.clone_env(env)
+    let n_env = env.clone()
     for p in ref_info.no {
         if katamari.types.domain.is_never(ctx.arena, p.1) {
             no_dead = true
@@ -4449,7 +4430,7 @@ priv fn eval_case(
     for i in 0..bs.len() {
         restore_registry_entries(mut ctx.registry, pre_reg_c.view_of())
         let tags = eval_case_test_tags(ctx.prog, bs[i].first)
-        let b_env = LocalEnv.clone_env(env)
+        let b_env = env.clone()
         if key_info is .Some((lid, ref_key)) && !tags.is_empty() && !ctx.inf.pinned(lid) {
             let cur = lookup_local_val(ctx, env, lid)
             let yes_acc = ctx.arena.never_id
@@ -4470,7 +4451,7 @@ priv fn eval_case(
     }
     if default_branch.to_opt() is .Some(db) {
         restore_registry_entries(mut ctx.registry, pre_reg_c.view_of())
-        let d_env = LocalEnv.clone_env(env)
+        let d_env = env.clone()
         if key_info is .Some((lid, _)) && rem_val is .Some(rv) && !ctx.inf.pinned(lid) {
             d_env.vals.insert(lid, rv)
             reproject_key_aliases(mut ctx.arena, mut d_env, lid, rv)
@@ -4507,7 +4488,7 @@ priv fn eval_fn(
     if !is_direct_def {
         for mi in 0..ms.len() {
             let ws: Vec<SchemaWrite> = []
-            collect_schema_writes(ctx.prog, ms[mi].body, ctx.fn_schema_writes, ctx.local_writes, mut ws)
+            collect_expr_writes(mut ctx, ms[mi].body, mut ws)
             if ws.contains(.All) { ctx.register_escaped = true }
             merge_schema_writes(mut ctx.escaped_writes, ws.view_of())
         }
@@ -4544,7 +4525,7 @@ priv fn eval_fn(
                     let top_pa = ctx.active_proof_assumptions.len() - 1
                     merge_deps_unique(mut ctx.active_proof_assumptions[top_pa], p_assump.view_of())
                 }
-            } else if ctx.fn_param_joins.get_view(g) is .Some(pvs) && pvs.len() == m.params.len() {
+            } else if ctx.propagated.fn_param_joins.get_view(g) is .Some(pvs) && pvs.len() == m.params.len() {
                 for pi in 0..m.params.len() {
                     cur_vals[pi] = pvs[pi]
                 }
@@ -4558,7 +4539,7 @@ priv fn eval_fn(
             schema_names_init.view_of(),
             elem_schema_init.view_of()
         )
-        if is_direct_def && ctx.enclosing_def is .Some(g) && ctx.inlining_depth == 0 {
+        if !ctx.expr_types.is_empty() && is_direct_def && ctx.enclosing_def is .Some(g) && ctx.inlining_depth == 0 {
             let prev_r = ctx.fn_return_types.lookup(g) ?? ctx.arena.never_id
             let eff_ret = if m.asynchronous { ctx.arena.any_id } else { ret_v }
             let next_r = if prev_r == ctx.arena.never_id { eff_ret } else { katamari.types.domain.join(mut ctx.arena, prev_r, eff_ret) }
@@ -4569,9 +4550,9 @@ priv fn eval_fn(
     let cdeps = ctx.active_closure_deps.pop() ?? []
     if !cdeps.is_empty() {
         if is_direct_def && ctx.enclosing_def is .Some(g) {
-            let prev_d = ctx.fn_check_deps.remove(g) ?? []
+            let prev_d = ctx.propagated.fn_check_deps.remove(g) ?? []
             merge_deps_unique(mut prev_d, cdeps.view_of())
-            ctx.fn_check_deps.insert(g, move prev_d)
+            ctx.propagated.fn_check_deps.insert(g, move prev_d)
         } else {
             merge_deps_unique(mut ctx.anonymous_check_deps, cdeps.view_of())
             record_deps_to_active(mut ctx, cdeps.view_of())
@@ -4581,6 +4562,24 @@ priv fn eval_fn(
     ctx.direct_def_fn = prev_direct_fn
     ctx.enclosing_sig_ret = prev_sig_ret
     ctx.arena.bits_val(katamari.types.domain.TypeBits.function())
+}
+
+// A literal data tree has no effects and reads no local bindings or Vars.
+// Its type (including origin labels) is stable across rounds of the same def.
+priv fn literal_data_tree(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId) -> bool {
+    if prog.exprs[root.index].kind is .Fn(_) { return false }
+    let todo: Vec<light_cljs.ir.ExprId> = [root]
+    while !todo.is_empty() {
+        let id = todo.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[id.index].kind {
+            .Nil | .Bool(_) | .Number(_) | .String(_) | .Symbol(_) | .Keyword(_) => ()
+            .Map(sp) | .LiteralMap(sp) | .Vector(sp) | .Set(sp) | .LiteralSet(sp) => {
+                for child in prog.expr_slice(sp) { todo.push(child) }
+            }
+            _ => return false
+        }
+    }
+    true
 }
 
 @inline(never)
@@ -4611,7 +4610,7 @@ priv fn eval_def(
     }
     let gv = match init.to_opt() {
         .Some(init_id) => {
-            ctx.flow_def_init.insert(global, init_id)
+            ctx.propagated.flow_def_init.insert(global, init_id)
             let gb = ctx.prog.globals[global.index]
             let fq = "${gb.ns}/${gb.name}"
             if ctx.fn_body_depth == 0u32 {
@@ -4650,14 +4649,18 @@ priv fn eval_def(
                         if !ctx.schema_expr_names.contains(sf) {
                             ctx.schema_expr_names.insert(sf, gb.name.clone())
                         }
-                        record_map_field_elem_names(ctx.prog, init_id, gb.name, mut ctx.map_field_elem_names)
+                        record_map_field_elem_names(ctx.prog, init_id, gb.name, mut ctx.propagated.map_field_elem_names)
                         ctx.var_schemas.insert(fq, move sch)
-                        if !ctx.invalidated_globals.contains(global) {
+                        // A fresh definition may restore a schema or remove a flow
+                        // mutation. An escaped writer must invalidate it again.
+                        ctx.local_var_prefix = 0
+                        ctx.global_var_prefix = 0
+                        if !ctx.propagated.invalidated_globals.contains(global) {
                             let _ = ctx.flow_mutated_globals.remove(global)
                         }
                     }
                     .None => {
-                        let _ = ctx.map_field_elem_names.remove(gb.name)
+                        let _ = ctx.propagated.map_field_elem_names.remove(gb.name)
                         let was_known = ctx.var_schemas.remove(fq).is_some()
                         if was_known || ctx.schema_global_names.contains(global) {
                             let _ = ctx.flow_mutated_globals.insert(global)
@@ -4666,11 +4669,21 @@ priv fn eval_def(
                 }
             }
             let prev_anon_len = ctx.anonymous_check_deps.len()
-            let v = eval_expr(mut ctx, mut env, init_id)
+            // The final pass still records the types of every child.
+            let key = (global, init_id)
+            let v = if ctx.expr_types.is_empty() && ctx.literal_defs.lookup(key) is .Some(cached) {
+                cached
+            } else {
+                let value = eval_expr(mut ctx, mut env, init_id)
+                if ctx.expr_types.is_empty() && literal_data_tree(ctx.prog, init_id) {
+                    ctx.literal_defs.insert(key, value)
+                }
+                value
+            }
             let init_cur = unwrap_meta_do(ctx.prog, init_id)
             if ctx.prog.exprs[init_cur.index].kind is .Global(src_g) {
                 let copied: Vec<(str, str)> = []
-                if ctx.fn_check_deps.get_view(src_g) is .Some(sds) {
+                if ctx.propagated.fn_check_deps.get_view(src_g) is .Some(sds) {
                     merge_deps_unique(mut copied, sds.view_of())
                 }
                 let sgb = ctx.prog.globals[src_g.index]
@@ -4678,16 +4691,16 @@ priv fn eval_def(
                     merge_deps_unique(mut copied, pds.view_of())
                 }
                 if !copied.is_empty() {
-                    let existing = ctx.fn_check_deps.remove(global) ?? []
+                    let existing = ctx.propagated.fn_check_deps.remove(global) ?? []
                     merge_deps_unique(mut existing, copied.view_of())
-                    ctx.fn_check_deps.insert(global, move existing)
+                    ctx.propagated.fn_check_deps.insert(global, move existing)
                 }
             } else if ctx.anonymous_check_deps.len() > prev_anon_len {
-                let existing = ctx.fn_check_deps.remove(global) ?? []
+                let existing = ctx.propagated.fn_check_deps.remove(global) ?? []
                 for di in prev_anon_len..ctx.anonymous_check_deps.len() {
                     push_dep_unique(mut existing, ctx.anonymous_check_deps[di].0.clone(), ctx.anonymous_check_deps[di].1.clone())
                 }
-                ctx.fn_check_deps.insert(global, move existing)
+                ctx.propagated.fn_check_deps.insert(global, move existing)
             }
             if ctx.fn_body_depth == 0u32 && ctx.final_pass {
                 if ctx.sig_contracts.get_view(global).is_some() {
@@ -4699,12 +4712,12 @@ priv fn eval_def(
         }
         .None => ctx.arena.nil_id
     }
-    if !ctx.invalidated_globals.contains(global) {
-        let prev_g = ctx.global_types.lookup(global) ?? ctx.arena.never_id
+    if !ctx.propagated.invalidated_globals.contains(global) {
+        let prev_g = ctx.propagated.global_types.lookup(global) ?? ctx.arena.never_id
         let next_g = if prev_g == ctx.arena.never_id { gv } else { katamari.types.domain.join(mut ctx.arena, prev_g, gv) }
-        ctx.global_types.insert(global, next_g)
+        ctx.propagated.global_types.insert(global, next_g)
     } else {
-        ctx.global_types.insert(global, ctx.arena.any_id)
+        ctx.propagated.global_types.insert(global, ctx.arena.any_id)
     }
     ctx.enclosing_def = prev_def
     ctx.direct_def_fn = prev_direct_fn
@@ -4723,7 +4736,7 @@ priv fn eval_try(
     let td = ctx.prog.try_data(tid)
     let catch_entry_reg: Vec<katamari.types.schema.SchemaEntry> = {
         let b_writes: Vec<SchemaWrite> = []
-        collect_schema_writes(ctx.prog, td.body, ctx.fn_schema_writes, ctx.local_writes, mut b_writes)
+        collect_expr_writes(mut ctx, td.body, mut b_writes)
         if ctx.register_escaped { b_writes.push(.All) }
         if !b_writes.is_empty() {
             local_invalidate_schema_writes(mut ctx, b_writes.view_of())
@@ -4742,7 +4755,7 @@ priv fn eval_try(
     branch_regs.push(snapshot_registry_entries(ctx.registry))
     for ci in 0..td.catches.len() {
         restore_registry_entries(mut ctx.registry, catch_entry_reg.view_of())
-        let c_env = LocalEnv.clone_env(env)
+        let c_env = env.clone()
         c_env.vals.insert(td.catches[ci].binding, ctx.arena.any_id)
         acc = katamari.types.domain.join(mut ctx.arena, acc, eval_expr(mut ctx, mut c_env, td.catches[ci].body))
         branch_regs.push(snapshot_registry_entries(ctx.registry))
@@ -4773,8 +4786,8 @@ priv fn eval_set_global(
     let _ = eval_expr(mut ctx, mut env, value)
     if ctx.prog.exprs[tgt_cur.index].kind is .Global(g) {
         let _ = ctx.flow_mutated_globals.insert(g)
-        let _ = ctx.invalidated_globals.insert(g)
-        ctx.global_types.insert(g, ctx.arena.any_id)
+        let _ = ctx.propagated.invalidated_globals.insert(g)
+        ctx.propagated.global_types.insert(g, ctx.arena.any_id)
         let gb = ctx.prog.globals[g.index]
         let _ = ctx.permanent_mutated_vars.insert("${gb.ns}/${gb.name}")
         if gb.ns == "cljs.core" || gb.ns == "clojure.core" {
@@ -4806,8 +4819,8 @@ priv fn eval_binding(
         let b_tgt = unwrap_meta_do(ctx.prog, bs[bi].first)
         if ctx.prog.exprs[b_tgt.index].kind is .Global(g) {
             let _ = ctx.flow_mutated_globals.insert(g)
-            let _ = ctx.invalidated_globals.insert(g)
-            ctx.global_types.insert(g, ctx.arena.any_id)
+            let _ = ctx.propagated.invalidated_globals.insert(g)
+            ctx.propagated.global_types.insert(g, ctx.arena.any_id)
             let gb = ctx.prog.globals[g.index]
             if gb.ns == "cljs.core" || gb.ns == "clojure.core" {
                 if light_cljs.core_fn_id.CoreFnId.resolve(gb.name) is .Some(cf) {
@@ -4875,9 +4888,9 @@ priv fn eval_call(
                         }
                         if prog_local_id(ctx.prog, args[0]) is .Some(lid) {
                             if env.schema_names.get_view(lid) is .Some(sn) {
-                                if ctx.map_field_elem_names.get_view(sn) is .Some(fmap) {
+                                if ctx.propagated.map_field_elem_names.get_view(sn) is .Some(fmap) {
                                     if fmap.get_view(key) is .Some(en) {
-                                        ctx.expr_elem_schema.insert(call_id, en.to_owned())
+                                        ctx.propagated.expr_elem_schema.insert(call_id, en.to_owned())
                                     }
                                 }
                             }
@@ -4896,7 +4909,7 @@ priv fn eval_call(
                 .Comp => {
                     if args.len() == 1 {
                         let sv = eval_expr(mut ctx, mut env, args[0])
-                        ctx.comp_stage_vals.insert(call_id, [(args[0], sv)])
+                        ctx.propagated.comp_stage_vals.insert(call_id, [(args[0], sv)])
                         return sv
                     }
                     let stgs: Vec<(light_cljs.ir.ExprId, katamari.types.domain.ValId)> = []
@@ -4904,7 +4917,7 @@ priv fn eval_call(
                         let sv = eval_expr(mut ctx, mut env, args[i])
                         stgs.push((args[i], sv))
                     }
-                    ctx.comp_stage_vals.insert(call_id, move stgs)
+                    ctx.propagated.comp_stage_vals.insert(call_id, move stgs)
                     return ctx.arena.bits_val(katamari.types.domain.TypeBits.function())
                 }
                 .Partial | .Constantly | .Complement | .Juxt | .Fnil | .Memoize => {
@@ -5098,7 +5111,7 @@ priv fn eval_keyword_call(
     let recv_val = eval_expr(mut ctx, mut env, args[0])
     let has_def = args.len() == 2
     let def_val = if has_def { eval_expr(mut ctx, mut env, args[1]) } else { ctx.arena.nil_id }
-    if !facts.core_protocols_intact() || ctx.any_specify_in_prog {
+    if !facts.core_protocols_intact() || ctx.propagated.any_specify_in_prog {
         return ctx.arena.any_id
     }
     if ctx.final_pass && !has_def {
@@ -5108,7 +5121,7 @@ priv fn eval_keyword_call(
     // If receiver has a registered schema ref and field is [:vector Line], propagate elem schema name.
     if prog_local_id(ctx.prog, args[0]) is .Some(lid) {
         if env.schema_names.get_view(lid) is .Some(sn) {
-            let elem_nm_opt: Option<str> = match ctx.map_field_elem_names.get_view(sn) {
+            let elem_nm_opt: Option<str> = match ctx.propagated.map_field_elem_names.get_view(sn) {
                 .Some(fmap) => match fmap.get_view(key) {
                     .Some(en) => .Some(en.to_owned())
                     .None => .None
@@ -5116,13 +5129,13 @@ priv fn eval_keyword_call(
                 .None => .None
             }
             if elem_nm_opt is .Some(en) {
-                ctx.expr_elem_schema.insert(call_id, en)
+                ctx.propagated.expr_elem_schema.insert(call_id, en)
             } else if ctx.registry.resolve_ref(sn) is .Some(.Map { fields, .. }) {
                 for f in fields {
                     if f.key == key {
                         if f.schema is .Vector { elem, .. } {
                             if elem.view() is .Ref(en) {
-                                ctx.expr_elem_schema.insert(call_id, en.clone())
+                                ctx.propagated.expr_elem_schema.insert(call_id, en.clone())
                             }
                         }
                     }
@@ -5496,7 +5509,7 @@ priv fn eval_mapv_call(
         }
         let cb_cur = unwrap_cb_target(ctx.prog, args[0])
         let cb_writes: Vec<SchemaWrite> = []
-        collect_schema_writes(ctx.prog, cb_cur, ctx.fn_schema_writes, ctx.local_writes, mut cb_writes)
+        collect_expr_writes(mut ctx, cb_cur, mut cb_writes)
         if ctx.register_escaped { cb_writes.push(.All) }
         let pre_cb_reg = snapshot_registry_entries(ctx.registry)
         let cb_entry_reg = filter_registry_entries(pre_cb_reg.view_of(), cb_writes.view_of())
@@ -5507,7 +5520,7 @@ priv fn eval_mapv_call(
             local_invalidate_schema_writes(mut ctx, cb_writes.view_of())
         }
         let raw = ctx.arena.bits_val(katamari.types.domain.TypeBits.vector())
-        return if !ctx.any_specify_in_prog && facts.core_protocols_intact() { ctx.arena.mark_builtin_coll(raw) } else { raw }
+        return if !ctx.propagated.any_specify_in_prog && facts.core_protocols_intact() { ctx.arena.mark_builtin_coll(raw) } else { raw }
     }
     let cnode = ctx.arena.nodes[coll_v.index.to_u64()].clone_val()
     let reduce_trusted = is_reduce_trusted(cnode, facts)
@@ -5526,7 +5539,7 @@ priv fn eval_mapv_call(
     } else {
         (ctx.arena.any_id, 0u64, .None)
     }
-    let elem_schema_name: Option<str> = match ctx.expr_elem_schema.get_view(args[1]) {
+    let elem_schema_name: Option<str> = match ctx.propagated.expr_elem_schema.get_view(args[1]) {
         .Some(s) => .Some(s.to_owned())
         .None => match prog_local_id(ctx.prog, args[1]) {
             .Some(cl) => match env.elem_schema_names.get_view(cl) {
@@ -5548,7 +5561,7 @@ priv fn eval_mapv_call(
                                     }
                                 }
                             }
-                            if ctx.map_field_elem_names.get_view(sn) is .Some(fmap) {
+                            if ctx.propagated.map_field_elem_names.get_view(sn) is .Some(fmap) {
                                 if fmap.get_view(kg.key) is .Some(en) {
                                     found = en.to_owned()
                                 }
@@ -5607,7 +5620,7 @@ priv fn eval_mapv_call(
         return ctx.arena.never_id
     }
     let cb_writes: Vec<SchemaWrite> = []
-    collect_schema_writes(ctx.prog, cb_cur, ctx.fn_schema_writes, ctx.local_writes, mut cb_writes)
+    collect_expr_writes(mut ctx, cb_cur, mut cb_writes)
     if ctx.register_escaped { cb_writes.push(.All) }
     let pre_cb_reg = snapshot_registry_entries(ctx.registry)
     let cb_entry_reg = filter_registry_entries(pre_cb_reg.view_of(), cb_writes.view_of())
@@ -5674,7 +5687,7 @@ priv fn eval_filterv_call(
     let elem_out = cd.elem
     // Always evaluate the callback body under the multi-invocation registry state (`B5`/`B6`).
     let cb_writes: Vec<SchemaWrite> = []
-    collect_schema_writes(ctx.prog, cb_cur, ctx.fn_schema_writes, ctx.local_writes, mut cb_writes)
+    collect_expr_writes(mut ctx, cb_cur, mut cb_writes)
     if ctx.register_escaped { cb_writes.push(.All) }
     let pre_cb_reg = snapshot_registry_entries(ctx.registry)
     let cb_entry_reg = filter_registry_entries(pre_cb_reg.view_of(), cb_writes.view_of())
@@ -5756,7 +5769,7 @@ priv fn eval_apply_call(
     for i in 0..args.len() { let _ = eval_expr(mut ctx, mut env, args[i]) }
     if ctx.final_pass {
         let efs: Vec<light_cljs.ir.GlobalId> = []
-        for ef in ctx.escaped_checked_fns.items_view() { efs.push(ef) }
+        for ef in ctx.propagated.escaped_checked_fns.items_view() { efs.push(ef) }
         for ef in efs {
             verify_fn_check_deps(mut ctx, ef, ctx.prog.exprs[call_id.index].span, ctx.prog.exprs[call_id.index].source_index)
         }
@@ -5792,7 +5805,7 @@ priv fn eval_global_call(
             .Keyword(kid) => named_literal_str(ctx.prog, kid, false)
             _ => ""
         }
-        if ctx.invalidated_globals.contains(g)
+        if ctx.propagated.invalidated_globals.contains(g)
             || ctx.flow_mutated_globals.contains(g)
             || !is_register_runtime_intact(ctx)
         {
@@ -5820,14 +5833,14 @@ priv fn eval_global_call(
             let schema_rhs = args[1]
             let sr_cur = unwrap_meta_do(ctx.prog, schema_rhs)
             if ctx.prog.exprs[sr_cur.index].kind is .Global(sg) {
-                if ctx.flow_def_init.lookup(sg) is .Some(def_rhs) {
+                if ctx.propagated.flow_def_init.lookup(sg) is .Some(def_rhs) {
                     schema_rhs = def_rhs
                 } else if ctx.global_def_init.lookup(sg) is .Some(def_rhs2) {
                     schema_rhs = def_rhs2
                 }
             }
             if ctx.fn_body_depth == 0u32 && ctx.registry.lookup(nm).is_some() {
-                let _ = ctx.redefined_schemas.insert(nm.clone())
+                let _ = ctx.propagated.redefined_schemas.insert(nm.clone())
             }
             let dns = ctx_def_ns(ctx, schema_rhs)
             let parsed_opt: Option<katamari.types.schema.Schema> = if ctx.prog.exprs[sr_cur.index].kind is .Global(sg) {
@@ -5868,7 +5881,7 @@ priv fn eval_global_call(
             let dns = ctx_def_ns(ctx, args[0])
             match ir_parse_schema(ctx.prog, args[0], dns, ctx.var_schemas, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, false, false, 0) {
                 .Some(sch) => {
-                    let chk_actual = if ctx.any_specify_in_prog || !facts.core_protocols_intact() {
+                    let chk_actual = if ctx.propagated.any_specify_in_prog || !facts.core_protocols_intact() {
                         strip_builtin_coll_val(mut ctx.arena, actual)
                     } else {
                         actual
@@ -5924,7 +5937,7 @@ priv fn eval_global_call(
                 }
             }
         }
-        if ctx.invalidated_globals.contains(g) || ctx.flow_mutated_globals.contains(g) {
+        if ctx.propagated.invalidated_globals.contains(g) || ctx.flow_mutated_globals.contains(g) {
             return ctx.arena.any_id
         }
         record_assumption(mut ctx, "intact:katamari.types/check", "intact")
@@ -5933,7 +5946,7 @@ priv fn eval_global_call(
     if is_katamari_types_global(ctx.prog, g, "validate!") && args.len() == 2 {
         let _ = eval_expr(mut ctx, mut env, args[0])
         let actual = eval_expr(mut ctx, mut env, args[1])
-        if ctx.invalidated_globals.contains(g) || ctx.flow_mutated_globals.contains(g) || is_any_katamari_validator_mutated(ctx) {
+        if ctx.propagated.invalidated_globals.contains(g) || ctx.flow_mutated_globals.contains(g) || is_any_katamari_validator_mutated(ctx) {
             return ctx.arena.any_id
         }
         let dns = ctx_def_ns(ctx, args[0])
@@ -5986,7 +5999,7 @@ priv fn eval_global_call(
     }
     if is_katamari_types_global(ctx.prog, g, "valid?") {
         for i in 0..args.len() { let _ = eval_expr(mut ctx, mut env, args[i]) }
-        if ctx.invalidated_globals.contains(g)
+        if ctx.propagated.invalidated_globals.contains(g)
             || ctx.flow_mutated_globals.contains(g)
             || is_any_katamari_validator_mutated(ctx)
         {
@@ -6006,7 +6019,7 @@ priv fn eval_global_call(
     if ctx.final_pass {
         verify_fn_check_deps(mut ctx, g, ctx.prog.exprs[call_id.index].span, ctx.prog.exprs[call_id.index].source_index)
     }
-    if ctx.invalidated_globals.contains(g) {
+    if ctx.propagated.invalidated_globals.contains(g) {
         return ctx.arena.any_id
     }
     {
@@ -6040,21 +6053,21 @@ priv fn eval_global_call(
             || (!rimplied.is_empty() && check_deps_broken(ctx.prog, rimplied.view_of(), ctx.var_schemas, ctx.var_versions, ctx.registry, ctx.flow_mutated_globals, ctx.flow_mutated_core_fns, empty_bv_sc).is_some())
         )
         let schema_invalid = validators_mutated
-            || ctx.any_specify_in_prog
+            || ctx.propagated.any_specify_in_prog
             || !facts.core_protocols_intact()
             || ret_guard_broken
-            || schema_refs_any(sc.ret, ctx.redefined_schemas)
-            || (sc.ret_global is .Some(rg) && (ctx.invalidated_globals.contains(rg) || ctx.flow_mutated_globals.contains(rg)))
+            || schema_refs_any(sc.ret, ctx.propagated.redefined_schemas)
+            || (sc.ret_global is .Some(rg) && (ctx.propagated.invalidated_globals.contains(rg) || ctx.flow_mutated_globals.contains(rg)))
             || (ctx.all_schemas_invalidated && schema_has_ref(sc.ret))
             || (((!(sc.ret is .Infer) && !(sc.ret is .Any)) || sc.ret_has_dep) && !ctx.sig_ret_proven.contains(g))
             || for dg in sc.dep_globals {
-                if ctx.invalidated_globals.contains(dg) || ctx.flow_mutated_globals.contains(dg) { break true }
+                if ctx.propagated.invalidated_globals.contains(dg) || ctx.flow_mutated_globals.contains(dg) { break true }
             } else { false }
             || for i in 0..sc.args.len() {
                 if sc.args[i].schema_global is .Some(sg) {
-                    if ctx.invalidated_globals.contains(sg) || ctx.flow_mutated_globals.contains(sg) { break true }
+                    if ctx.propagated.invalidated_globals.contains(sg) || ctx.flow_mutated_globals.contains(sg) { break true }
                 }
-                if schema_refs_any(sc.args[i].schema, ctx.redefined_schemas) { break true }
+                if schema_refs_any(sc.args[i].schema, ctx.propagated.redefined_schemas) { break true }
                 if ctx.all_schemas_invalidated && schema_has_ref(sc.args[i].schema) { break true }
             } else { false }
         let all_ok = !schema_invalid && for i in 0..arg_vals.len() {
@@ -6086,7 +6099,7 @@ priv fn eval_global_call(
     // Record incoming argument types on non-exported closed functions.
     if !ctx.flow_mutated_globals.contains(g) && !ctx.exported_globals.contains(g) && ctx.global_def_init.lookup(g) is .Some(init_id) {
         if unwrap_single_fn(ctx.prog, init_id) is .Some((_, method)) && method.params.len() == arg_vals.len() {
-            if ctx.final_pass && ctx.closed.closed(init_id) && !ctx.invalidated_globals.contains(g) {
+            if ctx.final_pass && ctx.closed.closed(init_id) && !ctx.propagated.invalidated_globals.contains(g) {
                 let prev_b = ctx.fn_param_builtin.remove(g) ?? []
                 if prev_b.len() != arg_vals.len() {
                     let next_b: Vec<bool> = []
@@ -6101,17 +6114,17 @@ priv fn eval_global_call(
                     ctx.fn_param_builtin.insert(g, move prev_b)
                 }
             }
-            if ctx.closed.closed(init_id) && !ctx.invalidated_globals.contains(g) {
-                let prev_joins = ctx.fn_param_joins.remove(g) ?? []
+            if ctx.closed.closed(init_id) && !ctx.propagated.invalidated_globals.contains(g) {
+                let prev_joins = ctx.propagated.fn_param_joins.remove(g) ?? []
                 if prev_joins.len() != arg_vals.len() {
                     let next_j: Vec<katamari.types.domain.ValId> = []
                     for av in arg_vals { next_j.push(av) }
-                    ctx.fn_param_joins.insert(g, move next_j)
+                    ctx.propagated.fn_param_joins.insert(g, move next_j)
                 } else {
                     for i in 0..arg_vals.len() {
                         prev_joins[i] = katamari.types.domain.join(mut ctx.arena, prev_joins[i], arg_vals[i])
                     }
-                    ctx.fn_param_joins.insert(g, move prev_joins)
+                    ctx.propagated.fn_param_joins.insert(g, move prev_joins)
                 }
             }
             // 1-level call-site evaluation for precise constructor/helper return types.
@@ -6204,7 +6217,7 @@ priv fn eval_method_body(
         let saved_final = ctx.final_pass
         ctx.final_pass = false
         let converged = for iter in 0..8 {
-            let f_env = LocalEnv.clone_env(base_env)
+            let f_env = base_env.clone()
             let frame_params: Vec<light_cljs.ir.LocalId> = []
             let frame_args: Vec<katamari.types.domain.ValId> = []
             for pi in 0..method.params.len() {
@@ -6250,7 +6263,7 @@ priv fn eval_method_body(
         }
         ctx.final_pass = saved_final
     }
-    let final_env = LocalEnv.clone_env(base_env)
+    let final_env = base_env.clone()
     let fp_params: Vec<light_cljs.ir.LocalId> = []
     let fp_args: Vec<katamari.types.domain.ValId> = []
     for pi in 0..method.params.len() {
@@ -6462,9 +6475,9 @@ priv fn known_callback_target(
     match ctx.prog.exprs[cur.index].kind {
         .Fn(_) | .CoreFn(_) => .Some(cur)
         .Call { callee, .. } if ctx.prog.exprs[unwrap_cb_target(ctx.prog, callee).index].kind is .CoreFn(.Comp) => .Some(cur)
-        .Local(lid) => match ctx.local_fn_exprs.lookup(lid) {
+        .Local(lid) => match ctx.propagated.local_fn_exprs.lookup(lid) {
             .Some(target) => .Some(target)
-            .None => ctx.local_fn_exprs.lookup(resolve_local_alias(env, lid))
+            .None => ctx.propagated.local_fn_exprs.lookup(resolve_local_alias(env, lid))
         }
         _ => .None
     }
@@ -6577,7 +6590,7 @@ priv fn eval_callback_n(
             record_assumption(mut ctx, "core:comp", "intact")
             let c_arg_s = ctx.prog.expr_slice(c_args)
             if came_from_local || eff_evaled {
-                let stage_vals: Vec<(light_cljs.ir.ExprId, katamari.types.domain.ValId)> = match ctx.comp_stage_vals.get_view(cb_cur) {
+                let stage_vals: Vec<(light_cljs.ir.ExprId, katamari.types.domain.ValId)> = match ctx.propagated.comp_stage_vals.get_view(cb_cur) {
                     .Some(raw) => {
                         let tmp: Vec<(light_cljs.ir.ExprId, katamari.types.domain.ValId)> = []
                         for i in 0..raw.len() { tmp.push(raw[i]) }
@@ -6719,7 +6732,7 @@ priv fn eval_callback_n(
         if ctx.final_pass {
             verify_fn_check_deps(mut ctx, g, ctx.prog.exprs[cb_cur.index].span, ctx.prog.exprs[cb_cur.index].source_index)
         }
-        if !ctx.invalidated_globals.contains(g) {
+        if !ctx.propagated.invalidated_globals.contains(g) {
             if arg_vals.len() == 1 && ctx.inf.facts().core_protocols_intact() && ctx.helper_summaries.get_view(g) is .Some(hs) {
                 return katamari.types.domain.apply_helper_summary(mut ctx.arena, hs, arg_vals[0])
             }
@@ -6878,7 +6891,7 @@ priv fn expr_is_builtin_coll(ctx: AnalysisCtx, id: light_cljs.ir.ExprId, depth: 
     let facts = ctx.inf.facts()
     match ctx.prog.exprs[cur.index].kind {
         .Vector(_) | .Map(_) | .LiteralMap(_) | .Set(_) | .LiteralSet(_) | .String(_) | .Nil => true
-        .Local(lid) => ctx.builtin_locals.contains(lid)
+        .Local(lid) => ctx.propagated.builtin_locals.contains(lid)
         .Call { callee, args } => match ctx.prog.exprs[callee.index].kind {
             .CoreFn(c) if facts.core_protocols_intact() && !facts.replaced(c) => match c {
                 .Vector | .Range | .List | .Str => true
@@ -6900,7 +6913,7 @@ priv fn expr_is_builtin_coll(ctx: AnalysisCtx, id: light_cljs.ir.ExprId, depth: 
                 }
                 _ => false
             }
-            .Global(g) if facts.core_protocols_intact() && !ctx.invalidated_globals.contains(g) => {
+            .Global(g) if facts.core_protocols_intact() && !ctx.propagated.invalidated_globals.contains(g) => {
                 if ctx.global_def_init.lookup(g) is .Some(init_id) {
                     if unwrap_single_fn(ctx.prog, init_id) is .Some((_, method)) {
                         if !expr_has_recur_target(ctx.prog, method.body, method.target) {
@@ -6924,7 +6937,7 @@ priv fn detect_buf_chains(mut ctx: AnalysisCtx) {
     let bks = ctx.fn_param_builtin.keys_view()
     for bi in 0..bks.len() {
         let g = bks[bi]
-        if ctx.exported_globals.contains(g) || ctx.invalidated_globals.contains(g) { continue }
+        if ctx.exported_globals.contains(g) || ctx.propagated.invalidated_globals.contains(g) { continue }
         let .Some(init_id) = ctx.global_def_init.lookup(g) else { continue }
         if !ctx.closed.closed(init_id) { continue }
         let .Some((_, method)) = unwrap_single_fn(ctx.prog, init_id) else { continue }
@@ -6933,7 +6946,7 @@ priv fn detect_buf_chains(mut ctx: AnalysisCtx) {
         if flags.len() != method.params.len() { continue }
         for pi in 0..flags.len() {
             if flags[pi] {
-                let _ = ctx.builtin_locals.insert(method.params[pi])
+                let _ = ctx.propagated.builtin_locals.insert(method.params[pi])
             }
         }
     }
@@ -8356,11 +8369,11 @@ pub fn wrap_interactive_program_with_schemas(
     let removed = ctx.removed_schemas
     let clear_all = ctx.clear_persisted_schemas
     let out_fw = ctx.fn_schema_writes
-    let out_deps = ctx.fn_check_deps
+    let out_deps = ctx.propagated.fn_check_deps
     let out_reg_escaped = ctx.register_escaped
-    let out_any_specify = ctx.any_specify_in_prog
+    let out_any_specify = ctx.propagated.any_specify_in_prog
     let out_perm_mut = ctx.permanent_mutated_vars
-    let out_fnames = ctx.map_field_elem_names
+    let out_fnames = ctx.propagated.map_field_elem_names
     let known_fqns: Set<str> = Set.new()
     for k in out_vs.keys_view() { let _ = known_fqns.insert(k.clone()) }
     for k in ist.var_schemas.keys_view() { let _ = known_fqns.insert(k.clone()) }
@@ -8500,7 +8513,7 @@ priv fn build_explains(mut ctx: AnalysisCtx) {
         if ctx.prog.globals[gi].ns == "katamari.types" { continue }
         let .Some(init_id) = ctx.global_def_init.lookup(g) else { continue }
         let gname = ctx.prog.globals[gi].name.clone()
-        let gval = ctx.global_types.lookup(g) ?? ctx.arena.any_id
+        let gval = ctx.propagated.global_types.lookup(g) ?? ctx.arena.any_id
         let evidence: Vec<str> = []
         let producer_spans: Vec<katamari.types.domain.SourceSpan> = []
         if ctx.pred_summaries.get_view(g) is .Some(ps) {
@@ -8509,7 +8522,7 @@ priv fn build_explains(mut ctx: AnalysisCtx) {
         if ctx.helper_summaries.get_view(g) is .Some(hs) {
             evidence.push("helper summary: ${hs}")
         }
-        if ctx.invalidated_globals.contains(g) {
+        if ctx.propagated.invalidated_globals.contains(g) {
             evidence.push("invalidated (redefined/dynamic/set!)")
         }
         let gnode = ctx.arena.nodes[gval.index.to_u64()]
@@ -8695,7 +8708,6 @@ priv fn run_katamari_core(
         .None => Map.new()
     }
     let schema_expr_names: Map<str, str> = Map.new()
-    let expr_types = std.Vec.filled(e_len, arena.never_id)
 
     let def_counts = std.Vec.filled(g_len, 0u32)
     let invalidated: Set<light_cljs.ir.GlobalId> = Set.new()
@@ -8725,6 +8737,9 @@ priv fn run_katamari_core(
     }
     // Pre-pass 0a: count defs, detect specify!, and record set!/binding/dynamic invalidations first
     // so single-eval `t/def` calls `(register! 'Name Name)` can resolve `Name`'s def init.
+    let may_write = globals_by_name.contains("katamari.types/register!")
+        || globals_by_name.contains("katamari.types/register-schema!")
+        || globals_by_name.contains("katamari.types/registry")
     let any_specify_in_prog = init_any_specify
     let core_ops: Vec<light_cljs.core_operations.Operation> = light_cljs.core_operations.load_operations() catch {
         light_cljs.core_operations.TableError { .. } => []
@@ -8748,6 +8763,7 @@ priv fn run_katamari_core(
                 }
             }
             .SetGlobal { target, .. } => {
+                may_write = true
                 if prog.exprs[target.index].kind is .Global(g) {
                     let _ = invalidated.insert(g)
                 }
@@ -9127,19 +9143,23 @@ priv fn run_katamari_core(
         }
     }
 
+    // Each inference round attaches origins to literals. Scan each source once,
+    // then reuse its line starts for both origins and diagnostics.
+    let line_indexes: Vec<katamari.syntax.LineIndex> = Vec.with_capacity(prog.source_texts.len())
+    for source in prog.source_texts {
+        line_indexes.push(katamari.syntax.LineIndex.new(source))
+    }
     let ctx = AnalysisCtx {
         prog,
+        line_indexes,
+        track_checks: globals_by_name.contains("katamari.types/check"),
         globals_by_name,
         inf,
         arena,
         registry,
-        expr_types,
-        expr_elem_schema: Map.new(),
-        global_types: Map.new(),
+        expr_types: [],
         global_def_init,
-        flow_def_init: Map.new(),
         global_def_count: def_counts,
-        invalidated_globals: invalidated,
         exported_globals: exported,
         schema_global_names,
         schema_name_globals,
@@ -9147,11 +9167,8 @@ priv fn run_katamari_core(
         warn_on_masks,
         pred_summaries,
         helper_summaries,
-        fn_param_joins: Map.new(),
         fn_param_builtin: Map.new(),
-        builtin_locals: Set.new(),
         fn_return_types: Map.new(),
-        fn_param_seeded: Set.new(),
         loop_stack: [],
         closed,
         enclosing_def: .None,
@@ -9166,19 +9183,15 @@ priv fn run_katamari_core(
         inlining_depth: 0,
         fn_body_depth: 0,
         caught_exc_mask: 0u32,
-        any_specify_in_prog,
         core_ops,
+        no_writes_at: if may_write || !fn_schema_writes.is_empty() { std.Vec.filled(e_len, 0u64) } else { [] },
         fn_schema_writes,
         var_schemas,
         schema_expr_names,
-        map_field_elem_names,
-        fn_check_deps: Map.new(),
         persisted_fn_check_deps,
-        escaped_checked_fns: Set.new(),
         active_closure_deps: [],
         active_proof_assumptions: [[]],
         anonymous_check_deps: [],
-        redefined_schemas: pre_redefined,
         removed_schemas: Set.new(),
         sig_ret_proven: Set.new(),
         sig_checked_in_final: Set.new(),
@@ -9190,11 +9203,23 @@ priv fn run_katamari_core(
         all_schemas_invalidated: false,
         clear_persisted_schemas: false,
         final_pass: false,
-        round_num: 0,
-        no_katamari_opt
+        no_katamari_opt,
+        propagated: PropagationFacts {
+            expr_elem_schema: Map.new(),
+            global_types: Map.new(),
+            flow_def_init: Map.new(),
+            invalidated_globals: invalidated,
+            fn_param_joins: Map.new(),
+            builtin_locals: Set.new(),
+            any_specify_in_prog,
+            map_field_elem_names,
+            fn_check_deps: Map.new(),
+            escaped_checked_fns: Set.new(),
+            redefined_schemas: pre_redefined,
+        }
     }
 
-    // Pass 3: bounded fixpoint abstract interpretation (4 rounds + 1 final diagnostic pass).
+    // Pass 3: bounded fixpoint abstract interpretation (up to 4 rounds + 1 diagnostic pass).
     let rev_early: Vec<KatamariDiagnostic> = []
     while !early_diags.is_empty() {
         rev_early.push(early_diags.pop() catch { std.NotFound { .. } => break })
@@ -9210,7 +9235,10 @@ priv fn run_katamari_core(
                 schema: ctx.registry.entries[ei].schema.clone_val()
             })
         }
-        for round in 0..4 {
+        let previous: Option<PropagationFacts> = .None
+        let converged = false
+        for round in 0..5 {
+            let final_pass = converged || round == 4
             restore_registry_entries(mut ctx.registry, seed_entries.view_of())
             ctx.var_schemas = Map.new()
             for vk in seed_var_schemas_snap.keys_view() {
@@ -9246,65 +9274,30 @@ priv fn run_katamari_core(
             ctx.active_proof_assumptions = [[]]
             ctx.anonymous_check_deps.clear()
             ctx.escaped_writes.clear()
+            ctx.local_var_prefix = 0
+            ctx.global_var_prefix = 0
             ctx.register_escaped = seed_register_escaped
             ctx.all_schemas_invalidated = false
             ctx.clear_persisted_schemas = false
-            ctx.round_num = round.to_u32()
-            ctx.final_pass = false
+            if final_pass {
+                ctx.propagated.fn_check_deps.clear()
+                ctx.propagated.escaped_checked_fns.clear()
+                ctx.removed_schemas.clear()
+                // Record all visits in the diagnostic pass, including intermediate
+                // loop iterations where diagnostics themselves are suppressed.
+                ctx.expr_types = std.Vec.filled(e_len, ctx.arena.never_id)
+                ctx.sig_ret_proven.clear()
+                ctx.sig_checked_in_final.clear()
+            }
+            ctx.final_pass = final_pass
             let env = LocalEnv.empty()
             let _ = eval_expr(mut ctx, mut env, ctx.prog.root)
-        }
-        restore_registry_entries(mut ctx.registry, seed_entries.view_of())
-        ctx.var_schemas = Map.new()
-        for vk in seed_var_schemas_snap.keys_view() {
-            if seed_var_schemas_snap.get_view(vk) is .Some(s) {
-                ctx.var_schemas.insert(vk.clone(), s.clone_val())
+            if final_pass { break }
+            if ctx.sig_contracts.is_empty() && round < 3 {
+                converged = previous is .Some(last) && last == ctx.propagated
+                if !converged { previous = .Some(ctx.propagated.clone()) }
             }
         }
-        ctx.var_versions = Map.new()
-        for vvk in seed_var_versions_snap.keys_view() {
-            if seed_var_versions_snap.lookup(vvk) is .Some(vv) {
-                ctx.var_versions.insert(vvk.clone(), vv)
-            }
-        }
-        ctx.round_seen_defs.clear()
-        ctx.fn_check_deps.clear()
-        ctx.escaped_checked_fns.clear()
-        ctx.active_closure_deps.clear()
-        ctx.active_proof_assumptions = [[]]
-        ctx.anonymous_check_deps.clear()
-        ctx.removed_schemas.clear()
-        ctx.flow_mutated_globals.clear()
-        ctx.flow_mutated_core_fns.clear()
-        for mv in seed_mutated_vars {
-            if light_cljs.core_fn_id.CoreFnId.resolve(mv) is .Some(mcf) {
-                let _ = ctx.flow_mutated_core_fns.insert(mcf)
-            }
-            mark_written_globals(mut ctx, mv, true)
-        }
-        let f_facts = ctx.inf.facts()
-        for fcf in [
-            light_cljs.core_fn_id.CoreFnId.IsNil, .IsBoolean, .IsInt, .IsNumber, .IsString, .IsKeyword, .IsSymbol,
-            .Deref, .Equal, .NotEqual, .IsVector, .IsEmpty, .First, .Rest, .Count, .Nth, .IsMap, .IsFn, .Not, .IsTrue,
-            .Identical, .Less, .Greater, .GreaterEqual, .Seq, .Next, .Inc, .Conj, .Contains, .Get, .Keys,
-            .Reduce, .IsPositive, .IsSet, .IsSequential, .Some, .Name, .Namespace, .Str, .IsIFn
-        ] {
-            if f_facts.replaced(fcf) { let _ = ctx.flow_mutated_core_fns.insert(fcf) }
-        }
-        ctx.escaped_writes.clear()
-        ctx.register_escaped = seed_register_escaped
-        ctx.all_schemas_invalidated = false
-        ctx.clear_persisted_schemas = false
-        for ei in 0..ctx.expr_types.len() {
-            ctx.expr_types[ei] = ctx.arena.never_id
-        }
-        ctx.fn_return_types.clear()
-        ctx.sig_ret_proven.clear()
-        ctx.sig_checked_in_final.clear()
-        ctx.round_num = 4
-        ctx.final_pass = true
-        let env_final = LocalEnv.empty()
-        let _ = eval_expr(mut ctx, mut env_final, ctx.prog.root)
     }
     ctx
 }
@@ -9327,7 +9320,7 @@ pub fn analyze_pre_simplify(
     let pre = PreKatamari {
         arena: move ctx.arena,
         diagnostics: move ctx.diagnostics,
-        global_types: move ctx.global_types,
+        global_types: move ctx.propagated.global_types,
         fn_return_types: move ctx.fn_return_types,
         pred_summaries: move ctx.pred_summaries,
         helper_summaries: move ctx.helper_summaries
@@ -9343,23 +9336,13 @@ pub fn analyze(
     no_katamari_opt: bool,
     move pre_opt: Option<PreKatamari>
 ) -> (light_cljs.ir.Program, light_cljs.inference.Inference, KatamariEmitPlan, KatamariReport) {
-    let start_arena: katamari.types.domain.TypeArena = match pre_opt {
-        .Some(ref_pre) => {
-            let a = katamari.types.domain.TypeArena.new()
-            a.nodes = []
-            for ni in 0..ref_pre.arena.nodes.len() {
-                a.nodes.push(ref_pre.arena.nodes[ni].clone_val())
-            }
-            a.never_id = ref_pre.arena.never_id
-            a.any_id = ref_pre.arena.any_id
-            a.nil_id = ref_pre.arena.nil_id
-            a.bool_id = ref_pre.arena.bool_id
-            a.int_id = ref_pre.arena.int_id
-            a.float_id = ref_pre.arena.float_id
-            a.string_id = ref_pre.arena.string_id
-            a.keyword_id = ref_pre.arena.keyword_id
-            a.symbol_id = ref_pre.arena.symbol_id
-            move a
+    // Preserve pre-simplification IDs without copying the entire arena.
+    let saved: Option<PreKatamari> = .None
+    let start_arena = match move pre_opt {
+        .Some(pre) => {
+            let arena = std.mem.replace(mut pre.arena, katamari.types.domain.TypeArena.new())
+            saved = .Some(move pre)
+            move arena
         }
         .None => katamari.types.domain.TypeArena.new()
     }
@@ -9381,7 +9364,7 @@ pub fn analyze(
     let report_arena = ctx.arena
     let report_reg = ctx.registry
     let report_exprs = ctx.expr_types
-    let report_globals = ctx.global_types
+    let report_globals = ctx.propagated.global_types
     let report_preds = ctx.pred_summaries
     let report_helpers = ctx.helper_summaries
     let report_fn_rets = ctx.fn_return_types
@@ -9393,7 +9376,7 @@ pub fn analyze(
     let wrap_known_fqns: Set<str> = Set.new()
     for vk in ctx.var_schemas.keys_view() { let _ = wrap_known_fqns.insert(vk.clone()) }
 
-    if move pre_opt is .Some(pre) {
+    if move saved is .Some(pre) {
         let gks = pre.global_types.keys_view()
         for i in 0..gks.len() {
             let g = gks[i]
