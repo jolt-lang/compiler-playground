@@ -23,8 +23,8 @@ The comparison therefore includes the effect of the compiler upgrade.
 
 | Command | Coverage |
 | --- | --- |
-| `bb benchmarks/blood-gate.bb quick` | All 45 small cases and seven 20k projects including all four that lost cache hits |
-| `bb benchmarks/blood-gate.bb full` | All 45 cases, all 16 profiles at 20k, three 10k profiles with reloads, and a 12-edit `watch-chaos` stream at 10k |
+| `bb benchmarks/blood-gate.bb quick` | All 46 small cases and seven 20k projects including all four that lost cache hits |
+| `bb benchmarks/blood-gate.bb full` | All 46 cases, all 16 profiles at 20k, three 10k profiles with reloads, and a 12-edit `watch-chaos` stream at 10k |
 | `bb benchmarks/blood-gate.bb stress` | All 16 profiles and three reload plans at both 50k with seed 7 and 200k with seed 13. Watch streams cover `macro-hater` at 50k and `biz-maxxer` at 200k |
 
 Use `--list` with any mode to inspect the plan without building. To focus a run,
@@ -42,7 +42,7 @@ bb benchmarks/blood-gate.bb stress --lines 200k --presets biz-maxxer
 bb benchmarks/blood-gate.bb stress --suite profile --lines 50k --seed 13
 ```
 
-Use `--suite micro` for all 45 cases. The groups are `cli`, `warm` and `gaps`.
+Use `--suite micro` for all 46 cases. The groups are `cli`, `warm` and `gaps`.
 The existing [Chez comparison](../blood-jolt-expr/README.md) and
 [profile sweep](../../code-generators/generated-project/README.md) remain standalone. The sweep's
 `--strict` flag still checks correctness only.

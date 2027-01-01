@@ -1,6 +1,6 @@
 # Blood Jolt vs. Chez Jolt Expression Benchmarks
 
-Compares one-shot CLI `-e` latency (6 expressions) and in-process warm steady-state execution (22 expressions, including 2 collection edit-chain benchmarks) between Chez Jolt and Blood Jolt, asserting exact stdout/checksum equality on every row.
+Compares one-shot CLI `-e` latency (6 expressions) and in-process warm steady-state execution (23 expressions, including 2 collection edit-chain benchmarks) between Chez Jolt and Blood Jolt, asserting exact stdout/checksum equality on every row.
 
 ## Combined Chez comparison
 
@@ -20,6 +20,10 @@ bb benchmarks/chez-gaps.bb "map kw-get 500k"
 Select `cli` for process latency, `warm` for in-process expression timing, or `gaps` for in-process batches that include a final explicit GC. The combined runner uses `jolt` on PATH for Chez and `target/blood-jolt/jolt` for Blood. Set `CHEZ_JOLT` and `BLOOD_JOLT` to override them.
 
 Run `bb benchmarks/chez-gaps.bb "gc live object arrays 100k"` to measure explicit collection latency with 100,000 live object arrays. Each array holds sixteen references to a single vector unique to that array. The first warm-up builds the fixture. Each timed sample requests one collection, then checks the array count, first array length, and last payload (checksum 200,015).
+
+Run `bb benchmarks/chez-gaps.bb "private map spans 500k"` to sum the durations of 500,000 spans. Each iteration constructs a map, reads its two namespaced endpoints, and discards it. Tier 2 can keep the endpoints in locals and drop the unused bucket calculation. The durations cycle through 1 to 32, giving a checksum of 8,250,000.
+
+On an Apple M3 Ultra VM, the in-suite case took 18.389 ms at `675dbfbc51` and 0.352 ms at `10c29e14cc`. Disabling Tier 2 on the latter build took 18.447 ms. These are medians across 14 fresh processes per configuration, with two warmups and five measured iterations per process. The isolated map loop took 0.355 ms on the updated build, compared with 0.351 ms for the same arithmetic written directly.
 
 ## Protocol dispatch under AOT
 

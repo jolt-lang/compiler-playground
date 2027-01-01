@@ -226,3 +226,16 @@
     (+ (count arrays) (alength (first arrays)) (first (aget (peek arrays) 15)))))
 
 (bench "gc live object arrays 100k" 2 5 collect-live-object-arrays)
+
+;; Each span is consumed in the same iteration. Its endpoints are read,
+;; while its bucket is unused. Over 32 iterations the durations are 1..32.
+(defn sum-span-durations [n]
+  (loop [i 0 total 0]
+    (if (< i n)
+      (let [span {:start/offset i
+                  :end/offset (+ i (inc (bit-and i 31)))
+                  :bucket (bit-and i 255)}]
+        (recur (inc i) (+ total (- (:end/offset span) (:start/offset span)))))
+      total)))
+
+(bench "private map spans 500k" 2 5 #(sum-span-durations 500000))
