@@ -8,6 +8,7 @@ namespace jolt.opt.module
 @derive(Copy, Eq, Show)
 pub enum CoreOp {
     None
+    Get
     Aget
     Aset
     Alength
@@ -70,6 +71,7 @@ pub struct ModuleIndex {
     pub proto_wrappers: Map<u32, ProtocolMethodInfo>
     pub proto_wrappers_by_sub_pid: Map<u32, ProtocolMethodInfo>
     pub proto_param_hints: Map<u64, Vec<jolt.opt.ir.TypeTag>>
+    pub proto_kw_hints: Map<u32, Vec<jolt.vm.load_state.EntryKwHint>>
     pub type_fields: Vec<Vec<u32>>
     pub type_mutables: Vec<Vec<bool>>
     pub type_is_record: Vec<bool>
@@ -77,6 +79,7 @@ pub struct ModuleIndex {
 
 priv fn match_core_op_name(name: str) -> CoreOp {
     match name {
+        "get" => .Get
         "aget" => .Aget
         "aset" => .Aset
         "alength" => .Alength
@@ -114,6 +117,7 @@ pub fn has_core_lowering(ns_name: str, name: str) -> bool {
 
 priv fn match_core_host_name(name: str) -> CoreOp {
     match name {
+        "clojure.core/get" | "__st/get" => .Get
         "clojure.core/aget" | "__core/aget" => .Aget
         "clojure.core/aset" | "__core/aset" => .Aset
         "clojure.core/alength" | "__core/alength" => .Alength
@@ -347,6 +351,14 @@ pub fn ModuleIndex.build(vm: jolt.vm.eval.Vm) -> ModuleIndex {
     let proto_param_hints: Map<u64, Vec<jolt.opt.ir.TypeTag>> = Map.new()
     let unbound_word = jolt.vm.value.JVal.unbound().word
 
+    // Host identities are independent of the current roots of core Vars.
+    for hname in vm.host_fn_by_name.keys_view() {
+        let cop = match_core_host_name(hname)
+        if !(cop is .None) && vm.host_fn_by_name.get_view(hname) is .Some(hid) {
+            core_hids.insert(hid, cop)
+        }
+    }
+
     let dyn_key = meta_key(vm.heap, "dynamic")
     let redef_key = meta_key(vm.heap, "redef")
     let args_key = meta_key(vm.heap, "arglists")
@@ -369,22 +381,12 @@ pub fn ModuleIndex.build(vm: jolt.vm.eval.Vm) -> ModuleIndex {
             ever_bound: cell.ever_bound
             direct_linkable: direct
         })
-        if cell.ns_name == "clojure.core" {
+        // with-redefs can replace a core Var before a hot compilation. Only
+        // the registered implementation has the original intrinsic semantics.
+        if cell.ns_name == "clojure.core" && cell.root.is_host_fn() {
             let cop = match_core_op_name(cell.name)
-            if !(cop is .None) {
+            if !(cop is .None) && core_hids.get_cloned(cell.root.as_host_fn_id()) == .Some(cop) {
                 core_var_ids.insert(cell.id, cop)
-                if cell.root.is_host_fn() {
-                    core_hids.insert(cell.root.as_host_fn_id(), cop)
-                }
-            }
-        }
-    }
-
-    for hname in vm.host_fn_by_name.keys_view() {
-        let cop = match_core_host_name(hname)
-        if !(cop is .None) {
-            if vm.host_fn_by_name.get_view(hname) is .Some(hid) {
-                core_hids.insert(hid, cop)
             }
         }
     }
@@ -427,10 +429,60 @@ pub fn ModuleIndex.build(vm: jolt.vm.eval.Vm) -> ModuleIndex {
         proto_wrappers: move proto_wrappers
         proto_wrappers_by_sub_pid: move proto_wrappers_by_sub_pid
         proto_param_hints: move proto_param_hints
+        proto_kw_hints: live_kw_hints(vm)
         type_fields: move type_fields
         type_mutables: move type_mutables
         type_is_record: move type_is_record
     }
+}
+
+// Source analysis can observe arguments to variadic functions. Guard slots
+// are defined only for a single fixed arity, including when saving an image.
+priv fn publish_kw_hints(
+    vm: jolt.vm.eval.Vm,
+    pid: u32,
+    hints: [jolt.vm.load_state.EntryKwHint],
+    mut out: Map<u32, Vec<jolt.vm.load_state.EntryKwHint>>
+) {
+    if hints.is_empty() || pid.to_u64() >= vm.protos.len() { return }
+    let p = vm.protos[pid.to_u64()]
+    if p.arities.len() != 1 || p.arities[0].is_variadic { return }
+    let valid: Vec<jolt.vm.load_state.EntryKwHint> = Vec.with_capacity(hints.len())
+    for h in hints {
+        if h.param_idx < p.arities[0].param_count && h.kw_id.to_u64() < vm.heap.intern.keywords.entries.len() {
+            valid.push(h)
+        }
+    }
+    if !valid.is_empty() { out.insert(pid, move valid) }
+}
+
+// Tier 2, JBC and JAPP all use the same prototype identities. Generated
+// implementations and restored code never consult a mutable source name.
+pub fn live_kw_hints(vm: jolt.vm.eval.Vm) -> Map<u32, Vec<jolt.vm.load_state.EntryKwHint>> {
+    let out: Map<u32, Vec<jolt.vm.load_state.EntryKwHint>> = Map.new()
+    for pid in vm.load_state.katamari_proto_kw_hints.keys_view() {
+        let .Some(hints) = vm.load_state.katamari_proto_kw_hints.get_view(pid) else { continue }
+        publish_kw_hints(vm, pid, hints.view_of(), mut out)
+    }
+    if vm.load_state.katamari_entry_kw_facts.is_empty() { return move out }
+    let dyn_key = meta_key(vm.heap, "dynamic")
+    let redef_key = meta_key(vm.heap, "redef")
+    for fq in vm.load_state.katamari_entry_kw_facts.keys_view() {
+        let .Some(source) = vm.load_state.katamari_fn_sources.get_view(fq) else { continue }
+        let .Some(pos) = jolt.vm.intern.qualifier_end(fq) else { continue }
+        let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, fq[0..pos], fq[(pos + 1)..fq.len()]) else { continue }
+        let v = vm.env.vars[vid.to_u64()]
+        // alter-var-root can replace a closure without compiling another defn.
+        if v.root_version != source.root_version || !v.is_bound || v.is_dynamic || v.ever_bound ||
+            jolt.vm.value.is_truthy(meta_value(vm.heap, v.meta, dyn_key)) ||
+            jolt.vm.value.is_truthy(meta_value(vm.heap, v.meta, redef_key)) { continue }
+        if closure_proto_if_no_upvals(vm, v.root) is .Some(pid) && !out.contains(pid) {
+            let .Some(raw) = vm.load_state.katamari_entry_kw_facts.get_view(fq) else { continue }
+            let hints = jolt.vm.load_state.resolve_entry_kw_hints(vm.heap.intern.keywords, raw.view_of())
+            publish_kw_hints(vm, pid, hints.view_of(), mut out)
+        }
+    }
+    move out
 }
 
 pub fn lookup_param_hints(m: ModuleIndex, proto_id: u32, param_count: u16) -> Option<Vec<jolt.opt.ir.TypeTag>> {

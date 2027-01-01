@@ -153,6 +153,10 @@ pub struct KatamariCheckState {
     var_elem_schema_names: Map<str, (str, katamari.types.domain.ValId)> = Map.new()
     var_field_elem_schema_names: Map<str, Map<str, str>> = Map.new()
     entry_kw_facts: Map<str, Vec<(u16, str, i64, i64)>> = Map.new()
+    // Observed calls can suggest a guard for a separately compiled function.
+    // They are never assumptions for checking that function or its callers.
+    call_kw_hints: Map<str, Vec<(u16, str)>> = Map.new()
+    map_return_hints: Map<katamari.types.domain.ValId, katamari.types.domain.ValId> = Map.new()
     local_fn_nodes: Map<str, u64> = Map.new()
     local_cb_table: Vec<LocalCbBinding> = []
     comp_stage_vals: Map<u64, Vec<(katamari.syntax.NodeId, katamari.types.domain.ValId)>> = Map.new()
@@ -1095,6 +1099,8 @@ priv fn bj_clear_one_var_summaries(mut st: KatamariCheckState, name: str) {
     let _ = st.helper_summaries.remove(name)
     let _ = st.in_bounds_helpers.remove(name)
     let _ = st.unpacked_producers.remove(name)
+    let _ = st.entry_kw_facts.remove(name)
+    let _ = st.call_kw_hints.remove(name)
     let _ = st.sig_contracts.remove(name)
     let _ = st.fn_defs.remove(name)
     let _ = st.fn_writes.remove(name)
@@ -1167,6 +1173,9 @@ priv fn invalidate_all_var_knowledge(mut st: KatamariCheckState) {
     st.pred_summaries = Map.new()
     st.in_bounds_helpers = Map.new()
     st.unpacked_producers = Map.new()
+    st.entry_kw_facts = Map.new()
+    st.call_kw_hints = Map.new()
+    st.map_return_hints = Map.new()
     st.sig_contracts = Map.new()
     st.var_types = Map.new()
     st.fn_return_types = Map.new()
@@ -3703,6 +3712,11 @@ priv fn infer_node_val_inner(
                         if !hw.is_empty() { bj_apply_fn_writes(mut st, hw.view_of()) }
                         if st.register_escaped { st.registry.entries.clear() }
                         if st.var_mutator_escaped { invalidate_all_var_knowledge(mut st) }
+                        // A one-field accessor returns here before the general
+                        // user-function path can record its argument.
+                        if !st.seeding_replay && !st.all_vars_mutated && items.len() == 2 && !st.sig_contracts.contains(hfq) {
+                            observe_map_arguments(mut st, hfq, [arg_v])
+                        }
                         return katamari.types.domain.apply_helper_summary(mut st.arena, hs, arg_v)
                     }
                 }
@@ -3735,7 +3749,21 @@ priv fn infer_node_val_inner(
                         if !cw.is_empty() { bj_apply_fn_writes(mut st, cw.view_of()) }
                         if st.register_escaped { st.registry.entries.clear() }
                         if st.var_mutator_escaped { invalidate_all_var_knowledge(mut st) }
-                        return bj_signed_result(mut st, ct.ret_schema)
+                        let result = bj_signed_result(mut st, ct.ret_schema)
+                        // A signed :infer result is still any. Its source origin
+                        // distinguishes this value from unrelated unknowns through
+                        // ordinary let bindings. Only the guard pass can use the
+                        // producer's inferred fields, never the type checker.
+                        if ct.is_infer_ret && !st.seeding_replay && st.fn_return_types.lookup(cfq) is .Some(body) {
+                            let ret = st.arena.nodes[body.index]
+                            if ret.builtin_coll && ret.bits.bits == katamari.types.domain.BIT_MAP {
+                                let origin = node_span(st, tree, id, file, cfq)
+                                let observed = st.arena.with_origin(result, origin)
+                                st.map_return_hints.insert(observed, body)
+                                return observed
+                            }
+                        }
+                        return result
                     }
                 }
                 if !st.all_vars_mutated && !env.contains(hname) && bj_binding_available(st, hname) && bj_lookup_fn_def(st, hname) is .Some(fdef) {
@@ -3751,6 +3779,9 @@ priv fn infer_node_val_inner(
                     verify_bj_escaped_checked_fns(mut st, tree, id, file)
                     let fw = bj_lookup_fn_writes(st, hname)
                     if !fdef.is_multi_arity && !fdef.body_ids.is_empty() && items.len() == fdef.params.len() + 1 {
+                        if !st.seeding_replay && !st.all_vars_mutated && fdef.ret_schema.is_none() {
+                            observe_map_arguments(mut st, ffq, arg_vals.view_of())
+                        }
                         let res = eval_user_fn_call(source, tree, hname, fdef, arg_vals.view_of(), mut st)
                         if !fw.is_empty() { bj_apply_fn_writes(mut st, fw.view_of()) }
                         return res
@@ -6621,6 +6652,103 @@ priv fn detect_in_bounds_summary(
     .None
 }
 
+priv fn required_field(alt: katamari.types.domain.MapAlt, key: str) -> Option<katamari.types.domain.ValId> {
+    for e in alt.entries {
+        if e.key == key && e.state is .Required(v) { return .Some(v) }
+    }
+    .None
+}
+
+// A union only exposes an integer key if it is required in every alternative.
+priv fn required_int_range(
+    arena: katamari.types.domain.TypeArena,
+    md: katamari.types.domain.MapDomain,
+    key: str
+) -> Option<katamari.types.domain.IntRange> {
+    let joined: Option<katamari.types.domain.IntRange> = .None
+    for alt in md.alts {
+        let .Some(v) = required_field(alt, key) else { return .None }
+        let node = arena.nodes[v.index]
+        if node.bits.bits != katamari.types.domain.BIT_INT { return .None }
+        joined = .Some(match joined {
+            .Some(r) => r.join(node.int_range)
+            .None => node.int_range
+        })
+    }
+    joined
+}
+
+priv fn entry_kw_facts(
+    arena: katamari.types.domain.TypeArena,
+    params: [katamari.types.domain.ValId]
+) -> Vec<(u16, str, i64, i64)> {
+    let facts: Vec<(u16, str, i64, i64)> = []
+    for pi in 0..params.len() {
+        let node = arena.nodes[params[pi].index]
+        if node.bits.bits != katamari.types.domain.BIT_MAP || !node.builtin_coll { continue }
+        let .Some(md) = node.maps else { continue }
+        if md.alts.is_empty() { continue }
+        for e in md.alts[0].entries {
+            if !e.key.starts_with(":") { continue }
+            if required_int_range(arena, md, e.key) is .Some(r) {
+                let spelling = e.key[1..e.key.len()].clone()
+                let lo = if r.lo_bounded { r.lo } else { std.i64.MIN }
+                let hi = if r.hi_bounded { r.hi } else { std.i64.MAX }
+                facts.push((pi.to_u16(), spelling, lo, hi))
+            }
+        }
+    }
+    move facts
+}
+
+priv fn tagged_map_producer(
+    arena: katamari.types.domain.TypeArena,
+    name: str,
+    ret: katamari.types.domain.ValId
+) -> Option<UnpackedProducerInfo> {
+    let node = arena.nodes[ret.index]
+    if node.bits.bits != katamari.types.domain.BIT_MAP || !node.builtin_coll { return .None }
+    let .Some(md) = node.maps else { return .None }
+    let .Some(r) = required_int_range(arena, md, ":value") else { return .None }
+    if !r.known { return .None }
+    for alt in md.alts {
+        let .Some(v) = required_field(alt, ":kind") else { return .None }
+        let tag = arena.nodes[v.index]
+        if tag.bits.bits != katamari.types.domain.BIT_KEYWORD || tag.atoms.open_kw || tag.atoms.items.len() != 1 {
+            return .None
+        }
+    }
+    .Some(UnpackedProducerInfo {
+        name: name.clone()
+        tag_key: ":kind"
+        payload_key: ":value"
+        has_int_payload: true
+        int_lo: r.lo
+        int_hi: r.hi
+    })
+}
+
+priv fn observe_map_arguments(
+    mut st: KatamariCheckState,
+    callee: str,
+    args: [katamari.types.domain.ValId]
+) {
+    let hints = if st.map_return_hints.is_empty() {
+        entry_kw_facts(st.arena, args)
+    } else {
+        let observed: Vec<katamari.types.domain.ValId> = []
+        for arg in args { observed.push(st.map_return_hints.lookup(arg) ?? arg) }
+        entry_kw_facts(st.arena, observed.view_of())
+    }
+    if hints.is_empty() { return }
+    let previous = st.call_kw_hints.remove(callee) ?? []
+    for h in hints {
+        let key = (h.0, h.1.clone())
+        if !previous.contains(key) { previous.push(move key) }
+    }
+    st.call_kw_hints.insert(callee.clone(), move previous)
+}
+
 priv fn analyze_top_level_node(
     source: str,
     tree: katamari.syntax.SyntaxTree,
@@ -7013,122 +7141,12 @@ priv fn analyze_top_level_node(
         st.var_param_schema_names = saved_param_snames
         st.var_elem_schema_names = saved_elem_snames
 
-        // Collect validated entry map keyword integer facts for Tier 2 SSA (`R19-F17`).
-        let kw_facts: Vec<(u16, str, i64, i64)> = []
-        for pi in 0..param_init_vals.len() {
-            let pnode = st.arena.nodes[param_init_vals[pi].index.to_u64()].clone_val()
-            if pnode.bits.bits == katamari.types.domain.BIT_MAP && pnode.builtin_coll {
-                if pnode.maps is .Some(md) && !md.alts.is_empty() {
-                    let cand_keys: Vec<str> = []
-                    for e in md.alts[0].entries {
-                        if e.state is .Required(fv) {
-                            if st.arena.nodes[fv.index.to_u64()].bits.bits == katamari.types.domain.BIT_INT {
-                                cand_keys.push(e.key.clone())
-                            }
-                        }
-                    }
-                    for ck in cand_keys {
-                        let all_ok = true
-                        let have_r = false
-                        let rlo: i64 = std.i64.MIN
-                        let rhi: i64 = std.i64.MAX
-                        for alt in md.alts {
-                            let found_alt = false
-                            for e in alt.entries {
-                                if e.key == ck {
-                                    if e.state is .Required(fv) {
-                                        let fvn = st.arena.nodes[fv.index.to_u64()]
-                                        if fvn.bits.bits == katamari.types.domain.BIT_INT {
-                                            found_alt = true
-                                            let elo = if fvn.int_range.lo_bounded { fvn.int_range.lo } else { std.i64.MIN }
-                                            let ehi = if fvn.int_range.hi_bounded { fvn.int_range.hi } else { std.i64.MAX }
-                                            if !have_r {
-                                                rlo = elo; rhi = ehi; have_r = true
-                                            } else {
-                                                if elo < rlo { rlo = elo }
-                                                if ehi > rhi { rhi = ehi }
-                                            }
-                                        }
-                                    }
-                                    break
-                                }
-                            }
-                            if !found_alt { all_ok = false; break }
-                        }
-                        if all_ok && have_r {
-                            let bare: str = if ck.starts_with(":") { ck[1..ck.len()].clone() } else { ck.clone() }
-                            kw_facts.push((pi.to_u16(), bare, rlo, rhi))
-                        }
-                    }
-                }
-            }
-        }
+        let kw_facts = entry_kw_facts(st.arena, param_init_vals.view_of())
         if !kw_facts.is_empty() {
-            let kf_fq: Vec<(u16, str, i64, i64)> = []
-            for kf in kw_facts { kf_fq.push((kf.0, kf.1.clone(), kf.2, kf.3)) }
-            st.entry_kw_facts.insert(fn_fq.clone(), move kf_fq)
-            st.entry_kw_facts.insert(fn_name.clone(), move kw_facts)
+            st.entry_kw_facts.insert(fn_fq.clone(), move kw_facts)
         }
-
-        // Track unpacked tagged-map producers ONLY when the return value is
-        // strictly a map (no nil/other union members) and EVERY alternative proves
-        // a single exact keyword `:kind` and an exact integer `:value` with joined [lo, hi] (`H1`).
-        let rv_node = st.arena.nodes[ret_v.index.to_u64()].clone_val()
-        if rv_node.bits.bits == katamari.types.domain.BIT_MAP && rv_node.maps is .Some(md) && !md.alts.is_empty() {
-            let all_kind = true
-            let all_val = true
-            let all_int = true
-            let have_int = false
-            let int_lo: i64 = 0
-            let int_hi: i64 = 0
-            for alt in md.alts {
-                let k_ok = false
-                let v_ok = false
-                let alt_int = false
-                for e in alt.entries {
-                    if e.key == ":kind" {
-                        if e.state is .Required(kv_id) {
-                            let kvn = st.arena.nodes[kv_id.index]
-                            if kvn.bits.bits == katamari.types.domain.BIT_KEYWORD
-                                && !kvn.atoms.open_kw
-                                && kvn.atoms.items.len() == 1
-                            {
-                                k_ok = true
-                            }
-                        }
-                    }
-                    if e.key == ":value" {
-                        v_ok = true
-                        if e.state is .Required(ev_id) {
-                            let evn = st.arena.nodes[ev_id.index]
-                            if evn.bits.bits == katamari.types.domain.BIT_INT && evn.int_range.known {
-                                alt_int = true
-                                if !have_int {
-                                    int_lo = evn.int_range.lo
-                                    int_hi = evn.int_range.hi
-                                    have_int = true
-                                } else {
-                                    if evn.int_range.lo < int_lo { int_lo = evn.int_range.lo }
-                                    if evn.int_range.hi > int_hi { int_hi = evn.int_range.hi }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !k_ok { all_kind = false }
-                if !v_ok { all_val = false }
-                if !alt_int { all_int = false }
-            }
-            if all_kind && all_val && all_int && have_int {
-                st.unpacked_producers.insert(fn_name.clone(), UnpackedProducerInfo {
-                    name: fn_name.clone()
-                    tag_key: ":kind"
-                    payload_key: ":value"
-                    has_int_payload: true
-                    int_lo
-                    int_hi
-                })
-            }
+        if tagged_map_producer(st.arena, fn_name, ret_v) is .Some(prod) {
+            st.unpacked_producers.insert(fn_name.clone(), move prod)
         }
 
         // Check explicit ::t/sig return schema (skip when :infer).
@@ -7197,8 +7215,16 @@ priv fn analyze_top_level_node(
         st.var_types.insert(fn_name.clone(), (st.arena.bits_val(katamari.types.domain.TypeBits.function()), 1u64))
         if st.seeding_replay { return }
         let ret_str = katamari.types.domain.format(st.arena, ret_v)
-        let is_unpacked = st.unpacked_producers.contains(fn_name)
         let evs: Vec<str> = ["inferred from body of $fn_name"]
+        let producer_spans: Vec<katamari.types.domain.SourceSpan> = []
+        if st.unpacked_producers.get_view(fn_name) is .Some(prod) {
+            evs.push("${prod.tag_key} tag with ${prod.payload_key} in [${prod.int_lo}, ${prod.int_hi}] (unpacked-direct-eligible if Tier 2 proves the map does not escape at the use site)")
+            if st.arena.nodes[ret_v.index].maps is .Some(md) {
+                for alt in md.alts {
+                    if alt.origin is .Some(sp) { producer_spans.push(sp.clone_val()) }
+                }
+            }
+        }
         if st.entry_kw_facts.contains(fn_fq) {
             evs.push("entry_kw_facts available for Tier 2 guarded fixnum refinement")
         }
@@ -7208,10 +7234,10 @@ priv fn analyze_top_level_node(
             subject: fn_name.clone()
             inferred_type: ret_str
             evidence: move evs
-            producer_spans: []
-            private_storage: is_unpacked
-            escaping_reason: if is_unpacked { "" } else { "general return value" }
-            emitted_op: if is_unpacked { "unpacked-direct-eligible" } else { "standard-call" }
+            producer_spans: move producer_spans
+            private_storage: false
+            escaping_reason: "return value is available to callers"
+            emitted_op: "standard-call"
             remaining_checks: move rem
             check_reasons: move rsn
         })
@@ -7245,6 +7271,17 @@ pub fn analyze_source_program_named(src: str, file: str) -> AnalysisReport {
                 is_error: true
             })
         }
+    }
+    // Observations arise after the consumer's own report was created.
+    for fq in st.call_kw_hints.keys_view() {
+        if !fq.starts_with("${st.current_ns}/") { continue }
+        let .Some(name) = short_sym_name(fq) else { continue }
+        let .Some(hints) = st.call_kw_hints.get_view(fq) else { continue }
+        let .Some(report) = st.explains.get_cloned(name) else { continue }
+        for h in hints {
+            report.evidence.push("a caller supplies an integer at :${h.1} on argument ${h.0.to_u64() + 1}. A specialized lookup requires a runtime guard")
+        }
+        st.explains.insert(name, move report)
     }
     let var_type_strs: Map<str, str> = Map.new()
     let ks = st.var_types.keys_view()
@@ -7771,19 +7808,28 @@ priv fn is_loc_meta_key(heap: jolt.vm.heap.Heap, k: jolt.vm.value.JVal) -> bool 
     }
 }
 
+// Reuse the source traversal to select potential producer/consumer pairs.
+// No extra syntax tree or namespace pass is needed on unrelated definitions.
+priv struct MapCallSites {
+    track_heads: bool = false
+    heads: Vec<u32> = []
+    has_map_literal: bool = false
+    has_keyword_call: bool = false
+}
+
 // Retain replayable source for functions defined before the first checked
 // form. Append into one buffer, including non-location metadata at every
 // level. Quoted data uses the ordinary reader/printer rules.
-priv fn append_expr_source(mut out: std.bytes.Bytes, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
+priv fn append_expr_source(mut out: std.bytes.Bytes, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, mut sites: MapCallSites) {
     let m = jolt.vm.ops.coll_meta(heap, v)
     if !m.is_nil() && jolt.comp.form.is_map(heap, m) {
         let started = false
         for pair in jolt.vm.ops.map_entries_raw(heap, m) {
             if is_loc_meta_key(heap, pair.0) { continue }
             if started { out.push_byte(' ') } else { out.push_str("^{"); started = true }
-            append_expr_source(mut out, heap, pair.0)
+            append_expr_source(mut out, heap, pair.0, mut sites)
             out.push_byte(' ')
-            append_expr_source(mut out, heap, pair.1)
+            append_expr_source(mut out, heap, pair.1, mut sites)
         }
         if started { out.push_str("} ") }
     }
@@ -7794,21 +7840,40 @@ priv fn append_expr_source(mut out: std.bytes.Bytes, heap: jolt.vm.heap.Heap, v:
             jolt.rt.print_read.append_pr_str(mut out, heap, v)
             return
         }
+        if list && !items.is_empty() {
+            // Select only one-argument keyword calls and two-argument
+            // core get with a literal keyword. Tier 2 still verifies the
+            // actual callee before lowering a get call.
+            if items[0].is_keyword() && items.len() == 2 && jolt.comp.form.is_symbol(heap, items[1]) {
+                sites.has_keyword_call = true
+            }
+            let maybe_get = items.len() == 3 && items[2].is_keyword() && jolt.comp.form.is_symbol(heap, items[1])
+            if (sites.track_heads || maybe_get) && jolt.comp.form.symbol_spelling_id(heap, items[0]) is .Some(sid) {
+                if sites.track_heads { sites.heads.push(sid) }
+                if maybe_get {
+                    let sym = heap.intern.sym_spellings.entries[sid.to_u64()]
+                    if sym.name == "get" && (sym.ns.is_none() || sym.ns == .Some("clojure.core")) {
+                        sites.has_keyword_call = true
+                    }
+                }
+            }
+        }
         let set = jolt.comp.form.is_set(heap, v)
         out.push_str(if list { "(" } else if set { "#{" } else { "[" })
         for i in 0..items.len() {
             if i > 0 { out.push_byte(' ') }
-            append_expr_source(mut out, heap, items[i])
+            append_expr_source(mut out, heap, items[i], mut sites)
         }
         out.push_byte(if list { ')' } else if set { '}' } else { ']' })
     } else if jolt.comp.form.is_map(heap, v) {
+        sites.has_map_literal = true
         out.push_byte('{')
         let pairs = jolt.vm.ops.map_entries_raw(heap, v)
         for i in 0..pairs.len() {
             if i > 0 { out.push_str(", ") }
-            append_expr_source(mut out, heap, pairs[i].0)
+            append_expr_source(mut out, heap, pairs[i].0, mut sites)
             out.push_byte(' ')
-            append_expr_source(mut out, heap, pairs[i].1)
+            append_expr_source(mut out, heap, pairs[i].1, mut sites)
         }
         out.push_byte('}')
     } else {
@@ -7816,9 +7881,9 @@ priv fn append_expr_source(mut out: std.bytes.Bytes, heap: jolt.vm.heap.Heap, v:
     }
 }
 
-priv fn pr_str_with_expr_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+priv fn pr_str_with_expr_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, mut sites: MapCallSites) -> str {
     let out = std.bytes.Bytes.new()
-    append_expr_source(mut out, heap, v)
+    append_expr_source(mut out, heap, v, mut sites)
     out.to_str() ?? ""
 }
 
@@ -8606,17 +8671,17 @@ priv fn make_seeded_state(mut vm: jolt.vm.eval.Vm, ns_name: str, file: str) -> K
     }
     let steps: Vec<ReplayStep> = []
     for fk in vm.load_state.katamari_fn_sources.keys_view() {
-        let .Some((fsrc, exp_rv)) = vm.load_state.katamari_fn_sources.get_cloned(fk) else { continue }
+        let .Some(saved) = vm.load_state.katamari_fn_sources.get_view(fk) else { continue }
         let .Some(fnm) = short_sym_name(fk) else { continue }
         let fns = fk[0..fk.len() - fnm.len() - 1]
         let rv_ok = match jolt.vm.var_ns.find_var(vm.env, fns, fnm) {
-            .Some(vid) => jolt.vm.var_ns.var_root_version(vm.env, vid) == exp_rv
+            .Some(vid) => jolt.vm.var_ns.var_root_version(vm.env, vid) == saved.root_version
             .None => false
         }
         if !rv_ok {
             steps.push(.Redefined(fk.clone(), if fns == ns_name { .Some(move fnm) } else { .None }))
         } else if fns == ns_name {
-            steps.push(.Analyze(move fsrc))
+            steps.push(.Analyze(saved.source.clone()))
         }
     }
     let _ = replay_definitions(mut vm.load_state.katamari_replay, mut st, move steps, file)
@@ -8701,6 +8766,67 @@ priv fn find_unsupported_sig_meta(
         }
     }
     .None
+}
+
+priv fn publish_call_kw_hints(mut vm: jolt.vm.eval.Vm, st: KatamariCheckState) {
+    // Other callers can supply different values. Preserve no range from
+    // a call-site observation and require Tier 2 to guard the loaded value.
+    for fq in st.call_kw_hints.keys_view() {
+        let .Some(hints) = st.call_kw_hints.get_view(fq) else { continue }
+        let facts = vm.load_state.katamari_entry_kw_facts.remove(fq) ?? []
+        for h in hints {
+            let seen = for kf in facts {
+                if kf.0 == h.0 && kf.1 == h.1 { break true }
+            } else { false }
+            if !seen { facts.push((h.0, h.1.clone(), std.i64.MIN, std.i64.MAX)) }
+        }
+        vm.load_state.katamari_entry_kw_facts.insert(fq.clone(), move facts)
+    }
+}
+
+// Unannotated code normally skips the checker. Only inspect the local
+// definitions referenced by a possible map producer/consumer pair. This
+// isolated analysis can publish guard candidates, never checks or proofs.
+priv fn observe_unsigned_calls(
+    mut vm: jolt.vm.eval.Vm,
+    ns_name: str,
+    file: str,
+    caller: str,
+    sites: MapCallSites
+) {
+    if sites.heads.is_empty() { return }
+    let has_map = sites.has_map_literal
+    let has_read = false
+    let refs: Vec<str> = []
+    for sid in sites.heads {
+        let sym = vm.heap.intern.sym_spellings.entries[sid.to_u64()]
+        if sym.ns is .Some(ns) && ns != ns_name { continue }
+        let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, sym.name) else { continue }
+        let v = vm.env.vars[vid.to_u64()]
+        if v.ns_name != ns_name || !v.is_bound || v.is_dynamic || v.ever_bound { continue }
+        let fq = "$ns_name/${sym.name}"
+        if fq == caller || refs.contains(fq) { continue }
+        let .Some(saved) = vm.load_state.katamari_fn_sources.get_view(fq) else { continue }
+        if v.root_version != saved.root_version || (!saved.has_keyword_call && !saved.has_map_literal) { continue }
+        has_map = has_map || saved.has_map_literal
+        has_read = has_read || saved.has_keyword_call
+        refs.push(move fq)
+    }
+    if !has_map || !has_read || (!sites.has_map_literal && refs.len() < 2) { return }
+    let .Some(current) = vm.load_state.katamari_fn_sources.get_view(caller) else { return }
+    let st = KatamariCheckState.new()
+    st.current_ns = ns_name.clone()
+    st.seen_ns_form = true
+    st.emit_diags = false
+    st.seeding_replay = true
+    for fq in refs {
+        if vm.load_state.katamari_fn_sources.get_view(fq) is .Some(saved) {
+            replay_step(mut st, .Analyze(saved.source.clone()), file)
+        }
+    }
+    st.seeding_replay = false
+    replay_step(mut st, .Analyze(current.source.clone()), file)
+    publish_call_kw_hints(mut vm, st)
 }
 
 priv fn check_live_static_form(
@@ -8799,7 +8925,8 @@ priv fn check_live_static_form_with_locals(
         }
         .None => .None
     }
-    let fsrc = pr_str_with_expr_meta(vm.heap, form)
+    let sites = MapCallSites {}
+    let fsrc = pr_str_with_expr_meta(vm.heap, form, mut sites)
     st.line_index = katamari.syntax.LineIndex.new(fsrc)
     st.current_source_len = fsrc.len()
     let ftree_starts: Vec<u64> = []
@@ -8869,6 +8996,7 @@ priv fn check_live_static_form_with_locals(
             })
         }
     }
+    publish_call_kw_hints(mut vm, st)
     // Persist check dependencies and schema writes for a freshly checked defn/def (`B3`/`R12-F6`).
     if jolt.comp.form.is_list(vm.heap, form) {
         let fis = jolt.comp.form.seq_items(vm.heap, form)
@@ -9090,6 +9218,7 @@ pub fn check_and_transform_top_level_form(
     }
     let keep_pending = false
     let pending_defn_fq: Option<str> = .None
+    let sites = MapCallSites {}
     if is_list_form && !items.is_empty() {
         if is_sym_eq(vm.heap, items[0], .None, "do") && vm.load_state.katamari_pending_def.is_some() {
             keep_pending = true
@@ -9120,7 +9249,7 @@ pub fn check_and_transform_top_level_form(
         }
         vm.load_state.katamari_pending_wrapped_word = 0u64
         vm.load_state.katamari_pending_defn = .None
-        vm.load_state.katamari_pending_impl_params = .None
+        vm.load_state.katamari_pending_impl = .None
 
         // Track redefinitions and clear stale unchecked proofs / summaries (`H3`).
         if (is_def_head(vm.heap, items[0]) || is_defn_head(vm.heap, items[0])) && items.len() >= 2 {
@@ -9136,7 +9265,17 @@ pub fn check_and_transform_top_level_form(
                         .Some(vid) => jolt.vm.var_ns.var_root_version(vm.env, vid) + 1u64
                         .None => 2u64
                     }
-                    vm.load_state.katamari_fn_sources.insert(fq.clone(), (pr_str_with_expr_meta(vm.heap, form), exp_rv))
+                    sites.track_heads = vm.load_state.katamari_kw_reader_namespaces.contains(ns_name)
+                    let fsrc = pr_str_with_expr_meta(vm.heap, form, mut sites)
+                    if sites.has_keyword_call && !sites.track_heads {
+                        let _ = vm.load_state.katamari_kw_reader_namespaces.insert(ns_name.clone())
+                    }
+                    vm.load_state.katamari_fn_sources.insert(fq.clone(), jolt.vm.load_state.KatamariFnSource {
+                        source: move fsrc
+                        root_version: exp_rv
+                        has_map_literal: sites.has_map_literal
+                        has_keyword_call: sites.has_keyword_call
+                    })
                     pending_defn_fq = .Some(fq)
                 }
             }
@@ -9298,7 +9437,7 @@ pub fn check_and_transform_top_level_form(
         vm.load_state.katamari_pending_def = .None
         vm.load_state.katamari_pending_defn = .None
         vm.load_state.katamari_pending_wrapped_word = 0u64
-        vm.load_state.katamari_pending_impl_params = .None
+        vm.load_state.katamari_pending_impl = .None
         return .Ok(form)
     }
     if !keep_pending {
@@ -9306,6 +9445,9 @@ pub fn check_and_transform_top_level_form(
     }
 
     if !form_mentions_katamari_or_checked(vm.env, vm.heap, ns_name, form, vm.load_state) {
+        if pending_defn_fq is .Some(caller) {
+            observe_unsigned_calls(mut vm, ns_name, file, caller, sites)
+        }
         vm.load_state.katamari_pending_defn = pending_defn_fq
         return .Ok(form)
     }
@@ -9496,16 +9638,11 @@ pub fn check_and_transform_top_level_form(
                 let val_reg_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("katamari.types"), "validate-with-registry!")
                 let reg_sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "__kt_reg_G$gs")
 
-                // Implementation closure named with fresh gensym so Tier 2 entry_kw_facts
-                // match the inner hot proto while recursive calls to `fnm` still go through the validating Var (`C2`, `F17`).
+                // Recursive calls to `fnm` still go through the validating Var.
+                // Only this binding carries the pending implementation hints.
                 let impl_parts: Vec<jolt.vm.value.JVal> = [fn_sym, impl_sym, params_vec_val]
                 for bi in 0..body_vals.len() { impl_parts.push(body_vals[bi]) }
                 let impl_fn = jolt.vm.ops.list_from_slice(mut vm.heap, impl_parts)
-                if vm.load_state.katamari_entry_kw_facts.get_view(fq_pub) is .Some(pub_kfs) && !pub_kfs.is_empty() {
-                    let impl_kf_copy: Vec<(u16, str, i64, i64)> = []
-                    for kf in pub_kfs { impl_kf_copy.push((kf.0, kf.1.clone(), kf.2, kf.3)) }
-                    vm.load_state.katamari_entry_kw_facts.insert("$ns_name/__kt_impl_G$gs", move impl_kf_copy)
-                }
 
                 // Capture immutable registry snapshot & definition-time schema values once in outer let
                 // so cyclic and arbitrary-depth ref graphs stay protected across redefinitions (`B5`/`B3`).
@@ -9575,6 +9712,10 @@ pub fn check_and_transform_top_level_form(
                 let evs: Vec<str> = ["signature wrapper generated for $fq_pub (v$ver)"]
                 let rem: Vec<str> = ["t/validate! on public entry"]
                 let rsn: Vec<str> = ["dynamic callers checked at boundary"]
+                let hints = match vm.load_state.katamari_entry_kw_facts.get_view(fq_pub) {
+                    .Some(facts) => jolt.vm.load_state.resolve_entry_kw_hints(vm.heap.intern.keywords, facts.view_of())
+                    .None => []
+                }
                 vm.load_state.katamari_explains.insert(fq_pub, katamari.types.explain.ExplainReport {
                     subject: fnm
                     inferred_type: jolt.rt.print_read.str_val(vm.heap, sig_v)
@@ -9605,9 +9746,11 @@ pub fn check_and_transform_top_level_form(
                     }
                 }
                 if !imp_params.is_empty() {
-                    vm.load_state.katamari_pending_impl_params = .Some(("__kt_impl_G$gs", move imp_params))
+                    vm.load_state.katamari_pending_impl = .Some(jolt.vm.load_state.KatamariPendingImpl {
+                        name: "__kt_impl_G$gs", params: move imp_params, hints: move hints
+                    })
                 } else {
-                    vm.load_state.katamari_pending_impl_params = .None
+                    vm.load_state.katamari_pending_impl = .None
                 }
                 return .Ok(wrapped)
             }

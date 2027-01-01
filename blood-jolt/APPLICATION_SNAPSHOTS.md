@@ -3,9 +3,30 @@
 Blood Jolt supports two composable ahead-of-time startup/warmup mechanisms that can be used independently or together:
 
 1. **Application Snapshots (`JAPP` v1, `.japp`)** — freezes clean post-initialization VM heap/namespace/code state (wrapping a checksummed `JIMG` v1 image plus `VmLoadState`, metadata, deterministic restore hooks, and optional native-cache manifest) so subsequent launches skip namespace loading and top-level initialization and execute registered restore hooks to reopen process-local resources.
-2. **PGO Training Profiles (`JTR1` v1, `.jtr1`) + Selective Native Precompilation (`JNC1` v2, `.jnc1`)** — records symbolic hot-region execution counters (function calls and natural loop backedges) during a separate representative training run, merges profiles across runs, and precompiles **only** the profile-selected hot regions into the relocatable `JNC1` native cache without leaking training side effects into shipped snapshot state.
+2. **PGO Training Profiles (`JTR1` v1, `.jtr1`) + Selective Native Precompilation (`JNC1` v3, `.jnc1`)** — records symbolic hot-region execution counters (function calls and natural loop backedges) during a separate representative training run, merges profiles across runs, and precompiles **only** the profile-selected hot regions into the relocatable `JNC1` native cache without leaking training side effects into shipped snapshot state.
 
 ---
+
+### Cache and snapshot compatibility
+
+`JBC1` v20 saves the keyword lookup hints that Tier 2 uses to decide where
+to check for integers. A v19 cache misses once so Jolt can rediscover those
+hints from source. Rebuild bundles and native caches that depend on v19.
+
+An untrained `JAPP` v1 snapshot can carry the same hints in version 2 of
+`SEC_LOAD_STATE`. Jolt only emits hints for functions with one fixed arity.
+Each hint identifies a function prototype, parameter and keyword in the
+embedded VM image. Restore validates all three references.
+Generated code still checks the value at runtime. Snapshots without hints
+keep the original section encoding. This reader accepts both versions.
+Recreate older snapshots to pick up the optimization.
+
+`JNC1` v3 adds `VirtualMap` recovery records. Each record names an allocation
+and stores alternating keyword and value operands in source order. The loader
+relocates keyword IDs before use. When execution leaves native code, the VM
+rebuilds the ordinary array map or hash map once and shares it across aliases
+in the frame. The new decoder rejects older native cache versions, so rebuild
+native caches when upgrading. The `JTR1` format is unchanged.
 
 ## Architecture & Separation of Concerns
 

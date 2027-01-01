@@ -666,15 +666,31 @@ priv fn proto_bytecode_hash(vm: jolt.vm.eval.Vm, proto: jolt.vm.bytecode.FnProto
     compute_proto_bytecode_hash_depth(vm, proto, 0u32)
 }
 
+// A source-loaded namespace can contain two same-named functions with
+// identical bytecode but different entry guards. Give each a namespace-local
+// ordinal, tagged to keep it distinct from a JBC summary's local index.
+priv const SOURCE_PROTO_FLAG: u32 = 0x8000_0000u32
+
+pub struct NativeProtoIndex {
+    ns_slots: Map<str, u32> = Map.new()
+    ns_protos: Vec<Vec<u32>> = []
+    ordinals: Vec<u32> = []
+}
+
+priv fn sync_proto_caches(mut opt: jolt.opt.runtime.OptEngine, vm: jolt.vm.eval.Vm) {
+    if opt.proto_hash_cache_epoch != vm.proto_cache_epoch {
+        opt.proto_hash_cache.clear()
+        opt.native_proto_index = NativeProtoIndex {}
+        opt.proto_hash_cache_epoch = vm.proto_cache_epoch
+    }
+}
+
 priv fn proto_hash_cached(mut opt: jolt.opt.runtime.OptEngine, vm: jolt.vm.eval.Vm, proto_id: u32) -> Option<u64> {
     let pu = proto_id.to_u64()
     if pu >= vm.protos.len() {
         return .None
     }
-    if opt.proto_hash_cache_epoch != vm.proto_cache_epoch {
-        opt.proto_hash_cache.clear()
-        opt.proto_hash_cache_epoch = vm.proto_cache_epoch
-    }
+    sync_proto_caches(mut opt, vm)
     if opt.proto_hash_cache.get_view(proto_id) is .Some(h) {
         return .Some(h)
     }
@@ -683,11 +699,32 @@ priv fn proto_hash_cached(mut opt: jolt.opt.runtime.OptEngine, vm: jolt.vm.eval.
     .Some(h)
 }
 
-priv fn proto_local_index(vm: jolt.vm.eval.Vm, proto_id: u32) -> u32 {
+// Prototypes are append-only within an epoch. Index each once, independently
+// of the order in which functions get hot or other namespaces are loaded.
+priv fn extend_proto_index(mut index: NativeProtoIndex, vm: jolt.vm.eval.Vm) {
+    for i in index.ordinals.len()..vm.protos.len() {
+        let ns = vm.protos[i].ns_name
+        let slot = match index.ns_slots.lookup(ns) {
+            .Some(s) => s
+            .None => {
+                let s = index.ns_protos.len().to_u32()
+                index.ns_slots.insert(ns.clone(), s)
+                index.ns_protos.push([])
+                s
+            }
+        }
+        index.ordinals.push(index.ns_protos[slot.to_u64()].len().to_u32())
+        index.ns_protos[slot.to_u64()].push(i.to_u32())
+    }
+}
+
+priv fn proto_local_index(mut opt: jolt.opt.runtime.OptEngine, vm: jolt.vm.eval.Vm, proto_id: u32) -> u32 {
     if vm.load_state.proto_provenance.get_view(proto_id) is .Some(prov) {
         return prov.local_proto_idx
     }
-    0u32
+    sync_proto_caches(mut opt, vm)
+    extend_proto_index(mut opt.native_proto_index, vm)
+    SOURCE_PROTO_FLAG | opt.native_proto_index.ordinals[proto_id.to_u64()]
 }
 
 priv fn build_source_identity(
@@ -708,7 +745,7 @@ priv fn build_source_identity(
     let .Some(bhash) = proto_hash_cached(mut opt, vm, proto_id) else {
         return .None
     }
-    let proto_index = proto_local_index(vm, proto_id)
+    let proto_index = proto_local_index(mut opt, vm, proto_id)
     let source_hash: u64 = 0u64
     let dep_macro_hash: u64 = 0u64
     let jbc_checksum: u64 = 0u64
@@ -806,7 +843,7 @@ priv fn extract_proto_ref(
     }
     .Some(jolt.opt.native_format.SymbolicProtoRef {
         ns_name: proto.ns_name.clone()
-        proto_idx: proto_local_index(vm, proto_id)
+        proto_idx: proto_local_index(mut opt, vm, proto_id)
         proto_bytecode_hash: bhash
     })
 }
@@ -816,6 +853,19 @@ priv fn resolve_proto_ref(
     vm: jolt.vm.eval.Vm,
     pref: jolt.opt.native_format.SymbolicProtoRef
 ) -> Option<u32> {
+    // Source ordinals identify an exact sibling. A different sibling with
+    // matching bytecode cannot stand in for it after a reload.
+    if pref.proto_idx & SOURCE_PROTO_FLAG != 0u32 {
+        sync_proto_caches(mut opt, vm)
+        extend_proto_index(mut opt.native_proto_index, vm)
+        let .Some(slot) = opt.native_proto_index.ns_slots.lookup(pref.ns_name) else { return .None }
+        let ordinal = (pref.proto_idx ^ SOURCE_PROTO_FLAG).to_u64()
+        if ordinal >= opt.native_proto_index.ns_protos[slot.to_u64()].len() { return .None }
+        let pid = opt.native_proto_index.ns_protos[slot.to_u64()][ordinal]
+        if vm.load_state.proto_provenance.contains(pid) { return .None }
+        if proto_hash_cached(mut opt, vm, pid) == .Some(pref.proto_bytecode_hash) { return .Some(pid) }
+        return .None
+    }
     // 1. Fast path via loaded namespace summary provenance table.
     if vm.load_state.ns_summary_by_name.get_view(pref.ns_name) is .Some(ns_slot) {
         let su = ns_slot.to_u64()
@@ -845,7 +895,8 @@ priv fn resolve_proto_ref(
         if proto_hash_cached(mut opt, vm, pid) is .Some(ch) && ch == pref.proto_bytecode_hash {
             matched = .Some(pid)
             match_count += 1u64
-            if proto_local_index(vm, pid) == pref.proto_idx {
+            if proto_local_index(mut opt, vm, pid) == pref.proto_idx {
+                if exact_idx_match.is_some() { return .None }
                 exact_idx_match = .Some(pid)
             }
         }
@@ -1428,7 +1479,7 @@ priv fn live_val_matches_expected_literal(
                     if p.ns_name != ns {
                         return false
                     }
-                    let _ = proto_idx
+                    if proto_local_index(mut opt, vm, proto_id) != proto_idx { return false }
                     if proto_hash_cached(mut opt, vm, proto_id) is .Some(ch) {
                         ch == bytecode_hash
                     } else {
@@ -2025,6 +2076,7 @@ pub fn build_native_artifact(
                 .EntrySlot(slot)
             }
             .VirtualVec3 => .VirtualVec { identity_key: r.const_bits }
+            .VirtualMap => .VirtualMap { identity_key: r.const_bits.to_u32() }
             .VirtualRecord => {
                 let tid = (r.const_bits & 0xFFFF_FFFFu64).to_u32()
                 let id_key = (r.const_bits >> 32u64).to_u32()
@@ -3051,6 +3103,7 @@ priv fn restore_unit_in_txn(
                 aux = slot
             }
             .VirtualVec { identity_key } => const_bits = identity_key
+            .VirtualMap { identity_key } => const_bits = identity_key.to_u64()
             .VirtualRecord { type_ref, identity_key } => {
                 let .Some(tid) = resolve_type_ref(vm, type_ref) else {
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)

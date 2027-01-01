@@ -840,6 +840,88 @@ test "opt_runtime_dep_invalidation_matrix" {
     }
 }
 
+test "opt_runtime_virtual_map_tagged_reads_defaults_effects_and_deopt" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defn- event [i] {:kind :small :value (bit-and i 1023)})
+(defn tagged [n]
+  (loop [i 0 s 0]
+    (if (< i n)
+      (let [m (event i)]
+        (recur (inc i) (+ s (if (= :small (:kind m)) (:value m) 0))))
+      s)))
+(defn defaults [x]
+  (let [m {:a nil :b false :ns/x x}]
+    (if (get m :a 91) 1 (if (:b m 92) 2 (if (:missing m) 3 (get m :x (:ns/x m)))))))
+(defn ordered [^longs a]
+  (let [m {:before (aset a 0 2)
+           :value (aget a 0)
+           :after (aset a 0 (+ 3 (aget a 0)))}
+        v (get m :value (aset a 0 (* 2 (aget a 0))))]
+    (+ v (aget a 0))))
+(defn unread-error [x d] (let [m {:x x :discard (quot 10 d)}] (:x m)))
+(defn default-error [x d] (let [m {:x x :unused 9}] (get m :x (quot 12 d))))
+(defn recover-map [x y]
+  (let [m {:a x :b 7 :c 3 :d 4 :e x :f nil :g 7 :h x :i 9 :j :foo :k false :l :bar
+           :m 13 :n x :o 8 :p 5 :q x :r x :s x :t x :u 21 :v true :w 23 :x x}
+        alias m
+        z (+ y 1)]
+    (+ z (:a alias) (:b m))))
+""")
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+            for name in ["tagged", "defaults", "ordered", "unread-error", "default-error", "recover-map"] {
+                let pid = find_var_proto_id(vm, "user", name)
+                if !jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid) {
+                    std.sys.Stdio.eprintln("Expected native compilation of $name")
+                    assert false
+                }
+            }
+            let x = jolt.vm.value.JVal.fixnum(42i64)
+            let zero = jolt.vm.value.JVal.fixnum(0i64)
+            let max = jolt.vm.value.JVal.fixnum(jolt.opt.abi.JVAL_FIXNUM_MAX)
+            let (sum, allocs, _) = run_var_with_opt_body_allocs(mut opt, mut vm, mut rt, "user", "tagged", [x], 100_000u64)
+            assert sum.as_fixnum() == 861i64 && allocs == 0u64
+            assert opt.stats.entries > 0u64
+            let (defaults, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "defaults", [x], 100_000u64)
+            assert defaults.word == x.word
+            let arr = eval_clj(mut vm, mut rt, "(long-array 1)")
+            let (ordered, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "ordered", [arr], 100_000u64)
+            assert ordered.as_fixnum() == 12i64
+            let (thrown, _) = run_var_with_opt_raw(mut opt, mut vm, mut rt, "user", "unread-error", [x, zero], 100_000u64)
+            assert thrown is .Err(_)
+            let (default_thrown, _) = run_var_with_opt_raw(mut opt, mut vm, mut rt, "user", "default-error", [x, zero], 100_000u64)
+            assert default_thrown is .Err(_)
+            let pid = find_var_proto_id(vm, "user", "recover-map")
+            let has_virtual_map = false
+            for unit in opt.units {
+                if unit.proto_id != pid { continue }
+                for rec in unit.exit_recs {
+                    if rec.kind is .VirtualMap { has_virtual_map = true }
+                }
+            }
+            assert has_virtual_map
+            let .Ok(expected) = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "recover-map", [x, max]) else { assert false; return }
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, expected)
+            let before = opt.stats.exits_overflow
+            let (actual, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "recover-map", [x, max], 100_000u64)
+            assert opt.stats.exits_overflow > before
+            assert jolt.vm.ops.equiv(vm.heap, actual, expected)
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}
+
 test "opt_runtime_virtual_vec_deopt_and_aliasing" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } {
@@ -4322,5 +4404,158 @@ test "opt_runtime_counted_array_loop_guards_and_invariants" {
         assert rt.jvm.double_arrays[payload_idx.to_u64()][0] == v0.to_bits()
         assert rt.jvm.double_arrays[payload_idx.to_u64()][1] == v1.to_bits()
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    } } }
+}
+
+test "opt_virtual_map_alength_requires_guarded_array_binding" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn length-used [x]
+          (loop [i 0 s 0]
+            (if (< i 10000)
+              (let [m {:n (alength x)} y (:n m)] (recur (inc i) (+ s y))) s)))
+        (defn length-unread [x]
+          (loop [i 0 s 0]
+            (if (< i 10000)
+              (let [m {:n i :bad (alength x)} y (:n m)] (recur (inc i) (+ s y))) s)))
+        (defn length-default [x]
+          (loop [i 0 s 0]
+            (if (< i 10000)
+              (let [m {:n i} y (get m :n (alength x))] (recur (inc i) (+ s y))) s)))
+        (defn typed-length [^longs x] (let [m {:n (alength x)}] (:n m)))
+        """)
+        let saved = jolt.vm.heap.root_mark(vm.heap)
+        let arr = eval_clj(mut vm, mut rt, "(long-array 3)")
+        jolt.vm.heap.push_root(mut vm.heap, arr)
+        let nil_val = jolt.vm.value.JVal.nil()
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = jolt.opt.promotion.PromotionManager.new(first_user, jolt.opt.promotion.DEFAULT_TIER2_THRESHOLD, opts)
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        for name in ["length-used", "length-unread", "length-default"] {
+            let before = promo.stats.promote_attempts
+            let .Ok(sum) = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", name, [arr], 1_000_000u64) else { assert false; return }
+            assert sum.as_fixnum() == (if name == "length-used" { 30000i64 } else { 49995000i64 })
+            assert promo.stats.promote_attempts > before
+            let bad = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", name, [nil_val], 1_000_000u64)
+            assert bad.is_err()
+        }
+        // A bound ^longs owner still gets native length reads and rejects nil.
+        let .Ok(typed) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer typed.destroy()
+        assert jolt.opt.runtime.compile_all_reachable(mut typed, vm).is_ok()
+        let pid = find_var_proto_id(vm, "user", "typed-length")
+        assert jolt.jit.runtime.opt_owns_proto(typed.owned_protos.view_of(), pid)
+        let (len, _) = run_var_with_opt(mut typed, mut vm, mut rt, "user", "typed-length", [arr], 100_000u64)
+        assert len.as_fixnum() == 3i64 && typed.stats.entries > 0u64
+        let (invalid, _) = run_var_with_opt_raw(mut typed, mut vm, mut rt, "user", "typed-length", [nil_val], 100_000u64)
+        assert invalid.is_err()
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    } } }
+}
+
+test "opt_virtual_map_live_and_unused_redefined_long_during_promotion" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (def called (atom 0))
+        (defn cast-used [x]
+          (loop [i 0 s 0]
+            (if (< i 10000)
+              (let [m {:n (long x)} y (:n m)] (recur (inc i) (+ s y))) s)))
+        (defn cast-default [x]
+          (loop [i 0 s 0]
+            (if (< i 10000)
+              (let [m {:n i} y (get m :n (long x))] (recur (inc i) (+ s y))) s)))
+        (defn replacement [] (with-redefs [clojure.core/long (fn [_] 42)] (cast-used 1)))
+        (defn effect [] (with-redefs [clojure.core/long (fn [_] (swap! called inc))] (cast-default 1)))
+        """)
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = jolt.opt.promotion.PromotionManager.new(first_user, jolt.opt.promotion.DEFAULT_TIER2_THRESHOLD, jolt.opt.runtime.OptCompileOpts.default_opts(first_user))
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        for name in ["replacement", "effect"] {
+            let before = promo.stats.promote_attempts
+            let .Ok(sum) = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", name, [], 1_000_000u64) else { assert false; return }
+            assert sum.as_fixnum() == (if name == "replacement" { 420000i64 } else { 49995000i64 })
+            assert promo.stats.promote_attempts > before
+        }
+        assert eval_clj(mut vm, mut rt, "@called").as_fixnum() == 10000i64
+        // Exiting with-redefs must also retire any code specialized on the replacement.
+        let .Ok(original) = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "cast-used", [jolt.vm.value.JVal.fixnum(1i64)], 1_000_000u64) else { assert false; return }
+        assert original.as_fixnum() == 10000i64
+    } } }
+}
+
+test "opt_virtual_map_checked_casts_exit_before_effects" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (def floats-out (float-array 1))
+        (def longs-out (long-array 1))
+        (defn float-unread [a x]
+          (loop [i 0 s 0]
+            (if (< i 10000)
+              (let [m {:n i :bad (float x)}] (recur (inc i) (+ s (:n m)))) s)))
+        (defn float-default [a x]
+          (loop [i 0 s 0]
+            (if (< i 10000)
+              (let [m {:n i} y (get m :n (float x))] (recur (inc i) (+ s y))) s)))
+        (defn float-store [^floats a x]
+          (loop [i 0 s 0]
+            (if (< i 10000)
+              (let [m {:n i :bad (aset a 0 (float x))}] (recur (inc i) (+ s (:n m)))) s)))
+        (defn long-store [^longs a x]
+          (loop [i 0 s 0]
+            (if (< i 10000)
+              (let [m {:n i :bad (aset a 0 (long (double x)))}] (recur (inc i) (+ s (:n m)))) s)))
+        """)
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = jolt.opt.promotion.PromotionManager.new(first_user, jolt.opt.promotion.DEFAULT_TIER2_THRESHOLD, jolt.opt.runtime.OptCompileOpts.default_opts(first_user))
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        for name in ["float-unread", "float-default", "float-store", "long-store"] {
+            let longs = name == "long-store"
+            let arr = eval_clj(mut vm, mut rt, if longs { "longs-out" } else { "floats-out" })
+            let entered = opt.stats.entries
+            let limit = if longs { jolt.vm.ops.TWO_POW_63_F64 } else { jolt.vm.ops.FLOAT_MAX_F64 }
+            // Warm with fixnum-sized longs so boxing cannot retire the region.
+            let valid: Vec<f64> = if longs { [1.5f64] } else { [limit, -limit, 1.5f64] }
+            for val in valid {
+                let x = jolt.vm.ops.make_double(mut vm.heap, val)
+                let .Ok(sum) = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", name, [arr, x], 1_000_000u64) else { assert false; return }
+                assert sum.as_fixnum() == 49995000i64
+            }
+            assert opt.stats.entries > entered
+            // The next double above Float.MAX_VALUE still rounds to that float.
+            // Checking the rounded result would incorrectly permit this store.
+            let next = std.f64.from_bits(limit.to_bits() + 1u64)
+            let overflows = opt.stats.exits_overflow
+            for val in [next, -next, 1.0e100f64] {
+                let x = jolt.vm.ops.make_double(mut vm.heap, val)
+                let bad = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", name, [arr, x], 1_000_000u64)
+                assert bad.is_err()
+            }
+            assert opt.stats.exits_overflow > overflows
+        }
+        assert eval_clj(mut vm, mut rt, "(aget floats-out 0)").as_float32_bits() == 1.5f32.to_bits()
+        assert eval_clj(mut vm, mut rt, "(aget longs-out 0)").as_fixnum() == 1i64
     } } }
 }

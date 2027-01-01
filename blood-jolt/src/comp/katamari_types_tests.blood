@@ -621,12 +621,24 @@ test "jolt_comp_katamari_unannotated_correlated_analysis" {
   (if (int? x)
     {:kind :small :value (bit-and (long x) 1023)}
     {:kind :zero :value 0}))
+(defn score [e] (inc (:value e)))
+(defn score-event [x] (score (int-event x)))
 """)
     assert int_prod_rep.unpacked_producers.contains("int-event")
     let .Some(up) = int_prod_rep.unpacked_producers.get_view("int-event") else { assert false; return }
     assert up.has_int_payload
     assert up.int_lo == 0i64
     assert up.int_hi == 1023i64
+    // The shape of a public result alone says nothing about caller escapes.
+    let .Some(ex) = int_prod_rep.explains.get_view("int-event") else { assert false; return }
+    assert !ex.private_storage
+    assert !ex.escaping_reason.is_empty()
+    assert ex.emitted_op == "standard-call"
+    assert !ex.producer_spans.is_empty()
+    assert std.text.join(ex.evidence, " ").contains("unpacked-direct-eligible")
+    let .Some(score) = int_prod_rep.explains.get_view("score") else { assert false; return }
+    assert std.text.join(score.evidence, " ").contains(":value on argument 1")
+    assert std.text.join(score.evidence, " ").contains("runtime guard")
 
     // Runtime output check: [42 "one" "xy" -1 ""] -> [3 2 0]
     let (vm, rt) = boot_vm()
@@ -3099,20 +3111,141 @@ test "jolt_comp_katamari_round_19_regressions" {
         .Ok(_) => assert false
     }
 
-    // F17: production entry_kw_facts feeder populates vm.load_state.katamari_entry_kw_facts
-    // for both wrapper and inner __kt_impl_G* protos, and redefinition clears stale facts.
+    // F17: the inner function owns its hints. The public wrapper's
+    // source facts are cleared on redefinition.
     let f17_src = "(ns r19.f17 (:require [katamari.types :as t])) (t/def Rec [:map [:n :int]]) (defn step {::t/sig [:-> Rec :int]} [r] (+ (:n r) 1)) (step {:n 41})"
     let f17_r = eval_file_in_loader(mut vm, mut rt, f17_src)
     assert f17_r is .Ok(v17) && jolt.rt.print_read.pr_str(vm.heap, v17) == "42"
     assert vm.load_state.katamari_entry_kw_facts.contains("r19.f17/step")
     let saw_impl_kf = false
-    let kf_keys = vm.load_state.katamari_entry_kw_facts.keys_view()
-    for ki in 0..kf_keys.len() {
-        if kf_keys[ki].starts_with("r19.f17/__kt_impl_G") { saw_impl_kf = true }
+    for pid in vm.load_state.katamari_proto_kw_hints.keys_view() {
+        let p = vm.protos[pid.to_u64()]
+        if p.ns_name == "r19.f17" && p.name.starts_with("__kt_impl_G") {
+            assert !vm.load_state.katamari_entry_kw_facts.contains("r19.f17/${p.name}")
+            saw_impl_kf = true
+        }
     }
     assert saw_impl_kf
     assert eval_file_in_loader(mut vm, mut rt, "(ns r19.f17) (defn step [r] (:n r))").is_ok()
     assert !vm.load_state.katamari_entry_kw_facts.contains("r19.f17/step")
+    }
+}
+
+test "jolt_comp_katamari_generated_hints_survive_same_named_user_definition" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.shadowimpl (:require [katamari.types :as t]))
+            (t/def Rec [:map [:other :int] [:data/value :number]])
+            (defn total {::t/sig [:-> Rec :infer]} [r] (:data/value r))
+            (defn __kt_impl_G1 [r] (:data/value r))
+            (defn unused [x] (__kt_impl_G1 {:data/value (bit-and x 1023)}))
+            (total {:other 5 :data/value 2.5})
+            """
+        let res = eval_file_in_loader(mut vm, mut rt, src)
+        assert res is .Ok(v) && jolt.rt.print_read.pr_str(vm.heap, v) == "2.5"
+        let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "kt.shadowimpl", "__kt_impl_G1") else { assert false; return }
+        let .Some(user_pid) = jolt.opt.module.closure_proto_if_no_upvals(vm, vm.env.vars[vid.to_u64()].root) else { assert false; return }
+        let .Some(other) = vm.heap.intern.keywords.lookup_literal("other") else { assert false; return }
+        let .Some(value) = vm.heap.intern.keywords.lookup_literal("data/value") else { assert false; return }
+        let by_proto = jolt.opt.module.live_kw_hints(vm)
+        let .Some(user_hints) = by_proto.get_view(user_pid) else { assert false; return }
+        assert user_hints.len() == 1 && user_hints[0].kw_id == value
+        let seen = false
+        for pid in vm.load_state.katamari_proto_kw_hints.keys_view() {
+            let p = vm.protos[pid.to_u64()]
+            if p.ns_name == "kt.shadowimpl" && p.name == "__kt_impl_G1" {
+                let .Some(hints) = by_proto.get_view(pid) else { assert false; return }
+                assert pid != user_pid && hints.len() == 1 && hints[0].kw_id == other
+                seen = true
+            }
+        }
+        assert seen
+    }
+}
+
+test "jolt_comp_katamari_map_argument_hints_follow_live_callee" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.calls (:require [katamari.types :as t]))
+            (defn event [x]
+              (if (pos? x)
+                {:kind :small :value (bit-and x 1023) :other 1 :detail/n 2 :maybe 1}
+                {:kind :zero :value 0 :other "no" :detail/n 3}))
+            (defn consume [i r] (+ i (:value r) (:detail/n r)))
+            (defn from-event {::t/sig [:-> :int :infer]} [x]
+              (let [e (event x)] (consume 1 e)))
+            (from-event 10)
+            """
+        let res = eval_file_in_loader(mut vm, mut rt, src)
+        assert res is .Ok(v) && jolt.rt.print_read.pr_str(vm.heap, v) == "13"
+        let .Some(kfs) = vm.load_state.katamari_entry_kw_facts.get_view("kt.calls/consume") else { assert false; return }
+        assert kfs.len() == 2
+        assert kfs.contains((1u16, "value", std.i64.MIN, std.i64.MAX))
+        assert kfs.contains((1u16, "detail/n", std.i64.MIN, std.i64.MAX))
+        let mod = jolt.opt.module.ModuleIndex.build(vm)
+        let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "kt.calls", "consume") else { assert false; return }
+        let .Some(pid) = jolt.opt.module.closure_proto_if_no_upvals(vm, vm.env.vars[vid.to_u64()].root) else { assert false; return }
+        assert mod.proto_kw_hints.contains(pid)
+        assert eval_file_in_loader(mut vm, mut rt, "(ns kt.calls) (alter-var-root #'consume (fn [_] (fn [i r] (:other r))))").is_ok()
+        let .Some(replacement) = jolt.opt.module.closure_proto_if_no_upvals(vm, vm.env.vars[vid.to_u64()].root) else { assert false; return }
+        assert replacement != pid
+        assert !jolt.opt.module.ModuleIndex.build(vm).proto_kw_hints.contains(replacement)
+        assert eval_file_in_loader(mut vm, mut rt, "(ns kt.calls) (defn consume [i r] (:other r))").is_ok()
+        assert !vm.load_state.katamari_entry_kw_facts.contains("kt.calls/consume")
+    }
+}
+
+test "jolt_comp_katamari_unsigned_hints_select_entry_reads_only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.unsigned)
+            (defn event [x] {:value (bit-and x 1023)})
+            (defn unrelated [r k] [(:value {:value 8}) (get r k) (get r :value 9) (:value r 9)])
+            (defn invoke [x] (unrelated (event x) :value))
+            (defn consume [r] (:value r))
+            (defn read-get [r] (get r :value))
+            (defn read-core [r] (clojure.core/get r :value))
+            (defn run [x]
+              (let [m (event x) alias m]
+                [(consume alias) (read-get alias) (read-core alias)]))
+            [(invoke 10) (run 11)]
+            """
+        let res = eval_file_in_loader(mut vm, mut rt, src)
+        assert res is .Ok(v) && jolt.rt.print_read.pr_str(vm.heap, v) == "[[8 10 10 10] [11 11 11]]"
+        assert !vm.load_state.katamari_entry_kw_facts.contains("kt.unsigned/unrelated")
+        for name in ["consume", "read-get", "read-core"] {
+            let .Some(hints) = vm.load_state.katamari_entry_kw_facts.get_view("kt.unsigned/$name") else { assert false; return }
+            assert hints.len() == 1 && hints.contains((0u16, "value", std.i64.MIN, std.i64.MAX))
+        }
+    }
+}
+
+test "jolt_comp_katamari_map_hints_are_scoped_and_do_not_prove_infer_returns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.scoped (:require [katamari.types :as t]))
+            (defn event {::t/sig [:-> :int :infer]} [x] {:kind :k :value (bit-and x 1023)})
+            (defn shadow [r] (inc (:value r)))
+            (defn read-event [r] (inc (:value r)))
+            (defn run {::t/sig [:-> :int :infer]} [x]
+              (let [m (event x) alias m]
+                [(let [alias {:value 2.5}] (shadow alias)) (read-event alias)]))
+            (run 10)
+            """
+        let result = eval_file_in_loader(mut vm, mut rt, src)
+        assert result is .Ok(v) && jolt.rt.print_read.pr_str(vm.heap, v) == "[3.5 11]"
+        assert vm.load_state.katamari_entry_kw_facts.contains("kt.scoped/read-event")
+        assert !vm.load_state.katamari_entry_kw_facts.contains("kt.scoped/shadow")
+        let invalid = """
+            (ns kt.scoped (:require [katamari.types :as t]))
+            (defn bad {::t/sig [:-> :int :int]} [x] (let [m (event x)] (:value m)))
+            """
+        let rejected = eval_file_in_loader(mut vm, mut rt, invalid)
+        assert rejected is .Err(msg) && msg.contains("cannot prove return type")
     }
 }
 

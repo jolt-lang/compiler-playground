@@ -1,11 +1,11 @@
 namespace jolt.opt.native_format
 
-// Standalone bounded "JNC1" v2 relocatable native code container format
+// Standalone bounded "JNC1" v3 relocatable native code container format
 // (Epic #11, workstream #19a/#19b).
 //
 // Fixed 96-byte aligned little-endian header:
 //   [0..4]   magic               : "JNC1" (4 bytes)
-//   [4..8]   format_version      : u32 = NATIVE_FORMAT_VERSION (2)
+//   [4..8]   format_version      : u32 = NATIVE_FORMAT_VERSION (3)
 //   [8..12]  target_arch         : u32 (ARCH_ARM64 = 1, ARCH_X86_64 = 2)
 //   [12..16] flags               : u32 (subset of KNOWN_FLAGS_MASK)
 //   [16..24] cpu_features_mask   : u64
@@ -48,8 +48,8 @@ namespace jolt.opt.native_format
 // Container constants & bounds
 // ---------------------------------------------------------------------------
 
-pub const NATIVE_FORMAT_VERSION: u32 = 2u32
-pub const NATIVE_COMPILER_VERSION: u32 = 2u32
+pub const NATIVE_FORMAT_VERSION: u32 = 3u32
+pub const NATIVE_COMPILER_VERSION: u32 = 3u32
 pub const NATIVE_ABI_VERSION: u32 = 1u32
 
 pub const NATIVE_HEADER_SIZE: u64 = 96u64
@@ -151,6 +151,7 @@ priv const REC_TAG_ENTRY_REG: u8 = 2u8
 priv const REC_TAG_VIRTUAL_RECORD: u8 = 3u8
 priv const REC_TAG_VIRTUAL_VEC3: u8 = 4u8
 priv const REC_TAG_VIRTUAL_CLOSURE: u8 = 5u8
+priv const REC_TAG_VIRTUAL_MAP: u8 = 6u8
 
 priv const META_FLAG_EXTERNAL_ENTRY: u8 = 1u8
 priv const META_FLAG_SIDE_EFFECTS: u8 = 2u8
@@ -400,6 +401,7 @@ pub enum SymbolicRecPayload {
     Literal(SymbolicLiteral)
     EntrySlot(u32)
     VirtualVec { identity_key: u64 }
+    VirtualMap { identity_key: u32 }
     VirtualRecord { type_ref: SymbolicTypeRef, identity_key: u32 }
     VirtualClosure { proto_ref: SymbolicProtoRef, identity_key: u32 }
 }
@@ -816,6 +818,7 @@ priv fn recovery_kind_to_u8(k: jolt.opt.ir.RecoveryKind) -> u8 {
         .EntryReg => REC_TAG_ENTRY_REG
         .VirtualRecord => REC_TAG_VIRTUAL_RECORD
         .VirtualVec3 => REC_TAG_VIRTUAL_VEC3
+        .VirtualMap => REC_TAG_VIRTUAL_MAP
         .VirtualClosure => REC_TAG_VIRTUAL_CLOSURE
     }
 }
@@ -827,6 +830,7 @@ priv fn recovery_kind_from_u8(b: u8, section: str) -> Result<jolt.opt.ir.Recover
         REC_TAG_ENTRY_REG => .Ok(.EntryReg)
         REC_TAG_VIRTUAL_RECORD => .Ok(.VirtualRecord)
         REC_TAG_VIRTUAL_VEC3 => .Ok(.VirtualVec3)
+        REC_TAG_VIRTUAL_MAP => .Ok(.VirtualMap)
         REC_TAG_VIRTUAL_CLOSURE => .Ok(.VirtualClosure)
         _ => .Err(.CorruptSectionData { section: section.clone(), detail: "invalid RecoveryKind tag $b" })
     }
@@ -1192,6 +1196,12 @@ priv fn validate_rec_payload_matches_kind_prefixed(
                 return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}VirtualVec3 must have PhysLoc.Unassigned" })
             }
         }
+        .VirtualMap => {
+            if !(rec.payload is .VirtualMap { .. }) || !(rec.loc is .Unassigned)
+                || !jolt.opt.ir.valid_virtual_map_count(rec.aux.to_u64()) {
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}malformed VirtualMap descriptor" })
+            }
+        }
         .VirtualRecord => {
             if !(rec.payload is .VirtualRecord { .. }) {
                 return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}VirtualRecord must carry SymbolicRecPayload.VirtualRecord" })
@@ -1289,6 +1299,9 @@ priv fn validate_virtual_agg_children(
         if !(crec.kind is .NodeVal) {
             return .Err(.InvalidRecoveryStream { exit_idx, detail: "$label child must be NodeVal" })
         }
+        if exit_recs[rs + k].kind is .VirtualMap && ci % 2u64 == 0u64 && !(crec.rep is .JVal) {
+            return .Err(.InvalidRecoveryStream { exit_idx, detail: "VirtualMap keyword must have JVal representation" })
+        }
     }
     .Ok(())
 }
@@ -1327,9 +1340,10 @@ priv fn validate_exit_recovery_streams(
             if rec.kind is .VirtualClosure {
                 let next_k = validate_symbolic_vclosure_stream(exit_recs, rs, rc, k, 0u32, ei)?
                 k = next_k
-            } else if rec.kind is .VirtualVec3 {
+            } else if rec.kind.has_flat_operands() {
                 let cnt = rec.aux.to_u64()
-                validate_virtual_agg_children(exit_recs, rs, rc, k, cnt, false, "VirtualVec3", ei)?
+                let label = if rec.kind is .VirtualMap { "VirtualMap" } else { "VirtualVec3" }
+                validate_virtual_agg_children(exit_recs, rs, rc, k, cnt, false, label, ei)?
                 k += 1u64 + cnt
             } else if rec.kind is .VirtualRecord {
                 let cnt = rec.aux.to_u64()
@@ -1721,6 +1735,7 @@ priv fn encode_exits_section(
             .Literal(lit) => push_symbolic_literal(mut out, lit, "exit_rec[$i].literal")?
             .EntrySlot(slot) => out.push_u32_le(slot)?
             .VirtualVec { identity_key } => out.push_u64_le(identity_key)?
+            .VirtualMap { identity_key } => out.push_u32_le(identity_key)?
             .VirtualRecord { type_ref, identity_key } => {
                 push_type_ref(mut out, type_ref, "exit_rec[$i].virtual_record.type_ref")?
                 out.push_u32_le(identity_key)?
@@ -2504,6 +2519,10 @@ priv fn decode_exits_section(sec: [u8]) -> Result<(Vec<SymbolicExit>, Vec<Symbol
             .VirtualVec3 => {
                 let identity_key = read_u64(sec, mut at, "SEC_EXITS", "exit_rec[$i].vvec.key")?
                 .VirtualVec { identity_key }
+            }
+            .VirtualMap => {
+                let identity_key = read_u32(sec, mut at, "SEC_EXITS", "exit_rec[$i].vmap.key")?
+                .VirtualMap { identity_key }
             }
             .VirtualRecord => {
                 let type_ref = read_type_ref(sec, mut at, "SEC_EXITS", "exit_rec[$i].vrec.type_ref")?

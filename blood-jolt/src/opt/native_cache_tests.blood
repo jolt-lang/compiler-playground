@@ -299,10 +299,13 @@ test "opt_ncache_cross_vm_reordered_ids_restore_deopt_and_gc" {
                     s (loop [i 0 acc 0]
                         (if (< i n)
                           (recur (+ i 1) (+ acc (:x pt) (:y pt) (f i)))
-                          acc))]
+                          acc))
+                    m {:left/x n :right/x s :a nil :b 2 :c n :d false :e :ok :f s :g "sample" :h true}
+                    alias m]
                 (if (= trigger 0)
-                  s
-                  (try [(identical? f g) :deopt-kw "deopt-str" 250000000000000 (:x pt) (:y pt) (f 7) s]
+                  (:right/x m)
+                  (try [(identical? f g) :deopt-kw "deopt-str" 250000000000000 (:x pt) (:y pt) (f 7) s
+                        (identical? m alias) (:left/x m) (:right/x alias) m]
                        (catch Exception _ nil)))))
         """
 
@@ -441,6 +444,14 @@ test "opt_ncache_cross_vm_reordered_ids_restore_deopt_and_gc" {
             }
         }
         assert_msg(opt_b.stats.ncache_hits >= 4u64, "expected >=4 cache hits in VM B, got ${opt_b.stats.ncache_hits}")
+        let recovered_map = false
+        for u in opt_b.units {
+            if u.proto_id != pid_b_deopt { continue }
+            for rec in u.exit_recs {
+                if rec.kind is .VirtualMap { recovered_map = true }
+            }
+        }
+        assert_msg(recovered_map, "expected VirtualMap recovery after cache restore")
         assert_msg(opt_b.stats.opt_ssa_lifts == ssa_lifts_before, "expected 0 new SSA lifts on cache restore, got ${opt_b.stats.opt_ssa_lifts - ssa_lifts_before}")
         assert_msg(opt_b.stats.ncache_bytes > 0u64, "expected ncache_bytes > 0")
         assert_msg(opt_b.next_unit_id > unit_id_shift_b, "expected restored units allocated at shifted unit_ids")
@@ -1203,6 +1214,69 @@ test "opt_ncache_x64_and_arm64_reloc_patch_verification" {
 // ---------------------------------------------------------------------------
 // 5. Round 1 review regressions (S1, S2, S4, S5, S6, S7, S8)
 // ---------------------------------------------------------------------------
+
+test "opt_ncache_distinguishes_same_body_source_closures_with_different_entry_guards" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_siblings_")?
+        let (vm, rt) = boot_vm()
+        let first = vm.protos.len().to_u32()
+        let body = """
+            (fn __kt_impl_G1 [r]
+              (loop [i 0 acc 0]
+                (if (< i 5000)
+                  (recur (inc i) (+ acc (if (:value r) (:value r) 0)))
+                  acc)))
+            """
+        let _ = eval_clj(mut vm, mut rt, "(ns ncache.twins) (def original $body)")
+        let orig = find_closure_proto(vm, "ncache.twins", "original")
+        let epc = vm.protos[orig.to_u64()].arities[0].entry_pc
+        let .Some(kw) = vm.heap.intern.keywords.lookup_literal("value") else { assert false; let _ = try tmp.close(); return }
+        vm.load_state.katamari_proto_kw_hints.insert(orig, [jolt.vm.load_state.EntryKwHint { param_idx: 0u16, kw_id: kw }])
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first)
+        opts.native_cache_dir = .Some(tmp.path().clone())
+        let .Ok(writer) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; let _ = try tmp.close(); return }
+        defer writer.destroy()
+        let req = jolt.opt.runtime.RegionRequest { proto_id: orig, entry_pc: epc, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        assert jolt.opt.runtime.compile_region_cached(mut writer, mut vm, req, false) is .Compiled { .. }
+        assert writer.stats.katamari_kw_guards > 0 && writer.stats.ncache_writes == 1
+
+        // Append an identical body after the first index was constructed.
+        let _ = eval_clj(mut vm, mut rt, "(ns ncache.twins) (def replacement $body)")
+        let other = find_closure_proto(vm, "ncache.twins", "replacement")
+        let .Some(a) = extract_proto_ref(mut writer, vm, orig) else { assert false; let _ = try tmp.close(); return }
+        let .Some(b) = extract_proto_ref(mut writer, vm, other) else { assert false; let _ = try tmp.close(); return }
+        assert a.proto_bytecode_hash == b.proto_bytecode_hash && a.proto_idx != b.proto_idx
+        assert resolve_proto_ref(mut writer, vm, a) == .Some(orig)
+        assert resolve_proto_ref(mut writer, vm, b) == .Some(other)
+        let expected = jolt.opt.native_format.SymbolicLiteral.ProtoRef {
+            ns: a.ns_name.clone(), proto_idx: a.proto_idx, bytecode_hash: a.proto_bytecode_hash
+        }
+        for name in ["original", "replacement"] {
+            let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "ncache.twins", name) else { assert false; let _ = try tmp.close(); return }
+            let root = vm.env.vars[vid.to_u64()].root
+            assert live_val_matches_expected_literal(mut writer, vm, root, expected) == (name == "original")
+        }
+
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(first)
+        let .Ok(reader) = jolt.opt.runtime.OptEngine.new(opts_b) else { assert false; let _ = try tmp.close(); return }
+        defer reader.destroy()
+        let sig = jolt.opt.ir.generic_sig_bits(1u16)
+        assert try_restore_cached_unit(mut reader, mut vm, tmp.path(), other, epc, .Function, 0u16, sig, false).is_none()
+        assert try_restore_cached_unit(mut reader, mut vm, tmp.path(), orig, epc, .Function, 0u16, sig, false).is_some()
+        assert reader.stats.ncache_hits == 1
+
+        // Model an import replacing a slot without changing the table size.
+        vm.protos[orig.to_u64()].ns_name = "ncache.reloaded"
+        vm.invalidate_proto_caches()
+        assert resolve_proto_ref(mut writer, vm, b).is_none()
+        let .Some(fresh) = extract_proto_ref(mut writer, vm, other) else { assert false; let _ = try tmp.close(); return }
+        assert fresh.proto_idx != b.proto_idx && resolve_proto_ref(mut writer, vm, fresh) == .Some(other)
+        tmp.close()?
+    }
+    } }
+}
 
 test "opt_ncache_s1_vmreg_expected_type_guard" {
     if !host_opt_supported() { return }

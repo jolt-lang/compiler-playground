@@ -89,7 +89,8 @@ const REQUIRED_SECTION_COUNT: u32 = 4
 const MAX_SECTION_COUNT: u32 = 5
 
 const SEC_META_VERSION: u32 = 1
-const SEC_LOAD_STATE_VERSION: u32 = 1
+const SEC_LOAD_STATE_LEGACY: u32 = 1
+const SEC_LOAD_STATE_VERSION: u32 = 2
 const SEC_RESTORE_HOOKS_VERSION: u32 = 1
 const SEC_NATIVE_MANIFEST_VERSION: u32 = 1
 
@@ -1670,9 +1671,34 @@ priv fn sorted_keys_u64_map(m: Map<str, u64>) -> Vec<str> {
     move out
 }
 
-priv fn encode_sec_load_state(st: jolt.vm.load_state.VmLoadState) -> Result<(Vec<u8>, u64), SnapshotError> {
+// JIMG preserves the prototype and keyword tables in order. Validate both
+// tables and the parameter slot before making any guard candidate visible.
+priv fn validate_snapshot_kw_hints(
+    vm: jolt.vm.eval.Vm,
+    by_proto: Map<u32, Vec<jolt.vm.load_state.EntryKwHint>>
+) -> Result<(), SnapshotError> {
+    for pid in by_proto.keys_view() {
+        if pid.to_u64() >= vm.protos.len() {
+            return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "invalid keyword hint prototype $pid" })
+        }
+        let p = vm.protos[pid.to_u64()]
+        let .Some(hints) = by_proto.get_view(pid) else { continue }
+        for h in hints {
+            if p.arities.len() != 1 || p.arities[0].is_variadic || h.param_idx >= p.arities[0].param_count ||
+                h.kw_id.to_u64() >= vm.heap.intern.keywords.entries.len() {
+                return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "invalid keyword hint for prototype $pid" })
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn encode_sec_load_state(vm: jolt.vm.eval.Vm) -> Result<(Vec<u8>, u64), SnapshotError> {
+    let st = vm.load_state
+    let by_proto = jolt.opt.module.live_kw_hints(vm)
+    validate_snapshot_kw_hints(vm, by_proto)?
     let out = std.bytes.Bytes.with_capacity(256u64)
-    out.push_u32_le(SEC_LOAD_STATE_VERSION)
+    out.push_u32_le(if by_proto.is_empty() { SEC_LOAD_STATE_LEGACY } else { SEC_LOAD_STATE_VERSION })
     out.push_u64_le(st.next_owner_id)
     out.push_u64_le(st.next_generation)
 
@@ -1760,13 +1786,31 @@ priv fn encode_sec_load_state(st: jolt.vm.load_state.VmLoadState) -> Result<(Vec
     }
     out.push_u64_le(flushed)
 
+    // 7. Guard candidates, ordered by prototype. Persist no inferred
+    // bounds or proof that a value actually satisfies a type.
+    if !by_proto.is_empty() {
+        let pids: Vec<u32> = Vec.with_capacity(by_proto.len())
+        for pid in by_proto.keys_view() { pids.push(pid) }
+        pids.sort()
+        out.push_u32_le(pids.len().to_u32())
+        for pid in pids {
+            let .Some(hints) = by_proto.get_view(pid) else { continue }
+            out.push_u32_le(pid)
+            out.push_u32_le(hints.len().to_u32())
+            for h in hints {
+                out.push_u32_le(h.param_idx.to_u32())
+                out.push_u32_le(h.kw_id)
+            }
+        }
+    }
+
     .Ok((std.bytes.Bytes.into_vec(move out), loaded_ident_count))
 }
 
 priv fn decode_sec_load_state(sec: [u8]) -> Result<(jolt.vm.load_state.VmLoadState, u64), SnapshotError> {
     let at: u64 = 0u64
     let ver = read_u32(sec, mut at, SEC_LOAD_STATE, "load_state_version")?
-    if ver != SEC_LOAD_STATE_VERSION {
+    if ver != SEC_LOAD_STATE_LEGACY && ver != SEC_LOAD_STATE_VERSION {
         return .Err(.CorruptSection {
             section_id: SEC_LOAD_STATE
             detail: "unsupported SEC_LOAD_STATE version $ver (expected $SEC_LOAD_STATE_VERSION)"
@@ -1941,6 +1985,30 @@ priv fn decode_sec_load_state(sec: [u8]) -> Result<(jolt.vm.load_state.VmLoadSta
         })
     }
     st.flushed_init_events = flushed
+
+    if ver == SEC_LOAD_STATE_VERSION {
+        let count = read_u32(sec, mut at, SEC_LOAD_STATE, "hint_prototypes.count")?.to_u64()
+        if count > (sec.len() - at) / 16u64 {
+            return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "truncated hint prototype table" })
+        }
+        for _ in 0u64..count {
+            let pid = read_u32(sec, mut at, SEC_LOAD_STATE, "hint_prototypes.id")?
+            let n = read_u32(sec, mut at, SEC_LOAD_STATE, "keyword_hints.count")?.to_u64()
+            if n == 0 || n > (sec.len() - at) / 8u64 || st.katamari_proto_kw_hints.contains(pid) {
+                return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "invalid keyword hint table for prototype $pid" })
+            }
+            let hints: Vec<jolt.vm.load_state.EntryKwHint> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let param = read_u32(sec, mut at, SEC_LOAD_STATE, "keyword_hints.param")?
+                let kw_id = read_u32(sec, mut at, SEC_LOAD_STATE, "keyword_hints.keyword")?
+                if param > std.u16.MAX.to_u32() {
+                    return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "invalid keyword hint parameter $param" })
+                }
+                hints.push(jolt.vm.load_state.EntryKwHint { param_idx: param.to_u16(), kw_id })
+            }
+            st.katamari_proto_kw_hints.insert(pid, move hints)
+        }
+    }
 
     if at != sec.len() {
         return .Err(.CorruptSection {
@@ -2383,7 +2451,7 @@ priv fn freeze_app_snapshot_core(
         .Ok(b) => move b
         .Err(msg) => return .Err(.VmImageError { detail: move msg })
     }
-    let (load_state_bytes, loaded_ns_count) = encode_sec_load_state(vm.load_state)?
+    let (load_state_bytes, loaded_ns_count) = encode_sec_load_state(vm)?
     let hooks_bytes = encode_sec_restore_hooks(hooks.view_of())?
 
     if rt.gensym_counter == 0u64 {
@@ -2807,6 +2875,7 @@ priv fn thaw_core_before_hooks(
 
     // Restore persisted VmLoadState; mark pre-snapshot init events as already flushed
     // so post-restore `--trace-init` emits only namespaces loaded after thaw.
+    validate_snapshot_kw_hints(vm, load_state.katamari_proto_kw_hints)?
     let pre_restore_init_events = load_state.init_events.len()
     load_state.flushed_init_events = pre_restore_init_events
     vm.load_state = move load_state

@@ -38,7 +38,8 @@ namespace jolt.comp.cache
 // Version 17 uses the live interop call for charAt and the new range-batch host id.
 // Version 18 reserves the condition reacquire slot and reads UTF-16 cache data.
 // Version 19 adds resolver_profile_hash and reflection warning findings (section 6) for warm replay.
-pub const CACHE_FORMAT_VERSION: u32 = 19
+// Version 20 retains guarded keyword lookups across unannotated namespace loads.
+pub const CACHE_FORMAT_VERSION: u32 = 20
 pub const HEADER_SIZE: u64 = 56
 
 // Framed section tags
@@ -48,6 +49,8 @@ const SEC_SYMTAB: u8 = 3
 const SEC_CONST_OBJS: u8 = 4
 const SEC_PROTOS: u8 = 5
 pub const SEC_REFLECTION_FINDINGS: u8 = 6
+// Omitted when the namespace has no guarded keyword observations.
+const SEC_ENTRY_KW_HINTS: u8 = 7
 
 // CachedConstObj tags
 const COBJ_LONG64: u8 = 1
@@ -382,6 +385,7 @@ pub struct InstalledNsResult {
     pub base_proto_id: u32
     pub proto_count: u32
     pub local_to_live_protos: Vec<u32>
+    pub entry_kw_hints: Vec<(u32, u16, u32)> = []
 }
 
 pub struct EncodedNsWithSummary {
@@ -414,6 +418,8 @@ pub struct CachedNsEntry {
     pub protos: Vec<jolt.vm.bytecode.FnProto>
     pub entry_proto_indices: Vec<u32>
     pub reflection_findings: Vec<CachedReflectionFinding> = []
+    // (local prototype, parameter, local keyword). Never a type proof.
+    pub entry_kw_hints: Vec<(u32, u16, u32)> = []
 }
 
 // ============================================================================
@@ -1677,6 +1683,27 @@ priv fn decode_reflection_findings(sec: [u8]) -> Result<(u64, Vec<CachedReflecti
     .Ok((profile_hash, move out))
 }
 
+priv fn encode_entry_kw_hints(
+    vm: jolt.vm.eval.Vm,
+    captured_pids: [u32],
+    tab: EncodeSymTab
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let by_proto = jolt.opt.module.live_kw_hints(vm)
+    if by_proto.is_empty() { return move out }
+    for i in 0..captured_pids.len() {
+        let pid = captured_pids[i]
+        let .Some(hints) = by_proto.get_view(pid) else { continue }
+        for hint in hints {
+            let .Some(local_kw) = tab.kw_map.lookup(hint.kw_id) else { continue }
+            out.push_u32_le(i.to_u32())
+            out.push_u16_le(hint.param_idx)
+            out.push_u32_le(local_kw)
+        }
+    }
+    move out
+}
+
 priv fn encode_cached_ns_core(
     vm: jolt.vm.eval.Vm,
     ns_spec: CachedNsSpec,
@@ -1801,6 +1828,10 @@ priv fn encode_cached_ns_core(
     push_section(mut payload, SEC_CONST_OBJS, sec_objs.view_of())
     push_section(mut payload, SEC_PROTOS, sec_protos.view_of())
     push_section(mut payload, SEC_REFLECTION_FINDINGS, sec_refl.view_of())
+    if !vm.load_state.katamari_entry_kw_facts.is_empty() || !vm.load_state.katamari_proto_kw_hints.is_empty() {
+        let sec_kw = encode_entry_kw_hints(vm, captured_pids, tab)
+        if sec_kw.len() > 0 { push_section(mut payload, SEC_ENTRY_KW_HINTS, sec_kw.view_of()) }
+    }
 
     let payload_bytes = payload.view_of()
     let checksum = jolt.vm.image.fnv1a_64(payload_bytes)
@@ -2396,6 +2427,7 @@ priv fn validate_cached_entry_parts(
     const_objs: [CachedConstObj],
     def_vars: [CachedVarDecl],
     entry_proto_indices: [u32],
+    entry_kw_hints: [(u32, u16, u32)],
     protos: [jolt.vm.bytecode.FnProto],
     var_len: u64,
     host_len: u64,
@@ -2616,6 +2648,15 @@ priv fn validate_cached_entry_parts(
             return .Err("JBC1 entry_proto_index $idx out of bounds")
         }
     }
+    for (pid, param, kw) in entry_kw_hints {
+        if pid.to_u64() >= protos.len() || kw.to_u64() >= kw_len {
+            return .Err("JBC1 keyword hint reference out of bounds")
+        }
+        let p = protos[pid.to_u64()]
+        if p.arities.len() != 1 || p.arities[0].is_variadic || param >= p.arities[0].param_count {
+            return .Err("JBC1 keyword hint parameter out of bounds")
+        }
+    }
     for i in 0..protos.len() {
         let p = protos[i]
         for c in p.consts { validate_local_jval(c, full_b, "proto.const")? }
@@ -2696,6 +2737,16 @@ pub fn decode_cached_ns_with_profile(
     let (co_s, co_e) = next_section_slice(payload, mut pat, SEC_CONST_OBJS, "const_objs")?
     let (pr_s, pr_e) = next_section_slice(payload, mut pat, SEC_PROTOS, "protos")?
     let (rf_s, rf_e) = next_section_slice(payload, mut pat, SEC_REFLECTION_FINDINGS, "reflection_findings")?
+    let entry_kw_hints: Vec<(u32, u16, u32)> = []
+    if pat < payload.len() {
+        let (start, end) = next_section_slice(payload, mut pat, SEC_ENTRY_KW_HINTS, "entry_kw_hints")?
+        if start == end || (end - start) % 10u64 != 0 { return .Err("invalid JBC1 keyword hints length") }
+        let at = start
+        while at < end {
+            entry_kw_hints.push((le_u32(payload, at), le_u16(payload, at + 4), le_u32(payload, at + 6)))
+            at += 10
+        }
+    }
     if pat != payload.len() {
         return .Err("trailing bytes after final JBC1 section")
     }
@@ -2717,6 +2768,7 @@ pub fn decode_cached_ns_with_profile(
         const_objs,
         def_vars,
         entry_proto_indices,
+        entry_kw_hints,
         protos,
         symtab.var_refs.len(),
         symtab.host_fn_refs.len(),
@@ -2741,6 +2793,7 @@ pub fn decode_cached_ns_with_profile(
         const_objs: move const_objs
         protos: move protos
         entry_proto_indices: move entry_proto_indices
+        entry_kw_hints: move entry_kw_hints
         reflection_findings: move reflection_findings
     })
 }
@@ -3979,11 +4032,16 @@ priv fn install_cached_ns_body(
     for i in 0..entry.protos.len() {
         local_to_live.push(base_proto_id + i.to_u32())
     }
+    let entry_kw_hints: Vec<(u32, u16, u32)> = []
+    for (pid, param, kw) in entry.entry_kw_hints {
+        entry_kw_hints.push((base_proto_id + pid, param, kw_ids[kw.to_u64()]))
+    }
     .Ok(InstalledNsResult {
         entry_proto_ids: move entry_pids
         base_proto_id
         proto_count: entry.protos.len().to_u32()
         local_to_live_protos: move local_to_live
+        entry_kw_hints: move entry_kw_hints
     })
 }
 
@@ -4092,6 +4150,7 @@ pub fn install_cached_ns(
         entry.const_objs,
         entry.def_vars,
         entry.entry_proto_indices,
+        entry.entry_kw_hints,
         entry.protos,
         entry.var_refs.len(),
         entry.host_fn_refs.len(),

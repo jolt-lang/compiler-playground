@@ -177,7 +177,7 @@ priv fn run_pre_rep_passes(
 
     // Pass 1: canonicalization, constant folding, VarDep & intrinsic recognition
     let t_c1 = std.perf.now_ns()
-    pass_canonicalize(m, vm, mut w)
+    pass_canonicalize(m, vm, mut w, gctx.entry_kw_facts.view_of())
     ensure_apply_fwd(mut w)
     timings.canon_ns += (std.perf.now_ns() - t_c1)
 
@@ -193,13 +193,13 @@ priv fn run_pre_rep_passes(
             break
         }
         let t_c2 = std.perf.now_ns()
-        pass_canonicalize(m, vm, mut w)
+        pass_canonicalize(m, vm, mut w, gctx.entry_kw_facts.view_of())
         ensure_apply_fwd(mut w)
         timings.canon_ns += (std.perf.now_ns() - t_c2)
         round += 1u32
     }
 
-    // Pass 3: scalar replacement for non-escaping MakeVec(1..=8), NewRecord, and MakeClosure PEA
+    // Pass 3: scalar replacement for non-escaping vectors, literal maps, records and closures
     let t_sr = std.perf.now_ns()
     let did_sr = pass_scalar_replace(m, vm, mut w)
     ensure_apply_fwd(mut w)
@@ -207,7 +207,7 @@ priv fn run_pre_rep_passes(
     timings.sr_ns += (std.perf.now_ns() - t_sr)
     if did_sr || did_cl_pea {
         let t_c3 = std.perf.now_ns()
-        pass_canonicalize(m, vm, mut w)
+        pass_canonicalize(m, vm, mut w, gctx.entry_kw_facts.view_of())
         ensure_apply_fwd(mut w)
         timings.canon_ns += (std.perf.now_ns() - t_c3)
     }
@@ -313,6 +313,7 @@ pub fn optimize_graph_for_group(
     timings.loop_ns += std.perf.now_ns() - t_late
 
     let t_dce1 = std.perf.now_ns()
+    if w.replaced_map { prune_map_snapshots(mut w) }
     pass_dce(vm, mut w, false)
     timings.gvn_dce_ns += (std.perf.now_ns() - t_dce1)
 
@@ -333,7 +334,7 @@ pub fn optimize_graph_for_group(
                 let n = w.nodes[nid.to_u64()]
                 if is_dead(n) { continue }
                 let needs_snap = match n.op {
-                    .BoxI64Checked | .BoxF64Checked | .ToF64Checked | .ArrayBoundsCheck => true
+                    .BoxI64Checked | .BoxF64Checked | .ToF64Checked | .F64ToF32Checked | .F64ToI64Checked | .ArrayBoundsCheck => true
                     _ => false
                 }
                 if needs_snap {
@@ -432,6 +433,7 @@ struct WorkIr {
     pub next_vclosure_id: u32
     pub cfg_dirty: bool
     pub fwd_dirty: bool
+    pub replaced_map: bool
 }
 
 priv fn work_from_graph_owned(move g: jolt.opt.ir.Graph) -> WorkIr {
@@ -592,6 +594,7 @@ priv fn work_from_graph_owned(move g: jolt.opt.ir.Graph) -> WorkIr {
         next_vclosure_id: max_vc_id + 1u32
         cfg_dirty: true
         fwd_dirty: false
+        replaced_map: false
     }
 }
 
@@ -784,7 +787,7 @@ priv fn apply_fwd(mut w: WorkIr) {
         let rec = w.recovery[ri]
         if rec.kind is .NodeVal {
             w.recovery[ri].value_id = w_fwd_flat(w, rec.value_id)
-        } else if rec.kind is .VirtualVec3 {
+        } else if rec.kind.has_flat_operands() {
             let start = rec.value_id.to_u64()
             for k in 0..rec.aux.to_u64() {
                 if start + k < w.operands.len() {
@@ -1268,7 +1271,7 @@ priv fn work_to_graph(move w: WorkIr) -> jolt.opt.ir.Graph {
             if rec.value_id != jolt.opt.ir.NO_ID && rec.value_id.to_u64() < old_to_new_node.len() {
                 new_val = old_to_new_node[rec.value_id.to_u64()]
             }
-        } else if rec.kind is .VirtualVec3 {
+        } else if rec.kind.has_flat_operands() {
             let start = rec.value_id.to_u64()
             for k in 0..rec.aux.to_u64() {
                 let oi = start + k
@@ -1871,11 +1874,15 @@ priv fn ensure_array_view_entry(
     is_write: bool,
     origin_idx: u32,
     snap_idx: u32
-) -> (u32, u32, u32) {
+) -> Option<(u32, u32, u32)> {
     let can_arr = w_canon(w, arr_node)
-    let owner_bind = if w.bind_of_node.get_view(can_arr) is .Some(ob) { ob } else { jolt.opt.ir.NO_ID }
     let is_reg = w.nodes[can_arr.to_u64()].op is .EntryReg
-    let key_hi = if owner_bind != jolt.opt.ir.NO_ID { owner_bind } else if is_reg { 0x8000_0000u32 | w.nodes[can_arr.to_u64()].aux } else { 0x4000_0000u32 | can_arr }
+    // Entry binding validates the owner's array kind before native execution.
+    // A computed SSA value cannot be used as a VM register or descriptor.
+    let owner_bind = w.bind_of_node.get_view(can_arr) ?? jolt.opt.ir.NO_ID
+    if owner_bind == jolt.opt.ir.NO_ID && !is_reg { return .None }
+    let id0 = if owner_bind != jolt.opt.ir.NO_ID { owner_bind } else { w.nodes[can_arr.to_u64()].aux }
+    let key_hi = if owner_bind != jolt.opt.ir.NO_ID { owner_bind } else { 0x8000_0000u32 | id0 }
     let key = pack_u32_pair(key_hi, arr_kind.to_u32())
     if w.arr_bind_cache.get_view(key) is .Some(bidx) {
         if is_write {
@@ -1884,10 +1891,9 @@ priv fn ensure_array_view_entry(
         let pn = w.arr_ptr_node.get_view(bidx) ?? jolt.opt.ir.NO_ID
         let ln = w.arr_len_node.get_view(bidx) ?? jolt.opt.ir.NO_ID
         if pn != jolt.opt.ir.NO_ID && ln != jolt.opt.ir.NO_ID {
-            return (pn, ln, bidx)
+            return .Some((pn, ln, bidx))
         }
     }
-    let id0 = if owner_bind != jolt.opt.ir.NO_ID { owner_bind } else if is_reg { w.nodes[can_arr.to_u64()].aux } else { can_arr }
     let bidx = w.entry_binds.len().to_u32()
     w.entry_binds.push(jolt.opt.ir.EntryBind {
         kind: .ArrayView
@@ -1917,7 +1923,7 @@ priv fn ensure_array_view_entry(
     w.arr_bind_cache.insert(key, bidx)
     w.arr_ptr_node.insert(bidx, ptr_nid)
     w.arr_len_node.insert(bidx, len_nid)
-    (ptr_nid, len_nid, bidx)
+    .Some((ptr_nid, len_nid, bidx))
 }
 
 priv fn lookup_record_field_val(vm: jolt.vm.eval.Vm, rec_val: jolt.vm.value.JVal, field_idx: u16) -> Option<jolt.vm.value.JVal> {
@@ -2333,24 +2339,30 @@ priv fn fold_const_node(mut w: WorkIr, nid: u32) -> Option<u32> {
             }
         }
         .DynLt | .DynLe | .DynGt | .DynGe | .DynEq | .DynNumEq | .I64Eq | .I64Lt | .I64Le | .I64Gt | .I64Ge => {
-            if const_i64_of(w, n.a) is .Some(av) && const_i64_of(w, n.b) is .Some(bv) {
-                let res = match n.op {
+            let res = if const_i64_of(w, n.a) is .Some(av) && const_i64_of(w, n.b) is .Some(bv) {
+                match n.op {
                     .DynLt | .I64Lt => av < bv
                     .DynLe | .I64Le => av <= bv
                     .DynGt | .I64Gt => av > bv
                     .DynGe | .I64Ge => av >= bv
                     _ => av == bv
                 }
-                let rf = jolt.opt.ir.Fact {
-                    tag: .Bool, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown()
-                    known_const: true, const_bits: if res { 1u64 } else { 0u64 }, non_nil: true
-                }
-                if n.rep is .Bool {
-                    return .Some(w_new_node(mut w, jolt.opt.ir.Node { op: .ConstBool, rep: .Bool, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: if res { 1u32 } else { 0u32 } }, rf, orig, snap))
-                } else {
-                    let cidx = w_add_const(mut w, jolt.vm.value.JVal.bool_val(res).word)
-                    return .Some(w_new_node(mut w, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: cidx }, rf, orig, snap))
-                }
+            } else if n.op is .DynEq && const_jval_of(w, n.a) is .Some(ak) && ak.is_keyword()
+                && const_jval_of(w, n.b) is .Some(bk) && bk.is_keyword() {
+                // A projected literal tag can leave a keyword comparison in a hot loop.
+                ak.word == bk.word
+            } else {
+                return .None
+            }
+            let rf = jolt.opt.ir.Fact {
+                tag: .Bool, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown()
+                known_const: true, const_bits: if res { 1u64 } else { 0u64 }, non_nil: true
+            }
+            if n.rep is .Bool {
+                return .Some(w_new_node(mut w, jolt.opt.ir.Node { op: .ConstBool, rep: .Bool, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: if res { 1u32 } else { 0u32 } }, rf, orig, snap))
+            } else {
+                let cidx = w_add_const(mut w, jolt.vm.value.JVal.bool_val(res).word)
+                return .Some(w_new_node(mut w, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: cidx }, rf, orig, snap))
             }
         }
         _ => {}
@@ -2404,6 +2416,8 @@ priv fn emit_unbox_for_store(
 
 priv fn try_lower_core_op(
     mut w: WorkIr,
+    vm: jolt.vm.eval.Vm,
+    entry_kw_facts: [EntryKwFactHint],
     cop: jolt.opt.module.CoreOp,
     args: [u32],
     orig: u32,
@@ -2411,6 +2425,39 @@ priv fn try_lower_core_op(
 ) -> Option<(Vec<u32>, u32)> {
     let emitted: Vec<u32> = []
     match cop {
+        .Get => {
+            if args.len() != 2u64 && args.len() != 3u64 { return .None }
+            let coll = w_canon(w, args[0])
+            let .Some(key) = const_jval_of(w, args[1]) else { return .None }
+            if !key.is_keyword() { return .None }
+            // The caller has verified core/get and tracks the Var dependency.
+            // Share the immutable keyword read and its entry guard with (:k r).
+            // get has no keyword IC. A default must still distinguish nil from
+            // absence, so only the two-argument form is eligible here.
+            let owner = w.nodes[coll.to_u64()]
+            if owner.op is .EntryReg && args.len() == 2u64 && snap != jolt.opt.ir.NO_ID {
+                for hint in entry_kw_facts {
+                    if hint.param_idx.to_u32() == owner.aux && hint.kw_id == key.as_keyword_id() && hint.fact.tag is .Int {
+                        let obind = ensure_vm_reg_bind(mut w, coll, jolt.opt.ir.NO_ID)
+                        let (read, _bind) = ensure_keyword_get_entry(mut w, vm, obind, hint.kw_id, jolt.opt.ir.NO_ID, .None, orig)
+                        return .Some((move emitted, read))
+                    }
+                }
+            }
+            if !(owner.op is .MakeMap) { return .None }
+            let n = if args.len() == 2u64 {
+                jolt.opt.ir.Node.mk(.Get, .JVal, coll, args[1], jolt.opt.ir.NO_ID)
+            } else {
+                let (start, count) = w_add_span(mut w, args)
+                jolt.opt.ir.Node {
+                    op: .GetDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS | jolt.opt.ir.NODE_FLAG_MAY_FAIL
+                    a: start, b: count, aux: jolt.opt.ir.NO_ID
+                }
+            }
+            let read = w_new_node(mut w, n, jolt.opt.ir.Fact.top(), orig, snap)
+            emitted.push(read)
+            return .Some((move emitted, read))
+        }
         .Aget => {
             if args.len() != 2u64 { return .None }
             let arr = w_canon(w, args[0])
@@ -2420,7 +2467,7 @@ priv fn try_lower_core_op(
                 return .None
             }
             let ak = atag.array_kind_code().to_u8()
-            let (ptr_n, len_n, bidx) = ensure_array_view_entry(mut w, arr, ak, false, orig, snap)
+            let .Some((ptr_n, len_n, bidx)) = ensure_array_view_entry(mut w, arr, ak, false, orig, snap) else { return .None }
             let idx_i64 = if w.nodes[idx.to_u64()].rep is .I64 {
                 idx
             } else {
@@ -2466,7 +2513,7 @@ priv fn try_lower_core_op(
                 return .None
             }
             let ak = atag.array_kind_code().to_u8()
-            let (ptr_n, len_n, bidx) = ensure_array_view_entry(mut w, arr, ak, true, orig, snap)
+            let .Some((ptr_n, len_n, bidx)) = ensure_array_view_entry(mut w, arr, ak, true, orig, snap) else { return .None }
             let idx_i64 = if w.nodes[idx.to_u64()].rep is .I64 {
                 idx
             } else {
@@ -2495,14 +2542,8 @@ priv fn try_lower_core_op(
             if args.len() != 1u64 { return .None }
             let arr = w_canon(w, args[0])
             let atag = w.facts[arr.to_u64()].tag
-            let len_n: u32 = if atag.is_array() {
-                let (_ptr_n, ln, _bidx) = ensure_array_view_entry(mut w, arr, atag.array_kind_code().to_u8(), false, orig, snap)
-                ln
-            } else {
-                let ln = w_new_node(mut w, jolt.opt.ir.Node.mk(.ArrayLen, .I64, arr, jolt.opt.ir.NO_ID, 0u32), fact_array_len(), orig, snap)
-                emitted.push(ln)
-                ln
-            }
+            if !atag.is_array() { return .None }
+            let .Some((_, len_n, _)) = ensure_array_view_entry(mut w, arr, atag.array_kind_code().to_u8(), false, orig, snap) else { return .None }
             let boxed = w_new_node(mut w, jolt.opt.ir.Node.mk(.BoxI64Infallible, .JVal, len_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_array_len(), orig, snap)
             emitted.push(boxed)
             return .Some((move emitted, boxed))
@@ -2516,9 +2557,10 @@ priv fn try_lower_core_op(
             return .Some((move emitted, b))
         }
         .Float => {
-            if args.len() != 1u64 { return .None }
+            // The core cast checks the input range, unlike raw array stores.
+            if args.len() != 1u64 || snap == jolt.opt.ir.NO_ID { return .None }
             let d = w_new_node(mut w, jolt.opt.ir.Node.mk(.ToF64Checked, .F64, w_canon(w, args[0]), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_f64(), orig, snap)
-            let f = w_new_node(mut w, jolt.opt.ir.Node.mk(.F64ToF32, .F32, d, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_f32(), orig, snap)
+            let f = w_new_node(mut w, jolt.opt.ir.Node { op: .F64ToF32Checked, rep: .F32, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: d, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID }, fact_f32(), orig, snap)
             let b = w_new_node(mut w, jolt.opt.ir.Node.mk(.BoxF32, .JVal, f, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_f32(), orig, snap)
             emitted.push(d)
             emitted.push(f)
@@ -2545,8 +2587,9 @@ priv fn try_lower_core_op(
                 return .Some(([], a0))
             }
             if w.facts[a0.to_u64()].tag is .F64 {
+                if snap == jolt.opt.ir.NO_ID { return .None }
                 let d = w_new_node(mut w, jolt.opt.ir.Node.mk(.ToF64Checked, .F64, a0, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_f64(), orig, snap)
-                let i = w_new_node(mut w, jolt.opt.ir.Node.mk(.F64ToI64, .I64, d, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), orig, snap)
+                let i = w_new_node(mut w, jolt.opt.ir.Node { op: .F64ToI64Checked, rep: .I64, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: d, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID }, fact_int(), orig, snap)
                 let b = w_new_node(mut w, jolt.opt.ir.Node.mk(.BoxI64Checked, .JVal, i, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), orig, snap)
                 emitted.push(d)
                 emitted.push(i)
@@ -2851,10 +2894,10 @@ priv fn infer_expr_num_tag(
         | .F64Neg | .F64Abs | .F64Sqrt | .F64Floor | .F64Ceil | .F64Trunc | .F64Rint
         | .BoxF64Checked => .F64
         .F32Add | .F32Sub | .F32Mul | .F32Div | .F32Neg | .F32Abs | .F32Sqrt
-        | .F64ToF32 | .BoxF32 => .F32
+        | .F64ToF32 | .F64ToF32Checked | .BoxF32 => .F32
         .I64Add | .I64Sub | .I64Mul | .I64Quot | .I64Rem | .I64Mod
         | .I64AddChecked | .I64SubChecked | .I64MulChecked
-        | .F64ToI64 | .BoxI64Checked | .BoxI64Infallible => .Int
+        | .F64ToI64 | .F64ToI64Checked | .BoxI64Checked | .BoxI64Infallible => .Int
         .DynAdd | .DynSub | .DynMul | .DynDiv | .DynAddPromote | .DynSubPromote | .DynMulPromote
         | .DynUncheckedAdd | .DynUncheckedSub | .DynUncheckedMul => {
             let t0 = infer_expr_num_tag(m, vm, w, n.a, depth - 1u32)
@@ -2978,7 +3021,7 @@ priv fn speculate_array_params(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.
                     match un.op {
                         .ToF64Checked | .MathCall1 | .MathCall2 | .F64Add | .F64Sub | .F64Mul | .F64Div
                         | .F64Neg | .F64Abs | .F64Sqrt | .F64Floor | .F64Ceil | .F64Trunc | .F64Rint
-                        | .F64Eq | .F64Lt | .F64Le | .F64Gt | .F64Ge | .F64ToF32 | .F64ToI64 => {
+                        | .F64Eq | .F64Lt | .F64Le | .F64Gt | .F64Ge | .F64ToF32 | .F64ToI64 | .F64ToF32Checked | .F64ToI64Checked => {
                             saw_f64 = true
                         }
                         .F32Add | .F32Sub | .F32Mul | .F32Div | .F32Neg | .F32Abs | .F32Sqrt | .F32ToF64 => {
@@ -3054,7 +3097,12 @@ priv fn speculate_array_params(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.
     }
 }
 
-priv fn pass_canonicalize(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm, mut w: WorkIr) {
+priv fn pass_canonicalize(
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    mut w: WorkIr,
+    entry_kw_facts: [EntryKwFactHint]
+) {
     // Seed facts for existing constants & entry bindings first.
     for i in 0..w.nodes.len() {
         let n = w.nodes[i]
@@ -3454,7 +3502,7 @@ priv fn pass_canonicalize(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm, m
                             for k in 1..n.b.to_u64() {
                                 call_args.push(w_canon(w, w.operands[start + k]))
                             }
-                            if try_lower_core_op(mut w, cop, call_args, orig, snap) is .Some((emitted, res_id)) {
+                            if try_lower_core_op(mut w, vm, entry_kw_facts, cop, call_args, orig, snap) is .Some((emitted, res_id)) {
                                 w_add_dep_once(mut w, jolt.opt.ir.Dep { kind: .VarDep, id0: vid, id1: 0u32, version: vinfo.root_version, expected: vinfo.root.word })
                                 for eid in emitted { out_list.push(eid) }
                                 w_replace(mut w, nid, res_id)
@@ -3473,7 +3521,7 @@ priv fn pass_canonicalize(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm, m
                         for k in 0..n.b.to_u64() {
                             call_args.push(w_canon(w, w.operands[start + k]))
                         }
-                        if try_lower_core_op(mut w, cop, call_args, orig, snap) is .Some((emitted, res_id)) {
+                        if try_lower_core_op(mut w, vm, entry_kw_facts, cop, call_args, orig, snap) is .Some((emitted, res_id)) {
                             w_add_dep_once(mut w, jolt.opt.ir.Dep { kind: .VarDep, id0: vid, id1: 0u32, version: vinfo.root_version, expected: vinfo.root.word })
                             for eid in emitted { out_list.push(eid) }
                             w_replace(mut w, nid, res_id)
@@ -3489,7 +3537,7 @@ priv fn pass_canonicalize(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm, m
                     for k in 0..n.b.to_u64() {
                         call_args.push(w_canon(w, w.operands[start + k]))
                     }
-                    if try_lower_core_op(mut w, cop, call_args, orig, snap) is .Some((emitted, res_id)) {
+                    if try_lower_core_op(mut w, vm, entry_kw_facts, cop, call_args, orig, snap) is .Some((emitted, res_id)) {
                         for eid in emitted { out_list.push(eid) }
                         w_replace(mut w, nid, res_id)
                         continue
@@ -4182,7 +4230,7 @@ priv fn pass_inline_and_devirt(
 }
 
 // ---------------------------------------------------------------------------
-// Pass 3: Scalar replacement of non-escaping MakeVec(1..=8) and NewRecord
+// Pass 3: Scalar replacement of non-escaping vectors, literal maps and records
 // ---------------------------------------------------------------------------
 
 priv fn resolve_record_field_idx_for_node(
@@ -4206,6 +4254,58 @@ priv fn resolve_record_field_idx_for_node(
     .None
 }
 
+// The allocation itself proves the layout, including after inlining. An
+// inferred set of possible keys would not prove field order or uniqueness.
+priv fn literal_map_keys(w: WorkIr, n: jolt.opt.ir.Node) -> Option<Vec<u32>> {
+    let keys: Vec<u32> = Vec.with_capacity(n.aux.to_u64())
+    for i in 0u64..n.aux.to_u64() {
+        let key_id = w.operands[n.a.to_u64() + 2u64 * i]
+        let .Some(key) = const_jval_of(w, key_id) else { return .None }
+        if !key.is_keyword() { return .None }
+        let kid = key.as_keyword_id()
+        for prior in keys {
+            if prior == kid { return .None }
+        }
+        keys.push(kid)
+    }
+    .Some(move keys)
+}
+
+// None means an escape or an unsupported read. Some(NO_ID) is the nil
+// result of an absent key with no default. Present nil/false are fields.
+priv fn literal_map_projection(
+    vm: jolt.vm.eval.Vm, w: WorkIr, aid: u32, keys: [u32], user: jolt.opt.ir.Node
+) -> Option<u32> {
+    let fallback = jolt.opt.ir.NO_ID
+    let kid = if user.op is .GetKeywordIc && w_canon(w, user.a) == aid
+        && user.aux.to_u64() < vm.ics.get_keyword.len() {
+        vm.ics.get_keyword[user.aux.to_u64()].kw_id
+    } else {
+        let key_id = if user.op is .Get && w_canon(w, user.a) == aid {
+            user.b
+        } else if user.op is .GetDefault && is_varargs(user) && user.b == 3u32
+            && user.a.to_u64() + 3u64 <= w.operands.len() {
+            let start = user.a.to_u64()
+            fallback = w_canon(w, w.operands[start + 2u64])
+            if w_canon(w, w.operands[start]) != aid || fallback == aid { return .None }
+            w.operands[start + 1u64]
+        } else {
+            return .None
+        }
+        let .Some(key) = const_jval_of(w, key_id) else { return .None }
+        if !key.is_keyword() { return .None }
+        key.as_keyword_id()
+    }
+    if kid == jolt.opt.ir.NO_ID { return .None }
+    for i in 0u64..keys.len() {
+        if keys[i] == kid {
+            let start = w.nodes[aid.to_u64()].a.to_u64()
+            return .Some(w_canon(w, w.operands[start + 2u64 * i + 1u64]))
+        }
+    }
+    .Some(fallback)
+}
+
 priv fn pass_scalar_replace(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm, mut w: WorkIr) -> bool {
     let did_replace = false
     // Collect live candidate allocations.
@@ -4216,6 +4316,8 @@ priv fn pass_scalar_replace(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm,
             let n = w.nodes[nid.to_u64()]
             if is_dead(n) || !is_varargs(n) { continue }
             if (n.op is .MakeVec && n.b >= 1u32 && n.b <= 8u32 && n.a.to_u64() + n.b.to_u64() <= w.operands.len())
+                || (n.op is .MakeMap && jolt.opt.ir.valid_virtual_map_count(n.b.to_u64())
+                    && n.aux == n.b / 2u32 && n.a.to_u64() + n.b.to_u64() <= w.operands.len())
                 || (n.op is .NewRecord && n.aux != jolt.opt.ir.NO_ID) {
                 candidates.push(nid)
             }
@@ -4260,6 +4362,14 @@ priv fn pass_scalar_replace(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm,
         let rec = w.recovery[ri]
         if rec.kind is .VirtualClosure {
             mark_vclosure_cap_set(w, rec.value_id.to_u64(), rec.aux.to_u64(), mut edge_used, 0u32)
+        } else if rec.kind.has_flat_operands() || rec.kind is .VirtualRecord {
+            // Aggregate children must remain concrete NodeVals for deopt.
+            let start = rec.value_id.to_u64() + (if rec.kind is .VirtualRecord { 1u64 } else { 0u64 })
+            for k in 0u64..rec.aux.to_u64() {
+                if start + k < w.operands.len() {
+                    let _ = edge_used.insert(w_canon(w, w.operands[start + k]))
+                }
+            }
         }
     }
 
@@ -4268,14 +4378,27 @@ priv fn pass_scalar_replace(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm,
         if edge_used.contains(aid) { continue }
         let an = w.nodes[aid.to_u64()]
         let is_vec3 = an.op is .MakeVec
+        let is_map = an.op is .MakeMap
+        let keys: Vec<u32> = if is_map {
+            let .Some(ks) = literal_map_keys(w, an) else { continue }
+            ks
+        } else { [] }
         let count = an.b.to_u64()
         let ok = true
         let rewrites: Vec<(u32, u32)> = []
         for ui in 0..users[aid.to_u64()].len() {
             let uid = users[aid.to_u64()][ui]
             let un = w.nodes[uid.to_u64()]
-            if is_dead(un) { continue }
-            if is_vec3 {
+            // A prior rewrite may have forwarded this allocation through a
+            // projection. Our original user list no longer proves no escape.
+            if is_dead(un) { ok = false; break }
+            if is_map {
+                let .Some(value) = literal_map_projection(vm, w, aid, keys.view_of(), un) else {
+                    ok = false
+                    break
+                }
+                rewrites.push((uid, value))
+            } else if is_vec3 {
                 if un.op is .Nth && w_canon(w, un.a) == aid && w_canon(w, un.b) != aid {
                     if const_i64_of(w, un.b) is .Some(idx) {
                         if idx >= 0i64 && idx < count.to_i64() {
@@ -4320,9 +4443,27 @@ priv fn pass_scalar_replace(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm,
         }
         if !ok { continue }
 
-        // Apply value rewrites.
+        // Keep the original value/default producers in their evaluation order.
         for ri in 0..rewrites.len() {
-            w_replace(mut w, rewrites[ri].0, rewrites[ri].1)
+            let (uid, value) = rewrites[ri]
+            let user = w.nodes[uid.to_u64()]
+            if is_map && user.op is .GetKeywordIc {
+                w_add_dep_once(mut w, jolt.opt.ir.Dep {
+                    kind: .KeywordIcDep, id0: user.aux, id1: vm.ics.get_keyword[user.aux.to_u64()].kw_id
+                    version: jolt.opt.ir.NO_ID.to_u64(), expected: jolt.opt.ir.NO_ID.to_u64()
+                })
+            }
+            if is_map && value == jolt.opt.ir.NO_ID {
+                let cidx = w_add_const(mut w, jolt.vm.value.JVal.nil().word)
+                w.nodes[uid.to_u64()] = jolt.opt.ir.Node {
+                    op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE
+                    a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: cidx
+                }
+                w.facts[uid.to_u64()] = fact_from_jval_nil()
+                w.node_snapshot[uid.to_u64()] = jolt.opt.ir.NO_ID
+            } else {
+                w_replace(mut w, uid, value)
+            }
         }
         // Rewrite snapshot RecoveryEntry references to virtualized descriptors.
         let v_span_start = jolt.opt.ir.NO_ID
@@ -4331,7 +4472,7 @@ priv fn pass_scalar_replace(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm,
             if rec.kind is .NodeVal && w_canon(w, rec.value_id) == aid {
                 if v_span_start == jolt.opt.ir.NO_ID {
                     v_span_start = w.operands.len().to_u32()
-                    if !is_vec3 {
+                    if an.op is .NewRecord {
                         w.operands.push(an.aux)
                     }
                     for k in 0..count {
@@ -4340,13 +4481,14 @@ priv fn pass_scalar_replace(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm,
                 }
                 w.recovery[ri] = jolt.opt.ir.RecoveryEntry {
                     vm_reg: rec.vm_reg
-                    kind: if is_vec3 { .VirtualVec3 } else { .VirtualRecord }
+                    kind: if is_vec3 { .VirtualVec3 } else if is_map { .VirtualMap } else { .VirtualRecord }
                     value_id: v_span_start
                     aux: count.to_u32()
                 }
             }
         }
         w.nodes[aid.to_u64()].flags = w.nodes[aid.to_u64()].flags | jolt.opt.ir.NODE_FLAG_DEAD
+        if is_map { w.replaced_map = true }
         did_replace = true
     }
     did_replace
@@ -5138,7 +5280,7 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
             known_const: false, const_bits: 0u64, non_nil: true
         }
         .GuardF64 | .ToF64Checked | .I64ToF64 | .F32ToF64 | .F64Sqrt | .F64Abs | .F64Floor | .F64Ceil | .F64Trunc | .F64Rint | .F64Neg | .F64Add | .F64Sub | .F64Mul | .F64Div | .MathCall1 | .MathCall2 => fact_f64()
-        .GuardF32 | .F64ToF32 | .I64ToF32 | .F32Add | .F32Sub | .F32Mul | .F32Div | .F32Neg | .F32Abs | .F32Sqrt => fact_f32()
+        .GuardF32 | .F64ToF32 | .F64ToF32Checked | .I64ToF32 | .F32Add | .F32Sub | .F32Mul | .F32Div | .F32Neg | .F32Abs | .F32Sqrt => fact_f32()
         .GuardBool | .I64Eq | .I64Lt | .I64Le | .I64Gt | .I64Ge | .F64Eq | .F64Lt | .F64Le | .F64Gt | .F64Ge => fact_bool()
         .GuardRecordType => jolt.opt.ir.Fact {
             tag: .Record, shape_id: n.aux, range: jolt.opt.ir.IntRange.unknown()
@@ -5156,7 +5298,7 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
         .ArrayLoadI32 => fact_for_array_elem(.ArrayInt)
         .ArrayLoadI16 => fact_for_array_elem(.ArrayShort)
         .ArrayLoadI8 => fact_for_array_elem(.ArrayByte)
-        .F64ToI64 => fact_int()
+        .F64ToI64 | .F64ToI64Checked => fact_int()
         .NewRecord => jolt.opt.ir.Fact {
             tag: .Record, shape_id: n.aux, range: jolt.opt.ir.IntRange.unknown()
             known_const: false, const_bits: 0u64, non_nil: true
@@ -5622,7 +5764,7 @@ priv fn op_may_box_on_recovery(w: WorkIr, nid: u32) -> bool {
         .I64Add | .I64Sub | .I64Mul
         | .I64AddChecked | .I64SubChecked | .I64MulChecked
         | .I64Mod | .I64Quot | .I64Rem
-        | .F64ToI64 | .ArrayLoadI64
+        | .F64ToI64 | .F64ToI64Checked | .ArrayLoadI64
         | .DynAdd | .DynSub | .DynMul | .DynMod => {
             !(f.tag is .Int && f.range.fits_fixnum())
         }
@@ -5690,7 +5832,7 @@ priv fn collect_recovery_nodes(w: WorkIr) -> Vec<bool> {
         let rec = w.recovery[ri]
         if rec.kind is .NodeVal {
             let _ = mark_recovery_val(w, rec.value_id, mut in_recovery)
-        } else if rec.kind is .VirtualVec3 {
+        } else if rec.kind.has_flat_operands() {
             let start = rec.value_id.to_u64()
             for k in 0..rec.aux.to_u64() {
                 if start + k < w.operands.len() {
@@ -5921,6 +6063,7 @@ priv fn is_dce_root(n: jolt.opt.ir.Node) -> bool {
         .ArrayBoundsCheck | .GuardFixnum | .GuardF64 | .GuardF32 | .GuardBool
         | .GuardRecordType | .GuardArrayKind | .GuardVarRoot
         | .Nth | .NthDefault | .VecLoadJVal | .VecLoadDefaultJVal
+        | .F64ToF32Checked | .F64ToI64Checked
         | .I64AddChecked | .I64SubChecked | .I64MulChecked
         | .I64IncChecked | .I64DecChecked | .I64NegChecked => true
         _ => false
@@ -6144,10 +6287,10 @@ priv fn virtualize_nonescaping_closures(vm: jolt.vm.eval.Vm, mut w: WorkIr) -> b
         }
     }
 
-    // Any closure referenced inside a VirtualVec3 or VirtualRecord cannot be virtualized away.
+    // Any closure referenced inside a virtual aggregate cannot be virtualized away.
     for ri in 0..w.recovery.len() {
         let rec = w.recovery[ri]
-        if rec.kind is .VirtualVec3 {
+        if rec.kind.has_flat_operands() {
             let start = rec.value_id.to_u64()
             for k in 0..rec.aux.to_u64() {
                 if start + k < w.operands.len() {
@@ -6320,7 +6463,7 @@ priv fn peel_box_in_snapshots(mut w: WorkIr) {
         let rec = w.recovery[ri]
         if rec.kind is .NodeVal {
             w.recovery[ri].value_id = unwrap_box_node(w, rec.value_id)
-        } else if rec.kind is .VirtualVec3 {
+        } else if rec.kind.has_flat_operands() {
             let start = rec.value_id.to_u64()
             for k in 0..rec.aux.to_u64() {
                 if start + k < w.operands.len() {
@@ -6336,6 +6479,44 @@ priv fn peel_box_in_snapshots(mut w: WorkIr) {
             }
         } else if rec.kind is .VirtualClosure {
             peel_box_vclosure(mut w, rec.value_id.to_u64(), rec.aux.to_u64(), 0u32)
+        }
+    }
+}
+
+// A removed MakeMap and its reads leave snapshots that would otherwise keep
+// every field alive through DCE. Wait until representation selection so we
+// also know which arithmetic instructions became infallible. Inlined nodes
+// can all share a callsite snapshot, so collect the surviving references first.
+priv fn prune_map_snapshots(mut w: WorkIr) {
+    if w.snapshots.is_empty() { return }
+    let used: Vec<bool> = Vec.with_capacity(w.snapshots.len())
+    for _ in 0..w.snapshots.len() { used.push(false) }
+    for i in 0..w.nodes.len() {
+        let si = w.node_snapshot[i].to_u64()
+        let n = w.nodes[i]
+        if si >= used.len() || is_dead(n) { continue }
+        let infallible = match n.op {
+            .I64Inc | .I64Dec | .I64Neg | .I64And | .I64Or | .I64Xor
+            | .I64Shl | .I64Shr | .I64UShr | .BoxI64Infallible | .BoxBool => true
+            _ => is_hoist_safe(n.op)
+        }
+        if infallible {
+            w.node_snapshot[i] = jolt.opt.ir.NO_ID
+            w.nodes[i].flags = n.flags & (~jolt.opt.ir.NODE_FLAG_MAY_FAIL)
+        } else {
+            used[si] = true
+        }
+    }
+    let old = std.mem.replace(mut w.recovery, [])
+    for si in 0..w.snapshots.len() {
+        let s = w.snapshots[si]
+        w.snapshots[si].entry_start = w.recovery.len().to_u32()
+        if used[si] {
+            for k in 0..s.entry_count.to_u64() {
+                w.recovery.push(old[s.entry_start.to_u64() + k])
+            }
+        } else {
+            w.snapshots[si].entry_count = 0u16
         }
     }
 }
@@ -6361,7 +6542,9 @@ priv fn pass_dce(vm: jolt.vm.eval.Vm, mut w: WorkIr, scrub_snapshots: bool) {
             let nid = w.blk_nodes[bi][ni]
             let n = w.nodes[nid.to_u64()]
             if is_dead(n) { continue }
-            if is_dce_root(n) {
+            // Evaluating even an unread map field or an unused get default
+            // can throw. Keep all remaining fallible producers in program order.
+            if is_dce_root(n) || (w.replaced_map && w.node_snapshot[nid.to_u64()] != jolt.opt.ir.NO_ID) {
                 live[nid.to_u64()] = true
                 work.push(nid)
             }
@@ -6384,7 +6567,7 @@ priv fn pass_dce(vm: jolt.vm.eval.Vm, mut w: WorkIr, scrub_snapshots: bool) {
                 live[v.to_u64()] = true
                 work.push(v)
             }
-        } else if rec.kind is .VirtualVec3 {
+        } else if rec.kind.has_flat_operands() {
             let start = rec.value_id.to_u64()
             for k in 0..rec.aux.to_u64() {
                 if start + k < w.operands.len() {
@@ -6492,7 +6675,7 @@ priv fn is_hoist_safe(op: jolt.opt.ir.Opcode) -> bool {
     match op {
         .ConstI64 | .ConstF64 | .ConstF32 | .ConstBool | .ConstJVal
         | .EntryReg | .EntryVarRoot | .EntryRecordField | .EntryArrayPtr | .EntryArrayLen | .EntryCollectionVal
-        | .ArrayLen | .I64ToF64 | .F32ToF64 | .F64ToF32 | .UnboxI64 | .UnboxF64 | .UnboxF32 | .UnboxBool
+        | .I64ToF64 | .F32ToF64 | .F64ToF32 | .UnboxI64 | .UnboxF64 | .UnboxF32 | .UnboxBool
         | .I64Add | .I64Sub | .I64Mul | .F64Add | .F64Sub | .F64Mul | .F64Neg | .F64Abs | .F64Sqrt
         | .F64Floor | .F64Ceil | .F64Trunc | .F64Rint | .MathCall1 | .MathCall2 | .LoadRecordField => true
         _ => false
@@ -7273,7 +7456,7 @@ priv fn op_operand_rep(op: jolt.opt.ir.Opcode, is_b: bool) -> jolt.opt.ir.Rep {
         .F64Add | .F64Sub | .F64Mul | .F64Div | .F64Neg | .F64Abs | .F64Sqrt
         | .F64Floor | .F64Ceil | .F64Trunc | .F64Rint
         | .F64Eq | .F64Lt | .F64Le | .F64Gt | .F64Ge
-        | .F64ToI64 | .F64ToF32 | .BoxF64Checked | .MathCall1 | .MathCall2 => .F64
+        | .F64ToI64 | .F64ToF32 | .F64ToI64Checked | .F64ToF32Checked | .BoxF64Checked | .MathCall1 | .MathCall2 => .F64
         .F32Add | .F32Sub | .F32Mul | .F32Div | .F32Neg | .F32Abs | .F32Sqrt
         | .F32ToF64 | .BoxF32 => .F32
         .BoxBool | .Branch => .Bool
