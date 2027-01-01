@@ -253,7 +253,10 @@ persistent Node.js SSE hot-reload client to its dev server, applies each edit
 atomically, and verifies **both** the live hot-reloaded VM and fresh disk ESM
 imports (`out/light/index.mjs`) against the exact oracle answers while tracking
 per-tier compiler time, detect overhead, end-to-end watch delay, live hot-reload
-delivery delay, and watcher RSS drift:
+delivery delay, and watcher RSS drift. The timer starts before writing the
+edit. A burst can span several polls. The harness waits for every changed
+worker, checks each live reload in order, sums the compiler times, and
+counts each namespace once. The total includes gaps between file saves.
 
 ```sh
 bb benchmarks/generated-project/generate.bb /tmp/w-watch --lines 25k --preset watch-chaos

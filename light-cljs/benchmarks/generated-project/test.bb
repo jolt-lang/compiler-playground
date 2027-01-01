@@ -994,6 +994,29 @@
                          (is (str/includes? cur find) (str "step " step " :find missing in " path))
                          (swap! files assoc path (str/replace-first cur find replace))))))))))
 
+(deftest watch-handles-split-bursts
+  (let [compile-event (fn [ns ms] {:type :recompiled :names ns :ns-count 1 :compiler-ms ms})
+        live-event (fn [seq-no] {:type "load" :reloadSeq seq-no :bootCount 1 :results {"42,1" "9"}})
+        queue (fn [& xs] (java.util.concurrent.LinkedBlockingQueue. (vec xs)))
+        opts {:stream {:has-lifecycle-hooks? true} :boot? true
+              :expected {"42,1" 9} :distinct-paths 2 :burst-names ["a" "b"]
+              :remaining-ms (constantly 50) :idx 1}
+        first-ev (compile-event "a" 23)]
+    (testing "a checksum can match before the final file reloads"
+      (let [counter (atom 0)
+            client {:q (queue (live-event 2) (live-event 4))}
+            [ev live] (watch-bench/collect-reloads! (queue (compile-event "b" 31)) first-ev
+                        (assoc opts :client client :expected-seq counter))]
+        (is (nil? (:reason ev)))
+        (is (nil? (:error live)))
+        (is (= 4 (:reloadSeq live) @counter))
+        (is (= ["a, b" 2 54] ((juxt :names :ns-count :compiler-ms) ev)))))
+    (testing "an intermediate error or an incomplete burst is a failure even without a live client"
+      (doseq [q [(queue {:type :error :line "bad edit"} (compile-event "b" 31))
+                 (queue (compile-event "a" 10)) (queue {:type :eof})]]
+        (let [[ev] (watch-bench/collect-reloads! q first-ev (assoc opts :expected-seq (atom 0)))]
+          (is (some? (:reason ev))))))))
+
 (deftest watch-reader-error-and-reload-cache-stats
   (testing "expected-reader-error? accepts real reader/EOF errors from a live watcher"
     (doseq [msg ["[:bench] src/workload/a.cljs:10:1: unexpected end of input; expected a closing delimiter"

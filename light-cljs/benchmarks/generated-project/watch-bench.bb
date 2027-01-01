@@ -320,6 +320,33 @@ rl.on('line', (line) => {
                       #(or (#{"reload-page" "cmd-error" "load"} (:type %))
                            (and (= "eval" (:type %)) (= idx (:id %)))))))
 
+(defn collect-reloads!
+  "Pair each compiler event with its hot reload. File saves can straddle
+  several polls. Use one deadline for the whole edit, even on a slow host."
+  [wq first-event {:keys [client stream boot? expected-seq idx remaining-ms
+                         burst-names expected distinct-paths]}]
+  (loop [ev first-event names [] compiler-ms 0 batch 1]
+    (let [hot (when client
+                (if (pos? (:ns-count ev))
+                  (:event (poll-until (:q client) (remaining-ms) #(#{"load" "reload-page" "error"} (:type %))))
+                  (eval-live! client idx (remaining-ms))))
+          seq-no (if (= "load" (:type hot)) (swap! expected-seq + 2) @expected-seq)
+          hot (when client
+                (assoc hot :error (if hot (lifecycle-error stream boot? seq-no hot) "Hot reload timeout")))
+          names (if (pos? (:ns-count ev)) (into names (str/split (:names ev) #",\s*")) names)
+          seen (set names)
+          compiler-ms (+ compiler-ms (:compiler-ms ev))
+          result (assoc ev :compiler-ms compiler-ms :ns-count (count seen)
+                        :names (if (seq names) (str/join ", " (distinct names)) "nothing"))
+          missing? (not-every? seen burst-names)
+          partial? (and client (not= expected (parse-results-map (:results hot))))]
+      (if (and (nil? (:error hot)) (< batch distinct-paths) (or missing? partial?))
+        (let [next-ev (:event (poll-until wq (remaining-ms) #(#{:recompiled :error} (:type %))))]
+          (if (= :recompiled (:type next-ev))
+            (recur next-ev names compiler-ms (inc batch))
+            [(assoc result :reason (or (:line next-ev) "Watch timeout during burst")) hot]))
+        [(cond-> result missing? (assoc :reason "Missing rebuild during burst")) hot]))))
+
 (defn main [args]
   (let [opts (parse-args args)]
     (when (:help opts) (println usage) (System/exit 0))
@@ -329,6 +356,8 @@ rl.on('line', (line) => {
       (when-not (fs/exists? stream-file)
         (throw (ex-info (str "Missing watch-stream.edn in " dir " (generate with --watch-steps N or --preset watch-chaos)") {})))
       (let [stream (edn/read-string (slurp stream-file))
+            file-ns (into {} (map (juxt :path :ns))
+                          (:files (edn/read-string (slurp (fs/file dir "manifest.edn")))))
             inputs (:inputs stream)
             init-exp (:initial-expected stream)
             boot? (fs/exists? (fs/path dir "src/workload/boot.cljs"))
@@ -419,11 +448,14 @@ rl.on('line', (line) => {
                     (throw (ex-info "Unexpected reload-page between edits" {:step idx})))))
               (let [{:keys [tier expect-error edits expected burst-gap-ms desc]} step
                     distinct-paths (count (distinct (map :path edits)))
-                    _ (apply-step-edits! dir edits burst-gap-ms)
-                    t-write (System/nanoTime)]
+                    burst-names (when (= tier :multi-file-burst) (keep #(file-ns (:path %)) edits))
+                    t-write (System/nanoTime)
+                    deadline (+ t-write (* timeout-ms 1000000))
+                    remaining-ms #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+                (apply-step-edits! dir edits burst-gap-ms)
                 (if expect-error
                   ;; Expect compile/syntax error without crashing watcher.
-                  (let [er (poll-until wq timeout-ms #(#{:error :recompiled} (:type %)))
+                  (let [er (poll-until wq (remaining-ms) #(#{:error :recompiled} (:type %)))
                         ev (:event er)
                         total-ms (when ev (/ (- (:ts-ns ev) t-write) 1e6))
                         ;; Drain trailing lines of multi-line diagnostic.
@@ -458,7 +490,7 @@ rl.on('line', (line) => {
                             (if ok? "ERR-OK  " "ERR-FAIL") (or total-ms -1.0) (or rss 0.0) desc)
                     (flush))
                   ;; Expect clean recompile + exact oracle match!
-                  (let [rr (poll-until wq timeout-ms #(#{:recompiled :error} (:type %)))
+                  (let [rr (poll-until wq (remaining-ms) #(#{:recompiled :error} (:type %)))
                         ev (:event rr)]
                     (if (or (nil? ev) (= :error (:type ev)))
                       (let [rec {:step idx :tier tier :ok false :reason (if ev "Unexpected compile error" "Watch timeout")
@@ -468,31 +500,10 @@ rl.on('line', (line) => {
                         (printf "[%2d/%d] %-17s FAIL (%s): %s\n"
                                 (inc idx) (count steps) (name tier) (:reason rec) (or (:line ev) "timeout"))
                         (flush))
-                      (let [;; For multi-file bursts, a second recompile can follow if writes straddled a poll tick.
-                            [ev hot-ev]
-                            (loop [cur-ev ev
-                                   cur-hot nil
-                                   waits 0]
-                              (let [;; Collect live SSE event if client enabled and namespaces were recompiled.
-                                    h-ev (if client
-                                           (if (pos? (:ns-count cur-ev))
-                                             (let [hr (poll-until (:q client) timeout-ms #(#{"load" "reload-page" "error"} (:type %)))]
-                                               (:event hr))
-                                             (eval-live! client idx timeout-ms))
-                                           cur-hot)
-                                    seq-no (if (= "load" (:type h-ev)) (swap! expected-seq + 2) @expected-seq)
-                                    h-ev (when h-ev (assoc h-ev :error (lifecycle-error stream boot? seq-no h-ev)))
-                                    live-got (when (and h-ev (:results h-ev)) (parse-results-map (:results h-ev)))]
-                                ;; If this was a multi-file burst and first poll only saw subset of writes,
-                                ;; wait briefly for the coalesced/trailing recompile before declaring mismatch.
-                                (if (and (> distinct-paths 1) (< waits 3) (nil? (:error h-ev))
-                                         (or (and client (not= live-got expected))
-                                             (and (not client) (< (:ns-count cur-ev) distinct-paths))))
-                                  (let [next-r (poll-until wq (+ (* 4 poll-ms) 400) #(= :recompiled (:type %)))]
-                                    (if (:event next-r)
-                                      (recur (:event next-r) h-ev (inc waits))
-                                      [cur-ev h-ev]))
-                                  [cur-ev h-ev])))
+                      (let [[ev hot-ev] (collect-reloads! wq ev
+                                          {:client client :stream stream :boot? boot?
+                                           :expected-seq expected-seq :idx idx :remaining-ms remaining-ms
+                                           :burst-names burst-names :expected expected :distinct-paths distinct-paths})
                             total-ms (/ (- (:ts-ns ev) t-write) 1e6)
                             comp-ms (double (:compiler-ms ev))
                             detect-ms (max 0.0 (- total-ms comp-ms))
@@ -505,9 +516,9 @@ rl.on('line', (line) => {
                                         "none" false)
                             disk-res (when run-disk? (verify-disk-node node dir inputs))
                             disk-ok? (if run-disk? (and (:ok disk-res) (= (:results disk-res) expected)) true)
-                            ok? (and live-ok? disk-ok?)
+                            ok? (and (nil? (:reason ev)) live-ok? disk-ok?)
                             rss (process-rss-mb pid)
-                            rec {:step idx :tier tier :expect-error false :ok ok?
+                            rec {:step idx :tier tier :expect-error false :ok ok? :reason (:reason ev)
                                  :compiler-ms comp-ms :detect-ms detect-ms :total-ms total-ms
                                  :hot-ms hot-ms :ns-count (:ns-count ev) :rss-mb rss
                                  :live-ok live-ok? :disk-ok disk-ok?
