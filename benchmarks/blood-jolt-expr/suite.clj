@@ -239,3 +239,64 @@
       total)))
 
 (bench "private map spans 500k" 2 5 #(sum-span-durations 500000))
+
+;; Load the repository's IR constructors during fixture setup. Capture the
+;; suite directory while *file* still names this script.
+(def ir-source
+  (str (.getParent (.getAbsoluteFile (java.io.File. *file*)))
+       "/../../jolt/jolt-core/jolt/ir.clj"))
+
+(def visitor-nodes
+  (delay
+    (let [caller (ns-name *ns*)]
+      (try (load-file ir-source)
+           (finally (in-ns caller))))
+    (let [constant (resolve 'jolt.ir/const)
+          local (resolve 'jolt.ir/local)
+          invoke (resolve 'jolt.ir/invoke)
+          f (local 'f)
+          x (local 'x)]
+      (mapv (fn [i]
+              (case (bit-and i 3)
+                0 (constant i)
+                1 x
+                2 (invoke f [x])
+                3 (invoke f [x (constant i)])))
+            (range 100000)))))
+
+(defn invoke-argument-count [nodes]
+  (reduce (fn [total node]
+            (if (= :invoke (:op node))
+              (+ total (count (:args node)))
+              total))
+          0 nodes))
+
+(bench "IR invoke arguments 100k" 2 5 #(invoke-argument-count @visitor-nodes))
+
+;; One newline per 64 bytes. The fixture is forced on the first warmup.
+(def position-bytes
+  (delay (mapv (fn [i] (if (= 63 (bit-and i 63)) 10 65)) (range 100000))))
+
+(defn end-position [bytes]
+  (loop [i 0, pos {:line 1 :column 1}]
+    (if (< i (count bytes))
+      (recur (inc i)
+             (if (= 10 (nth bytes i))
+               {:line (inc (:line pos)) :column 1}
+               {:line (:line pos) :column (inc (:column pos))}))
+      pos)))
+
+(bench "parser position map 100k" 2 5
+       #(let [pos (end-position @position-bytes)]
+          (+ (* 1000000 (:line pos)) (:column pos))))
+
+(defn sampled-span-total [n]
+  (loop [i 0, total 0, samples []]
+    (if (< i n)
+      (let [span {:id i :duration (inc (bit-and i 31))}]
+        (recur (inc i)
+               (+ total (:duration span))
+               (if (zero? (bit-and i 1023)) (conj samples span) samples)))
+      (reduce (fn [acc span] (+ acc (:id span) (:duration span))) total samples))))
+
+(bench "sampled map spans 500k" 2 5 #(sampled-span-total 500000))

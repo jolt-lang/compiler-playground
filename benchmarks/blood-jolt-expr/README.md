@@ -1,6 +1,6 @@
 # Blood Jolt vs. Chez Jolt Expression Benchmarks
 
-Compares one-shot CLI `-e` latency (6 expressions) and in-process warm steady-state execution (23 expressions, including 2 collection edit-chain benchmarks) between Chez Jolt and Blood Jolt, asserting exact stdout/checksum equality on every row.
+Compares one-shot CLI `-e` latency (6 expressions) and in-process warm steady-state execution (26 expressions, including 2 collection edit-chain benchmarks) between Chez Jolt and Blood Jolt, asserting exact stdout/checksum equality on every row.
 
 ## Combined Chez comparison
 
@@ -24,6 +24,36 @@ Run `bb benchmarks/chez-gaps.bb "gc live object arrays 100k"` to measure explici
 Run `bb benchmarks/chez-gaps.bb "private map spans 500k"` to sum the durations of 500,000 spans. Each iteration constructs a map, reads its two namespaced endpoints, and discards it. Tier 2 can keep the endpoints in locals and drop the unused bucket calculation. The durations cycle through 1 to 32, giving a checksum of 8,250,000.
 
 On an Apple M3 Ultra VM, the in-suite case took 18.389 ms at `675dbfbc51` and 0.352 ms at `10c29e14cc`. Disabling Tier 2 on the latter build took 18.447 ms. These are medians across 14 fresh processes per configuration, with two warmups and five measured iterations per process. The isolated map loop took 0.355 ms on the updated build, compared with 0.351 ms for the same arithmetic written directly.
+
+### Maps in a visitor, a parser and a sampled trace
+
+Pass any label below to `bb benchmarks/chez-gaps.bb`. The visitor and parser
+build their input vectors during warmup. The sampled trace retains every
+1,024th span and reads those maps after the loop.
+
+| Label | Work per call | Checksum | Main (ms) | PR (ms) |
+| --- | --- | ---: | ---: | ---: |
+| `IR invoke arguments 100k` | Visit 100,000 nodes built with Jolt's IR constructors and count the arguments on invokes | 75,000 | 1.978 | 1.969 |
+| `parser position map 100k` | Scan 100,000 bytes to line 1,563, column 33, carrying the position map between iterations | 1,563,000,033 | 4.744 | 4.660 |
+| `sampled map spans 500k` | Sum 500,000 durations, then sum the IDs and durations of 489 retained spans | 130,430,073 | 23.004 | 22.998 |
+
+The timings compare `d160ed28b3` (main) with `797129de49` (PR) on an
+Apple M3 Ultra VM. Main rejects an older edit-chain form when loading the
+full suite, so both compilers ran the same three extracted cases and sample
+driver. The table uses medians across 14 fresh processes per build, with
+two warmups and five timed samples per case. Individual runs with
+`--stats` recorded zero Tier 2 entries for all three cases on the PR.
+
+Two comparisons on the PR used the same inputs and checksums and alternated
+the process order over 14 pairs. Carrying line and column in two locals and
+constructing the position map at return took 1.109 ms, versus 4.492 ms for
+the parser's loop-carried map. Constructing the span map inside the sampling
+branch took 3.582 ms, versus 17.988 ms when constructing it every iteration.
+These comparisons ran each case alone.
+
+The warm performance gate verified all 26 checksums. On recheck the three
+new cases took 1.72×, 2.29× and 5.33× Chez's time, respectively, exceeding
+the gate's 1.25× limit. All three were faster than the pinned Blood baseline.
 
 ## Protocol dispatch under AOT
 

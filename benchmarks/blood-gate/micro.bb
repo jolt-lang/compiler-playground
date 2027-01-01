@@ -17,7 +17,7 @@
                                            names (filterv #{only} names))]
                               :when (seq keep)]
                           [group keep]))]
-    (policy/ensure! (and (= 46 (count labels) (count checksums))
+    (policy/ensure! (and (= 49 (count labels) (count checksums))
                          (= (set labels) (set (keys checksums)))
                          (every? integer? (vals checksums)))
                     "Microbenchmark inventory differs from the checksum manifest" {:groups groups})

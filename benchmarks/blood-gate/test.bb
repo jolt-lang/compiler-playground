@@ -66,7 +66,7 @@
 
 (deftest selections
   (let [quick (planned "quick") full (planned "full") stress (planned "stress")]
-    (is (= {:cli 6 :warm 23 :gaps 17} (update-vals (:micro quick) count) (update-vals (:micro full) count)))
+    (is (= {:cli 6 :warm 26 :gaps 17} (update-vals (:micro quick) count) (update-vals (:micro full) count)))
     (is (= 199 (reduce + (keep #(first (get-in config [:cache (:id %)])) (:projects quick)))))
     (is (= {"20k" 16 "10k" 4} (frequencies (map :lines (:projects full)))))
     (is (= {:guards 19 :profile 19 :watch 1 :reload 3} (frequencies (mapcat :tasks (:projects full)))))
