@@ -31,29 +31,34 @@ Pass any label below to `bb benchmarks/chez-gaps.bb`. The visitor and parser
 build their input vectors during warmup. The sampled trace retains every
 1,024th span and reads those maps after the loop.
 
-| Label | Work per call | Checksum | Main (ms) | PR (ms) |
-| --- | --- | ---: | ---: | ---: |
-| `IR invoke arguments 100k` | Visit 100,000 nodes built with Jolt's IR constructors and count the arguments on invokes | 75,000 | 1.978 | 1.969 |
-| `parser position map 100k` | Scan 100,000 bytes to line 1,563, column 33, carrying the position map between iterations | 1,563,000,033 | 4.744 | 4.660 |
-| `sampled map spans 500k` | Sum 500,000 durations, then sum the IDs and durations of 489 retained spans | 130,430,073 | 23.004 | 22.998 |
+On an Apple M3 Ultra VM, each row ran alone in 12 fresh processes per
+runtime, rotating all six launch orders twice. Each process warmed up twice
+and checked five timed results. The table reports the median of the process
+medians in milliseconds. The comparison uses the PR before the bytecode
+optimizations (`d40acd22`), the updated Blood Jolt build and Chez Jolt
+0.8.34. All three ran the same benchmark source.
 
-The timings compare `d160ed28b3` (main) with `797129de49` (PR) on an
-Apple M3 Ultra VM. Main rejects an older edit-chain form when loading the
-full suite, so both compilers ran the same three extracted cases and sample
-driver. The table uses medians across 14 fresh processes per build, with
-two warmups and five timed samples per case. Individual runs with
-`--stats` recorded zero Tier 2 entries for all three cases on the PR.
+| Label | Checksum | Before (ms) | After (ms) | Chez (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `IR invoke arguments 100k` | 75,000 | 1.991 | 1.974 | 1.120 |
+| `parser position map 100k` | 1,563,000,033 | 4.491 | 1.170 | 2.062 |
+| `sampled map spans 500k` | 130,430,073 | 18.026 | 3.847 | 4.221 |
 
-Two comparisons on the PR used the same inputs and checksums and alternated
-the process order over 14 pairs. Carrying line and column in two locals and
-constructing the position map at return took 1.109 ms, versus 4.492 ms for
-the parser's loop-carried map. Constructing the span map inside the sampling
-branch took 3.582 ms, versus 17.988 ms when constructing it every iteration.
-These comparisons ran each case alone.
+The parser carries line and column in registers and builds the position map
+on exit. It finishes on line 1,563 at column 33. VM heap allocations per
+parse fell from 100,000 to one. The trace builds a map on the branch that
+retains a sample. Allocations fell from 500,520 to 1,009, including the 489
+maps and storage for the growing vector. Counts come from the difference
+between 13 and three calls in fresh processes, divided by ten. Both loops
+ran with zero Tier 2 entries.
 
-The warm performance gate verified all 26 checksums. On recheck the three
-new cases took 1.72×, 2.29× and 5.33× Chez's time, respectively, exceeding
-the gate's 1.25× limit. All three were faster than the pinned Blood baseline.
+The visitor traverses prebuilt Jolt IR nodes with a reducer. In the full
+warm gate, all 26 checksums matched. The parser and sampled trace took
+0.59× and 0.90× Chez's time. On recheck, the visitor exceeded the 1.25×
+limit at 1.76× Chez's time and `vec conj 200k` exceeded the 1.20× limit at
+1.22× the pinned Blood baseline. The isolated vector case took 1.661 ms
+before these optimizations and 1.654 ms after. Run
+`bb benchmarks/blood-gate.bb quick --case warm` to repeat the gate.
 
 ## Protocol dispatch under AOT
 

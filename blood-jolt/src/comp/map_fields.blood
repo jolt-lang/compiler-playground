@@ -1,0 +1,187 @@
+namespace jolt.comp.map_fields
+
+// Work on resolved bytecode. A let binding can escape once on a branch.
+// A loop binding can escape at the exit if every update has the same keys.
+// Keep ordinary JVal registers live across calls, GC and tier transitions.
+priv fn materialize(mut out: Vec<u32>, start: u64, local: u8, fields: u8, count: u8) {
+    out.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_NOP, jolt.vm.bytecode.MAP_RECOVERY, (out.len() - start).to_u16()))
+    out.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, local, 1))
+    out.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_MAP, local, fields, count))
+}
+
+priv fn field_index(keys: [u32], id: u32) -> Option<u8> {
+    for i in 0..keys.len() {
+        if keys[i] == id { return .Some((2 * i + 1).to_u8()) }
+    }
+    .None
+}
+
+priv fn supported(op: u8) -> bool {
+    (op >= jolt.vm.bytecode.OP_LOAD_NIL && op <= jolt.vm.bytecode.OP_MOVE)
+        || (op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_GE)
+        || (op >= jolt.vm.bytecode.OP_JUMP && op <= jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL)
+        || op == jolt.vm.bytecode.OP_GET_VAR_IC || op == jolt.vm.bytecode.OP_GET_UPVAL
+        || op == jolt.vm.bytecode.OP_CALL || op == jolt.vm.bytecode.OP_GET_KEYWORD_IC
+        || op == jolt.vm.bytecode.OP_NTH || op == jolt.vm.bytecode.OP_COUNT
+        || op == jolt.vm.bytecode.OP_CONJ || op == jolt.vm.bytecode.OP_MAKE_MAP
+}
+
+// The last recur argument flows straight into the parallel copies. No
+// computation after the constructor may still need the previous fields.
+priv fn loop_transfer(code: [u32], slots: u64, local: u8, dst: u8) -> Option<u64> {
+    let n = code.len()
+    if n < slots + 5 { return .None }
+    let back = n - 3
+    if code[n - 1] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, dst, local, 0)
+        || code[n - 2] != jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0, 1)
+        || code[back] != jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0, (0i64 - back.to_i64() - 1).to_i16()) {
+        return .None
+    }
+    let first = back - slots
+    let tmp = jolt.vm.bytecode.dec_b(code[back - 1])
+    if tmp <= local || tmp.to_u64() < slots { return .None }
+    for pc in first..back {
+        let w = code[pc]
+        if jolt.vm.bytecode.dec_op(w) != jolt.vm.bytecode.OP_MOVE
+            || jolt.vm.bytecode.dec_b(w) != tmp - (back - 1 - pc).to_u8()
+            || (jolt.vm.bytecode.dec_a(w) == local) != (pc == back - 1) { return .None }
+    }
+    if jolt.vm.bytecode.dec_op(code[first - 1]) != jolt.vm.bytecode.OP_MAKE_MAP { return .None }
+    .Some(first)
+}
+
+// All branches remain local except a final recur to an enclosing loop.
+// Reject side tables, captures, nested cycles and non-instruction targets.
+priv fn branch_targets(code: [u32], transfer: u64) -> Option<Vec<bool>> {
+    let targets = Vec.filled(code.len() + 1, false)
+    let pc = 0u64
+    while pc < transfer {
+        let .Some(ins) = jolt.opt.decode.decode_at_pc(code, pc) else { return .None }
+        if !supported(ins.op) || (ins.is_wide && ins.op != jolt.vm.bytecode.OP_GET_KEYWORD_IC) { return .None }
+        if ins.op >= jolt.vm.bytecode.OP_JUMP && ins.op <= jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL {
+            let to = pc.to_i64() + 1 + ins.sbx
+            if to < 0 && pc + 1 == code.len() && ins.op == jolt.vm.bytecode.OP_JUMP { break }
+            if to <= pc.to_i64() || to > code.len().to_i64() { return .None }
+            let target = to.to_u64()
+            if transfer < code.len() && target >= transfer {
+                // Only a completed literal can branch to the join. The
+                // other possible destination is the loop's result move.
+                if target == transfer {
+                    if ins.op != jolt.vm.bytecode.OP_JUMP || pc == 0
+                        || jolt.vm.bytecode.dec_op(code[pc - 1]) != jolt.vm.bytecode.OP_MAKE_MAP { return .None }
+                } else if target != code.len() - 1 { return .None }
+            }
+            targets[target] = true
+        }
+        pc += ins.word_len.to_u64()
+    }
+    if pc > transfer { return .None }
+    .Some(move targets)
+}
+
+pub fn rewrite(
+    vm: jolt.vm.eval.Vm, code: [u32], consts: [jolt.vm.value.JVal], keys: [u32],
+    local: u8, fields: u8, dst: u8, slots: u64, init_base: u8
+) -> Option<Vec<u32>> {
+    let n = code.len()
+    if n < 4 || n > 4096 { return .None }
+    let is_loop = slots != 0
+    let transfer = if is_loop {
+        let .Some(first) = loop_transfer(code, slots, local, dst) else { return .None }
+        first
+    } else { n }
+    let .Some(targets) = branch_targets(code, transfer) else { return .None }
+    let out: Vec<u32> = Vec.with_capacity(n + keys.len() * 2 + 6)
+    if !is_loop {
+        // Save the evaluated operands before the let body reuses their
+        // registers. The original MAKE_MAP becomes a nil cache slot.
+        for i in 0..(keys.len() * 2) {
+            out.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, fields + i.to_u8(), init_base + i.to_u8(), 0))
+        }
+    }
+    let start = out.len()
+    let offsets = Vec.filled(n + 1, std.u64.MAX)
+    let jumps: Vec<(u64, i64)> = []
+    let known_keys: [u32; 256] = [jolt.vm.value.NO_ID; 256]
+    let escaped = false
+    let projected = false
+    let skip_target = 0u64
+    let pc = 0u64
+    while pc < transfer {
+        offsets[pc] = out.len()
+        let .Some(ins) = jolt.opt.decode.decode_at_pc(code, pc) else { return .None }
+        let op = ins.op
+        let a = ins.a.to_u8()
+        let next = pc + ins.word_len.to_u64()
+        if targets[pc] { known_keys = [jolt.vm.value.NO_ID; 256] }
+        if op >= jolt.vm.bytecode.OP_JUMP && op <= jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL {
+            if op != jolt.vm.bytecode.OP_JUMP && a == local { return .None }
+            let to = pc.to_i64() + 1 + ins.sbx
+            // The conditional jump skips the then arm. The jump at the
+            // end of the then arm skips the else arm.
+            if to > 0 { skip_target = std.num.max(skip_target, to.to_u64()) }
+            jumps.push((out.len(), to))
+            known_keys = [jolt.vm.value.NO_ID; 256]
+        } else {
+            if a == local { return .None }
+            known_keys[a.to_u64()] = jolt.vm.value.NO_ID
+            if op == jolt.vm.bytecode.OP_LOAD_CONST {
+                let v = consts[ins.bx.to_u64()]
+                if v.is_keyword() { known_keys[a.to_u64()] = v.as_keyword_id() }
+            }
+        }
+        if op == jolt.vm.bytecode.OP_MOVE && ins.b == local.to_u16() && next < transfer {
+            let .Some(read) = jolt.opt.decode.decode_at_pc(code, next) else { return .None }
+            if read.op == jolt.vm.bytecode.OP_GET_KEYWORD_IC && read.b == ins.a && !targets[next] {
+                let key = vm.ics.get_keyword[read.c.to_u64()].kw_id
+                let .Some(index) = field_index(keys, key) else { return .None }
+                if read.a == local.to_u16() { return .None }
+                known_keys[read.a.to_u64()] = jolt.vm.value.NO_ID
+                out.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, read.a.to_u8(), fields + index, 0))
+                projected = true
+                pc = next + read.word_len.to_u64()
+                continue
+            }
+        }
+        if op != jolt.vm.bytecode.OP_JUMP && jolt.opt.decode.insn_reads_reg(ins, local.to_u64(), vm.protos.view_of()) {
+            if is_loop || escaped || pc >= skip_target
+                || (op != jolt.vm.bytecode.OP_CONJ && op != jolt.vm.bytecode.OP_MOVE) { return .None }
+            materialize(mut out, start, local, fields, keys.len().to_u8())
+            escaped = true
+        }
+        if is_loop && op == jolt.vm.bytecode.OP_MAKE_MAP {
+            if a != jolt.vm.bytecode.dec_b(code[n - 4]) || ins.c.to_u64() != keys.len() { return .None }
+            if next != transfer && (targets[next] || code[next] != jolt.vm.bytecode.enc_asbx(
+                jolt.vm.bytecode.OP_JUMP, 0, (transfer - next - 1).to_i16())) { return .None }
+            for i in 0..keys.len() {
+                let key_reg = ins.b.to_u64() + 2 * i
+                if known_keys[key_reg] != keys[i] { return .None }
+                out.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, fields + (2 * i + 1).to_u8(), (key_reg + 1).to_u8(), 0))
+            }
+        } else {
+            for i in pc..next { out.push(code[i]) }
+        }
+        pc = next
+    }
+    if !projected || (!is_loop && !escaped) { return .None }
+    offsets[transfer] = out.len()
+    if is_loop {
+        for i in transfer..(n - 4) { out.push(code[i]) }
+        // A zero-trip loop returns the original constant object. A recur
+        // invalidates that object and publishes the freshly computed fields.
+        out.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, local, 0, 0))
+        out.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0, (0i64 - out.len().to_i64() - 1).to_i16()))
+        offsets[n - 1] = out.len()
+        materialize(mut out, start, local, fields, keys.len().to_u8())
+        out.push(code[n - 1])
+    }
+    for (from, to) in jumps {
+        if to >= 0 && offsets[to.to_u64()] == std.u64.MAX { return .None }
+        let target = if to < 0 { to } else { offsets[to.to_u64()].to_i64() }
+        let delta = target - from.to_i64() - 1
+        if delta < -32768 || delta > 32767 { return .None }
+        let word = out[from]
+        out[from] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.dec_op(word), jolt.vm.bytecode.dec_a(word), delta.to_i16())
+    }
+    .Some(move out)
+}

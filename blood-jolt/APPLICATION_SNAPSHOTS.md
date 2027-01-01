@@ -9,6 +9,12 @@ Blood Jolt supports two composable ahead-of-time startup/warmup mechanisms that 
 
 ### Cache and snapshot compatibility
 
+Opcode version 2 records where a deferred map must be built when a
+multi-shot continuation captures its frame. This lets every resumption
+observe the same object. Namespace caches with opcode version 1 recompile
+from source. Regenerate bundles and snapshots built with the older opcode
+version.
+
 `JBC1` v20 saves the keyword lookup hints that Tier 2 uses to decide where
 to check for integers. A v19 cache misses once so Jolt can rediscover those
 hints from source. Rebuild bundles and native caches that depend on v19.

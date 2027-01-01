@@ -2113,6 +2113,7 @@ priv struct FnBuilder {
     self_local_name: Option<str>
     self_mut_reg: u16
     self_captured: bool
+    is_once: bool = false
     field_ic_cache: Map<u64, u16>
 }
 
@@ -6167,6 +6168,54 @@ priv fn lower_for_sort(vm: jolt.vm.eval.Vm, mut cs: CompState, start: u64, body:
     reset_regs_to(mut cs, saved)
 }
 
+// The final binding has no later initializer that could observe or
+// capture it. Inspect the emitted code only after macro expansion and any
+// loop retyping have finished. A failed proof leaves the builder intact.
+priv fn lower_map_fields(
+    vm: jolt.vm.eval.Vm, mut cs: CompState, init: jolt.vm.value.JVal,
+    body: u64, local: u16, dst: u16, loop_slots: u64
+) {
+    let t = cur_top(cs)
+    // The later ^:once pass inserts register clears and relocates PCs.
+    if body == 0 || cs.force_wide_jumps || cs.has_wide_jump_overflow || cs.frames[t].is_once
+        || !jolt.comp.form.is_map(vm.heap, init)
+        || has_user_meta(vm.heap, init) { return }
+    let seed = cs.frames[t].code[body - 1]
+    let is_loop = loop_slots != 0
+    let expected = if is_loop { jolt.vm.bytecode.OP_LOAD_CONST } else { jolt.vm.bytecode.OP_MAKE_MAP }
+    if jolt.vm.bytecode.dec_op(seed) != expected || jolt.vm.bytecode.dec_a(seed).to_u16() != local
+        || cs.frames[t].consts.len() > 65535 { return }
+    let literal = if is_loop { cs.frames[t].consts[jolt.vm.bytecode.dec_bx(seed).to_u64()] } else { init }
+    let count = jolt.vm.ops.map_count(vm.heap, literal).to_u64()
+    if count == 0 || count > jolt.vm.heap.ARRAY_MAP_THRESHOLD || cs.frames[t].max_regs.to_u64() + 2 * count > 256 { return }
+    let entries = jolt.vm.ops.map_entries_raw(vm.heap, literal)
+    if entries.len() != count
+        || (!is_loop && entries.len() != jolt.vm.bytecode.dec_c(seed).to_u64()) { return }
+    let keys: Vec<u32> = []
+    for (key, _) in entries {
+        if !key.is_keyword() || keys.contains(key.as_keyword_id()) { return }
+        keys.push(key.as_keyword_id())
+    }
+    let fields = cs.frames[t].max_regs
+    let end = cs.frames[t].code.len()
+    let .Some(code) = jolt.comp.map_fields.rewrite(
+        vm, cs.frames[t].code.view_of()[body..end], cs.frames[t].consts.view_of(), keys,
+        local.to_u8(), fields.to_u8(), dst.to_u8(), loop_slots, jolt.vm.bytecode.dec_b(seed)
+    ) else { return }
+    cs.frames[t].code.truncate(body)
+    cs.frames[t].max_regs = fields + 2 * keys.len().to_u16()
+    if is_loop {
+        for i in 0..entries.len() {
+            let reg = fields + 2 * i.to_u16()
+            emit_load_const(mut cs, reg, entries[i].0)
+            emit_load_const(mut cs, reg + 1, entries[i].1)
+        }
+    } else {
+        cs.frames[t].code[body - 1] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, local.to_u8(), 0, 0)
+    }
+    Vec.append_copy(mut cs.frames[t].code, code)
+}
+
 priv fn compile_let_star(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -6238,7 +6287,10 @@ priv fn compile_let_star(
     let body = args[1..args.len()]
     let body_pc = cur_pc(cs).to_u64()
     let res = compile_do_body(mut vm, mut cs, host_dispatch, body, dst, in_tail, in_recur_tail)
-    if res is .Ok(_) && !binds.is_empty() { lower_for_sort(vm, mut cs, start, body_pc, last) }
+    if res is .Ok(_) && !binds.is_empty() {
+        lower_for_sort(vm, mut cs, start, body_pc, last)
+        lower_map_fields(vm, mut cs, binds[binds.len() - 1], body_pc, last, dst, 0)
+    }
     cs.last_expr_threw = init_threw || cs.last_expr_threw
     cs.sig_param_schemas = saved_sig_params_outer
     jolt.comp.expander.pop_locals(mut cs.exp, undo_list)
@@ -6676,6 +6728,10 @@ priv fn compile_loop_star(
             emit_host_call(mut vm, mut cs, "__st/revoke-owned", dst, [dst])
         }
         if res is .Ok(_) {
+            if num_loop_slots > 0 && !has_any_owned {
+                let last = cs.frames[cur_top(cs)].locals[saved_locals_len + num_loop_slots - 1].slot.reg
+                lower_map_fields(vm, mut cs, binds[binds.len() - 1], loop_pc.to_u64(), last, dst, num_loop_slots)
+            }
             for r in builders {
                 lower_private_builder(mut vm, mut cs, loop_pc, r.0, r.1)
                 lower_loop_edit(mut vm, mut cs, loop_pc, r.0, dst, first_temp)
@@ -6934,6 +6990,7 @@ priv fn compile_fn_star_with_fields(
         .None => name_hint.clone()
     }
     let fb = FnBuilder.new(fn_label, cs.exp.current_ns)
+    fb.is_once = is_once
     // Reserve r0 as self_mut_reg placeholder if self_name exists; actually allocate
     // AFTER params in each arity entry if self is captured!
     cs.frames.push(move fb)

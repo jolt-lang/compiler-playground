@@ -102,6 +102,13 @@ The unused label can disappear. Replacing it with a call that can throw or
 have a side effect still runs that call in source order. Returning `pair` or
 passing it to an unknown function keeps a persistent map.
 
+Blood Jolt can delay building a small map until a branch stores or returns
+it. It can also carry fields separately through a loop when the initial
+map is constant and every update constructs the same ordered keyword keys.
+These bytecode optimizations cover the final binding of a `let` or `loop`.
+The loop returns its original map if it never recurs. A multi-shot
+continuation shares the captured map across resumptions.
+
 In light-cljs, a private `mapv` pipeline can carry just the fields that its
 filters and final projection read. It still evaluates each eager stage in
 order. The result is a normal vector. `--no-katamari-opt` keeps the checks

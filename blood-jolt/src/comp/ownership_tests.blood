@@ -679,3 +679,116 @@ test "jolt_owned_append_resumption_reuses_only_the_private_suffix" {
     assert result == "[[136 63 64 700 67] [136 63 64 701 67] [136 63 64 702 67]]"
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_map_fields_keep_only_retained_maps_and_the_loop_result" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let _ = eval_str_with_vm(mut vm, mut rt, """
+      (defn sample [n]
+        (loop [i 0 sum 0 rows []]
+          (if (< i n)
+            (let [row {:a/x i :b/x (inc i)}]
+              (recur (inc i) (+ sum (:b/x row))
+                     (if (zero? (bit-and i 1023)) (conj rows row) rows)))
+            [sum rows])))
+      (defn point [n]
+        (loop [i 0 p {:a/x 1 :b/x 2}]
+          (if (< i n)
+            (recur (inc i)
+              (if (= i 0)
+                {:a/x (:b/x p) :b/x (:a/x p)}
+                {:a/x (inc (:a/x p)) :b/x (:b/x p)}))
+            p)))
+    """)
+    let before = vm.heap.total_allocs
+    assert eval_str_with_vm(mut vm, mut rt, "(sample 2048)") == "[2098176 [{:a/x 0, :b/x 1} {:a/x 1024, :b/x 1025}]]"
+    assert vm.heap.total_allocs - before < 500
+    let middle = vm.heap.total_allocs
+    assert eval_str_with_vm(mut vm, mut rt, "(point 2048)") == "{:a/x 2049, :b/x 1}"
+    assert vm.heap.total_allocs - middle < 500
+    assert eval_str_with_vm(mut vm, mut rt, "[(identical? (point 0) (point 0)) (identical? (point 1) (point 1))]") == "[true false]"
+    // A jump over the nil arm has displacement 1, also the number of
+    // the register holding m. The displacement is not a register use.
+    let before_skip = vm.heap.total_allocs
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [x false y true
+            f (fn [] (let [m {:x x}] (if (:x m) m nil)))
+            g (fn [] (let [m {:y y}] (if (:y m) nil m)))]
+        (loop [i 0] (if (< i 2048) (do (f) (g) (recur (inc i))) :done)))
+    """) == ":done"
+    assert vm.heap.total_allocs - before_skip < 500
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_map_fields_preserve_evaluation_order_aliases_and_alternative_shapes" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [seen (atom []) f (fn [x] (swap! seen conj x) x)
+            run (fn [keep] (let [m {:x (f 1) :y (f 2)}]
+                             (if keep (conj [] m) (:y m))))]
+        [(run false) (run true) @seen])
+    """) == "[2 [{:x 1, :y 2}] [1 2 1 2]]"
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [n 3 m {:x n} r (if (< (:x m) 4) m nil)]
+        [(identical? m r) ((fn [] (:x m)))])
+    """) == "[true 3]"
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (loop [i 0 p {:x 0 :y 1}]
+        (if (< i 2)
+          (recur (inc i) (if (= i 0) {:x (inc (:x p)) :y i} {:x (:x p) :z i}))
+          p))
+    """) == "{:x 1, :z 1}"
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [x 3 m {:x x}]
+        (if (< (:x m) 4) (:x (if false m {:x 42})) nil))
+    """) == "42"
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_map_fields_share_identity_on_continuation_replay" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let src = """
+      (let [resume (atom nil) seen (atom []) cc (jolt.scheme/proc "call/cc")
+            save (fn [x] (cc (fn [k] (reset! resume k) x)))
+            run (fn [x] (let [m {:x x :y (inc x)}] (if (save (:x m)) m nil)))
+            result (run 4)]
+        (swap! seen conj result)
+        (if (< (count @seen) 3) (@resume 5)
+          [(mapv :y @seen) (every? #(identical? result %) @seen)]))
+    """
+    assert eval_str_with_vm(mut vm, mut rt, src) == "[[5 5 5] true]"
+    // ^:once inserts register clears after emission, moving the PCs
+    // referenced by map recovery. Retain the original map in this case.
+    let once_src = src.replace("run (fn [x]", "run (^:once fn* [x]")
+    assert eval_str_with_vm(mut vm, mut rt, once_src) == "[[5 5 5] true]"
+    let loop_src = """
+      (let [resume (atom nil) seen (atom []) cc (jolt.scheme/proc "call/cc")
+            again (fn [i] (if (= i 1) (cc (fn [k] (reset! resume k) false)) true))
+            result (loop [i 0 p {:a 1 :b 2}]
+                     (if (again i) (recur (inc i) {:a (inc (:a p)) :b (:b p)}) p))]
+        (swap! seen conj result)
+        (if (< (count @seen) 3) (@resume false)
+          [(mapv :a @seen) (every? #(identical? result %) @seen)]))
+    """
+    assert eval_str_with_vm(mut vm, mut rt, loop_src) == "[[2 2 2] true]"
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let (result, _, _) = eval_thunk_sparkplug(mut vm, mut rt, "(fn [] $src)")
+            assert result == "[[5 5 5] true]"
+            let (loop_result, _, _) = eval_thunk_sparkplug(mut vm, mut rt, "(fn [] $loop_src)")
+            assert loop_result == "[[2 2 2] true]"
+        }
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
