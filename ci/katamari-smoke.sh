@@ -42,3 +42,32 @@ kt_fixture="(ns katamari.smoke (:require [katamari.types :as t]))
 check_eval target/blood-jolt/jolt "$kt_fixture" '["0.1.0" true false true [3 2 0]]'
 check_eval light-cljs/target/light-cljs "$kt_fixture" '["0.1.0" true false true [3 2 0]]'
 echo "Katamari reader and runtime smoke checks passed"
+
+# An unchanged build can reuse JavaScript without losing a diagnostic. A
+# source edit must invalidate both the warning and the emitted program.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/demo"
+cat > "$work/demo/replay.cljs" <<'CLJS'
+(ns demo.replay)
+(defn make-invoke [] {:op :invoke :argv ["a" "b"]})
+(defn read-args [n] (if (= :invoke (:op n)) (count (:args n)) 0))
+(js/console.log (pr-str (read-args (make-invoke))))
+CLJS
+release_replay() {
+  light-cljs/target/light-cljs release --entry demo.replay --source-paths "$work" \
+    --cache-dir "$work/cache" --stats > "$work/$1.js" 2> "$work/$1.log"
+  sed '/^light-cljs-stats/,$d' "$work/$1.log" > "$work/$1.warnings"
+}
+release_replay cold
+release_replay warm
+grep -q 'ProducerConsumerMismatch.*demo.replay:3:' "$work/cold.warnings"
+grep -q '^cache.output.reused 1$' "$work/warm.log"
+cmp "$work/cold.warnings" "$work/warm.warnings"
+cmp "$work/cold.js" "$work/warm.js"
+sed 's/:argv/:args/' "$work/demo/replay.cljs" > "$work/fixed.cljs"
+mv "$work/fixed.cljs" "$work/demo/replay.cljs"
+release_replay fixed
+test ! -s "$work/fixed.warnings"
+test "$(node "$work/fixed.js")" = 2
+echo "Katamari output cache and warning replay checks passed"
