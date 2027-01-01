@@ -5764,6 +5764,63 @@ priv fn try_inline_escape(
     true
 }
 
+// Keep the original callee and argument registers intact until all guards
+// pass. In particular, evaluation of init or coll can itself rebind reduce.
+priv fn try_inline_reduce(
+    mut vm: jolt.vm.eval.Vm, mut cs: CompState, head_pc: u32, base: u16, dst: u16, tail: bool
+) -> bool {
+    let t = cur_top(cs)
+    if saved_regs(cs) > 255 || cs.frames[t].is_once || cs.force_wide_jumps || cs.has_wide_jump_overflow { return false }
+    let head = cs.frames[t].code[head_pc.to_u64()]
+    let make = cs.frames[t].code[head_pc.to_u64() + 1]
+    if jolt.vm.bytecode.dec_op(head) != jolt.vm.bytecode.OP_GET_VAR_IC
+        || jolt.vm.bytecode.dec_a(head).to_u16() != base
+        || jolt.vm.bytecode.dec_op(make) != jolt.vm.bytecode.OP_MAKE_CLOSURE
+        || jolt.vm.bytecode.dec_a(make).to_u16() != base + 1 { return false }
+    let vid = vm.ics.get_var[jolt.vm.bytecode.dec_bx(head).to_u64()].var_id
+    let cell = vm.env.vars[vid.to_u64()]
+    if cell.name != "reduce" || cell.ns_name != "clojure.core" || cell.is_dynamic || cell.ever_bound { return false }
+    let .Some(expected) = jolt.vm.var_ns.guarded_root(vm.env, vid) else { return false }
+    let p = vm.protos[jolt.vm.bytecode.dec_bx(make).to_u64()]
+    let coll = base + 3
+    // The host predicates read their operand in flag + 1. Reuse that
+    // slot as the first parameter of the inlined reducer.
+    let idx = saved_regs(cs)
+    let limit = idx + 1
+    let flag = idx + 2
+    let acc = idx + 3
+    let .Some(step) = jolt.comp.inline_reduce.lower(p, base, acc, cs.frames[t].consts.len(), mut vm.ics) else { return false }
+    let _ = alloc_reg_block(mut cs, 3 + p.max_regs)
+    for v in p.consts { cs.frames[t].consts.push(v) }
+    emit_load_const(mut cs, flag, expected)
+    emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_IDENTICAL, flag, base, flag)
+    let rebound = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, flag)
+    emit_move(mut cs, acc, coll)
+    emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_CALL_HOST, flag, jolt.vm.eval.HFN_ST_IS_VECTOR.to_u16(), 1)
+    let other = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, flag)
+    emit_move(mut cs, acc, base + 2)
+    emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_CALL_HOST, flag, jolt.vm.eval.HFN_ST_REDUCED_Q.to_u16(), 1)
+    let reduced = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_TRUTHY, flag)
+
+    emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_COUNT, limit, coll, 0)
+    emit_load_fixnum(mut cs, idx, 0)
+    let header = cur_pc(cs)
+    emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_LT, flag, idx, limit)
+    let exit_loop = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, flag)
+    emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_NTH, acc + 1, coll, idx)
+    for word in step.code { cs.frames[t].code.push(word) }
+    emit_move(mut cs, acc, step.result)
+    emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_INC, idx, idx, 0)
+    emit_jump_to(mut cs, header)
+    patch_jump(mut cs, exit_loop, cur_pc(cs))
+    emit_move(mut cs, dst, acc)
+    let done = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0)
+    for miss in [rebound, other, reduced] { patch_jump(mut cs, miss, cur_pc(cs)) }
+    emit_call(mut cs, dst, base, 3, tail)
+    patch_jump(mut cs, done, cur_pc(cs))
+    true
+}
+
 priv fn compile_call(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -5814,8 +5871,10 @@ priv fn compile_call(
         }
     }
     let arg_jts: Vec<jolt.comp.jvm_signatures.JvmType> = Vec.with_capacity(args.len())
+    let first_arg_end = head_pc
     for i in 0..args.len() {
         let cr = compile_expr(mut vm, mut cs, host_dispatch, args[i], base + 1u16 + i.to_u16(), false, false)
+        if i == 0 { first_arg_end = cur_pc(cs) }
         if cr is .Err(e) {
             if is_with_redefs_fn {
                 cs.active_redefined_vars.truncate(prev_redef_len)
@@ -5891,7 +5950,12 @@ priv fn compile_call(
             }
         }
     }
-    if args.len() != 1 || !try_inline_escape(vm, mut cs, head_pc, base, dst, do_tail) {
+    let inlined = match args.len() {
+        1 => try_inline_escape(vm, mut cs, head_pc, base, dst, do_tail)
+        3 if first_arg_end == head_pc + 2 => try_inline_reduce(mut vm, mut cs, head_pc, base, dst, do_tail)
+        _ => false
+    }
+    if !inlined {
         emit_call(mut cs, dst, base, args.len().to_u16(), do_tail)
     }
     reset_regs_to(mut cs, saved)

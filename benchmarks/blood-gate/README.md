@@ -115,8 +115,10 @@ triggers a fresh paired measurement.
 
 ## Deterministic guards
 
-The gate runs seven existing Blood release tests for edit fusion, cache
-installation, collection operations, allocation reduction and the JIT code pool.
+The gate runs eleven Blood release tests for edit fusion, cache installation,
+collection operations, allocation reduction and the JIT code pool. These
+include vector chunk reuse, reducer dispatch and inlining, and cached
+namespace loading at the narrow keyword slot limit.
 It also runs each selected profile separately with `JOLT_PROFILE_BOOT=1`.
 The current and pinned builds must both compile and enter native code. On
 cold and warm runs the candidate must compile at least 90% as many functions

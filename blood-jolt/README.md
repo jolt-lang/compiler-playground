@@ -62,6 +62,17 @@ See [VERIFICATION.md](VERIFICATION.md) for bounded model checks and property tes
 
 Blood Jolt combines V8-style tiered compilation and inline caches with register-VM, Scheme, Clojure, and modern fast-compiling SSA ideas.
 
+### Compiler IR and compatibility
+
+Blood Jolt compiles expanded forms directly to [register bytecode](src/comp/compiler.blood).
+The optimizing compiler lifts selected bytecode into its own [SSA graph](src/opt/ir.blood).
+Use `jolt compile --dump-ir=hir,lir,asm` to inspect those stages.
+
+The portable analyzer's `jolt.ir` map format is outside Blood Jolt's public
+compiler API. We will consider an adapter if a specific tool or interoperability
+requirement needs it. Benchmarks that traverse tagged Clojure maps measure
+collection performance and impose no compiler IR compatibility requirement.
+
 ### Baseline VM, Runtime & Sparkplug Tier 1 (Existing Stack)
 
 | Layer | Inspiration | Implementation in `blood-jolt/` |

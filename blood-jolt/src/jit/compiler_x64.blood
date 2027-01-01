@@ -1281,6 +1281,9 @@ pub fn emit_sparkplug_resume_stub_x64(mut a: jolt.jit.x64_asm.AsmBuf) {
     a.load_r_mem(SP_X64_FP, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_FRAME_PTR))
     a.load_r_mem(SP_X64_BACKEDGES, SP_X64_CTX, ctx_disp(jolt.jit.plan.CTX_BACKEDGE_COUNT))
     a.load_r_mem(SP_X64_PROTO_TBL, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_PROTO_TBL_PTR))
+    // A helper, collection or continuation can invalidate a cached closure.
+    a.xor_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RAX)
+    a.store_mem_r(SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_BINARY_FN), jolt.jit.x64_asm.RAX)
     a.load_r_mem(jolt.jit.x64_asm.RAX, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_RESUME_ADDR))
     a.jmp_reg(jolt.jit.x64_asm.RAX)
 }
@@ -3427,6 +3430,28 @@ pub fn compile_sparkplug_with_protos(
                     let _ = a.jmp(resume_lbl)
                     a.bind_label(try_closure)
                 }
+                let indexed = argc == 2 && jolt.jit.plan.is_indexed_callback(plan, i, fn_reg)
+                let key = ctx_disp(jolt.jit.host.CTX_BINARY_FN)
+                let resolved = a.new_label()
+                if indexed {
+                    // Use the live closure on every invocation. Only the fixed
+                    // arity lookup is reused within this native interval.
+                    let lookup = a.new_label()
+                    a.load_r_mem(jolt.jit.x64_asm.R10, SP_X64_CTX, key)
+                    a.test_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, lookup)
+                    a.cmp_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.RDI)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, lookup)
+                    a.load_r_mem(jolt.jit.x64_asm.RCX, SP_X64_CTX, key + 8)
+                    a.mov_rr(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.RCX)
+                    a.sub_rr(jolt.jit.x64_asm.RDX, SP_X64_PROTO_TBL)
+                    a.shr_ri(jolt.jit.x64_asm.RDX, 6)
+                    a.load_r_mem(jolt.jit.x64_asm.R8, SP_X64_CTX, key + 16)
+                    a.load_r_mem32(jolt.jit.x64_asm.R9, SP_X64_CTX, key + 24)
+                    a.load_r_mem32(jolt.jit.x64_asm.RSI, SP_X64_CTX, key + 28)
+                    let _ = a.jmp(resolved)
+                    a.bind_label(lookup)
+                }
                 emit_sp_x64_lookup_closure_proto_ex(
                     mut a,
                     jolt.jit.x64_asm.RDI,
@@ -3440,6 +3465,24 @@ pub fn compile_sparkplug_with_protos(
                     jolt.jit.x64_asm.R9,
                     jolt.jit.x64_asm.RSI
                 )
+                if indexed {
+                    // A protocol bypass replaces RDI with the selected method.
+                    // The wrapper itself can also depend on the next receiver.
+                    a.load_r_mem(jolt.jit.x64_asm.R10, SP_X64_REGS, reg_disp(fn_reg))
+                    a.cmp_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.RDI)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, resolved)
+                    a.load_r_mem(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.RCX, 32)
+                    a.shl_ri(jolt.jit.x64_asm.R10, 54)
+                    a.shr_ri(jolt.jit.x64_asm.R10, 63)
+                    a.test_rr(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, resolved)
+                    a.store_mem_r(SP_X64_CTX, key, jolt.jit.x64_asm.RDI)
+                    a.store_mem_r(SP_X64_CTX, key + 8, jolt.jit.x64_asm.RCX)
+                    a.store_mem_r(SP_X64_CTX, key + 16, jolt.jit.x64_asm.R8)
+                    a.store_mem32_r(SP_X64_CTX, key + 24, jolt.jit.x64_asm.R9)
+                    a.store_mem32_r(SP_X64_CTX, key + 28, jolt.jit.x64_asm.RSI)
+                }
+                a.bind_label(resolved)
                 if argc == 1 {
                     let normal_call = a.new_label()
                     a.load_r_mem(jolt.jit.x64_asm.R11, jolt.jit.x64_asm.RCX, 32)
@@ -3941,8 +3984,21 @@ pub fn compile_sparkplug_with_protos(
                 a.sub_rr(jolt.jit.x64_asm.R11, jolt.jit.x64_asm.R10)
                 a.cmp_rr(jolt.jit.x64_asm.RDI, jolt.jit.x64_asm.R11)
                 let _ = a.jcc(jolt.jit.x64_asm.CC_AE, rooted_tail)
-                // Walk lazy-mirrored standard 32-way trie via CTX_VEC_NODE_OFF & CTX_VEC_TRIE.
+                // Match the ARM64 leaf window. The low 27 bits hold idx >> 5
+                // and the remaining bits identify the immutable trie.
+                let read_leaf = a.new_label()
+                let leaf_key = ctx_disp(jolt.jit.host.CTX_VEC_LEAF_KEY)
+                let leaf_offset = ctx_disp(jolt.jit.host.CTX_VEC_LEAF_OFFSET)
                 a.load_r_mem(jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R9, 16)
+                a.mov_rr(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.R10)
+                a.shl_ri(jolt.jit.x64_asm.R9, 27)
+                a.mov_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.RDI)
+                a.shr_ri(jolt.jit.x64_asm.R8, 5)
+                a.or_rr(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.R8)
+                a.load_r_mem(jolt.jit.x64_asm.R8, SP_X64_CTX, leaf_key)
+                a.cmp_rr(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.R8)
+                a.load_r_mem(jolt.jit.x64_asm.R8, SP_X64_CTX, leaf_offset)
+                let _ = a.jcc(jolt.jit.x64_asm.CC_E, read_leaf)
                 a.mov_rr(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.R10)
                 a.shl_ri(jolt.jit.x64_asm.RDX, 32)
                 a.shr_ri(jolt.jit.x64_asm.RDX, 32)
@@ -3989,6 +4045,9 @@ pub fn compile_sparkplug_with_protos(
                 a.load_r_mem(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R10, 0)
                 a.test_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.R8)
                 let _ = a.jcc(jolt.jit.x64_asm.CC_E, slow_lbl)
+                a.store_mem_r(SP_X64_CTX, leaf_key, jolt.jit.x64_asm.R9)
+                a.store_mem_r(SP_X64_CTX, leaf_offset, jolt.jit.x64_asm.R8)
+                a.bind_label(read_leaf)
                 a.mov_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RDI)
                 a.mov_ri64(jolt.jit.x64_asm.R10, 31u64)
                 a.and_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10)

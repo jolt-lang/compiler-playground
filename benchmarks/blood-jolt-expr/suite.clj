@@ -240,28 +240,18 @@
 
 (bench "private map spans 500k" 2 5 #(sum-span-durations 500000))
 
-;; Load the repository's IR constructors during fixture setup. Capture the
-;; suite directory while *file* still names this script.
-(def ir-source
-  (str (.getParent (.getAbsoluteFile (java.io.File. *file*)))
-       "/../../jolt/jolt-core/jolt/ir.clj"))
-
-(def visitor-nodes
+;; Mixed tagged maps with the same shapes and sharing as the original
+;; visitor fixture. The timed operation only traverses existing data.
+(def tagged-maps
   (delay
-    (let [caller (ns-name *ns*)]
-      (try (load-file ir-source)
-           (finally (in-ns caller))))
-    (let [constant (resolve 'jolt.ir/const)
-          local (resolve 'jolt.ir/local)
-          invoke (resolve 'jolt.ir/invoke)
-          f (local 'f)
-          x (local 'x)]
+    (let [f {:op :local :name 'f}
+          x {:op :local :name 'x}]
       (mapv (fn [i]
               (case (bit-and i 3)
-                0 (constant i)
+                0 {:op :const :val i}
                 1 x
-                2 (invoke f [x])
-                3 (invoke f [x (constant i)])))
+                2 {:op :invoke :fn f :args [x]}
+                3 {:op :invoke :fn f :args [x {:op :const :val i}]}))
             (range 100000)))))
 
 (defn invoke-argument-count [nodes]
@@ -271,7 +261,7 @@
               total))
           0 nodes))
 
-(bench "IR invoke arguments 100k" 2 5 #(invoke-argument-count @visitor-nodes))
+(bench "tagged map reduction 100k" 2 5 #(invoke-argument-count @tagged-maps))
 
 ;; One newline per 64 bytes. The fixture is forced on the first warmup.
 (def position-bytes

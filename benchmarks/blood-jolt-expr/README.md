@@ -25,22 +25,23 @@ Run `bb benchmarks/chez-gaps.bb "private map spans 500k"` to sum the durations o
 
 On an Apple M3 Ultra VM, the in-suite case took 18.389 ms at `675dbfbc51` and 0.352 ms at `10c29e14cc`. Disabling Tier 2 on the latter build took 18.447 ms. These are medians across 14 fresh processes per configuration, with two warmups and five measured iterations per process. The isolated map loop took 0.355 ms on the updated build, compared with 0.351 ms for the same arithmetic written directly.
 
-### Maps in a visitor, a parser and a sampled trace
+### Tagged map reduction, parser positions and sampled spans
 
-Pass any label below to `bb benchmarks/chez-gaps.bb`. The visitor and parser
+Pass any label below to `bb benchmarks/chez-gaps.bb`. The reduction and parser
 build their input vectors during warmup. The sampled trace retains every
 1,024th span and reads those maps after the loop.
 
-On an Apple M3 Ultra VM, each row ran alone in 12 fresh processes per
+On an Apple M3 Ultra VM, each workload ran alone in 12 fresh processes per
 runtime, rotating all six launch orders twice. Each process warmed up twice
-and checked five timed results. The table reports the median of the process
-medians in milliseconds. The comparison uses the PR before the bytecode
-optimizations (`d40acd22`), the updated Blood Jolt build and Chez Jolt
-0.8.34. All three ran the same benchmark source.
+and checked five timed results. Both tables report the median of the process
+medians in milliseconds. Each comparison used the same source for both
+Blood builds and Chez Jolt 0.8.34.
+
+The first comparison measured the map optimizations against `d40acd22`.
 
 | Label | Checksum | Before (ms) | After (ms) | Chez (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| `IR invoke arguments 100k` | 75,000 | 1.991 | 1.974 | 1.120 |
+| `tagged map reduction 100k` | 75,000 | 1.991 | 1.974 | 1.120 |
 | `parser position map 100k` | 1,563,000,033 | 4.491 | 1.170 | 2.062 |
 | `sampled map spans 500k` | 130,430,073 | 18.026 | 3.847 | 4.221 |
 
@@ -52,13 +53,24 @@ maps and storage for the growing vector. Counts come from the difference
 between 13 and three calls in fresh processes, divided by ten. Both loops
 ran with zero Tier 2 entries.
 
-The visitor traverses prebuilt Jolt IR nodes with a reducer. In the full
-warm gate, all 26 checksums matched. The parser and sampled trace took
-0.59× and 0.90× Chez's time. On recheck, the visitor exceeded the 1.25×
-limit at 1.76× Chez's time and `vec conj 200k` exceeded the 1.20× limit at
-1.22× the pinned Blood baseline. The isolated vector case took 1.661 ms
-before these optimizations and 1.654 ms after. Run
-`bb benchmarks/blood-gate.bb quick --case warm` to repeat the gate.
+The second comparison measures the vector reduction changes against
+`7701dac65`. The reduction counts arguments on 50,000 `:invoke` maps among
+100,000 prebuilt maps. The first run used the portable analyzer's constructors.
+The fixture now builds the same data directly without loading `jolt.ir`.
+
+| Label | Before (ms) | After (ms) | Chez (ms) |
+| --- | ---: | ---: | ---: |
+| `tagged map reduction 100k` | 1.923 | 1.207 | 1.108 |
+| `parser position map 100k` | 1.161 | 1.036 | 2.007 |
+| `sampled map spans 500k` | 3.764 | 3.871 | 4.117 |
+
+The tagged-map loop took 37% less time, closing 88% of the gap to Chez.
+Blood Jolt reuses the current vector leaf and inlines the literal reducer
+after checking the callee, collection and initial value. The baseline JIT
+ran the loop with zero Tier 2 entries. The parser also reads successive
+vector elements. Sampled spans took 2.8% longer and remained faster than
+Chez in all 12 rounds. Run `bb benchmarks/blood-gate.bb quick --case warm`
+to check the full warm suite against pinned Blood and Chez.
 
 ## Protocol dispatch under AOT
 

@@ -1,0 +1,116 @@
+namespace jolt.comp.inline_reduce
+
+// Clone a small fixed-arity reducer into a new register window. Preserve
+// instruction widths so the original forward branches (including jumps
+// to the final return) still land on exactly the same instructions.
+pub struct Step {
+    pub code: Vec<u32>
+    pub result: u16
+}
+
+pub fn lower(p: jolt.vm.bytecode.FnProto, base: u16, offset: u16, constants: u64, mut ics: jolt.vm.bytecode.IcTable) -> Option<Step> {
+    // JBC1 relocates one cache slot per instruction. Give the clone its
+    // own slots, releasing them if a later instruction prevents inlining.
+    let keywords = ics.get_keyword.len()
+    let vars = ics.get_var.len()
+    let step = clone_step(p, base, offset, constants, mut ics)
+    if step.is_none() {
+        ics.get_keyword.truncate(keywords)
+        ics.get_var.truncate(vars)
+    }
+    step
+}
+
+priv fn clone_step(p: jolt.vm.bytecode.FnProto, base: u16, offset: u16, constants: u64, mut ics: jolt.vm.bytecode.IcTable) -> Option<Step> {
+    if p.arities.len() != 1 || p.arities[0].is_variadic || p.arities[0].param_count != 2
+        || p.arities[0].entry_pc != 0 || !p.handlers.is_empty() || p.code.len() > 64
+        || p.max_regs > 64 || offset + p.max_regs > 256 || constants + p.consts.len() > 65536 {
+        return .None
+    }
+    // The entry guard establishes that r0 is not Reduced. Intersect
+    // these facts at each forward join. Only omit the per-element check
+    // if every path preserves that invariant, including the first step.
+    let non_reduced = [std.u64.MAX; 65]
+    non_reduced[0] = 1
+    let out: Vec<u32> = Vec.with_capacity(p.code.len())
+    let branch_or_lookup = false
+    let pc = 0u64
+    while pc < p.code.len() {
+        let .Some(ins) = jolt.opt.decode.decode_at_pc(p.code.view_of(), pc) else { return .None }
+        let op = ins.op
+        if ins.is_wide && op != jolt.vm.bytecode.OP_GET_KEYWORD_IC { return .None }
+        let next = pc + ins.word_len.to_u64()
+        let a = (offset + ins.a).to_u8()
+        let mask = 1u64 << ins.a.to_u64()
+        if op == jolt.vm.bytecode.OP_RETURN {
+            // Leave straight-line arithmetic to the VM's batched folds.
+            if next != p.code.len() || !branch_or_lookup || (non_reduced[pc] & mask) == 0 { return .None }
+            return .Some(Step { code: move out, result: a.to_u16() })
+        }
+        if op >= jolt.vm.bytecode.OP_JUMP && op <= jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL {
+            if ins.sbx < 0 || next + ins.sbx.to_u64() >= p.code.len() { return .None }
+            non_reduced[next + ins.sbx.to_u64()] &= non_reduced[pc]
+            if op != jolt.vm.bytecode.OP_JUMP { non_reduced[next] &= non_reduced[pc] }
+            out.push(jolt.vm.bytecode.enc_asbx(op, if op == jolt.vm.bytecode.OP_JUMP { 0 } else { a }, ins.sbx.to_i16()))
+            branch_or_lookup = true
+            pc = next
+            continue
+        }
+        let result_known = false
+        let b = (offset + ins.b).to_u8()
+        if op == jolt.vm.bytecode.OP_MOVE {
+            result_known = (non_reduced[pc] & (1u64 << ins.b.to_u64())) != 0
+            out.push(jolt.vm.bytecode.enc_abc(op, a, b, 0))
+        } else if op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_GE {
+            result_known = true
+            let c = if jolt.comp.escape.is_unary(op) { 0u8 } else { (offset + ins.c).to_u8() }
+            out.push(jolt.vm.bytecode.enc_abc(op, a, b, c))
+        } else if op == jolt.vm.bytecode.OP_GET_KEYWORD_IC {
+            branch_or_lookup = true
+            // Widening here would move forward jump targets.
+            let slot = ics.get_keyword.len()
+            if slot >= 65535 || (!ins.is_wide && slot > 255) { return .None }
+            let kw = ics.get_keyword[ins.c.to_u64()].kw_id
+            let ic = jolt.vm.bytecode.add_get_keyword_ic_u16(mut ics, kw)
+            if ins.is_wide {
+                jolt.vm.bytecode.push_wide_reg(mut out, op, 0, a.to_u16(), b.to_u16(), ic.to_u32())
+            } else {
+                out.push(jolt.vm.bytecode.enc_abc(op, a, b, ic.to_u8()))
+            }
+        } else if op == jolt.vm.bytecode.OP_GET || op == jolt.vm.bytecode.OP_GET_DEFAULT
+            || op == jolt.vm.bytecode.OP_NTH || op == jolt.vm.bytecode.OP_NTH_DEFAULT {
+            branch_or_lookup = true
+            out.push(jolt.vm.bytecode.enc_abc(op, a, b, (offset + ins.c).to_u8()))
+        } else if op == jolt.vm.bytecode.OP_CALL {
+            // Preserve dynamic calls, argument order and result register.
+            out.push(jolt.vm.bytecode.enc_abc(op, a, b, ins.c.to_u8()))
+        } else if op == jolt.vm.bytecode.OP_GET_UPVAL {
+            let up = p.upvalues[ins.bx.to_u64()]
+            if up.is_local {
+                if up.index >= base { return .None }
+                out.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, a, up.index.to_u8(), 0))
+            } else {
+                out.push(jolt.vm.bytecode.enc_abx(op, a, up.index))
+            }
+        } else if op == jolt.vm.bytecode.OP_LOAD_CONST {
+            result_known = !p.consts[ins.bx.to_u64()].is_obj()
+            out.push(jolt.vm.bytecode.enc_abx(op, a, (constants + ins.bx.to_u64()).to_u16()))
+        } else if op == jolt.vm.bytecode.OP_GET_VAR_IC {
+            if ics.get_var.len() >= 65535 { return .None }
+            let vid = ics.get_var[ins.bx.to_u64()].var_id
+            let ic = jolt.vm.bytecode.add_get_var_ic_u16(mut ics, vid)
+            out.push(jolt.vm.bytecode.enc_abx(op, a, ic))
+        } else if op == jolt.vm.bytecode.OP_GET_VAR
+            || (op >= jolt.vm.bytecode.OP_LOAD_NIL && op <= jolt.vm.bytecode.OP_LOAD_FIXNUM) {
+            result_known = op <= jolt.vm.bytecode.OP_LOAD_FIXNUM
+            out.push(jolt.vm.bytecode.enc_abx(op, a, ins.bx.to_u16()))
+        } else {
+            // Includes tail calls, recur, nested closures, mutable or
+            // once-cleared captures and operations with frame-local state.
+            return .None
+        }
+        non_reduced[next] &= if result_known { non_reduced[pc] | mask } else { non_reduced[pc] & (std.u64.MAX ^ mask) }
+        pc = next
+    }
+    .None
+}
