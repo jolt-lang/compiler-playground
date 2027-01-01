@@ -8,7 +8,7 @@
 
 (def root (-> *file* fs/absolutize fs/parent fs/parent fs/parent))
 (def source "blood-jolt")
-(def candidate-packages [source "katamari/prims" "katamari/syntax"])
+(def candidate-packages [source "katamari/prims" "katamari/syntax" "katamari/types"])
 (def candidate-sources
   (into ["package.lock" (str source "/native")]
         (for [pkg candidate-packages file ["package.blood" "src"]] (str pkg "/" file))))

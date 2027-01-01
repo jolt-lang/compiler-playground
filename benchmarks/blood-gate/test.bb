@@ -34,7 +34,8 @@
           members (second (re-find #"members: (\[.*\])" workspace))]
       (is (.contains workspace (pr-str (:compiler config))))
       ;; Blood requires commas between member paths on the same line.
-      (is (= ["blood-jolt" "katamari/prims" "katamari/syntax"] (json/parse-string members)))
+      (is (= ["blood-jolt" "katamari/prims" "katamari/syntax" "katamari/types"]
+             (json/parse-string members)))
       (doseq [pkg runtime/candidate-packages]
         (is (fs/regular-file? (fs/path dir pkg "package.blood")))
         (is (seq (fs/glob (fs/path dir pkg "src") "*.blood")))))
