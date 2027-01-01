@@ -104,31 +104,40 @@ priv fn lookup_var_version_map(m: Map<str, u64>, fq: str) -> u64 {
     m.lookup(fq) ?? 1u64
 }
 
-// Namespace reloads replace only that file's bindings. Keep the same
-// transaction boundary for record facts, including the versions used
-// by escaped checks. Dependencies loaded during the edit keep their facts.
+pub struct SavedRecordBindings {
+    bindings: Vec<(str, str, u64)> = []
+    mutations: Set<str> = Set.new()
+}
+
+// Keep changes to the reloaded file separate from facts learned about
+// dependencies loaded during the edit.
 pub fn KatamariInteractiveState.take_record_bindings(
     mut ist: KatamariInteractiveState, ns_name: str, names: Set<str>
-) -> Vec<(str, str, u64)> {
-    let saved: Vec<(str, str, u64)> = []
+) -> SavedRecordBindings {
+    let saved = SavedRecordBindings {}
     if !ist.record_owners.is_empty() {
         for name in names.items_view() {
             let fq = "$ns_name/$name"
             if ist.record_owners.remove(fq) is .Some(owner) {
-                saved.push((fq.clone(), move owner, lookup_var_version_map(ist.var_versions, fq)))
+                saved.bindings.push((fq.clone(), move owner, lookup_var_version_map(ist.var_versions, fq)))
             }
         }
+    }
+    for fq in ist.mutated_vars.items_view() {
+        if fq.starts_with("$ns_name/") { let _ = saved.mutations.insert(fq.clone()) }
     }
     saved
 }
 
 pub fn KatamariInteractiveState.restore_record_bindings(
-    mut ist: KatamariInteractiveState, ns_name: str, defined: Set<str>, saved: [(str, str, u64)]
+    mut ist: KatamariInteractiveState, ns_name: str, defined: Set<str>, saved: SavedRecordBindings
 ) {
     for name in defined.items_view() {
-        let _ = ist.record_owners.remove("$ns_name/$name")
+        let fq = "$ns_name/$name"
+        let _ = ist.record_owners.remove(fq)
+        if !saved.mutations.contains(fq) { let _ = ist.mutated_vars.remove(fq) }
     }
-    for binding in saved {
+    for binding in saved.bindings {
         ist.record_owners.insert(binding.0.clone(), binding.1.clone())
         ist.var_versions.insert(binding.0.clone(), binding.2)
     }
@@ -2476,6 +2485,15 @@ priv fn collect_schema_writes(
                 } else if known_writes.get_view(g) is .Some(ws) {
                     merge_schema_writes(mut out, ws.view_of())
                 }
+            }
+            .Def { global, init, .. } => {
+                // A def inside a function installs a new root when called.
+                if init.to_opt() is .Some(value) {
+                    let gb = prog.globals[global.index]
+                    out.push(.Var("${gb.ns}/${gb.name}"))
+                    stack.push(value)
+                }
+                continue
             }
             .SetGlobal { target, value } => {
                 let t_cur = unwrap_meta_do(prog, target)
@@ -8493,21 +8511,14 @@ priv fn scan_interactive_no_katamari(
 
 // Watch and REPL builds analyze one form at a time. Only persist
 // declarations executed at the top level, keyed by name across arenas.
-priv fn remember_interactive_records(
+priv fn collect_interactive_records(
     prog: light_cljs.ir.Program,
     id: light_cljs.ir.ExprId,
-    mut ist: KatamariInteractiveState
+    mut bindings: Map<str, Option<str>>
 ) {
     match prog.exprs[id.index].kind {
         .Do(sp) => for child in prog.expr_slice(sp) {
-            remember_interactive_records(prog, child, mut ist)
-        }
-        // A single do can both declare a record and replace a factory.
-        .Def { global, init, .. } => {
-            if init.to_opt().is_some() {
-                let gb = prog.globals[global.index]
-                let _ = ist.record_owners.remove("${gb.ns}/${gb.name}")
-            }
+            collect_interactive_records(prog, child, mut bindings)
         }
         .DefType(dtid) => {
             let dt = prog.def_type_data(dtid)
@@ -8517,11 +8528,10 @@ priv fn remember_interactive_records(
                 if target is .Some(g) {
                     let gb = prog.globals[g.index]
                     let fq = "${gb.ns}/${gb.name}"
-                    bump_var_version_map(mut ist.var_versions, fq)
                     if dt.record {
-                        ist.record_owners.insert(fq, "${owner.ns}/${owner.name}")
+                        bindings.insert(fq, .Some("${owner.ns}/${owner.name}"))
                     } else {
-                        let _ = ist.record_owners.remove(fq)
+                        bindings.insert(fq, .None)
                     }
                 }
             }
@@ -8530,13 +8540,37 @@ priv fn remember_interactive_records(
     }
 }
 
+priv fn commit_interactive_records(mut ist: KatamariInteractiveState, bindings: Map<str, Option<str>>) {
+    for fq in bindings.keys_view() {
+        bump_var_version_map(mut ist.var_versions, fq)
+        if bindings.get_view(fq) is .Some(.Some(owner)) {
+            ist.record_owners.insert(fq.clone(), owner.clone())
+        } else {
+            let _ = ist.record_owners.remove(fq)
+        }
+    }
+}
+
 pub fn wrap_interactive_program_with_schemas(
     mut prog: light_cljs.ir.Program,
     mut ist: KatamariInteractiveState
 ) -> Result<(), str> {
+    let records: Map<str, Option<str>> = Map.new()
+    if !prog.extra_def_types.is_empty() {
+        collect_interactive_records(prog, prog.root, mut records)
+        // A nested def can replace a factory in this same form, even if
+        // it is not a direct child of the outer do.
+        for expr in prog.exprs {
+            if expr.kind is .Def { global, init, .. } && init.to_opt().is_some() {
+                let gb = prog.globals[global.index]
+                let fq = "${gb.ns}/${gb.name}"
+                if records.contains(fq) { records.insert(fq, .None) }
+            }
+        }
+    }
     if !has_katamari_annotations(prog) {
         scan_interactive_no_katamari(prog, mut ist)?;
-        if !prog.extra_def_types.is_empty() { remember_interactive_records(prog, prog.root, mut ist) }
+        commit_interactive_records(mut ist, records)
         return .Ok(())
     }
     // Run static checking (t/check, t/hole, ::t/sig return & shape) before execution (`C5`).
@@ -8584,6 +8618,8 @@ pub fn wrap_interactive_program_with_schemas(
             seed_vers.insert(vvk[vi].clone(), ver)
         }
     }
+    // Checks in the declaring do must see the same versions as later forms.
+    for fq in records.keys_view() { bump_var_version_map(mut seed_vers, fq) }
     let seed_mut: Vec<str> = []
     for mv in ist.mutated_vars.items_view() { seed_mut.push(mv.clone()) }
     let seed_fnames: Map<str, Map<str, str>> = Map.new()
@@ -8704,7 +8740,7 @@ pub fn wrap_interactive_program_with_schemas(
             ist.map_field_elem_names.insert(sk.clone(), move copy)
         }
     }
-    if !prog.extra_def_types.is_empty() { remember_interactive_records(prog, prog.root, mut ist) }
+    commit_interactive_records(mut ist, records)
     if !plan.sig_wrappers.is_empty() {
         inject_sig_wrappers(mut prog, wrap_def_init, wrap_sigs, wrap_schema_globals, known_fqns, plan, true)
     }
