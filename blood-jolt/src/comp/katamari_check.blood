@@ -7078,10 +7078,11 @@ priv fn analyze_top_level_node(
             })
         }
 
-        let ret_str = katamari.types.domain.format(st.arena, ret_v)
         st.fn_return_types.insert(fn_fq.clone(), ret_v)
         st.fn_return_types.insert(fn_name.clone(), ret_v)
         st.var_types.insert(fn_name.clone(), (st.arena.bits_val(katamari.types.domain.TypeBits.function()), 1u64))
+        if st.seeding_replay { return }
+        let ret_str = katamari.types.domain.format(st.arena, ret_v)
         let is_unpacked = st.unpacked_producers.contains(fn_name)
         let evs: Vec<str> = ["inferred from body of $fn_name"]
         if st.entry_kw_facts.contains(fn_fq) {
@@ -8134,7 +8135,162 @@ priv fn bump_var_version(mut vm: jolt.vm.eval.Vm, full_name: str) -> u64 {
     next
 }
 
-priv fn make_seeded_state(vm: jolt.vm.eval.Vm, ns_name: str, file: str) -> KatamariCheckState {
+// The checker replays saved definitions in order. A namespace usually grows
+// by one definition at a time. Reuse the prefix only while the inputs to
+// that replay are exactly the same, including live aliases and schemas.
+@derive(Eq)
+priv struct ReplayContext {
+    ns_name: str
+    file: str
+    aliases: Map<str, str>
+    refers: Map<str, str>
+    t_aliases: Vec<str>
+    t_vars: Set<str>
+    redefined: Set<str>
+    registry: katamari.types.schema.SchemaRegistry
+    register_escaped: bool
+    var_schemas: Map<str, katamari.types.schema.Schema>
+    fields: Map<str, Map<str, str>>
+    versions: Map<str, u64>
+}
+
+@derive(Eq)
+priv enum ReplayStep {
+    Analyze(str)
+    Redefined(str, Option<str>)
+}
+
+pub struct DefinitionReplay {
+    context: ReplayContext
+    steps: Vec<ReplayStep>
+    state: KatamariCheckState
+}
+
+priv fn replay_context(st: KatamariCheckState) -> ReplayContext {
+    // During replay bj_bump_local_var_ver is suppressed. bj_lookup_var_ver
+    // returns 1 for an absent entry, so new names at version 1 cannot
+    // change any lookup when every version is 1. After any redefinition,
+    // compare the whole table including unqualified fallback names.
+    let versions: Map<str, u64> = Map.new()
+    for name in st.var_versions.keys_view() {
+        if st.var_versions.lookup(name) != .Some(1u64) {
+            versions = st.var_versions.clone()
+            break
+        }
+    }
+    ReplayContext {
+        ns_name: st.current_ns.clone()
+        file: st.current_file.clone()
+        aliases: st.ns_aliases.clone()
+        refers: st.ns_refers.clone()
+        t_aliases: st.t_aliases.clone()
+        t_vars: st.referred_t_vars.clone()
+        redefined: st.redefined_vars.clone()
+        registry: st.registry.clone()
+        register_escaped: st.register_escaped
+        var_schemas: st.var_schemas.clone()
+        fields: st.var_field_elem_schema_names.clone()
+        versions
+    }
+}
+
+priv fn replay_step(mut st: KatamariCheckState, step: ReplayStep, file: str) {
+    match step {
+        .Redefined(fq, local) => {
+            let _ = st.redefined_vars.insert(fq.clone())
+            if local is .Some(nm) { let _ = st.redefined_vars.insert(nm.clone()) }
+        }
+        .Analyze(fsrc) => {
+            let features = katamari.syntax.Features.Pair { first: "clj", second: "cljs" }
+            if (try katamari.syntax.parse(fsrc, move features)) is .Ok(ftree) && !ftree.roots.is_empty() {
+                analyze_top_level_node(fsrc, ftree, ftree.roots[0], mut st, file, .None)
+            }
+        }
+    }
+}
+
+// Return the number of saved definitions reused from the previous check.
+priv fn replay_definitions(
+    mut cached: Option<std.Box<DefinitionReplay>>,
+    mut st: KatamariCheckState,
+    move steps: Vec<ReplayStep>,
+    file: str
+) -> u64 {
+    // A newly submitted defn has no installed root yet. Its current
+    // redefinition marker must apply to this form alone.
+    let pending: Vec<ReplayStep> = []
+    while !steps.is_empty() && steps[steps.len() - 1] is .Redefined(_, _) {
+        pending.push(steps.pop() catch { std.NotFound { .. } => break })
+    }
+    let previous = std.mem.replace(mut cached, .None)
+    st.seeding_replay = true
+    let start: u64 = 0
+    if !steps.is_empty() {
+        let key = replay_context(st)
+        if previous is .Some(boxed) {
+            let old = std.Box.take(mut boxed)
+            if old.context == key && old.steps.len() <= steps.len() && old.steps.view_of() == steps[0..old.steps.len()] {
+                start = old.steps.len()
+                let versions = std.mem.take(mut st.var_versions)
+                st = move old.state
+                st.var_versions = move versions
+            }
+        }
+        for i in start..steps.len() { replay_step(mut st, steps[i], file) }
+        // These outputs are discarded before the current form is analyzed.
+        st.hole_solutions.clear()
+        st.diagnostics.clear()
+        let versions = std.mem.take(mut st.var_versions)
+        cached = .Some(std.Box.new(DefinitionReplay {
+            context: move key
+            steps: move steps
+            state: st.clone()
+        }))
+        st.var_versions = move versions
+    }
+    while (try pending.pop()) is .Ok(step) { replay_step(mut st, step, file) }
+    st.seeding_replay = false
+    start
+}
+
+test "katamari reuses only an unchanged prefix and keeps pending markers local" {
+    let cache: Option<std.Box<DefinitionReplay>> = .None
+    let first = ReplayStep.Analyze("(defn one [] 1)")
+    let second = ReplayStep.Analyze("(defn two [] (inc (one)))")
+    let pending = ReplayStep.Redefined("user/two", .Some("two"))
+    let initial = KatamariCheckState.new()
+    assert replay_definitions(mut cache, mut initial, [first.clone(), pending], "<source>") == 0
+    assert initial.redefined_vars.contains("two")
+
+    let grown = KatamariCheckState.new()
+    grown.var_versions.insert("user/two", 1u64)
+    assert replay_definitions(mut cache, mut grown, [first.clone(), second.clone()], "<source>") == 1
+    assert !grown.redefined_vars.contains("two")
+    assert grown.fn_return_types.contains("one") && grown.fn_return_types.contains("two")
+    assert grown.var_versions.lookup("user/two") == .Some(1u64)
+
+    let changed = KatamariCheckState.new()
+    changed.var_versions.insert("user/one", 2u64)
+    assert replay_definitions(mut cache, mut changed, [first.clone(), second.clone()], "<source>") == 0
+    let reordered = KatamariCheckState.new()
+    reordered.var_versions.insert("user/one", 2u64)
+    assert replay_definitions(mut cache, mut reordered, [second, first], "<source>") == 0
+}
+
+// Saved dependencies already have unique keys. Preserve the replayed
+// value for each key when the original proof and replay disagree.
+priv fn restore_check_deps(mut st: KatamariCheckState, name: str, deps: [(str, str)]) {
+    if st.fn_check_deps.get_view(name) is .Some(current) && current.view_of() == deps { return }
+    let merged: Vec<(str, str)> = st.fn_check_deps.remove(name) ?? []
+    if merged.is_empty() {
+        for d in deps { merged.push((d.0.clone(), d.1.clone())) }
+    } else {
+        bj_merge_deps_unique(mut merged, deps)
+    }
+    st.fn_check_deps.insert(name.clone(), move merged)
+}
+
+priv fn make_seeded_state(mut vm: jolt.vm.eval.Vm, ns_name: str, file: str) -> KatamariCheckState {
     let st = KatamariCheckState.new()
     st.current_ns = ns_name.clone()
     st.seen_ns_form = true
@@ -8304,42 +8460,22 @@ priv fn make_seeded_state(vm: jolt.vm.eval.Vm, ns_name: str, file: str) -> Katam
             }
         }
     }
-    let fks = vm.load_state.katamari_fn_sources.keys_view()
-    st.seeding_replay = true
-    for i in 0..fks.len() {
-        let fk = fks[i]
-        if vm.load_state.katamari_fn_sources.get_cloned(fk) is .Some((fsrc, exp_rv)) {
-            if (try fk.find("/")) is .Ok(sl) {
-                let last_sl = sl
-                for p in sl..fk.len() { if fk.byte(p) == '/' { last_sl = p } }
-                let fns = fk[0..last_sl].clone()
-                let fnm = fk[(last_sl + 1)..fk.len()].clone()
-                let rv_ok = match jolt.vm.var_ns.find_var(vm.env, fns, fnm) {
-                    .Some(vid) => jolt.vm.var_ns.var_root_version(vm.env, vid) == exp_rv
-                    .None => false
-                }
-                if !rv_ok {
-                    let _ = st.redefined_vars.insert(fk.clone())
-                    if fns == ns_name {
-                        let _ = st.redefined_vars.insert(fnm)
-                    }
-                    continue
-                }
-                if fns == ns_name {
-                    let features = katamari.syntax.Features.Pair { first: "clj", second: "cljs" }
-                    match try katamari.syntax.parse(fsrc, move features) {
-                        .Ok(ftree) => {
-                            if !ftree.roots.is_empty() {
-                                analyze_top_level_node(fsrc, ftree, ftree.roots[0], mut st, file, .None)
-                            }
-                        }
-                        .Err(_) => ()
-                    }
-                }
-            }
+    let steps: Vec<ReplayStep> = []
+    for fk in vm.load_state.katamari_fn_sources.keys_view() {
+        let .Some((fsrc, exp_rv)) = vm.load_state.katamari_fn_sources.get_cloned(fk) else { continue }
+        let .Some(fnm) = short_sym_name(fk) else { continue }
+        let fns = fk[0..fk.len() - fnm.len() - 1]
+        let rv_ok = match jolt.vm.var_ns.find_var(vm.env, fns, fnm) {
+            .Some(vid) => jolt.vm.var_ns.var_root_version(vm.env, vid) == exp_rv
+            .None => false
+        }
+        if !rv_ok {
+            steps.push(.Redefined(fk.clone(), if fns == ns_name { .Some(move fnm) } else { .None }))
+        } else if fns == ns_name {
+            steps.push(.Analyze(move fsrc))
         }
     }
-    st.seeding_replay = false
+    let _ = replay_definitions(mut vm.load_state.katamari_replay, mut st, move steps, file)
     let fwk = vm.load_state.katamari_fn_writes.keys_view()
     for i in 0..fwk.len() {
         let fk = fwk[i]
@@ -8360,14 +8496,9 @@ priv fn make_seeded_state(vm: jolt.vm.eval.Vm, ns_name: str, file: str) -> Katam
     for i in 0..dks.len() {
         let dk = dks[i]
         if vm.load_state.katamari_fn_check_deps.get_view(dk) is .Some(ds) {
-            let merged_fq: Vec<(str, str)> = st.fn_check_deps.remove(dk) ?? []
-            for d in ds { bj_push_dep_unique(mut merged_fq, d.0, d.1) }
-            st.fn_check_deps.insert(dk.clone(), move merged_fq)
+            restore_check_deps(mut st, dk, ds.view_of())
             if dk.starts_with(ns_prefix) {
-                let vnm = dk[ns_prefix.len()..dk.len()].clone()
-                let merged_sh: Vec<(str, str)> = st.fn_check_deps.remove(vnm) ?? []
-                for d in ds { bj_push_dep_unique(mut merged_sh, d.0, d.1) }
-                st.fn_check_deps.insert(vnm, move merged_sh)
+                restore_check_deps(mut st, dk[ns_prefix.len()..dk.len()].clone(), ds.view_of())
             }
         }
     }
@@ -8478,7 +8609,7 @@ priv fn check_live_static_form_with_locals(
     extra_all_mutated: bool,
     enclosing_sig_params: [(str, str)]
 ) -> Result<(), jolt.comp.compiler.CompileDiag> {
-    let st = make_seeded_state(vm, ns_name, file)
+    let st = make_seeded_state(mut vm, ns_name, file)
     if extra_all_mutated {
         st.all_vars_mutated = true
         st.registry.entries.clear()
@@ -8899,7 +9030,7 @@ pub fn check_and_transform_top_level_form(
                         let features = katamari.syntax.Features.Pair { first: "clj", second: "cljs" }
                         let stored = false
                         if !drifted {
-                            let st_tmp = make_seeded_state(vm, ns_name, file)
+                            let st_tmp = make_seeded_state(mut vm, ns_name, file)
                             let empty_r_env: Map<str, katamari.types.domain.ValId> = Map.new()
                             match try katamari.syntax.parse(ssrc, move features) {
                                 .Ok(stree) => {
@@ -8937,7 +9068,7 @@ pub fn check_and_transform_top_level_form(
                     let features = katamari.syntax.Features.Pair { first: "clj", second: "cljs" }
                     let stored = false
                     let fq_s = "$ns_name/$sname"
-                    let st_tmp = make_seeded_state(vm, ns_name, file)
+                    let st_tmp = make_seeded_state(mut vm, ns_name, file)
                     let empty_s_env: Map<str, katamari.types.domain.ValId> = Map.new()
                     match try katamari.syntax.parse(ssrc, move features) {
                         .Ok(stree) => {
