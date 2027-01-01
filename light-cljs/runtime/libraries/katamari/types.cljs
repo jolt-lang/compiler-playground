@@ -206,26 +206,10 @@
                      (or has-indexed (identical? v "indexed"))))
             (and has-arr has-true has-indexed)))
         (and (satisfies? IChunkedSeq x)
-             (not (loop [i 0]
-                    (if (< i n)
-                      (let [desc (js/Object.getOwnPropertyDescriptor x (aget ks i))
-                            v (when desc (.-value desc))]
-                        (if (instance? PersistentVector v)
-                          true
-                          (recur (inc i))))
-                      false)))
              (let [cf (chunk-first x)]
-               (when (some? cf)
-                 (let [cks (js/Object.getOwnPropertyNames cf)
-                       cn (.-length cks)]
-                   (loop [i 0]
-                     (if (< i cn)
-                       (let [desc (js/Object.getOwnPropertyDescriptor cf (aget cks i))
-                             v (when desc (.-value desc))]
-                         (if (and (some? v) (or (js/Array.isArray v) (js/ArrayBuffer.isView v)))
-                           true
-                           (recur (inc i))))
-                       false)))))))))
+               (and (some? cf)
+                    (or (true? (aget cf (js/Symbol.for "light-cljs.external-array-chunk")))
+                        (has-proto-marker? cf))))))))
 
 (defn- builtin-sequential? [x]
   (and (some? x)
