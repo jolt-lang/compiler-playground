@@ -1,0 +1,301 @@
+namespace light_cljs.katamari_infer
+
+// Backend inference pins a binding for its entire lifetime if JavaScript
+// might replace it. The checker can still use its initial value on paths
+// that have not seen a write. A child scope copies the parent's pins and
+// appends its own. Only the shared prefix can affect the continuation.
+@derive(Copy)
+priv struct PinnedLocal {
+    local: light_cljs.ir.LocalId
+    parameter: bool
+    initial: bool
+}
+
+priv fn pin_is_initial(pins: [PinnedLocal], local: light_cljs.ir.LocalId) -> bool {
+    for p in pins { if p.local == local { return p.initial } }
+    false
+}
+
+priv fn merge_pins(mut outer: Vec<PinnedLocal>, child: [PinnedLocal]) {
+    for i in 0..outer.len() {
+        if !child[i].initial { outer[i].initial = false }
+    }
+}
+
+priv fn forget_pin(mut pins: Vec<PinnedLocal>, local: light_cljs.ir.LocalId) {
+    for i in 0..pins.len() {
+        if pins[i].local == local { pins[i].initial = false }
+    }
+}
+
+priv fn forget_parameters(mut pins: Vec<PinnedLocal>) {
+    for i in 0..pins.len() {
+        if pins[i].parameter { pins[i].initial = false }
+    }
+}
+
+// The emitter pins every direct js* operand, including reads. Only actual
+// assignment targets and parameters aliased by arguments need to lose
+// their type in the checker. Compute each template's effects once.
+priv struct LocalWrite {
+    targets: Vec<light_cljs.ir.LocalId> = []
+    arguments: bool = false
+    after_rhs: bool = false
+    deferred: bool = false
+}
+
+priv struct LocalMutations {
+    writable: Vec<bool>
+    sites: Map<light_cljs.ir.ExprId, LocalWrite> = Map.new()
+    has_arguments: bool = false
+}
+
+priv fn add_write_target(mut w: LocalWrite, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) {
+    let target = light_cljs.program_facts.assignment_operand(prog, id)
+    match prog.exprs[target.index].kind {
+        .Local(local) => w.targets.push(local)
+        .JsIndex { receiver, .. } | .Property { receiver, .. } => {
+            if prog.exprs[receiver.index].kind is .JsArguments { w.arguments = true }
+        }
+        .JsArguments => w.arguments = true
+        // A nested template can itself be the target of an outer assignment.
+        .JsTemplate(_) => {
+            let todo: Vec<light_cljs.ir.ExprId> = [target]
+            while !todo.is_empty() {
+                let e = todo.pop() catch { std.NotFound { .. } => break }
+                let kind = prog.exprs[e.index].kind
+                if kind is .Local(l) { w.targets.push(l) }
+                else if kind is .JsArguments { w.arguments = true }
+                else { light_cljs.program_fragment.push_children_fast(prog, kind, mut todo) }
+            }
+        }
+        _ => ()
+    }
+}
+
+// A use of the object itself can leak it to another function. Reading a
+// field or index does not, unless the reference is an assignment target.
+@derive(Copy)
+priv enum ArgumentUse { Read, Write, Escape }
+
+priv fn argument_use(
+    text: str, tokens: [light_cljs.js_syntax.Token], partners: [u32], i: u64
+) -> ArgumentUse {
+    let j = i + 1
+    while j < tokens.len() && tokens[j].text_view(text) == ")" { j += 1 }
+    if j >= tokens.len() { return .Escape }
+    let op = tokens[j].text_view(text)
+    if op == "[" && j < partners.len() && partners[j] != light_cljs.js_syntax.NO_PARTNER {
+        j = partners[j].to_u64() + 1
+    } else if (op == "." || op == "?.") && j + 1 < tokens.len() {
+        j += 2
+    } else {
+        return .Escape
+    }
+    while j < tokens.len() && tokens[j].text_view(text) == ")" { j += 1 }
+    if j < tokens.len() && light_cljs.js_syntax.is_assign_punct(tokens[j].text_view(text)) { return .Write }
+    let k = i
+    while k > 0 && tokens[k - 1].text_view(text) == "(" { k -= 1 }
+    if k > 0 && (tokens[k - 1].text_view(text) == "++" || tokens[k - 1].text_view(text) == "--") { return .Write }
+    .Read
+}
+
+priv fn js_writes(prog: light_cljs.ir.Program, tid: light_cljs.ir.JsTemplateDataId) -> LocalWrite {
+    let t = prog.js_template_data(tid)
+    let possible = light_cljs.inference.template_exposes_arguments(prog, tid) || for s in t.segments {
+        if s.contains("=") || s.contains("++") || s.contains("--") || s.contains("{")
+            || s.contains("function") || s.contains("for") || s.contains("while") { break true }
+    } else { false }
+    let w = LocalWrite {}
+    if !possible { return move w }
+    let args = prog.expr_slice(t.args)
+    let offsets: Vec<u64> = []
+    let source = std.bytes.Bytes.with_capacity(64)
+    for i in 0..t.segments.len() {
+        source.push_str(t.segments[i])
+        if i < args.len() {
+            offsets.push(source.len() + 1)
+            source.push_str(" _ ")
+        }
+    }
+    let text = source.to_str() ?? ""
+    let tokens = light_cljs.js_syntax.lex(text, 0, text.len()) catch {
+        light_cljs.js_syntax.LexError { .. } => []
+    }
+    let partners = light_cljs.js_syntax.partners(text, tokens.view_of())
+    let unknown = tokens.is_empty()
+    let assigned = false
+    let ordered = true
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        let word = tok.text_view(text)
+        if word == "(" || word == ")" { continue }
+        if word == "arguments" {
+            match argument_use(text, tokens.view_of(), partners.view_of(), i) {
+                .Read => ()
+                .Write => w.arguments = true
+                .Escape => { w.arguments = true; ordered = false }
+            }
+        }
+        if tok.kind == .Name && (word.contains("\\u") || (word == "eval" && i + 1 < tokens.len()
+            && tokens[i + 1].text_view(text) == "(")) { w.arguments = true; ordered = false }
+        // Methods (including getters) have a parameter list before the
+        // body. Object literals evaluate their field initializers now.
+        if word == "=>" || word == "function" || word == "class" || word == "while" || word == "for"
+            || (word == "{" && i > 0 && tokens[i - 1].text_view(text) == ")") {
+            w.deferred = true
+        }
+        if word == "for" { unknown = true }
+        if tok.kind != .Punct || !light_cljs.js_syntax.is_assign_punct(word) { continue }
+        // A subsequent expression in a sequence may see the new binding.
+        ordered = ordered && !assigned && !offsets.is_empty() && word != "++" && word != "--"
+            && (light_cljs.js_syntax.assignment_end(text, tokens.view_of(), i + 1) ?? 0) > offsets[offsets.len() - 1]
+        assigned = true
+        let j = i
+        while j > 0 && tokens[j - 1].text_view(text) == ")" { j -= 1 }
+        if word == "++" || word == "--" {
+            let k = i + 1
+            while k < tokens.len() && tokens[k].text_view(text) == "(" { k += 1 }
+            for n in 0..offsets.len() {
+                if k < tokens.len() && tokens[k].start.to_u64() == offsets[n] { add_write_target(mut w, prog, args[n]) }
+            }
+        }
+        if j == 0 { continue }
+        let end = tokens[j - 1]
+        let start = end.start
+        // Destructuring may write several placeholders. Never include
+        // unrelated expressions following the assignment operator.
+        if end.text_view(text) == "}" || end.text_view(text) == "]" {
+            if j > partners.len() || partners[j - 1] == light_cljs.js_syntax.NO_PARTNER { unknown = true; continue }
+            let open = partners[j - 1].to_u64()
+            // In obj[key] = value the key is read, unlike [key] = value.
+            if end.text_view(text) == "]" && open > 0
+                && light_cljs.js_syntax.ends_operand(text, tokens.view_of(), open - 1)
+                && !light_cljs.js_syntax.closes_control_head(text, tokens.view_of(), partners.view_of(), open - 1) {
+                continue
+            }
+            start = tokens[open].start
+            for k in open..j {
+                if tokens[k].text_view(text) == "arguments" { w.arguments = true }
+            }
+        }
+        for n in 0..offsets.len() {
+            if offsets[n] >= start.to_u64() && offsets[n] <= end.start.to_u64() { add_write_target(mut w, prog, args[n]) }
+        }
+    }
+    if unknown {
+        for arg in args { add_write_target(mut w, prog, arg) }
+        w.arguments = light_cljs.inference.template_exposes_arguments(prog, tid)
+        w.deferred = true
+    }
+    w.after_rhs = ordered && assigned
+    move w
+}
+
+priv fn record_local_write(mut m: LocalMutations, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) {
+    let w = LocalWrite {}
+    match prog.exprs[id.index].kind {
+        .JsTemplate(tid) => w = js_writes(prog, tid)
+        .SetGlobal { target, .. } => {
+            add_write_target(mut w, prog, target)
+            w.after_rhs = true
+        }
+        .Binding { bindings, .. } => {
+            for b in prog.expr_pair_slice(bindings) { add_write_target(mut w, prog, b.first) }
+        }
+        _ => return
+    }
+    if w.arguments { m.has_arguments = true }
+    for l in w.targets { m.writable[l.index] = true }
+    if !w.targets.is_empty() || w.arguments || w.deferred { m.sites.insert(id, move w) }
+}
+
+priv fn reads_arguments_length(ctx: AnalysisCtx, callee: light_cljs.ir.ExprId, args: light_cljs.ir.ExprSpan) -> bool {
+    args.len == 1 && ctx.prog.exprs[callee.index].kind is .CoreFn(.ALength)
+        && ctx.prog.exprs[ctx.prog.expr_at(args, 0).index].kind is .JsArguments
+        && !ctx.inf.facts().replaced(.ALength) && !flow_core_mutated(ctx, .ALength)
+}
+
+// Scan a method once for aliases to its arguments, or a repeated region for
+// writes to enclosing bindings. Nested methods own their own arguments.
+priv fn region_writes(
+    ctx: AnalysisCtx, root: light_cljs.ir.ExprId, mut pins: Vec<PinnedLocal>
+) -> bool {
+    let pending: Vec<(light_cljs.ir.ExprId, bool)> = [(root, true)]
+    let children: Vec<light_cljs.ir.ExprId> = []
+    let exposed = false
+    while !pending.is_empty() {
+        let (id, own_args) = pending.pop() catch { std.NotFound { .. } => break }
+        let kind = ctx.prog.exprs[id.index].kind
+        match kind {
+            .JsArguments => { if own_args { exposed = true } }
+            .Call { callee, args } if reads_arguments_length(ctx, callee, args) => continue
+            .JsIndex { receiver, indices } if ctx.prog.exprs[receiver.index].kind is .JsArguments => {
+                for arg in ctx.prog.expr_slice(indices) { pending.push((arg, own_args)) }
+                continue
+            }
+            .Property { receiver, .. } if ctx.prog.exprs[receiver.index].kind is .JsArguments => continue
+            .JsTemplate(_) | .SetGlobal { .. } | .Binding { .. } => {
+                if ctx.mutations.sites.get_view(id) is .Some(w) {
+                    if own_args && w.arguments { exposed = true }
+                    for target in w.targets { forget_pin(mut pins, target) }
+                }
+            }
+            _ => ()
+        }
+        let nested = kind is .Fn(_) || kind is .DefType(_) || kind is .Reify(_) || kind is .ExtendType(_)
+        if pins.is_empty() && (exposed || nested) { continue }
+        children.clear()
+        light_cljs.program_fragment.push_children_fast(ctx.prog, kind, mut children)
+        for child in children { pending.push((child, own_args && !nested)) }
+    }
+    exposed
+}
+
+priv fn register_parameter_writes(mut ctx: AnalysisCtx, method: light_cljs.ir.FnMethod) {
+    if !ctx.mutations.has_arguments { return }
+    let check = for p in method.params { if ctx.inf.pinned(p) { break true } } else { false }
+    if !check { return }
+    let empty: Vec<PinnedLocal> = []
+    if region_writes(ctx, method.body, mut empty) {
+        for p in method.params { ctx.mutations.writable[p.index] = true }
+    }
+}
+
+priv fn note_pin_writes(ctx: AnalysisCtx, id: light_cljs.ir.ExprId, mut pins: Vec<PinnedLocal>) {
+    match ctx.prog.exprs[id.index].kind {
+        .JsArguments => forget_parameters(mut pins)
+        .JsTemplate(_) | .SetGlobal { .. } | .Binding { .. } => {
+            if ctx.mutations.sites.get_view(id) is .Some(w) {
+                for target in w.targets { forget_pin(mut pins, target) }
+                if w.arguments { forget_parameters(mut pins) }
+            }
+        }
+        .Fn(_) | .Reify(_) | .ExtendType(_) | .DefType(_) => {
+            let _ = region_writes(ctx, id, mut pins)
+        }
+        _ => ()
+    }
+}
+
+priv fn eval_template(
+    mut ctx: AnalysisCtx, mut env: LocalEnv, id: light_cljs.ir.ExprId, tid: light_cljs.ir.JsTemplateDataId
+) -> katamari.types.domain.ValId {
+    let args = ctx.prog.expr_slice(ctx.prog.js_template_data(tid).args)
+    let (deferred, after_rhs) = if !env.pins.is_empty() && ctx.mutations.sites.get_view(id) is .Some(w) {
+        (w.deferred, w.after_rhs)
+    } else { (false, false) }
+    if deferred {
+        // A placeholder inside a JS function can be evaluated after the
+        // surrounding scope changes. Its reads cannot use the initial types.
+        if region_writes(ctx, id, mut env.pins) { forget_parameters(mut env.pins) }
+        let child = env.clone()
+        child.pins.clear()
+        for arg in args { let _ = eval_expr(mut ctx, mut child, arg) }
+    } else {
+        if !env.pins.is_empty() && !after_rhs { note_pin_writes(ctx, id, mut env.pins) }
+        for arg in args { let _ = eval_expr(mut ctx, mut env, arg) }
+        if after_rhs { note_pin_writes(ctx, id, mut env.pins) }
+    }
+    ctx.arena.any_id
+}

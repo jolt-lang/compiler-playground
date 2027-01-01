@@ -1,0 +1,276 @@
+namespace light_cljs.katamari_infer
+
+// Propagation repeatedly visits the same initializers. Record their inputs
+// as the interpreter evaluates them, including through specialized calls.
+// Unsupported effects stop recording. The diagnostic pass always evaluates
+// the full tree and owns no memoized values.
+@derive(Copy, Eq, Hash)
+priv enum FlowChange {
+    Write(light_cljs.ir.GlobalId)
+    Restore(light_cljs.ir.GlobalId)
+    Core(light_cljs.core_fn_id.CoreFnId)
+}
+
+@derive(Copy, Eq)
+priv struct InitializerGuards {
+    caught: u32
+    flow: u64
+    // Invalidations only accumulate within an analysis, so a matching
+    // count implies the same set. Applying a pending write stops recording.
+    invalidated: u64
+    local_writes: u64
+    local_pending: bool
+    global_pending: bool
+}
+
+priv struct InitializerReads {
+    composition_version: Option<u64> = .None
+    globals: Vec<(light_cljs.ir.GlobalId, katamari.types.domain.ValId)> = []
+    params: Vec<(light_cljs.ir.GlobalId, u64)> = []
+    callbacks: Vec<(light_cljs.ir.LocalId, Option<light_cljs.ir.ExprId>)> = []
+    // Builtin proofs only accumulate. A negative lookup can become positive.
+    unproven: Vec<light_cljs.ir.LocalId> = []
+}
+
+priv struct CachedInitializer {
+    guards: InitializerGuards
+    reads: InitializerReads
+    result: katamari.types.domain.ValId
+}
+
+@derive(Copy)
+priv struct GlobalRevision {
+    // Deduplicate reads within each initializer, even in nested loops.
+    global_seen: u64 = 0
+    params_seen: u64 = 0
+    params_version: u64 = 0
+}
+
+priv struct CachedCall {
+    caught: u32
+    version: u64
+    owner: light_cljs.ir.GlobalId
+    body: light_cljs.ir.ExprId
+    inlining_depth: u32
+    fn_body_depth: u32
+    args: Vec<katamari.types.domain.ValId>
+    result: katamari.types.domain.ValId
+}
+
+priv struct PropagationCache {
+    literal_defs: Map<(light_cljs.ir.GlobalId, light_cljs.ir.ExprId), katamari.types.domain.ValId> = Map.new()
+    composition_version: u64 = 0
+    entries: Map<(light_cljs.ir.GlobalId, light_cljs.ir.ExprId), CachedInitializer> = Map.new()
+    calls: Map<light_cljs.ir.ExprId, CachedCall> = Map.new()
+    // Every initializer and every change within it starts a new call version.
+    call_version: u64 = 0
+    // Each round begins with the same seeds. Intern the exact sequence of
+    // mutations so two visits must see the same flow-sensitive bindings.
+    transitions: Map<(u64, FlowChange), u64> = Map.new()
+    flow: u64 = 0
+    revisions: Vec<GlobalRevision>
+    recording: bool = false
+    visit: u64 = 0
+    reads: InitializerReads = InitializerReads {}
+}
+
+priv fn advance_flow(mut cache: PropagationCache, change: FlowChange) {
+    if cache.revisions.is_empty() { return }
+    let key = (cache.flow, change)
+    if cache.transitions.lookup(key) is .Some(next) {
+        cache.flow = next
+    } else {
+        cache.flow = cache.transitions.len() + 1
+        cache.transitions.insert(key, cache.flow)
+    }
+}
+
+priv fn watch_params(mut cache: PropagationCache, g: light_cljs.ir.GlobalId) {
+    if !cache.recording || cache.revisions[g.index].params_seen == cache.visit { return }
+    cache.revisions[g.index].params_seen = cache.visit
+    cache.reads.params.push((g, cache.revisions[g.index].params_version))
+}
+
+priv fn watch_compositions(mut cache: PropagationCache) {
+    if cache.recording && cache.reads.composition_version.is_none() {
+        cache.reads.composition_version = .Some(cache.composition_version)
+    }
+}
+
+priv fn mark_flow_global(mut ctx: AnalysisCtx, g: light_cljs.ir.GlobalId) {
+    if ctx.flow_mutated_globals.insert(g) { advance_flow(mut ctx.cache, .Write(g)) }
+}
+
+priv fn mark_flow_core(mut ctx: AnalysisCtx, cf: light_cljs.core_fn_id.CoreFnId) {
+    if ctx.flow_mutated_core_fns.insert(cf) { advance_flow(mut ctx.cache, .Core(cf)) }
+}
+
+// Registry entries and persisted checks have additional flow-sensitive
+// dependencies. Keep those visits on the ordinary evaluation path.
+priv fn init_guards(ctx: AnalysisCtx) -> Option<InitializerGuards> {
+    if ctx.register_escaped || ctx.all_schemas_invalidated || !ctx.registry.entries.is_empty()
+        || !ctx.propagated.expr_elem_schema.is_empty() || !ctx.propagated.map_field_elem_names.is_empty()
+        || !ctx.propagated.redefined_schemas.is_empty() || !ctx.propagated.fn_check_deps.is_empty()
+        || !ctx.persisted_fn_check_deps.is_empty() || ctx.signature_changed
+        || (!ctx.sig_contracts.is_empty() && !ctx.var_schemas.is_empty())
+    { return .None }
+    .Some(InitializerGuards {
+        caught: ctx.caught_exc_mask,
+        flow: ctx.cache.flow,
+        invalidated: ctx.propagated.invalidated_globals.len(),
+        local_writes: ctx.local_write_version,
+        local_pending: ctx.local_var_prefix < ctx.escaped_writes.len(),
+        global_pending: ctx.global_var_prefix < ctx.escaped_writes.len()
+    })
+}
+
+priv fn init_reads_match(ctx: AnalysisCtx, reads: InitializerReads) -> bool {
+    if reads.composition_version is .Some(version) && version != ctx.cache.composition_version { return false }
+    for (g, value) in reads.globals {
+        if (ctx.propagated.global_types.lookup(g) ?? ctx.arena.any_id) != value { return false }
+    }
+    for (g, version) in reads.params {
+        if ctx.cache.revisions[g.index].params_version != version { return false }
+    }
+    for (local, target) in reads.callbacks {
+        if ctx.propagated.local_fn_exprs.lookup(local) != target { return false }
+    }
+    for local in reads.unproven {
+        if ctx.propagated.builtin_locals.contains(local) { return false }
+    }
+    true
+}
+
+priv fn eval_def_init(
+    mut ctx: AnalysisCtx,
+    mut env: LocalEnv,
+    global: light_cljs.ir.GlobalId,
+    init_id: light_cljs.ir.ExprId,
+    top: bool
+) -> katamari.types.domain.ValId {
+    // The final traversal needs every child, including loop iterations
+    // where final_pass is temporarily false.
+    if !ctx.expr_types.is_empty() { return eval_expr(mut ctx, mut env, init_id) }
+    let key = (global, init_id)
+    if ctx.cache.literal_defs.lookup(key) is .Some(cached) { return cached }
+    if literal_data_tree(ctx.prog, init_id) {
+        let value = eval_expr(mut ctx, mut env, init_id)
+        ctx.cache.literal_defs.insert(key, value)
+        return value
+    }
+    if !top || ctx.fn_body_depth != 0u32 || ctx.inlining_depth != 0u32 || !ctx.loop_stack.is_empty()
+        || !env.vals.entries.is_empty() || env.vals.large.entries.is_some()
+        || env.local_aliases.entries.is_some() || env.key_aliases.entries.is_some()
+        || env.schema_names.entries.is_some() || env.elem_schema_names.entries.is_some() || !env.in_bounds.is_empty()
+    { return eval_expr(mut ctx, mut env, init_id) }
+    let .Some(guards) = init_guards(ctx) else { return eval_expr(mut ctx, mut env, init_id) }
+    if ctx.cache.entries.get_view(key) is .Some(prev) && prev.guards == guards && init_reads_match(ctx, prev.reads) {
+        return prev.result
+    }
+    ctx.cache.visit += 1
+    ctx.cache.call_version += 1
+    ctx.cache.recording = true
+    if ctx.direct_def_fn.is_some() { watch_params(mut ctx.cache, global) }
+    let result = eval_expr(mut ctx, mut env, init_id)
+    if ctx.cache.recording && init_guards(ctx) == .Some(guards) && init_reads_match(ctx, ctx.cache.reads) {
+        let reads = std.mem.replace(mut ctx.cache.reads, InitializerReads {})
+        ctx.cache.entries.insert(key, CachedInitializer { guards, reads, result })
+    } else {
+        ctx.cache.reads.globals.clear()
+        ctx.cache.reads.params.clear()
+        ctx.cache.reads.callbacks.clear()
+        ctx.cache.reads.unproven.clear()
+        ctx.cache.reads.composition_version = .None
+    }
+    ctx.cache.recording = false
+    result
+}
+
+priv fn record_comp_stages(
+    mut ctx: AnalysisCtx,
+    id: light_cljs.ir.ExprId,
+    move stages: Vec<(light_cljs.ir.ExprId, katamari.types.domain.ValId)>
+) {
+    watch_compositions(mut ctx.cache)
+    if ctx.propagated.comp_stage_vals.get_view(id) is .Some(old) && old == stages { return }
+    ctx.cache.call_version += 1
+    ctx.cache.composition_version += 1
+    ctx.propagated.comp_stage_vals.insert(id, move stages)
+}
+
+priv fn lookup_callback(mut ctx: AnalysisCtx, local: light_cljs.ir.LocalId) -> Option<light_cljs.ir.ExprId> {
+    let target = ctx.propagated.local_fn_exprs.lookup(local)
+    if ctx.cache.recording { ctx.cache.reads.callbacks.push((local, target)) }
+    target
+}
+
+// A first call can fill an empty parameter tuple and still be reusable.
+// Record the post-write revision only when rejoining the same actuals is
+// known to be a no-op. An earlier observation (including recursive calls)
+// keeps its original revision, so changing that tuple forces a revisit.
+priv fn propagate_args(
+    mut ctx: AnalysisCtx,
+    g: light_cljs.ir.GlobalId,
+    args: [katamari.types.domain.ValId]
+) {
+    let joined = ctx.propagated.fn_param_joins.remove(g) ?? []
+    let changed = joined.len() != args.len()
+    if changed {
+        joined.clear()
+        for arg in args { joined.push(arg) }
+    } else {
+        for i in 0..args.len() {
+            let next = katamari.types.domain.join(mut ctx.arena, joined[i], args[i])
+            if next != joined[i] {
+                if next != args[i] && next != ctx.arena.any_id { watch_params(mut ctx.cache, g) }
+                changed = true
+                joined[i] = next
+            }
+        }
+    }
+    if changed && !ctx.cache.revisions.is_empty() {
+        ctx.cache.call_version += 1
+        ctx.cache.revisions[g.index].params_version += 1
+    }
+    watch_params(mut ctx.cache, g)
+    ctx.propagated.fn_param_joins.insert(g, move joined)
+}
+
+priv fn eval_cached_method(
+    mut ctx: AnalysisCtx,
+    call_id: light_cljs.ir.ExprId,
+    g: light_cljs.ir.GlobalId,
+    method: light_cljs.ir.FnMethod,
+    args: [katamari.types.domain.ValId],
+    schema_names: [Option<str>],
+    elem_schemas: [Option<str>]
+) -> katamari.types.domain.ValId {
+    // Loops can repeatedly specialize the same callee. Reuse an evaluation
+    // only within this initializer and only while no observable state has
+    // changed. Its dependencies were already recorded by the first visit.
+    let version = ctx.cache.call_version
+    let reuse = ctx.cache.recording && ctx.direct_def_fn.is_none() && ctx.sig_contracts.is_empty()
+        && !ctx.register_escaped && ctx.propagated.expr_elem_schema.is_empty()
+        && for s in schema_names { if s.is_some() { break false } } else { true }
+        && for s in elem_schemas { if s.is_some() { break false } } else { true }
+    if reuse && ctx.cache.calls.get_view(call_id) is .Some(prev)
+        && prev.caught == ctx.caught_exc_mask
+        && prev.version == version && prev.owner == g && prev.body == method.body
+        && prev.inlining_depth == ctx.inlining_depth && prev.fn_body_depth == ctx.fn_body_depth
+        && prev.args.len() == args.len()
+        && for i in 0..args.len() { if prev.args[i] != args[i] { break false } } else { true }
+    {
+        return prev.result
+    }
+    let result = eval_global_method(mut ctx, g, method, args, schema_names, elem_schemas)
+    if reuse && ctx.cache.recording && ctx.cache.call_version == version && !ctx.register_escaped && ctx.propagated.expr_elem_schema.is_empty() {
+        let values: Vec<katamari.types.domain.ValId> = []
+        for arg in args { values.push(arg) }
+        ctx.cache.calls.insert(call_id, CachedCall {
+            version, caught: ctx.caught_exc_mask, owner: g, body: method.body,
+            inlining_depth: ctx.inlining_depth, fn_body_depth: ctx.fn_body_depth,
+            args: move values, result
+        })
+    }
+    result
+}

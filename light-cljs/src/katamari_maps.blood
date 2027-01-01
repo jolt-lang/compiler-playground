@@ -1,0 +1,359 @@
+namespace light_cljs.katamari_infer
+
+// A closed set of keys is a logical fact. It does not establish where a
+// persistent map stores a value, or that the map can be replaced. Require
+// concrete literal producers and account for every use before changing storage.
+pub struct MapStorage {
+    pub producers: Map<light_cljs.ir.ExprId, PrivateMap> = Map.new()
+    pub reads: Map<light_cljs.ir.ExprId, PrivateRead> = Map.new()
+    pub scalar_lets: Set<light_cljs.ir.ExprId> = Set.new()
+    // Only the original pipeline can call these functions. A separately
+    // compiled consumer expects the ordinary persistent-map interface.
+    pub specialized_callbacks: Set<light_cljs.ir.GlobalId> = Set.new()
+}
+
+pub struct PrivateMap {
+    // None denotes an expression retained only for its effects.
+    pub fields: Vec<(Option<u64>, light_cljs.ir.ExprId)>
+    pub scalar: bool
+}
+
+@derive(Copy)
+pub struct PrivateRead {
+    pub receiver: light_cljs.ir.ExprId
+    pub slot: u64
+    pub scalar: bool
+}
+
+@derive(Copy)
+priv struct Projection {
+    call: light_cljs.ir.ExprId
+    receiver: light_cljs.ir.ExprId
+    key: light_cljs.ir.NamedLiteralId
+}
+
+priv struct MapUses {
+    locals: Vec<u32>
+    globals: Vec<u32>
+    projections: Map<light_cljs.ir.LocalId, Vec<Projection>> = Map.new()
+    lets: Vec<light_cljs.ir.ExprId> = []
+}
+
+priv fn projection(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> Option<Projection> {
+    let .Call { callee, args } = prog.exprs[id.index].kind else { return .None }
+    let xs = prog.expr_slice(args)
+    // Even a default for an always-present key is evaluated eagerly.
+    match prog.exprs[callee.index].kind {
+        .Keyword(key) if xs.len() == 1 => .Some(Projection { call: id, receiver: xs[0], key })
+        .CoreFn(.Get) if xs.len() == 2 => {
+            let .Keyword(key) = prog.exprs[xs[1].index].kind else { return .None }
+            .Some(Projection { call: id, receiver: xs[0], key })
+        }
+        _ => .None
+    }
+}
+
+priv fn count_map_uses(prog: light_cljs.ir.Program, parents: [u32]) -> MapUses {
+    let uses = MapUses {
+        locals: std.Vec.filled(prog.locals.len(), 0u32),
+        globals: std.Vec.filled(prog.globals.len(), 0u32)
+    }
+    for i in 0..parents.len() {
+        if parents[i] == 0 { continue }
+        let id = light_cljs.ir.ExprId { index: i }
+        match prog.exprs[i].kind {
+            .Local(l) => uses.locals[l.index] += parents[i]
+            .Global(g) => uses.globals[g.index] += parents[i]
+            .Let { bindings, .. } => {
+                for b in prog.local_init_slice(bindings) {
+                    if prog.exprs[b.init.index].kind is .Map(_) || prog.exprs[b.init.index].kind is .If { .. } {
+                        uses.lets.push(id)
+                        break
+                    }
+                }
+            }
+            .Call { .. } => {
+                let .Some(p) = projection(prog, id) else { continue }
+                let .Local(l) = prog.exprs[p.receiver.index].kind else { continue }
+                if parents[p.receiver.index] != 1 { continue }
+                let reads = uses.projections.remove(l) ?? []
+                reads.push(p)
+                uses.projections.insert(l, move reads)
+            }
+            // Captured bindings have a second consumer, the closure itself.
+            // Replacing only the reads would leave stale capture lists.
+            .Fn(fid) => {
+                for m in prog.fn_data(fid).methods {
+                    for l in m.captures { uses.locals[l.index] += 1 }
+                }
+            }
+            .Reify(rid) => {
+                for l in prog.reify_data(rid).captures { uses.locals[l.index] += 1 }
+            }
+            .ExtendType(etid) => {
+                for m in prog.extend_type_data(etid).methods {
+                    for l in m.method.captures { uses.locals[l.index] += 1 }
+                }
+            }
+            .DefType(dtid) => {
+                for m in prog.def_type_data(dtid).methods {
+                    for l in m.method.captures { uses.locals[l.index] += 1 }
+                }
+            }
+            .Def { global, once, .. } => {
+                if once || prog.exprs[i].context != .Discard { uses.globals[global.index] += 1 }
+            }
+            _ => ()
+        }
+    }
+    uses
+}
+
+// The domain sorts keys and merges equal ones. Recover the source order from
+// the IR and require one distinct literal keyword for each inferred entry.
+priv fn concrete_map(
+    ctx: AnalysisCtx, parents: [u32], id: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprSpan> {
+    let .Map(items) = ctx.prog.exprs[id.index].kind else { return .None }
+    if parents[id.index] != 1 || items.len == 0 || items.count() > 2 * katamari.types.domain.MAX_MAP_KEYS { return .None }
+    let node = ctx.arena.nodes[ctx.expr_types[id.index].index.to_u64()]
+    if node.bits.bits != katamari.types.domain.BIT_MAP { return .None }
+    let .Some(d) = node.maps else { return .None }
+    // A literal evaluated at several call sites can have several payload
+    // types. All alternatives must still have the same physical keys.
+    if d.alts.is_empty() { return .None }
+    for alt in d.alts {
+        if !alt.closed || alt.entries.len() * 2 != items.count() { return .None }
+        for entry in alt.entries {
+            if !(entry.state is .Required(_)) { return .None }
+        }
+    }
+    let xs = ctx.prog.expr_slice(items)
+    for i in 0..(xs.len() / 2) {
+        if !(ctx.prog.exprs[xs[i * 2].index].kind is .Keyword(_)) { return .None }
+    }
+    .Some(items)
+}
+
+priv fn field_index(
+    prog: light_cljs.ir.Program, items: light_cljs.ir.ExprSpan, key: light_cljs.ir.NamedLiteralId
+) -> Option<u64> {
+    let xs = prog.expr_slice(items)
+    for i in 0..(xs.len() / 2) {
+        let .Keyword(k) = prog.exprs[xs[i * 2].index].kind else { return .None }
+        if k == key || prog.named_literals[k.index] == prog.named_literals[key.index] { return .Some(i) }
+    }
+    .None
+}
+
+priv fn discardable_field(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) => true
+        .Local(l) => !prog.field_bindings.contains(l)
+        _ => false
+    }
+}
+
+// Bind fields at the original construction site. This both shares repeated
+// reads and preserves source order for all expressions that can throw or
+// perform effects, including those whose result is never read.
+priv fn split_local_maps(
+    mut ctx: AnalysisCtx, parents: [u32], uses: MapUses, id: light_cljs.ir.ExprId
+) {
+    let .Let { bindings, body } = ctx.prog.exprs[id.index].kind else { return }
+    let out: Vec<light_cljs.ir.LocalInit> = []
+    let changed = false
+    for bi in 0..bindings.len.to_u64() {
+        let b = ctx.prog.local_init_at(bindings, bi)
+        let .Some(items) = concrete_map(ctx, parents, b.init) else { out.push(b); continue }
+        let .Some(ps) = uses.projections.get_view(b.local) else { out.push(b); continue }
+        if ps.len() != uses.locals[b.local.index].to_u64() { out.push(b); continue }
+        let slots: Vec<u64> = []
+        for p in ps {
+            let .Some(i) = field_index(ctx.prog, items, p.key) else { break }
+            slots.push(i)
+        }
+        if slots.len() != ps.len() { out.push(b); continue }
+        changed = true
+        for i in 0..(items.len.to_u64() / 2) {
+            let value = ctx.prog.expr_at(items, i * 2 + 1)
+            let expr = ctx.prog.exprs[value.index]
+            if !slots.contains(i) && discardable_field(ctx.prog, expr.kind) { continue }
+            let local = light_cljs.ir.LocalId { index: ctx.prog.locals.len() }
+            ctx.prog.locals.push(light_cljs.ir.LocalBinding {
+                name: "__map_field", span: expr.span, source_index: expr.source_index
+            })
+            out.push(light_cljs.ir.LocalInit { local, init: value })
+            for pi in 0..ps.len() {
+                if slots[pi] == i { ctx.prog.exprs[ps[pi].call.index].kind = .Local(local) }
+            }
+        }
+    }
+    if changed {
+        let new_bindings = ctx.prog.push_local_inits(out.view_of())
+        ctx.prog.exprs[id.index].kind = .Let { bindings: new_bindings, body }
+        let _ = ctx.emit_plan.map_storage.scalar_lets.insert(id)
+    }
+}
+
+priv fn detect_private_maps(mut ctx: AnalysisCtx, parents: [u32]) {
+    let uses = count_map_uses(ctx.prog, parents)
+    let plan = MapStorage {}
+    // A helper returning alternative maps can already have been inlined
+    // into a let. Share the same layout proof with eager pipelines.
+    for id in uses.lets {
+        let .Let { bindings, .. } = ctx.prog.exprs[id.index].kind else { continue }
+        for b in ctx.prog.local_init_slice(bindings) {
+            if !(ctx.prog.exprs[b.init.index].kind is .If { .. }) { continue }
+            let .Some(ps) = uses.projections.get_view(b.local) else { continue }
+            if ps.len() != uses.locals[b.local.index].to_u64() { continue }
+            let leaves = map_returns(ctx, parents, b.init)
+            if !leaves.is_empty() { plan_map_fields(ctx, leaves.view_of(), ps.view_of(), mut plan) }
+        }
+    }
+    for id in ctx.emit_plan.buf_chains.keys_view() {
+        let .Some(chain) = ctx.emit_plan.buf_chains.get_view(id) else { continue }
+        let start: Option<u64> = .None
+        for i in 0..chain.stages.len() {
+            if chain.stages[i].kind != .Mapv { continue }
+            if start is .Some(s) {
+                plan_private_stream(ctx, parents, uses, chain.stages.view_of()[s..(i + 1)], mut plan)
+            }
+            start = .Some(i)
+        }
+    }
+    ctx.emit_plan.map_storage = move plan
+    for id in uses.lets { split_local_maps(mut ctx, parents, uses, id) }
+}
+
+// Between two eager mapv stages, a private buffer may hold a single value
+// or a JS object with fixed fields. Every intervening filter and the final
+// projection must consume only these fields. Keep all original stage calls.
+priv fn private_callback(
+    ctx: AnalysisCtx, parents: [u32], uses: MapUses, cb: light_cljs.ir.ExprId
+) -> Option<(light_cljs.ir.LocalId, light_cljs.ir.ExprId)> {
+    if parents[cb.index] != 1 { return .None }
+    let id = match ctx.prog.exprs[cb.index].kind {
+        .Global(g) => {
+            if uses.globals[g.index] != 1 || ctx.global_def_count[g.index] != 1
+                || ctx.exported_globals.contains(g) || ctx.propagated.invalidated_globals.contains(g)
+                || ctx.sig_contracts.contains(g) { return .None }
+            let .Some(init) = ctx.global_def_init.lookup(g) else { return .None }
+            init
+        }
+        .Fn(_) => cb
+        _ => return .None
+    }
+    if parents[id.index] != 1 || !ctx.closed.closed(id) { return .None }
+    let .Fn(fid) = ctx.prog.exprs[id.index].kind else { return .None }
+    let f = ctx.prog.fn_data(fid)
+    if f.methods.len() != 1 { return .None }
+    if f.name is .Some(name) && uses.locals[name.index] != 0 { return .None }
+    let m = f.methods[0]
+    if m.asynchronous || m.rest.is_some() || m.params.len() != 1 || parents[m.body.index] != 1 { return .None }
+    // Implicit use through JS arguments, or a recursive call with a different
+    // argument, would bypass the explicit local-use accounting.
+    let stack: Vec<light_cljs.ir.ExprId> = [m.body]
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { std.NotFound { .. } => break }
+        let kind = ctx.prog.exprs[cur.index].kind
+        match kind {
+            .JsArguments | .CopyArguments(_) | .JsTemplate(_) => return .None
+            .JsGlobal(jg) => {
+                let path = ctx.prog.js_globals[jg.index].path.view_of()
+                if !path.is_empty() && path[0] == "arguments" { return .None }
+            }
+            .Recur { target, .. } if target == m.target => return .None
+            _ => light_cljs.program_fragment.push_children_fast(ctx.prog, kind, mut stack)
+        }
+    }
+    .Some((m.params[0], m.body))
+}
+
+priv fn map_returns(
+    ctx: AnalysisCtx, parents: [u32], body: light_cljs.ir.ExprId
+) -> Vec<light_cljs.ir.ExprId> {
+    let pending: Vec<light_cljs.ir.ExprId> = [body]
+    let leaves: Vec<light_cljs.ir.ExprId> = []
+    while !pending.is_empty() {
+        let cur = pending.pop() catch { std.NotFound { .. } => break }
+        if parents[cur.index] != 1 { return [] }
+        match ctx.prog.exprs[cur.index].kind {
+            .If { yes, no, .. } => { pending.push(no); pending.push(yes) }
+            .Do(xs) if !xs.is_empty() => pending.push(ctx.prog.expr_at(xs, xs.count() - 1))
+            .Let { body: result, .. } => pending.push(result)
+            .Map(_) if concrete_map(ctx, parents, cur).is_some() => leaves.push(cur)
+            _ => return []
+        }
+    }
+    leaves
+}
+
+priv fn plan_private_stream(
+    ctx: AnalysisCtx, parents: [u32], uses: MapUses, stages: [BufStage], mut plan: MapStorage
+) {
+    let .Some((_, body)) = private_callback(ctx, parents, uses, stages[0].callback) else { return }
+    let leaves = map_returns(ctx, parents, body)
+    if leaves.is_empty() { return }
+    let projections: Vec<Projection> = []
+    for i in 1..stages.len() {
+        let .Some((l, _)) = private_callback(ctx, parents, uses, stages[i].callback) else { return }
+        let .Some(ps) = uses.projections.get_view(l) else { return }
+        if ps.len() != uses.locals[l.index].to_u64() { return }
+        for p in ps { projections.push(p) }
+    }
+    plan_map_fields(ctx, leaves.view_of(), projections.view_of(), mut plan)
+    if plan.producers.contains(leaves[0]) {
+        for stage in stages {
+            if ctx.prog.exprs[stage.callback.index].kind is .Global(g) {
+                let _ = plan.specialized_callbacks.insert(g)
+            }
+        }
+    }
+}
+
+priv fn plan_map_fields(
+    ctx: AnalysisCtx, leaves: [light_cljs.ir.ExprId], projections: [Projection], mut plan: MapStorage
+) {
+    let .Map(first) = ctx.prog.exprs[leaves[0].index].kind else { return }
+    let reads: Vec<(Projection, u64)> = []
+    for p in projections {
+        let .Some(slot) = field_index(ctx.prog, first, p.key) else { return }
+        reads.push((p, slot))
+    }
+
+    // Use the first alternative's order for the names of the fields, but
+    // keep each producer's own evaluation order, even on different branches.
+    let layouts: Vec<PrivateMap> = []
+    let scalar = true
+    for id in leaves {
+        let .Map(items) = ctx.prog.exprs[id.index].kind else { return }
+        let slots: Vec<Option<u64>> = std.Vec.filled(items.count() / 2, .None)
+        for r in reads {
+            let .Some(index) = field_index(ctx.prog, items, r.0.key) else { return }
+            slots[index] = .Some(r.1)
+        }
+        let fields: Vec<(Option<u64>, light_cljs.ir.ExprId)> = []
+        let live: u64 = 0
+        for i in 0..slots.len() {
+            let value = ctx.prog.expr_at(items, i * 2 + 1)
+            if slots[i].is_some() { live += 1 }
+            if slots[i].is_some() || !discardable_field(ctx.prog, ctx.prog.exprs[value.index].kind) {
+                fields.push((slots[i], value))
+            }
+        }
+        if live == 0 { return }
+        if live != 1 { scalar = false }
+        layouts.push(PrivateMap { fields, scalar: false })
+    }
+    for r in reads {
+        plan.reads.insert(r.0.call, PrivateRead { receiver: r.0.receiver, slot: r.1, scalar })
+    }
+    let i = leaves.len()
+    while i > 0 {
+        i -= 1
+        let layout = layouts.pop() catch { std.NotFound { .. } => break }
+        layout.scalar = scalar
+        plan.producers.insert(leaves[i], move layout)
+    }
+}
