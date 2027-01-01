@@ -35,12 +35,12 @@ predicate and counts their payloads. Every variant returns `[3 2 0]` for
 
 | Variant | Compile (ms) | Peak RSS (MiB) | JS (bytes) | Node (ms per 2,000 calls) | Heap growth (bytes/call) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| No inference | 10.7 | 20.8 | 117,681 | 3.158 | 7,717 |
-| Stock | 12.2 | 21.6 | 117,681 | 3.167 | 7,725 |
-| Direct length | 12.3 | 21.7 | 117,630 | 3.028 | 7,714 |
-| Per key | 10.9 | 21.6 | 52,499 | 2.260 | 5,563 |
-| String guard | 11.1 | 21.7 | 52,508 | 2.141 | 5,563 |
-| Inferred | 10.9 | 21.6 | 52,433 | 2.138 | 5,563 |
+| No inference | 10.8 | 20.8 | 117,681 | 3.140 | 7,728 |
+| Stock | 11.5 | 21.7 | 117,681 | 3.139 | 7,722 |
+| Direct length | 11.0 | 21.7 | 117,630 | 3.021 | 7,717 |
+| Per key | 10.4 | 21.7 | 52,499 | 2.250 | 5,563 |
+| String guard | 10.4 | 21.7 | 52,508 | 2.143 | 5,563 |
+| Inferred | 10.3 | 21.7 | 52,433 | 2.124 | 5,563 |
 
 The compiler uses the same advanced optimization level in every row.
 Compile time is the median of five new processes. Peak RSS comes from a
@@ -108,20 +108,20 @@ finds 12 true results across 24 nodes.
 
 | Variant | Compile (ms) | Peak RSS (MiB) | JS (bytes) | Node (ms per 2,000 calls) | Heap growth (bytes/call) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| No inference | 10.8 | 21.1 | 122,842 | 5.413 | 1,911 |
-| Stock | 15.3 | 23.6 | 122,842 | 5.255 | 1,907 |
-| Inferred | 15.2 | 23.6 | 122,842 | 5.257 | 1,913 |
+| No inference | 10.9 | 21.1 | 122,842 | 5.377 | 1,906 |
+| Stock | 11.8 | 22.0 | 122,842 | 5.294 | 1,909 |
+| Inferred | 11.9 | 22.0 | 122,842 | 5.265 | 1,905 |
 
 All three visitor builds emitted byte-identical JavaScript. Inference
-with optimizations disabled added 4.5 ms and 2.5 MiB on the visitor and
-1.5 ms and 0.8 MiB on the pipeline. A separate `release` build of the
-pipeline took 13.3 ms cold and 3.6 ms warm with nine cache entries and
+with optimizations disabled added 0.9 ms and 0.9 MiB on the visitor and
+0.7 ms and 0.9 MiB on the pipeline. A separate `release` build of the
+pipeline took 12.8 ms cold and 3.7 ms warm with nine cache entries and
 unchanged JS across five reloads.
 
-**Decision.** The pipeline went from 3.167 ms to 2.138 ms per batch. Most
+**Decision.** The pipeline went from 3.139 ms to 2.124 ms per batch. Most
 of that gain appeared with private storage and generic dispatch alone.
 The explicit guard and the inferred version were essentially tied
-(2.141 ms and 2.138 ms). The missing-field diagnostic and removal of the
+(2.143 ms and 2.124 ms). The missing-field diagnostic and removal of the
 payload tests are observable, but these results give no evidence of a
 general runtime gain on the visitor or across module boundaries. Keep
 storage selection and dispatch in each backend. Further expansion of the
@@ -140,10 +140,10 @@ member selections and one reflective call with `javap -c` and `jolt explain`.
 
 | Measurement | Result |
 | --- | --- |
-| Probe wall time, JVM Clojure / Blood Jolt | 426.6 ms / 6.0 ms |
-| Blood Jolt peak RSS, probe / missing-field explanation | 11.1 MiB / 7.0 MiB |
-| Blood Jolt startup for `-e 1`, median of five fresh processes | 3.5 ms |
-| `require` with a fresh JBC1 cache / median of five hits | 7.4 ms / 4.1 ms |
+| Probe wall time, JVM Clojure / Blood Jolt | 416.2 ms / 5.3 ms |
+| Blood Jolt peak RSS, probe / missing-field explanation | 11.0 MiB / 7.3 MiB |
+| Blood Jolt startup for `-e 1`, median of five fresh processes | 3.8 ms |
+| `require` with a fresh JBC1 cache / median of five hits | 8.6 ms / 4.4 ms |
 | Cold `require` peak RSS | 11.8 MiB |
 | [Signature resolver source](../../blood-jolt/src/comp/jvm_signatures.blood) | 92,947 bytes |
 
@@ -165,7 +165,7 @@ The harness runs a checked `sum-n` twice for 50,000 iterations each,
 then calls it with `{:n "bad"}`. Both Tier 2 and `--no-tier2` print
 `[4100000 :rejected]`. With `JOLT_TIER2_THRESHOLD=1`, statistics showed
 two promotions, two entries, 699,916 steps and two Katamari keyword
-guards. Wall times were 216.2 ms with Tier 2 and 214.0 ms without it.
+guards. Wall times were 10.0 ms with Tier 2 and 6.7 ms without it.
 The counters establish execution of compiled code. This workload shows
 no speedup.
 
@@ -173,3 +173,47 @@ The public Var still validates live signatures. Tier 2 uses guarded
 keyword facts with deoptimization snapshots. Multi-value unboxed
 calling conventions and bounds-check elimination across a Blood Jolt
 helper call remain follow-up experiments.
+
+## Measuring compilation on larger projects
+
+The [OSS suite](../../light-cljs/benchmarks/oss-apps/README.md) stages pinned
+Logseq, Athens Research and Calva releases. Its leaf edits change real source
+strings. The [Blood gate](../blood-gate/README.md) covers cold and warm loads,
+reloads and watch events. Keep each revision's cache separate and alternate
+the launch order when comparing binaries.
+
+For a smaller experiment without external projects, generate an unannotated
+workload from the repository root. The missing-key warnings on this workload
+exercise both inference and output caching.
+
+```sh
+(
+  set -eu
+  light="$PWD/light-cljs/target/light-cljs"
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  bb light-cljs/benchmarks/generated-project/generate.bb "$work/app" --seed 42 --lines 200k
+  cd "$work/app"
+  expected=$(bb oracle.bb 42 3)
+  for phase in cold prime warm; do
+    rm -rf out/light
+    if [ "$phase" = cold ]; then
+      set -- --no-cache
+    else
+      set -- --cache-dir "$work/cache"
+    fi
+    "$light" release bench --jobs 1 --stats "$@" 2> "$phase.log"
+    test "$(node run-light.mjs 42 3)" = "$expected"
+    sed '/^light-cljs-stats/,$d' "$phase.log" | grep -E '^WARNING |^  ' > "$phase.warnings"
+    grep -E '^time\.(wall|prepare-application)-ms|^cache\.output\.reused' "$phase.log"
+  done
+  cmp cold.warnings warm.warnings
+  grep -q '^cache\.output\.reused 1$' warm.log
+)
+```
+
+The cold build runs analysis, preparation and emission. The prime build
+populates a fresh cache. The unchanged build should replay the same warnings
+and report zero time in application preparation. The
+[CLI smoke test](../../ci/katamari-smoke.sh) also checks that correcting a
+missing field invalidates the warning and updates the emitted program.
