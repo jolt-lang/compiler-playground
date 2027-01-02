@@ -2186,7 +2186,55 @@ test "jolt_cli_e2e_opt_summaries_parity_flags_sidecar_and_bundle" {
         assert_msg(exam_on < exam_off, "expected opt_examined_bodies ($exam_on) < disabled ($exam_off)")
         assert_msg(e_on.contains("bodies(vm_decoded=") && e_on.contains("summary(hits="), "missing opt stats summary counters in '$e_on'")
 
-        // 4. Bundle packages indexed JOS1 summary slices and `compile --bundle` uses them!
+        // 4. An ordinary run defers JOS1. A subsequent compile consumes the
+        // existing JBC1 and builds the same summaries without recompiling.
+        let lazy_dir = std.path.join(tmp.path(), "lazy")
+        let lazy_cfg = mk_env_cfg(lazy_dir, true, false, true)
+        let (cr, out_r, err_r) = run_captured(
+            ["--no-deps", "--source-paths", src_dir.clone(), "run", "-m", "csum.main"],
+            tmp.path(), lazy_cfg, ""
+        )
+        assert_msg(cr == 0 && out_r == o0, "ordinary run failed: $err_r")
+        assert count_files_with_ext_recursive(lazy_dir, ".jbc1") == 2u64
+        assert count_files_with_ext_recursive(lazy_dir, ".jos1") == 0u64
+        for flag in ["--no-summary", "--stats", "--summary"] {
+            let (rc, out, stats) = run_captured(
+                ["--no-deps", "--source-paths", src_dir.clone(), "compile", flag.clone(), "-m", "csum.main"],
+                tmp.path(), lazy_cfg, ""
+            )
+            assert_msg(rc == 0 && out == o0, "compile $flag after run: $stats")
+            assert_msg(extract_profile_u64(stats, "cache_hits") == .Some(2u64), "compile $flag cache: $stats")
+            if flag == "--no-summary" {
+                assert count_files_with_ext_recursive(lazy_dir, ".jos1") == 0u64
+            } else {
+                assert count_files_with_ext_recursive(lazy_dir, ".jos1") == 2u64
+                assert_msg(extract_profile_u64(stats, "summary_hits") == .Some(hits_on), "summary use: $stats")
+                assert_msg(extract_profile_u64(stats, "summary_bytes") == .Some(sbytes_on), "summary bytes: $stats")
+            }
+        }
+
+        // An explicit environment request also applies to run. Flags win.
+        let env_dir = std.path.join(tmp.path(), "requested")
+        let env_res = try std.sys.EnvMap.from([
+            ("JOLT_OPT_SUMMARIES", "1"), ("JOLT_AOT_CACHE", "1"), ("JOLT_CACHE_DIR", env_dir.clone())
+        ])
+        if env_res is .Ok(env_map) {
+            provide { std.sys.Env.Fixed(move env_map) } {
+                let requested = jolt.jolt_cli.CliEnvConfig.from_env()
+                for (flag, count) in [("--no-summary", 0u64), ("--stats", 2u64)] {
+                    let (rc, out, err) = run_captured(
+                        ["--no-deps", "--source-paths", src_dir.clone(), "run", flag.clone(), "-m", "csum.main"],
+                        tmp.path(), requested, ""
+                    )
+                    assert_msg(rc == 0 && out == o0, "run $flag with JOLT_OPT_SUMMARIES=1: $err")
+                    assert count_files_with_ext_recursive(env_dir, ".jos1") == count
+                }
+            }
+        } else {
+            assert_msg(false, "Could not construct JOLT_OPT_SUMMARIES test environment")
+        }
+
+        // 5. Bundle packages indexed JOS1 summary slices and `compile --bundle` uses them!
         let bpath = std.path.join(tmp.path(), "csum.jbl1")
         let bcfg = mk_env_cfg(std.path.join(tmp.path(), "bcache"), false, false, false)
         let (cb, _ob, eb) = run_captured(
@@ -2211,7 +2259,7 @@ test "jolt_cli_e2e_opt_summaries_parity_flags_sidecar_and_bundle" {
         assert_msg((extract_profile_u64(ebr, "summary_bytes") ?? 0u64) > 0u64, "expected bundle summary bytes in '$ebr'")
         assert_msg((extract_profile_u64(ebr, "opt_examined_bodies") ?? 999u64) == exam_on, "expected bundle examined bodies == sidecar examined bodies")
 
-        // 5. S5: --no-summary and JOLT_OPT_SUMMARIES=0 disable summary generation in `jolt bundle`.
+        // 6. S5: --no-summary and JOLT_OPT_SUMMARIES=0 disable summary generation in `jolt bundle`.
         let bpath_nosum = std.path.join(tmp.path(), "csum_nosum.jbl1")
         let (cbn, _obn, ebn) = run_captured(
             ["--no-deps", "--no-summary", "--source-paths", src_dir.clone(), "bundle", "--stats", "-o", bpath_nosum, "-m", "csum.main"],
@@ -2234,6 +2282,54 @@ test "jolt_cli_e2e_opt_summaries_parity_flags_sidecar_and_bundle" {
         assert_msg(cbe == 0, "bundle JOLT_OPT_SUMMARIES=0 failed: '$ebe'")
         assert_msg(ebe.contains("compiled=2") && ebe.contains("summaries=0") && ebe.contains("summary_bytes=0"), "expected env0 sealed bundle with 0 summaries in '$ebe'")
 
+        tmp.close()?
+    }
+    } }
+}
+
+test "jolt_cli_e2e_cached_helpers_preserve_apply_mutation_checks" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_mutator_")?
+        let src = std.path.join(tmp.path(), "src")
+        assert (try std.sys.Fs.make_dir_all(src)).is_ok()
+        // The qualified call sees early through an otherwise unchanged bridge.
+        write_text_checked(std.path.join(src, "bridge.clj"), "(ns bridge (:require [early]))")
+        write_text_checked(std.path.join(src, "wrapper.clj"), """
+            (ns wrapper (:require [bridge]))
+            (defn change! [] (early/change!))
+            (defn -main [] (println "ready"))
+            """)
+        write_text_checked(std.path.join(src, "client.clj"), """
+            (ns client (:require [wrapper :as w] [katamari.types :as t]))
+            (defmacro checked [v] (list 'katamari.types/check :int v))
+            (defn -main [] (apply w/change! []) (prn (checked (first [1]))))
+            """)
+        let early = std.path.join(src, "early.clj")
+        for (kind, body) in [
+            ("specific", "(alter-var-root #'clojure.core/first (constantly identity))"),
+            ("dynamic", "(resolve 'first)")
+        ] {
+            let cfg = mk_env_cfg(std.path.join(tmp.path(), kind), true, false, true)
+            // Only change early's effect. Its name and signature stay the same.
+            write_text_checked(early, "(ns early) (defn change! [] nil)")
+            let (code, out, err) = run_captured(
+                ["--no-deps", "--source-paths", src.clone(), "-m", "client"], tmp.path(), cfg, ""
+            )
+            assert_msg(code == 0 && out == "1\n", "initial helper: $out $err")
+            write_text_checked(early, "(ns early) (defn change! [] $body)")
+            for hits in [0u64, 3u64] {
+                let (rc, output, stats) = run_captured(
+                    ["--no-deps", "--source-paths", src.clone(), "-m", "wrapper"], tmp.path(), cfg, ""
+                )
+                assert_msg(rc == 0 && output == "ready\n" && extract_profile_u64(stats, "cache_hits") == .Some(hits),
+                    "$kind expected $hits hits: $output $stats")
+                let (bad, value, diag) = run_captured(
+                    ["--no-deps", "--source-paths", src.clone(), "-m", "client"], tmp.path(), cfg, ""
+                )
+                assert_msg(bad != 0 && diag.contains("katamari.types/check failed"), "$kind helper: $value $diag")
+            }
+        }
         tmp.close()?
     }
     } }

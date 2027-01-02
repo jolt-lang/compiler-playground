@@ -7817,6 +7817,81 @@ priv struct MapCallSites {
     has_keyword_call: bool = false
 }
 
+// Own only the bytes for this definition. The file can change or go away,
+// and the loader releases both the parser tree and its GC roots after load.
+pub struct FnSnapshot {
+    source: str
+    sites: MapCallSites
+}
+
+priv fn snapshot_sites(
+    mut sites: MapCallSites,
+    symbols: jolt.vm.intern.SymSpellingTable,
+    source: str,
+    tree: katamari.syntax.SyntaxTree,
+    id: katamari.syntax.NodeId
+) -> bool {
+    match tree.nodes[id.index].kind {
+        .Nil | .Boolean(_) | .Number(_) | .String(_) | .Character(_) | .Symbol | .Keyword { auto_resolve: false } => true
+        .Prefix { kind: .Deref, form } => {
+            // The reader expands @x to (clojure.core/deref x). The
+            // qualified head cannot refer to a function in this namespace.
+            snapshot_sites(mut sites, symbols, source, tree, form)
+        }
+        .Collection { kind, children } => {
+            let items = tree.child_slice(children)
+            // A hashed map or set may visit calls in a different order.
+            // Keep the original traversal when that order matters.
+            if kind == .AnonymousFn || (sites.track_heads && (kind == .Set || (kind == .Map && items.len() > 2 * jolt.vm.heap.ARRAY_MAP_THRESHOLD))) {
+                return false
+            }
+            if kind == .Map { sites.has_map_literal = true }
+            if kind == .List && !items.is_empty() {
+                if tree.nodes[items[0].index].kind is .Symbol {
+                    let span = tree.nodes[items[0].index].span
+                    let head: view str = source[span.start..span.end]
+                    if head == "quote" { return false }
+                    if sites.track_heads {
+                        let .Some(sid) = symbols.lookup_literal(head) else { return false }
+                        sites.heads.push(sid)
+                    }
+                    if items.len() == 3 && tree.nodes[items[2].index].kind is .Keyword { .. }
+                        && tree.nodes[items[1].index].kind is .Symbol && (head == "get" || head == "clojure.core/get") {
+                        sites.has_keyword_call = true
+                    }
+                } else if items.len() == 2 && tree.nodes[items[0].index].kind is .Keyword { .. }
+                    && tree.nodes[items[1].index].kind is .Symbol {
+                    sites.has_keyword_call = true
+                }
+            }
+            for child in items {
+                if !snapshot_sites(mut sites, symbols, source, tree, child) { return false }
+            }
+            true
+        }
+        // Metadata, reader conditionals, tagged data, auto-resolved
+        // keywords, syntax-quote and gensyms need the original context.
+        _ => false
+    }
+}
+
+pub fn snapshot_defn(
+    vm: jolt.vm.eval.Vm, ns_name: str, source: str,
+    tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId
+) -> Option<FnSnapshot> {
+    let .Collection { kind: .List, children } = tree.nodes[id.index].kind else { return .None }
+    let items = tree.child_slice(children)
+    if items.len() < 3 || !(tree.nodes[items[0].index].kind is .Symbol) { return .None }
+    let head_span = tree.nodes[items[0].index].span
+    let head: view str = source[head_span.start..head_span.end]
+    if head != "defn" && head != "defn-" && head != "clojure.core/defn" && head != "clojure.core/defn-" { return .None }
+    if ns_name.starts_with("clojure.") { return .None }
+    let sites = MapCallSites { track_heads: vm.load_state.katamari_kw_reader_namespaces.contains(ns_name) }
+    if !snapshot_sites(mut sites, vm.heap.intern.sym_spellings, source, tree, id) { return .None }
+    let span = tree.nodes[id.index].span
+    .Some(FnSnapshot { source: source[span.start..span.end].clone(), sites })
+}
+
 // Retain replayable source for functions defined before the first checked
 // form. Append into one buffer, including non-location metadata at every
 // level. Quoted data uses the ordinary reader/printer rules.
@@ -8340,6 +8415,7 @@ priv struct ReplayContext {
 @derive(Eq)
 priv enum ReplayStep {
     Analyze(str)
+    Deferred(str)
     Redefined(str, Option<str>)
 }
 
@@ -8379,11 +8455,25 @@ priv fn replay_context(st: KatamariCheckState) -> ReplayContext {
     }
 }
 
+priv fn replay_source(saved: jolt.vm.load_state.KatamariFnSource) -> ReplayStep {
+    if saved.deferred { .Deferred(saved.source.clone()) } else { .Analyze(saved.source.clone()) }
+}
+
 priv fn replay_step(mut st: KatamariCheckState, step: ReplayStep, file: str) {
     match step {
         .Redefined(fq, local) => {
             let _ = st.redefined_vars.insert(fq.clone())
             if local is .Some(nm) { let _ = st.redefined_vars.insert(nm.clone()) }
+        }
+        .Deferred(raw) => {
+            // Normalize lazily, after the unchanged replay prefix has been
+            // skipped. Use a short-lived reader so inference cannot mutate
+            // the live heap or retain pointers into it.
+            let heap = jolt.vm.heap.Heap.new()
+            let ctx = jolt.comp.form.ReadContext.with_ns(st.current_ns)
+            let .Ok(.Some(form)) = jolt.comp.form.read_one_form(mut heap, mut ctx, raw) else { return }
+            let sites = MapCallSites {}
+            replay_step(mut st, .Analyze(pr_str_with_expr_meta(heap, form, mut sites)), file)
         }
         .Analyze(fsrc) => {
             let features = katamari.syntax.Features.Pair { first: "clj", second: "cljs" }
@@ -8681,7 +8771,7 @@ priv fn make_seeded_state(mut vm: jolt.vm.eval.Vm, ns_name: str, file: str) -> K
         if !rv_ok {
             steps.push(.Redefined(fk.clone(), if fns == ns_name { .Some(move fnm) } else { .None }))
         } else if fns == ns_name {
-            steps.push(.Analyze(saved.source.clone()))
+            steps.push(replay_source(saved))
         }
     }
     let _ = replay_definitions(mut vm.load_state.katamari_replay, mut st, move steps, file)
@@ -8821,11 +8911,11 @@ priv fn observe_unsigned_calls(
     st.seeding_replay = true
     for fq in refs {
         if vm.load_state.katamari_fn_sources.get_view(fq) is .Some(saved) {
-            replay_step(mut st, .Analyze(saved.source.clone()), file)
+            replay_step(mut st, replay_source(saved), file)
         }
     }
     st.seeding_replay = false
-    replay_step(mut st, .Analyze(current.source.clone()), file)
+    replay_step(mut st, replay_source(current), file)
     publish_call_kw_hints(mut vm, st)
 }
 
@@ -9182,6 +9272,16 @@ pub fn check_and_transform_top_level_form(
     file: str,
     form: jolt.vm.value.JVal
 ) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> {
+    check_and_transform_source_form(mut vm, ns_name, file, form, .None)
+}
+
+pub fn check_and_transform_source_form(
+    mut vm: jolt.vm.eval.Vm,
+    ns_name: str,
+    file: str,
+    form: jolt.vm.value.JVal,
+    move snapshot: Option<FnSnapshot>
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> {
     // Sync compile-time schema cache with live runtime schema-epoch and registry* contents (`B5`/`R14-F8`).
     let cur_epoch = live_schema_epoch(vm)
     if cur_epoch != vm.load_state.katamari_schema_epoch {
@@ -9265,13 +9365,23 @@ pub fn check_and_transform_top_level_form(
                         .Some(vid) => jolt.vm.var_ns.var_root_version(vm.env, vid) + 1u64
                         .None => 2u64
                     }
-                    sites.track_heads = vm.load_state.katamari_kw_reader_namespaces.contains(ns_name)
-                    let fsrc = pr_str_with_expr_meta(vm.heap, form, mut sites)
+                    let deferred = snapshot.is_some()
+                    let fsrc = match move snapshot {
+                        .Some(snap) => {
+                            sites = move snap.sites
+                            move snap.source
+                        }
+                        .None => {
+                            sites.track_heads = vm.load_state.katamari_kw_reader_namespaces.contains(ns_name)
+                            pr_str_with_expr_meta(vm.heap, form, mut sites)
+                        }
+                    }
                     if sites.has_keyword_call && !sites.track_heads {
                         let _ = vm.load_state.katamari_kw_reader_namespaces.insert(ns_name.clone())
                     }
                     vm.load_state.katamari_fn_sources.insert(fq.clone(), jolt.vm.load_state.KatamariFnSource {
                         source: move fsrc
+                        deferred
                         root_version: exp_rv
                         has_map_literal: sites.has_map_literal
                         has_keyword_call: sites.has_keyword_call

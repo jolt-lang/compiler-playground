@@ -164,6 +164,7 @@ pub struct Loader {
     pub captured_bundle_seen: Set<str>
     pub opt_summaries_enabled: bool = true
     pub write_opt_summaries: bool = true
+    pub backfill_opt_summaries: bool = false
 }
 
 priv fn default_builtin_namespaces() -> Set<str> {
@@ -808,30 +809,6 @@ priv fn current_warn_on_reflection(vm: jolt.vm.eval.Vm) -> jolt.vm.value.JVal {
     jolt.vm.value.JVal.false_val()
 }
 
-priv fn is_set_warn_on_reflection_literal(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> bool {
-    if !jolt.comp.form.is_list(heap, form) { return true }
-    let items = jolt.comp.form.seq_items(heap, form)
-    if items.len() < 3 { return false }
-    let rhs = items[2]
-    rhs.is_nil() || rhs.is_bool()
-}
-
-priv fn is_set_warn_on_reflection_form(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> bool {
-    if !jolt.comp.form.is_list(heap, form) { return false }
-    let items = jolt.comp.form.seq_items(heap, form)
-    if items.len() < 3 { return false }
-    if !is_bare_sym(heap, items[0], "set!") { return false }
-    if jolt.comp.form.symbol_parts(heap, items[1]) is .Some((ns_o, nm)) {
-        if nm == "*warn-on-reflection*" {
-            return match ns_o {
-                .None => true
-                .Some(n) => n == "clojure.core"
-            }
-        }
-    }
-    false
-}
-
 priv fn record_cached_reflection_findings(
     mut st: EvalFrameState,
     findings: [jolt.comp.jvm_signatures.ReflectionFinding]
@@ -1269,41 +1246,27 @@ priv fn eval_runtime_form_jval(
         }
     }
 
-    let pid_res = jolt.comp.compiler.compile_form_to_proto_full(
+    let pid_res = jolt.comp.compiler.compile_loader_form(
         mut vm,
         st.cur_ns,
         form,
-        "__loader_eval__",
         st.file,
         jolt.vm.value.is_truthy(st.warn_on_reflection),
         st.warn_override
     ) { mut vm2, hid, hargs =>
         host_dispatch_gc(mut vm2, false, hid, hargs)
     }
-    let pid = match move pid_res {
-        .Ok((p, findings)) => {
+    let (pid, write) = match move pid_res {
+        .Ok((p, findings, effect)) => {
             record_cached_reflection_findings(mut st, findings.view_of())
-            p
+            (p, effect)
         }
         .Err(d) => {
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message, jolt.vm.value.JVal.nil()))
         }
     }
-    let prev_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
-    let prev_warn_sets = vm.env.warn_on_reflection_set_count
-    let exec_res = exec_init_proto(mut loader, mut vm, pid, st.cur_ns_id, st.file, mut st.warn_on_reflection, host_dispatch_gc)
-    let next_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
-    let warn_changed = vm.env.warn_on_reflection_set_count != prev_warn_sets || next_warn != prev_warn
-    if is_set_warn_on_reflection_form(vm.heap, form) {
-        if !is_set_warn_on_reflection_literal(vm.heap, form) {
-            st.cacheable = false
-        }
-        st.warn_override = if next_warn { .ForcedOn } else { .ForcedOff }
-    } else if form_contains_set_warn_on_reflection(vm.heap, form) || warn_changed {
-        st.cacheable = false
-        st.warn_override = if next_warn { .ForcedOn } else { .ForcedOff }
-    }
+    let exec_res = exec_source_init(mut loader, mut vm, mut st, pid, write, host_dispatch_gc)
     jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
     exec_res
 }
@@ -1652,46 +1615,90 @@ priv fn ns_has_any_macro(vm: jolt.vm.eval.Vm, ns_name: str) -> bool {
     false
 }
 
-priv fn form_contains_set_warn_on_reflection(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> bool {
-    if is_set_warn_on_reflection_form(heap, form) {
-        return true
+// A checked caller may arrive long after its helpers were compiled. Keep
+// the effects with the defining namespace, including transitive wrappers.
+priv fn namespace_mutations(st: jolt.vm.load_state.VmLoadState, ns_name: str) -> Vec<(str, Vec<str>)> {
+    if st.katamari_all_mutator_fns.is_empty() && st.katamari_var_mutator_fns.is_empty() { return [] }
+    let prefix = "$ns_name/"
+    let names: Vec<str> = []
+    for k in st.katamari_all_mutator_fns.items_view() {
+        if k.starts_with(prefix) { names.push(k.clone()) }
     }
-    if jolt.comp.form.is_list(heap, form) {
-        let items = jolt.comp.form.seq_items(heap, form)
-        if !items.is_empty() && is_bare_sym(heap, items[0], "quote") {
-            return false
-        }
-        for it in items {
-            if form_contains_set_warn_on_reflection(heap, it) { return true }
-        }
-        return false
+    for k in st.katamari_var_mutator_fns.keys_view() {
+        if k.starts_with(prefix) && !st.katamari_all_mutator_fns.contains(k) { names.push(k.clone()) }
     }
-    if jolt.comp.form.is_vector(heap, form) || jolt.comp.form.is_set(heap, form) {
-        for it in jolt.comp.form.seq_items(heap, form) {
-            if form_contains_set_warn_on_reflection(heap, it) { return true }
+    names.sort()
+    let effects: Vec<(str, Vec<str>)> = []
+    for k in names {
+        let targets: Vec<str> = []
+        if !st.katamari_all_mutator_fns.contains(k) && st.katamari_var_mutator_fns.get_view(k) is .Some(vs) {
+            for target in vs { targets.push(target.clone()) }
+            targets.sort()
         }
-        return false
+        effects.push((k.clone(), move targets))
     }
-    if jolt.comp.form.is_map(heap, form) {
-        for pair in jolt.vm.ops.map_entries_raw(heap, form) {
-            if form_contains_set_warn_on_reflection(heap, pair.0)
-                || form_contains_set_warn_on_reflection(heap, pair.1)
-            {
-                return true
+    move effects
+}
+
+priv fn merge_namespace_mutations(mut st: jolt.vm.load_state.VmLoadState, effects: [(str, Vec<str>)]) {
+    for (helper, targets) in effects {
+        if targets.is_empty() {
+            let _ = st.katamari_all_mutator_fns.insert(helper.clone())
+        } else {
+            let existing = st.katamari_var_mutator_fns.remove(helper) ?? []
+            for target in targets {
+                if !existing.contains(target) { existing.push(target.clone()) }
             }
+            st.katamari_var_mutator_fns.insert(helper.clone(), move existing)
         }
     }
-    false
+}
+
+// A qualified call may refer to a helper loaded by an intermediate
+// require. Propagate just its effects, without invalidating downstream
+// callers for unrelated changes to an intermediate namespace's macros.
+priv fn record_mutation_fingerprint(mut st: jolt.vm.load_state.VmLoadState, spec: jolt.comp.cache.CachedNsSpec) -> u64 {
+    if spec.mutations.is_empty() && st.mutation_fingerprints.is_empty() { return 0 }
+    let h: u64 = 14695981039346656037u64
+    let found = !spec.mutations.is_empty()
+    for req in spec.r#requires {
+        if should_load_require(req) && st.mutation_fingerprints.lookup(req.ns_name) is .Some(dep) {
+            found = true
+            h = fnv_mix_str(h, req.ns_name)
+            h = fnv_mix_u64(h, dep)
+        }
+    }
+    if !found {
+        let _ = st.mutation_fingerprints.remove(spec.name)
+        return 0
+    }
+    // A changed effect must invalidate callers even if arity and tags
+    // stayed the same. Frame variable-length names to keep them distinct.
+    for (helper, targets) in spec.mutations {
+        h = fnv_mix_str(h, "mutator")
+        h = fnv_mix_u64(h, helper.len())
+        h = fnv_mix_str(h, helper)
+        h = fnv_mix_u64(h, targets.len())
+        for target in targets {
+            h = fnv_mix_u64(h, target.len())
+            h = fnv_mix_str(h, target)
+        }
+    }
+    if h == 0 { h = 1 }
+    st.mutation_fingerprints.insert(spec.name.clone(), h)
+    h
 }
 
 priv fn compute_ns_macro_fingerprint(
-    vm: jolt.vm.eval.Vm,
+    mut vm: jolt.vm.eval.Vm,
     ns_name: str,
     source_hash: u64,
     dep_macro_hash: u64,
     dep_source_hash: u64,
-    has_defmacro: bool
+    spec: jolt.comp.cache.CachedNsSpec
 ) -> u64 {
+    let has_defmacro = spec.has_defmacro
+    let effects = record_mutation_fingerprint(mut vm.load_state, spec)
     let macro_names: Vec<str> = []
     let tagged_vars: Vec<str> = []
     let iface_entries: Vec<str> = []
@@ -1795,7 +1802,7 @@ priv fn compute_ns_macro_fingerprint(
             }
         }
     }
-    if !has_defmacro && macro_names.is_empty() && !has_katamari && tagged_vars.is_empty() && iface_entries.is_empty() {
+    if !has_defmacro && macro_names.is_empty() && !has_katamari && tagged_vars.is_empty() && iface_entries.is_empty() && effects == 0 {
         return 1u64
     }
     macro_names.sort()
@@ -1815,6 +1822,7 @@ priv fn compute_ns_macro_fingerprint(
         h = fnv_mix_str(h, "katamari")
         h = fnv_mix_u64(h, source_hash)
     }
+    if effects != 0 { h = fnv_mix_u64(h, effects) }
     for tv in tagged_vars {
         h = fnv_mix_str(h, tv)
     }
@@ -3273,7 +3281,8 @@ priv fn eval_string_in_ns(
         }
         let form_roots = jolt.vm.heap.root_mark(vm.heap)
         jolt.vm.heap.push_root(mut vm.heap, rr.forms[0])
-        let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded_set, host_dispatch_gc)
+        let snapshot = jolt.comp.katamari_check.snapshot_defn(vm, st.cur_ns, source, tree, root_id)
+        let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], move snapshot, mut reloaded_set, host_dispatch_gc)
         jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
         last_v = ev_res?
         let lv_rm = jolt.vm.heap.root_mark(vm.heap)
@@ -3540,11 +3549,33 @@ priv fn exec_init_proto(
     exec_res
 }
 
+priv fn exec_source_init(
+    mut loader: Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut st: EvalFrameState,
+    pid: u32,
+    write: jolt.comp.compiler.ReflectionWrite,
+    host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // Keep the runtime counter for indirect writes (including a call
+    // setting the same value as the inherited binding).
+    let prev_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
+    let prev_sets = vm.env.warn_on_reflection_set_count
+    let res = exec_init_proto(mut loader, mut vm, pid, st.cur_ns_id, st.file, mut st.warn_on_reflection, host_dispatch_gc)
+    let next_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
+    if write != .None || vm.env.warn_on_reflection_set_count != prev_sets || next_warn != prev_warn {
+        if write != .Literal { st.cacheable = false }
+        st.warn_override = if next_warn { .ForcedOn } else { .ForcedOff }
+    }
+    res
+}
+
 priv fn eval_top_level_form(
     mut loader: Loader,
     mut vm: jolt.vm.eval.Vm,
     mut st: EvalFrameState,
     form_in: jolt.vm.value.JVal,
+    move snapshot: Option<jolt.comp.katamari_check.FnSnapshot>,
     mut reloaded_set: Set<str>,
     host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
@@ -3588,7 +3619,7 @@ priv fn eval_top_level_form(
     if jolt.comp.katamari_check.form_touches_katamari(vm.env, vm.heap, st.cur_ns, form_cur, vm.load_state) {
         st.cacheable = false
     }
-    let form_checked = match jolt.comp.katamari_check.check_and_transform_top_level_form(mut vm, st.cur_ns, st.file, form_cur) {
+    let form_checked = match jolt.comp.katamari_check.check_and_transform_source_form(mut vm, st.cur_ns, st.file, form_cur, move snapshot) {
         .Ok(fc) => fc
         .Err(kd) => {
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -3604,7 +3635,7 @@ priv fn eval_top_level_form(
             let items = jolt.comp.form.seq_items(vm.heap, form_cur)
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
-                match eval_top_level_form(mut loader, mut vm, mut st, items[i], mut reloaded_set, host_dispatch_gc) {
+                match eval_top_level_form(mut loader, mut vm, mut st, items[i], .None, mut reloaded_set, host_dispatch_gc) {
                     .Ok(v) => last_v = v
                     .Err(d) => {
                         jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -3656,7 +3687,7 @@ priv fn eval_top_level_form(
                 let items = jolt.comp.form.seq_items(vm.heap, form)
                 let last_v = jolt.vm.value.JVal.nil()
                 for i in 1..items.len() {
-                    match eval_top_level_form(mut loader, mut vm, mut st, items[i], mut reloaded_set, host_dispatch_gc) {
+                    match eval_top_level_form(mut loader, mut vm, mut st, items[i], .None, mut reloaded_set, host_dispatch_gc) {
                         .Ok(v) => last_v = v
                         .Err(d) => {
                             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -3686,11 +3717,10 @@ priv fn eval_top_level_form(
     // 5. Compile to FnProto and execute on VM.
     vm.load_state.last_compile_touched_katamari = false
     let t_comp = std.perf.now_ns()
-    let pid_res = jolt.comp.compiler.compile_form_to_proto_full(
+    let pid_res = jolt.comp.compiler.compile_loader_form(
         mut vm,
         st.cur_ns,
         form,
-        "__loader_eval__",
         st.file,
         jolt.vm.value.is_truthy(st.warn_on_reflection),
         st.warn_override
@@ -3700,10 +3730,10 @@ priv fn eval_top_level_form(
     if vm.load_state.last_compile_touched_katamari {
         st.cacheable = false
     }
-    let pid = match move pid_res {
-        .Ok((p, findings)) => {
+    let (pid, write) = match move pid_res {
+        .Ok((p, findings, effect)) => {
             record_cached_reflection_findings(mut st, findings.view_of())
-            p
+            (p, effect)
         }
         .Err(d) => {
             loader.stats.compile_ns += (std.perf.now_ns() - t_comp)
@@ -3718,25 +3748,11 @@ priv fn eval_top_level_form(
     st.entry_proto_ids.push(pid)
     st.forms_evaled += 1
 
-    let cur_ns_id = st.cur_ns_id
     if !st.init_recorded && !st.target_ns.is_empty() {
         vm.load_state.record_init(st.target_ns, st.origin)
         st.init_recorded = true
     }
-    let prev_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
-    let prev_warn_sets = vm.env.warn_on_reflection_set_count
-    let exec_res = exec_init_proto(mut loader, mut vm, pid, cur_ns_id, st.file, mut st.warn_on_reflection, host_dispatch_gc)
-    let next_warn = jolt.vm.value.is_truthy(st.warn_on_reflection)
-    let warn_changed = vm.env.warn_on_reflection_set_count != prev_warn_sets || next_warn != prev_warn
-    if is_set_warn_on_reflection_form(vm.heap, form) {
-        if !is_set_warn_on_reflection_literal(vm.heap, form) {
-            st.cacheable = false
-        }
-        st.warn_override = if next_warn { .ForcedOn } else { .ForcedOff }
-    } else if form_contains_set_warn_on_reflection(vm.heap, form) || warn_changed {
-        st.cacheable = false
-        st.warn_override = if next_warn { .ForcedOn } else { .ForcedOff }
-    }
+    let exec_res = exec_source_init(mut loader, mut vm, mut st, pid, write, host_dispatch_gc)
     let out = match exec_res {
         .Ok(v) => .Ok(v)
         .Err(exc) => .Err(mk_diag_from_form(vm.heap, form, st.file, jolt.vm.eval.throwable_message(vm.heap, exc)))
@@ -3806,9 +3822,6 @@ priv fn flush_pending(mut loader: Loader) needs { std.sys.Fs } {
     loader.stats.write_cache_ns += std.perf.now_ns() - start
 }
 
-// Publish each summary only after its bytecode has been committed. Overlap
-// it with the next distinct namespace's write and the current encoding.
-// Join both writers before any compilation, initialization or cache read.
 priv fn ns_uses_katamari(vm: jolt.vm.eval.Vm, ns_name: str, spec: jolt.comp.cache.CachedNsSpec) -> bool {
     if ns_name == "katamari.types" || ns_name == "katamari.types.malli" {
         return true
@@ -3831,24 +3844,36 @@ priv fn ns_uses_katamari(vm: jolt.vm.eval.Vm, ns_name: str, spec: jolt.comp.cach
     false
 }
 
+priv fn encode_artifacts(
+    vm: jolt.vm.eval.Vm, spec: jolt.comp.cache.CachedNsSpec,
+    entries: [u32], vars: [u32], source_hash: u64, dep_hash: u64,
+    summaries: bool, findings: [jolt.comp.cache.CachedReflectionFinding]
+) -> Result<jolt.comp.cache.EncodedNsWithSummary, str> {
+    if summaries {
+        if findings.is_empty() {
+            return jolt.comp.cache.encode_cached_ns_with_summary(vm, spec, entries, vars, source_hash, dep_hash)
+        }
+        return jolt.comp.cache.encode_cached_ns_with_summary_and_findings(vm, spec, entries, vars, source_hash, dep_hash, findings)
+    }
+    let bytes = if findings.is_empty() {
+        jolt.comp.cache.encode_cached_ns(vm, spec, entries, vars, source_hash, dep_hash)?
+    } else {
+        jolt.comp.cache.encode_cached_ns_with_findings(vm, spec, entries, vars, source_hash, dep_hash, findings)?
+    }
+    .Ok(jolt.comp.cache.EncodedNsWithSummary { artifact_bytes: move bytes, summary_bytes: [] })
+}
+
+// Publish each summary only after its bytecode has been committed. Overlap
+// it with the next distinct namespace's write and the current encoding.
+// Join both writers before any compilation, initialization or cache read.
 priv fn encode_entry(
     mut loader: Loader, vm: jolt.vm.eval.Vm, spec: jolt.comp.cache.CachedNsSpec,
     entries: [u32], vars: [u32], source_hash: u64, dep_hash: u64,
     findings: [jolt.comp.cache.CachedReflectionFinding]
 ) -> Result<jolt.comp.cache.EncodedNsWithSummary, str> needs { std.sys.Fs, std.tasks.Tasks } {
-    if !loader.write_opt_summaries {
-        if findings.is_empty() {
-            let bytes = jolt.comp.cache.encode_cached_ns(vm, spec, entries, vars, source_hash, dep_hash)?
-            return .Ok(jolt.comp.cache.EncodedNsWithSummary { artifact_bytes: move bytes, summary_bytes: [] })
-        }
-        let bytes = jolt.comp.cache.encode_cached_ns_with_findings(vm, spec, entries, vars, source_hash, dep_hash, findings)?
-        return .Ok(jolt.comp.cache.EncodedNsWithSummary { artifact_bytes: move bytes, summary_bytes: [] })
-    }
+    let summaries = loader.write_opt_summaries
     let .Some(prev) = std.mem.replace(mut loader.pending, .None) else {
-        if findings.is_empty() {
-            return jolt.comp.cache.encode_cached_ns_with_summary(vm, spec, entries, vars, source_hash, dep_hash)
-        }
-        return jolt.comp.cache.encode_cached_ns_with_summary_and_findings(vm, spec, entries, vars, source_hash, dep_hash, findings)
+        return encode_artifacts(vm, spec, entries, vars, source_hash, dep_hash, summaries, findings)
     }
     if loader.pending_summary is .Some(w) && w.name == prev.name { flush_sidecar(mut loader) }
     let ready = std.mem.replace(mut loader.pending_summary, .None)
@@ -3862,11 +3887,7 @@ priv fn encode_entry(
                 write_sidecar(cache, w.name, w.source_hash, w.dep_macro_hash, w.encoded.summary_bytes)
             } else { WriteResult.Done }
         }
-        let next = if findings.is_empty() {
-            jolt.comp.cache.encode_cached_ns_with_summary(vm, spec, entries, vars, source_hash, dep_hash)
-        } else {
-            jolt.comp.cache.encode_cached_ns_with_summary_and_findings(vm, spec, entries, vars, source_hash, dep_hash, findings)
-        }
+        let next = encode_artifacts(vm, spec, entries, vars, source_hash, dep_hash, summaries, findings)
         let result = std.tasks.Task.join_ok(move sidecar)
         let commit = std.tasks.Task.join_ok(move writer)
         if ready is .Some(w) { report_write(mut loader, w.name, result) }
@@ -3954,7 +3975,8 @@ priv fn compile_and_exec_tree(
         }
         let form_roots = jolt.vm.heap.root_mark(vm.heap)
         jolt.vm.heap.push_root(mut vm.heap, rr.forms[0])
-        let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded_set, host_dispatch_gc)
+        let snapshot = jolt.comp.katamari_check.snapshot_defn(vm, st.cur_ns, source, tree, root_id)
+        let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], move snapshot, mut reloaded_set, host_dispatch_gc)
         jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
         if ev_res is .Err(d) {
             jolt.vm.heap.pop_roots(mut vm.heap, file_meta_roots)
@@ -3984,7 +4006,8 @@ priv fn compile_and_exec_tree(
     let dep_src_hash = compute_dep_source_hash_full(loader, vm, spec, st.extra_deps.view_of(), st.extra_file_hashes.view_of())
     let my_src_fp = compute_ns_source_fingerprint(ns_name, source_hash, dep_src_hash)
     let dep_macro_hash = compute_dep_macro_hash_full(loader, vm, spec, st.extra_deps.view_of(), st.extra_file_hashes.view_of())
-    let my_fp = compute_ns_macro_fingerprint(vm, ns_name, source_hash, dep_macro_hash, dep_src_hash, spec.has_defmacro)
+    spec.mutations = namespace_mutations(vm.load_state, ns_name)
+    let my_fp = compute_ns_macro_fingerprint(mut vm, ns_name, source_hash, dep_macro_hash, dep_src_hash, spec)
     record_ns_loaded(mut loader, mut vm, ns_name, origin, file, source_hash, my_src_fp, my_fp, dep_macro_hash)
 
     // Persist JBC1 entry (and/or capture bundle artifact) if eligible:
@@ -4084,6 +4107,26 @@ priv fn compile_and_exec_tree(
     .Ok(())
 }
 
+// A run may have populated JBC1 alone. A later summary consumer can use
+// the installed prototypes and original section offsets without re-running init.
+priv fn build_cached_summary(
+    mut loader: Loader, vm: jolt.vm.eval.Vm,
+    entry: jolt.comp.cache.CachedNsEntry, live_ids: [u32]
+) -> Option<jolt.comp.summary.NamespaceSummary> needs { std.sys.Fs } {
+    let local_ids: Map<u32, u32> = Map.new()
+    for i in 0..live_ids.len() { local_ids.insert(live_ids[i], i.to_u32()) }
+    let name = entry.ns_spec.name
+    let .Ok(summary) = jolt.comp.summary.build_namespace_summary(
+        vm, name, entry.source_hash, entry.dep_macro_hash, entry.payload_checksum,
+        live_ids, local_ids, entry.body_spans.view_of()
+    ) else { return .None }
+    let .Ok(bytes) = jolt.comp.summary.encode_namespace_summary(summary) else { return .None }
+    let result = write_sidecar(loader.cache, name, entry.source_hash, entry.dep_macro_hash, bytes.view_of())
+    report_write(mut loader, name, result)
+    summary.encoded_bytes_len = bytes.len()
+    .Some(move summary)
+}
+
 priv fn load_cached_entry_after_deps(
     mut loader: Loader,
     mut vm: jolt.vm.eval.Vm,
@@ -4110,6 +4153,7 @@ priv fn load_cached_entry_after_deps(
     jolt.comp.cache.commit_install_tx(mut vm, move tx)
     // Publish only after namespace wiring commits. Rolled-back prototype
     // IDs may be reused by a fallback source compilation.
+    merge_namespace_mutations(mut vm.load_state, entry.ns_spec.mutations.view_of())
     for (pid, param, kw) in installed_res.entry_kw_hints {
         let hints = vm.load_state.katamari_proto_kw_hints.remove(pid) ?? []
         hints.push(jolt.vm.load_state.EntryKwHint { param_idx: param, kw_id: kw })
@@ -4138,14 +4182,22 @@ priv fn load_cached_entry_after_deps(
     let dep_src_hash = compute_dep_source_hash(loader, vm, entry.ns_spec)
     let my_src_fp = compute_ns_source_fingerprint(ns_name, source_hash, dep_src_hash)
     let my_fp = compute_ns_macro_fingerprint(
-        vm,
+        mut vm,
         ns_name,
         source_hash,
         entry.dep_macro_hash,
         dep_src_hash,
-        entry.ns_spec.has_defmacro
+        entry.ns_spec
     )
     record_ns_loaded(mut loader, mut vm, ns_name, origin, file, source_hash, my_src_fp, my_fp, entry.dep_macro_hash)
+    // A valid JOS1 may describe an older JBC1 at the same cache key.
+    let matching = summary_opt is .Some(s) && s.jbc1_payload_checksum == entry.payload_checksum
+        && s.protos.len() == installed_res.local_to_live_protos.len()
+    if !matching && (origin is .Cache) && loader.backfill_opt_summaries && loader.cache.enabled {
+        let start = std.perf.now_ns()
+        summary_opt = build_cached_summary(mut loader, vm, entry, installed_res.local_to_live_protos.view_of())
+        loader.stats.write_cache_ns += std.perf.now_ns() - start
+    }
     if move summary_opt is .Some(ns_summary) {
         let sbytes = ns_summary.encoded_bytes_len
         if vm.load_state.register_ns_summary(
@@ -4522,10 +4574,20 @@ priv fn load_ns_internal(
         let _ = reloaded_set.insert(ns_name.clone())
     }
 
+    // Recompute effects for this generation. Keep the old ones available
+    // to conservatively restore if the reload fails partway through.
+    let previous = if reload || reload_all || vm.load_state.failed_ns.contains(ns_name) {
+        namespace_mutations(vm.load_state, ns_name)
+    } else { [] }
+    for (helper, _) in previous {
+        let _ = vm.load_state.katamari_all_mutator_fns.remove(helper)
+        let _ = vm.load_state.katamari_var_mutator_fns.remove(helper)
+    }
+
     // At most one encoded namespace and one earlier sidecar are staged.
     // Drain both before returning the outermost claim, including on error.
     let outer = !loader.defer_writes && loader.parallel_enabled && !reload && !reload_all
-        && loader.cache.enabled && loader.write_opt_summaries && loader.parsed.len() >= loader.parallel_threshold
+        && loader.cache.enabled && loader.parsed.len() >= loader.parallel_threshold
     if outer { loader.defer_writes = true }
     let res = load_ns_claimed(mut loader, mut vm, ns_name, reload, reload_all, mut reloaded_set, host_dispatch_gc)
     if outer {
@@ -4560,6 +4622,7 @@ priv fn load_ns_internal(
             .Ok(())
         }
         .Err(diag) => {
+            merge_namespace_mutations(mut vm.load_state, previous.view_of())
             // Release claim and evict unloaded prefetched parse entries so retries succeed cleanly!
             record_ns_failed(mut loader, mut vm, ns_name)
             let _ = loader.parsed.remove(ns_name)
@@ -4679,7 +4742,8 @@ priv fn load_file_body(
         }
         let form_roots = jolt.vm.heap.root_mark(vm.heap)
         jolt.vm.heap.push_root(mut vm.heap, rr.forms[0])
-        let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], mut reloaded, host_dispatch_gc)
+        let snapshot = jolt.comp.katamari_check.snapshot_defn(vm, st.cur_ns, source, tree, root_id)
+        let ev_res = eval_top_level_form(mut loader, mut vm, mut st, rr.forms[0], move snapshot, mut reloaded, host_dispatch_gc)
         jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
         match move ev_res {
             .Ok(v) => {

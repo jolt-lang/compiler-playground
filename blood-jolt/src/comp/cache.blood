@@ -40,7 +40,8 @@ namespace jolt.comp.cache
 // Version 19 adds resolver_profile_hash and reflection warning findings (section 6) for warm replay.
 // Version 20 retains guarded keyword lookups across unannotated namespace loads.
 // Version 21 recompiles eligible literal reducers into guarded vector loops.
-pub const CACHE_FORMAT_VERSION: u32 = 21
+// Version 22 records function mutation effects needed by later checks.
+pub const CACHE_FORMAT_VERSION: u32 = 22
 pub const HEADER_SIZE: u64 = 56
 
 // Framed section tags
@@ -236,6 +237,9 @@ pub struct CachedNsSpec {
     pub has_defmacro: bool
     pub has_top_level_require: bool
     pub form_count: u64
+    // Fully qualified helper name and the Vars it can change. An empty
+    // target list means any Var. Both levels are sorted for fingerprinting.
+    pub mutations: Vec<(str, Vec<str>)> = []
 }
 
 pub fn clone_cached_require_spec(r: CachedRequireSpec) -> CachedRequireSpec {
@@ -297,6 +301,7 @@ pub fn clone_cached_ns_spec(s: CachedNsSpec) -> CachedNsSpec {
         has_defmacro: s.has_defmacro
         has_top_level_require: s.has_top_level_require
         form_count: s.form_count
+        mutations: s.mutations.clone()
     }
 }
 
@@ -406,6 +411,8 @@ pub struct CachedNsEntry {
     pub source_hash: u64
     pub dep_macro_hash: u64
     pub payload_checksum: u64 = 0u64
+    // Section offsets for building a requested JOS1 from installed bytecode.
+    pub body_spans: Vec<jolt.comp.summary.ProtoBodySpan> = []
     pub resolver_profile_hash: u64 = 0u64
     pub ns_spec: CachedNsSpec
     pub def_vars: Vec<CachedVarDecl>
@@ -1423,6 +1430,13 @@ priv fn encode_ns_spec(spec: CachedNsSpec) -> std.bytes.Bytes {
     push_bool(mut out, spec.has_defmacro)
     push_bool(mut out, spec.has_top_level_require)
     out.push_u64_le(spec.form_count)
+    if !spec.mutations.is_empty() {
+        out.push_u32_le(spec.mutations.len().to_u32())
+        for (name, targets) in spec.mutations {
+            push_str(mut out, name)
+            push_str_vec(mut out, targets)
+        }
+    }
     move out
 }
 
@@ -1573,12 +1587,13 @@ priv fn encode_const_objs(objs: [CachedConstObj]) -> std.bytes.Bytes {
 
 priv fn encode_protos(
     entry_indices: [u32],
-    protos: [jolt.vm.bytecode.FnProto]
+    protos: [jolt.vm.bytecode.FnProto],
+    build_summary: bool
 ) -> (std.bytes.Bytes, Vec<jolt.comp.summary.ProtoBodySpan>) {
     let out = std.bytes.Bytes.with_capacity(protos.len() * 128 + 16)
     push_u32_slice(mut out, entry_indices)
     out.push_u32_le(protos.len().to_u32())
-    let body_spans: Vec<jolt.comp.summary.ProtoBodySpan> = Vec.with_capacity(protos.len())
+    let body_spans: Vec<jolt.comp.summary.ProtoBodySpan> = if build_summary { Vec.with_capacity(protos.len()) } else { [] }
     for i in 0..protos.len() {
         let start_off = out.len()
         let p = protos[i]
@@ -1627,12 +1642,13 @@ priv fn encode_protos(
         }
 
         push_u32_slice(mut out, p.line_table)
-        let end_off = out.len()
-        body_spans.push(jolt.comp.summary.ProtoBodySpan {
-            local_proto_idx: i.to_u32()
-            body_offset: start_off
-            body_len: end_off - start_off
-        })
+        if build_summary {
+            body_spans.push(jolt.comp.summary.ProtoBodySpan {
+                local_proto_idx: i.to_u32()
+                body_offset: start_off
+                body_len: out.len() - start_off
+            })
+        }
     }
     (move out, move body_spans)
 }
@@ -1817,7 +1833,7 @@ priv fn encode_cached_ns_core(
     let sec_vars = encode_def_vars(def_vars)
     let sec_sym = encode_symtab(tab)
     let sec_objs = encode_const_objs(tab.const_objs)
-    let (sec_protos, body_spans) = encode_protos(entry_indices, rel_protos)
+    let (sec_protos, body_spans) = encode_protos(entry_indices, rel_protos, build_summary)
     let sec_refl = encode_reflection_findings(jolt.comp.jvm_signatures.resolver_profile_hash(), findings)
 
     let payload = std.bytes.Bytes.with_capacity(
@@ -1981,6 +1997,20 @@ priv fn decode_ns_spec(sec: [u8]) -> Result<CachedNsSpec, str> {
     let has_defmacro = read_bool(sec, mut at, "ns_spec.has_defmacro")?
     let has_top_level_require = read_bool(sec, mut at, "ns_spec.has_top_level_require")?
     let form_count = read_u64(sec, mut at, "ns_spec.form_count")?
+    let mutations: Vec<(str, Vec<str>)> = []
+    if at < sec.len() {
+        let n = read_u32(sec, mut at, "ns_spec.mutations.len")?.to_u64()
+        if n == 0 || n > (sec.len() - at) / 8 { return .Err("invalid JBC1 mutation count") }
+        let prefix = "$name/"
+        for _ in 0..n {
+            let helper = read_str(sec, mut at, "ns_spec.mutations.helper")?
+            if !helper.starts_with(prefix) || helper.len() == prefix.len() {
+                return .Err("invalid JBC1 mutation helper")
+            }
+            let targets = read_str_vec(sec, mut at, "ns_spec.mutations.targets")?
+            mutations.push((move helper, move targets))
+        }
+    }
     if at != sec.len() {
         return .Err("trailing bytes in JBC1 ns_spec section")
     }
@@ -1994,6 +2024,7 @@ priv fn decode_ns_spec(sec: [u8]) -> Result<CachedNsSpec, str> {
         has_defmacro
         has_top_level_require
         form_count
+        mutations: move mutations
     })
 }
 
@@ -2191,7 +2222,7 @@ priv fn decode_const_objs(sec: [u8]) -> Result<Vec<CachedConstObj>, str> {
     .Ok(move out)
 }
 
-priv fn decode_protos(sec: [u8]) -> Result<(Vec<u32>, Vec<jolt.vm.bytecode.FnProto>), str> {
+priv fn decode_protos(sec: [u8]) -> Result<(Vec<u32>, Vec<jolt.vm.bytecode.FnProto>, Vec<jolt.comp.summary.ProtoBodySpan>), str> {
     let at: u64 = 0
     let entry_indices = read_u32_vec(sec, mut at, "protos.entry_indices")?
     let n = read_u32(sec, mut at, "protos.len")?.to_u64()
@@ -2199,7 +2230,9 @@ priv fn decode_protos(sec: [u8]) -> Result<(Vec<u32>, Vec<jolt.vm.bytecode.FnPro
         return .Err("truncated protos section")
     }
     let protos: Vec<jolt.vm.bytecode.FnProto> = Vec.with_capacity(n)
+    let spans: Vec<jolt.comp.summary.ProtoBodySpan> = Vec.with_capacity(n)
     for i in 0..n {
+        let start = at
         let name = read_str(sec, mut at, "proto.name")?
         let ns_name = read_str(sec, mut at, "proto.ns_name")?
         let max_regs = read_u16(sec, mut at, "proto.max_regs")?
@@ -2279,6 +2312,11 @@ priv fn decode_protos(sec: [u8]) -> Result<(Vec<u32>, Vec<jolt.vm.bytecode.FnPro
         }
 
         let line_table = read_u32_vec(sec, mut at, "proto.line_table")?
+        spans.push(jolt.comp.summary.ProtoBodySpan {
+            local_proto_idx: i.to_u32()
+            body_offset: start
+            body_len: at - start
+        })
         protos.push(jolt.vm.bytecode.FnProto {
             id: i.to_u32()
             name: move name
@@ -2300,7 +2338,7 @@ priv fn decode_protos(sec: [u8]) -> Result<(Vec<u32>, Vec<jolt.vm.bytecode.FnPro
     if at != sec.len() {
         return .Err("trailing bytes in JBC1 protos section")
     }
-    .Ok((move entry_indices, move protos))
+    .Ok((move entry_indices, move protos, move spans))
 }
 
 @derive(Copy)
@@ -2756,7 +2794,7 @@ pub fn decode_cached_ns_with_profile(
     let def_vars = decode_def_vars(payload[dv_s..dv_e])?
     let symtab = decode_symtab(payload[st_s..st_e])?
     let const_objs = decode_const_objs(payload[co_s..co_e])?
-    let (entry_proto_indices, protos) = decode_protos(payload[pr_s..pr_e])?
+    let (entry_proto_indices, protos, spans) = decode_protos(payload[pr_s..pr_e])?
     let (resolver_profile_hash, reflection_findings) = decode_reflection_findings(payload[rf_s..rf_e])?
     if expected_profile_hash is .Some(want_ph) {
         if want_ph != resolver_profile_hash {
@@ -2782,6 +2820,7 @@ pub fn decode_cached_ns_with_profile(
         source_hash
         dep_macro_hash
         payload_checksum: stored_checksum
+        body_spans: move spans
         resolver_profile_hash
         ns_spec: move ns_spec
         def_vars: move def_vars

@@ -32,6 +32,8 @@ Run `jolt -M:dev:check arg` in the project directory to combine the aliases' sou
 
 The resolver follows `:local/root` and pinned Git dependencies, including their own `deps.edn` files and optional `:deps/root`. Use a full `:git/sha`, or a prefix with `:git/tag`. Supply `:git/url` explicitly or use a host-prefixed library name such as `io.github.owner/repo`. The resolver reuses matching checkouts under `~/.gitlibs/libs` and writes new ones under `~/.jolt/gitlibs`. Set `JOLT_GITLIBS_DIR` to change the latter location.
 
+With the bytecode cache enabled, an ordinary `run` writes JBC1 bytecode and skips optimizer summaries. A later `compile` can generate missing JOS1 summaries from that bytecode without recompiling the namespace. Standard `compile` and `bundle` commands generate summaries by default. Use `--summary` or `JOLT_OPT_SUMMARIES=1` to request them for a run, or `--no-summary` or `JOLT_OPT_SUMMARIES=0` to disable them. Command-line flags take precedence.
+
 ### Native calls
 
 Only run projects and dependencies you trust. The CLI opens shared libraries declared in `:jolt/native` before executing project code. Relative paths containing a slash resolve against the declaring manifest. The system loader handles bare library names and macOS paths starting with `@rpath/`, `@loader_path/` or `@executable_path/`. Candidates for the current platform are tried in order. A missing required library stops startup. Use `:optional true` for optional libraries and `:process true` for process symbols.

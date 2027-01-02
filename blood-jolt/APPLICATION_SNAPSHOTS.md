@@ -15,11 +15,12 @@ observe the same object. Namespace caches with opcode version 1 recompile
 from source. Regenerate bundles and snapshots built with the older opcode
 version.
 
-`JBC1` v21 recompiles eligible vector reductions with the reducer in the
-loop. It retains the keyword lookup hints added in v20 that Tier 2 uses to
-decide where to check for integers. Older namespace caches miss once so
-Jolt can recompile from source. Rebuild bundles and native caches that
-depend on older versions.
+`JBC1` v22 records which Vars a helper may change. A change to those effects
+invalidates dependent bytecode even when the function signature stays
+the same. It keeps the inlined vector reductions from v21 and
+the guarded keyword lookup hints from v20. Older namespace caches miss
+once so Jolt can recompile from source. Rebuild bundles and native caches
+that depend on older versions.
 
 An untrained `JAPP` v1 snapshot can carry the same hints in version 2 of
 `SEC_LOAD_STATE`. Jolt only emits hints for functions with one fixed arity.

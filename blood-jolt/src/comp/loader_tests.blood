@@ -3513,6 +3513,50 @@ test "jolt_comp_loader_reg4_m05_warm_cache_interop_helpers_preregistered" {
     }
 }
 
+test "jolt_comp_loader_reflection_writes_follow_compiled_code_and_cache_replay" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-reflection-writes")?
+        let cache = pjoin(tmp.path(), "cache")
+        // Compile with warnings disabled, then load the same file with
+        // warnings enabled. Only literal top-level overrides can be replayed.
+        for (name, body, cacheable, cold_warn, warm_warn) in [
+            ("quoted", "(def data '[(set! *warn-on-reflection* false)])", true, false, true),
+            ("forceon", "(set! clojure.core/*warn-on-reflection* true)", true, true, true),
+            ("forceoff", "(set! *warn-on-reflection* nil)", true, false, false),
+            ("computed", "(set! *warn-on-reflection* (not *warn-on-reflection*))", false, true, false),
+            ("nested", "(defn later [] {:flag [(set! *warn-on-reflection* true)]})", false, false, true),
+            ("untaken", "(when false (set! *warn-on-reflection* true))", false, false, true),
+            ("macrooff", "(defmacro mute [] '(set! *warn-on-reflection* false)) (mute)", true, false, false),
+            ("expanded", "(defmacro mute [] '(set! *warn-on-reflection* false)) (defn later [] (mute))", false, false, true)
+        ] {
+            write_file(pjoin(tmp.path(), "$name.clj"), "(ns $name)\n$body\n(defn probe [x] (.length x))\n")
+            for warm in [false, true] {
+                let vm = jolt.vm.eval.Vm.new()
+                let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+                jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+                let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*warn-on-reflection*") else { assert false; return }
+                jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.bool_val(warm))
+                let loader = jolt.comp.loader.Loader.new([tmp.path().clone()], jolt.comp.cache.CacheConfig.at(cache))
+                let res = jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, name) { mut v, gc, hid, args =>
+                    if gc {
+                        let _ = jolt.rt.core_natives.gc_collect(mut v, mut rt)
+                        .Ok(jolt.vm.value.JVal.nil())
+                    } else {
+                        jolt.rt.core_natives.dispatch_host(mut v, mut rt, hid, args)
+                    }
+                }
+                std.r#test.assert_msg(res.is_ok(), "Failed to load $name (warm=$warm)")
+                let hits = if cacheable && warm { 1 } else { 0 }
+                std.r#test.assert_msg(loader.stats.cache_hits == hits, "Unexpected cache hits for $name (warm=$warm)")
+                let expect = if warm { warm_warn } else { cold_warn }
+                let warned = !vm.load_state.reflection_warnings.is_empty()
+                std.r#test.assert_msg(warned == expect, "Unexpected warning state for $name (warm=$warm)")
+            }
+        }
+        tmp.close()?
+    }
+}
+
 priv fn run_qw1_embed(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let src_dir = std.path.join(root, "src")
     std.sys.Fs.make_dir_all(std.path.join(src_dir, "jolt/parser")) catch {
@@ -4913,7 +4957,45 @@ priv fn run_opt_summary_loader_scenarios(base: str) -> Result<(), str> needs { s
         return .Err("S3 expected vm_decoded_bodies > 0 and synced to load_state")
     }
 
+    // An explicit consumer repairs the stale file and can use it on
+    // this load, without falling back to source.
+    let repair_vm = make_loader_vm()
+    let repair = jolt.comp.loader.Loader.new([src.clone()], stale_cfg)
+    repair.backfill_opt_summaries = true
+    if jolt.comp.loader.load_ns_with_gc(mut repair, mut repair_vm, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("stale summary repair failed: ${d.message}")
+    }
+    let fixed = jolt.comp.summary.read_summary_entry(stale_cfg, "sumld.app", app_src_hash, s1_dep_hash)?
+    if repair.stats.cache_hits < 2 || !repair_vm.load_state.ns_summary_by_name.contains("sumld.app")
+        || fixed.jbc1_payload_checksum != orig_jbc_entry.payload_checksum {
+        return .Err("failed to replace stale optimizer summary on bytecode hit")
+    }
+
     .Ok(())
+}
+
+test "jolt_loader_reload_replaces_cached_mutation_effects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_effect_reload_")?
+        let file = pjoin(tmp.path(), "early.clj")
+        let cache = jolt.comp.cache.CacheConfig.at(pjoin(tmp.path(), "cache"))
+        let loader = jolt.comp.loader.Loader.new([tmp.path().clone()], cache)
+        let vm = make_loader_vm()
+        def_core_host(mut vm, "resolve")
+        write_file(file, "(ns early) (defn change! [] (resolve 'first))")
+        assert jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "early", loader_test_host_gc).is_ok()
+        assert vm.load_state.katamari_all_mutator_fns.contains("early/change!")
+        write_file(file, "(ns early) (defn change! [] nil)")
+        assert jolt.comp.loader.load_ns_reload_with_gc(mut loader, mut vm, "early", false, loader_test_host_gc).is_ok()
+        assert !vm.load_state.katamari_all_mutator_fns.contains("early/change!")
+        let warm = jolt.comp.loader.Loader.new([tmp.path().clone()], cache)
+        let fresh = make_loader_vm()
+        assert jolt.comp.loader.load_ns_with_gc(mut warm, mut fresh, "early", loader_test_host_gc).is_ok()
+        assert warm.stats.cache_hits == 1
+        assert !fresh.load_state.katamari_all_mutator_fns.contains("early/change!")
+        assert !fresh.load_state.mutation_fingerprints.contains("early")
+        tmp.close()?
+    }
 }
 
 test "jolt_comp_loader_opt_summary_sidecar_bundle_macro_and_reload" {

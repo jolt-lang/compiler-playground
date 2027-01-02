@@ -388,6 +388,49 @@ n
     }
 }
 
+test "katamari replays plain definitions after loader cleanup and GC" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.snapshot)
+            (defn increment [n]
+              ;; keep the original text until replay
+              (inc n))
+            (defn automatic [] ::answer)
+            (defn ^:private hidden [] 1)
+            (do (defn nested [] 2))
+            """
+        assert eval_file_in_loader(mut vm, mut rt, src).is_ok()
+        let .Some(saved) = vm.load_state.katamari_fn_sources.get_view("kt.snapshot/increment") else { assert false; return }
+        assert saved.deferred && saved.source.contains("original text")
+        assert !saved.source.contains("automatic")
+        for name in ["automatic", "hidden", "nested"] {
+            let .Some(other) = vm.load_state.katamari_fn_sources.get_view("kt.snapshot/$name") else { assert false; return }
+            assert !other.deferred
+            if name == "automatic" { assert other.source.contains(":kt.snapshot/answer") }
+            if name == "hidden" { assert other.source.contains(":private") }
+        }
+        // The source file and loader have both gone away. Start checking
+        // this namespace only after reclaiming the original forms.
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        let checked = """
+            (ns kt.snapshot (:require [katamari.types :as t]))
+            (t/check :int (increment 41))
+            """
+        let res = eval_file_in_loader(mut vm, mut rt, checked)
+        assert res is .Ok(v) && v.is_fixnum() && v.as_fixnum() == 42i64
+        let changed = """
+            (ns kt.snapshot (:require [katamari.types :as t]))
+            (defn increment [n] "changed")
+            (t/check :int (increment 41))
+            """
+        match eval_file_in_loader(mut vm, mut rt, changed) {
+            .Err(msg) => assert msg.contains("katamari.types/check failed") && msg.contains("got \"changed\"")
+            .Ok(_) => assert false
+        }
+    }
+}
+
 test "katamari grows a replayed namespace and invalidates changed helpers and schemas" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let (vm, rt) = boot_vm()
@@ -3442,5 +3485,52 @@ test "jolt_comp_katamari_round_25_regressions" {
     assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f3c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (let [g (let [y (+ x 1)] (comp identity y))] (mapv g [x])) 0)").is_err()
     assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f3d (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (filterv (let [y (+ x 1)] (comp identity y)) [x]) 0)").is_err()
     assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f3e (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (let [y inc] (comp identity y)) [x]) 0)").is_ok()
+    }
+}
+
+test "jolt_comp_checked_calls_see_mutators_compiled_before_katamari" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        // A checked namespace may call helpers compiled before katamari.types.
+        assert eval_file_in_loader(mut vm, mut rt, """
+            (ns early.helpers)
+            (defn shadow [resolve] (resolve :x))
+            (defn change! [] (alter-var-root #'clojure.core/first (constantly identity)))
+            (defn indirect! [] (change!))
+            (defn lookup [s] (clojure.core/resolve s))
+        """).is_ok()
+        assert eval_file_in_loader(mut vm, mut rt, """
+            (ns later.helpers)
+            (defn indirect! [] (early.helpers/indirect!))
+            (defn lookup [s] (early.helpers/lookup s))
+        """).is_ok()
+        // Only first is affected. A local named resolve has no special effect.
+        assert eval_file_in_loader(mut vm, mut rt, """
+            (ns client.check (:require [katamari.types :as t]))
+            (defmacro checked [v] (list 'katamari.types/check :int v))
+            (fn [] (later.helpers/indirect!) (checked (inc 0)))
+            (let [] (early.helpers/shadow identity) (checked (first [1])))
+        """).is_ok()
+        for call in ["(later.helpers/indirect!)", "(later.helpers/lookup 'x)", "(apply later.helpers/indirect! [])"] {
+            let r = eval_file_in_loader(mut vm, mut rt, "(ns client.check) (let [] $call (checked (first [1])))")
+            assert r is .Err(msg) && msg.contains("katamari.types/check failed")
+        }
+    }
+}
+
+test "jolt_comp_apply_propagates_the_first_deferred_mutation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        // Constructing a vector stores the function without calling it.
+        assert eval_file_in_loader(mut vm, mut rt, """
+            (ns via.apply (:require [katamari.types :as t]))
+            (defmacro checked [] '(katamari.types/check :int (first [1])))
+            (let [] (apply vector [(fn [] (alter-var-root #'first (constantly identity)))]) (checked))
+        """).is_ok()
+        let r = eval_file_in_loader(mut vm, mut rt, """
+            (ns via.apply)
+            (let [] (apply (fn [] (alter-var-root #'first (constantly identity))) []) (checked))
+        """)
+        assert r is .Err(msg) && msg.contains("katamari.types/check failed")
     }
 }

@@ -2140,6 +2140,15 @@ priv fn FnBuilder.new(name: str, ns_name: str) -> FnBuilder {
     }
 }
 
+// Only a direct, literal top-level write can be replayed under a
+// different inherited *warn-on-reflection* binding.
+@derive(Copy, Eq)
+pub enum ReflectionWrite {
+    None
+    Literal
+    Dynamic
+}
+
 priv struct CompState {
     frames: Vec<FnBuilder>
     exp: jolt.comp.expander.ExpandCtx
@@ -2153,6 +2162,8 @@ priv struct CompState {
     in_owned_chain: bool
     last_jvm_type: jolt.comp.jvm_signatures.JvmType
     warn_on_reflection: bool
+    top_form_word: u64
+    reflection_write: ReflectionWrite
     form_warn_mode: jolt.comp.jvm_signatures.WarnMode
     reflection_findings: Vec<jolt.comp.jvm_signatures.ReflectionFinding>
     string_narrowed_locals: Set<str>
@@ -2234,35 +2245,26 @@ priv fn extract_jvm_tag_from_meta(
     m: jolt.vm.value.JVal
 ) -> jolt.comp.jvm_signatures.JvmType {
     if m.is_nil() { return .Unknown }
-    let pairs = jolt.vm.ops.map_entries_raw(vm.heap, m)
-    for pair in pairs {
-        if jolt.comp.form.keyword_parts(vm.heap, pair.0) is .Some((ns_o, nm)) {
-            if ns_o.is_none() && nm == "tag" {
-                let tag_name_opt: Option<str> = if jolt.comp.form.symbol_parts(vm.heap, pair.1) is .Some((sns, snm)) {
-                    if sns.is_none() { .Some(snm) } else { .None }
-                } else if pair.1.is_string() {
-                    .Some(jolt.vm.intern.get_str(vm.heap.intern.strings, pair.1.as_string_id()))
-                } else if pair.1.is_class() {
-                    let cid = pair.1.as_class_id()
-                    if jolt.rt.jvm_classes.std_class_fqcn_by_id(cid).is_some() {
-                        return .StdClass(cid)
-                    }
-                    .None
-                } else {
-                    .None
-                }
-                if tag_name_opt is .Some(tnm) {
-                    if vm.load_state.interface_sigs.contains(tnm) || vm.load_state.interface_sigs.contains("$ns_name.$tnm") {
-                        return .UserInterface(0u32)
-                    }
-                    let resolved = resolve_jvm_type_name(vm.env, ns_name, tnm)
-                    if !(resolved is .Unknown) { return resolved }
-                }
-                return .Unknown
-            }
+    // Location-only metadata is common. Probe :tag directly so it costs
+    // neither a temporary entry vector nor a copy of each keyword name.
+    let .Some(kid) = vm.heap.intern.keywords.lookup_literal("tag") else { return .Unknown }
+    let .Some(tag) = jolt.vm.ops.map_get_opt(vm.heap, m, jolt.vm.value.JVal.keyword_id(kid)) else { return .Unknown }
+    let name = if jolt.comp.form.symbol_parts(vm.heap, tag) is .Some((ns, sym)) {
+        if ns.is_some() { return .Unknown }
+        move sym
+    } else if tag.is_string() {
+        jolt.vm.intern.get_str(vm.heap.intern.strings, tag.as_string_id())
+    } else {
+        if tag.is_class() {
+            let cid = tag.as_class_id()
+            if jolt.rt.jvm_classes.std_class_fqcn_by_id(cid).is_some() { return .StdClass(cid) }
         }
+        return .Unknown
     }
-    .Unknown
+    if vm.load_state.interface_sigs.contains(name) || vm.load_state.interface_sigs.contains("$ns_name.$name") {
+        return .UserInterface(0u32)
+    }
+    resolve_jvm_type_name(vm.env, ns_name, name)
 }
 
 priv fn extract_jvm_tag_hint(vm: jolt.vm.eval.Vm, cs: CompState, v: jolt.vm.value.JVal) -> jolt.comp.jvm_signatures.JvmType {
@@ -4413,7 +4415,6 @@ priv fn compile_expr_inner(
 ) -> Result<(), CompileDiag> {
     // Only a sequence can expand. Classify its result just like an
     // original literal or collection, including symbols returned by macros.
-    let expanded = false
     let form = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
         if extract_inst_literal_ms(vm.heap, form_in) is .Some(ms) {
             if vm.host_fn_by_name.contains("clojure.core/__jvm_new") {
@@ -4429,13 +4430,15 @@ priv fn compile_expr_inner(
                 return .Ok(())
             }
         }
-        expanded = true
         expand_form_step(mut vm, mut cs, host_dispatch, form_in)?
     } else {
         form_in
     }
     let is_macro_recur_wrap = false
-    if expanded && form.word != form_in.word {
+    // compile_expr already read the original hint. Only a replacement
+    // form can supply another one.
+    let expanded = form.word != form_in.word
+    if expanded {
         is_macro_recur_wrap = !is_katamari_modeled_core_macro(vm, cs.exp.current_ns, form_in)
         if jolt.comp.katamari_check.form_touches_katamari(vm.env, vm.heap, cs.exp.current_ns, form, vm.load_state) {
             vm.load_state.last_compile_touched_katamari = true
@@ -4691,19 +4694,7 @@ priv fn compile_symbol(
         cs.last_jvm_type = extract_jvm_tag_from_meta(vm, vm.env.vars[found_vid.to_u64()].ns_name, vm.env.vars[found_vid.to_u64()].meta)
         {
             let vref = vm.env.vars[found_vid.to_u64()]
-            let is_core_mut = vref.ns_name == "clojure.core" && (
-                vref.name == "alter-var-root"
-                || vref.name == "with-redefs-fn"
-                || vref.name == "resolve"
-                || vref.name == "ns-resolve"
-                || vref.name == "find-var"
-                || vref.name == "ns-interns"
-                || vref.name == "ns-publics"
-                || vref.name == "ns-map"
-                || vref.name == "intern"
-                || vref.name == "eval"
-                || vref.name == "load-string"
-            )
+            let is_core_mut = vref.ns_name == "clojure.core" && core_mutation(vref.name) != .None
             let is_kt_mut = vref.ns_name == "katamari.types" && (
                 vref.name == "registry*"
                 || vref.name == "register!"
@@ -5500,6 +5491,9 @@ priv fn try_compile_core_intrinsic(
         for i in 1..args.len() {
             compile_expr(mut vm, mut cs, host_dispatch, args[i], base + i.to_u16(), false, false)?
         }
+        // The apply opcode bypasses compile_call but still invokes its target.
+        let target = nonlocal_call_head(vm, cs, args[0])
+        propagate_call_mutations(mut vm, mut cs, target)?
         let argc = (args.len() - 1).to_u16()
         let t = cur_top(cs)
         if dst <= 255u16 && base <= 255u16 && argc <= 255u16 {
@@ -5821,6 +5815,90 @@ priv fn try_inline_reduce(
     true
 }
 
+@derive(Copy, Eq)
+priv enum CoreMutation {
+    None
+    WithRedefs
+    AlterRoot
+    Dynamic
+}
+
+priv fn core_mutation(name: str) -> CoreMutation {
+    match name {
+        "with-redefs-fn" => .WithRedefs
+        "alter-var-root" => .AlterRoot
+        "resolve" | "ns-resolve" | "find-var" | "ns-interns" | "ns-publics" | "ns-map"
+        | "intern" | "eval" | "load-string" => .Dynamic
+        _ => .None
+    }
+}
+
+// Argument compilation can intern new symbols. Retain the spelling ID
+// across it and borrow the entry only for the duration of each lookup.
+priv fn nonlocal_call_head(vm: jolt.vm.eval.Vm, cs: CompState, head: jolt.vm.value.JVal) -> Option<u32> {
+    let .Some(id) = jolt.comp.form.symbol_spelling_id(vm.heap, head) else { return .None }
+    let sym = vm.heap.intern.sym_spellings.entries[id.to_u64()]
+    if sym.ns.is_none() && jolt.comp.expander.is_local(cs.exp, sym.name) { return .None }
+    .Some(id)
+}
+
+priv fn propagate_call_mutations(
+    mut vm: jolt.vm.eval.Vm, mut cs: CompState, head_id: Option<u32>
+) -> Result<(), CompileDiag> {
+    // A callback in the arguments can introduce the first deferred effect
+    // or macro check, so decide here, after compiling every argument.
+    let check_named = head_id.is_some() && (!vm.load_state.katamari_all_mutator_fns.is_empty()
+        || !vm.load_state.katamari_var_mutator_fns.is_empty())
+    let deferred = cs.deferred_fn_all_redef || !cs.deferred_fn_redefs.is_empty()
+    let recheck = !cs.top_nested_macro_checks.is_empty()
+        && (cs.all_vars_redefined || !cs.active_redefined_vars.is_empty())
+    if !check_named && !deferred && !recheck { return .Ok(()) }
+
+    if !cs.all_vars_redefined && head_id is .Some(id) {
+        let sym = vm.heap.intern.sym_spellings.entries[id.to_u64()]
+        let ctor = match sym.name {
+            "vector" | "list" | "hash-map" | "hash-set" | "array-map" | "identity" | "constantly" => true
+            _ => false
+        }
+        if ctor {
+            let is_core = match sym.ns {
+                .None => is_unshadowed_in_cur_ns_cached(vm.env, cs.cur_ns_id, sym.name)
+                .Some(ns) => ns == "clojure.core"
+            }
+            if is_core && !cs.active_redefined_vars.contains(sym.name)
+                && !cs.active_redefined_vars.contains("clojure.core/${sym.name}") {
+                return .Ok(())
+            }
+        }
+    }
+    if cs.deferred_fn_all_redef { cs.all_vars_redefined = true }
+    for dv in cs.deferred_fn_redefs {
+        if !cs.active_redefined_vars.contains(dv) { cs.active_redefined_vars.push(dv.clone()) }
+    }
+    if check_named && head_id is .Some(id) {
+        let sym = vm.heap.intern.sym_spellings.entries[id.to_u64()]
+        if resolve_var_id_cached(vm.env, cs.cur_ns_id, sym.ns, sym.name) is .Some(vid)
+            && vid.to_u64() < vm.env.vars.len() {
+            let v = vm.env.vars[vid.to_u64()]
+            let fq = "${v.ns_name}/${v.name}"
+            if vm.load_state.katamari_all_mutator_fns.contains(fq) { cs.all_vars_redefined = true }
+            if vm.load_state.katamari_var_mutator_fns.get_view(fq) is .Some(mvs) {
+                for mv in mvs {
+                    if !cs.active_redefined_vars.contains(mv) { cs.active_redefined_vars.push(mv.clone()) }
+                }
+            }
+        }
+    }
+    if cs.all_vars_redefined || !cs.active_redefined_vars.is_empty() {
+        for rec in cs.top_nested_macro_checks {
+            jolt.comp.katamari_check.check_expanded_nested_form(
+                mut vm, cs.exp.current_ns, cs.file, rec.0, rec.1.view_of(), rec.2, cs.active_redefined_vars.view_of(), cs.all_vars_redefined, rec.3.view_of()
+            )?
+        }
+    }
+    .Ok(())
+}
+
 priv fn compile_call(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -5838,30 +5916,19 @@ priv fn compile_call(
     let pre_head_all_redef = cs.all_vars_redefined
     compile_expr(mut vm, mut cs, host_dispatch, head, base, false, false)?
     let prev_redef_len = cs.active_redefined_vars.len()
-    let prev_all_redef = pre_head_all_redef
-    let is_with_redefs_fn = false
-    let is_alter_var_root = false
-    let is_dyn_mutator = false
-    if jolt.comp.form.symbol_parts(vm.heap, head) is .Some((hns, hnm)) {
-        let is_loc = hns.is_none() && jolt.comp.expander.is_local(cs.exp, hnm)
-        if !is_loc && (hns.is_none() || hns == .Some("clojure.core")) {
-            if hnm == "with-redefs-fn" {
-                is_with_redefs_fn = true
-            } else if hnm == "alter-var-root" {
-                is_alter_var_root = true
-            } else if hnm == "resolve" || hnm == "ns-resolve" || hnm == "find-var"
-                || hnm == "ns-interns" || hnm == "ns-publics" || hnm == "ns-map"
-                || hnm == "intern" || hnm == "eval" || hnm == "load-string"
-            {
-                is_dyn_mutator = true
-            }
-        }
-    }
-    if is_alter_var_root {
+    // Keep direct mutators even in unsigned code. A later checked form
+    // can call a helper compiled before katamari.types was loaded.
+    let head_id = nonlocal_call_head(vm, cs, head)
+    let mutation = if head_id is .Some(id) {
+        let sym = vm.heap.intern.sym_spellings.entries[id.to_u64()]
+        if sym.ns.is_none() || sym.ns == .Some("clojure.core") { core_mutation(sym.name) } else { CoreMutation.None }
+    } else { CoreMutation.None }
+    if mutation == .AlterRoot || mutation == .WithRedefs {
+        // The head alone conservatively marks all Vars. A direct call
+        // can use its arguments to limit the effect to specific Vars.
         cs.all_vars_redefined = pre_head_all_redef
     }
-    if is_with_redefs_fn {
-        cs.all_vars_redefined = pre_head_all_redef
+    if mutation == .WithRedefs {
         if !args.is_empty() && jolt.comp.form.is_map(vm.heap, args[0]) {
             for pair in jolt.vm.ops.map_entries_raw(vm.heap, args[0]) {
                 push_redef_var_form(vm.env, vm.heap, mut cs, pair.0)
@@ -5876,79 +5943,23 @@ priv fn compile_call(
         let cr = compile_expr(mut vm, mut cs, host_dispatch, args[i], base + 1u16 + i.to_u16(), false, false)
         if i == 0 { first_arg_end = cur_pc(cs) }
         if cr is .Err(e) {
-            if is_with_redefs_fn {
+            if mutation == .WithRedefs {
                 cs.active_redefined_vars.truncate(prev_redef_len)
-                cs.all_vars_redefined = prev_all_redef
+                cs.all_vars_redefined = pre_head_all_redef
             }
             return .Err(e)
         }
         arg_jts.push(cs.last_jvm_type)
     }
-    if is_alter_var_root && !args.is_empty() {
+    if mutation == .AlterRoot && !args.is_empty() {
         push_redef_var_form(vm.env, vm.heap, mut cs, args[0])
-    } else if is_dyn_mutator {
+    } else if mutation == .Dynamic {
         cs.all_vars_redefined = true
-    } else if is_with_redefs_fn {
+    } else if mutation == .WithRedefs {
         cs.active_redefined_vars.truncate(prev_redef_len)
-        cs.all_vars_redefined = prev_all_redef
+        cs.all_vars_redefined = pre_head_all_redef
     } else {
-        let is_pure_ctor = false
-        if !cs.all_vars_redefined {
-            if jolt.comp.form.symbol_parts(vm.heap, head) is .Some((hns, hnm)) {
-                let is_loc = hns.is_none() && jolt.comp.expander.is_local(cs.exp, hnm)
-                if !is_loc {
-                    let is_core = match hns {
-                        .None => is_unshadowed_in_cur_ns_cached(vm.env, cs.cur_ns_id, hnm)
-                        .Some(ns_s) => ns_s == "clojure.core"
-                    }
-                    if is_core && !cs.active_redefined_vars.contains(hnm) && !cs.active_redefined_vars.contains("clojure.core/$hnm") {
-                        is_pure_ctor = match hnm {
-                            "vector" | "list" | "hash-map" | "hash-set" | "array-map" | "identity" | "constantly" => true
-                            _ => false
-                        }
-                    }
-                }
-            }
-        }
-        if !is_pure_ctor {
-            if cs.deferred_fn_all_redef {
-                cs.all_vars_redefined = true
-            }
-            for dv in cs.deferred_fn_redefs {
-                if !cs.active_redefined_vars.contains(dv) {
-                    cs.active_redefined_vars.push(dv.clone())
-                }
-            }
-            if jolt.comp.form.symbol_parts(vm.heap, head) is .Some((hns, hnm)) {
-                let is_loc = hns.is_none() && jolt.comp.expander.is_local(cs.exp, hnm)
-                if !is_loc {
-                    if resolve_var_id_cached(vm.env, cs.cur_ns_id, hns, hnm) is .Some(vid) {
-                        let vu = vid.to_u64()
-                        if vu < vm.env.vars.len() {
-                            let fq = "${vm.env.vars[vu].ns_name}/${vm.env.vars[vu].name}"
-                            if vm.load_state.katamari_all_mutator_fns.contains(fq) {
-                                cs.all_vars_redefined = true
-                            }
-                            if vm.load_state.katamari_var_mutator_fns.get_view(fq) is .Some(mvs) {
-                                for mv in mvs {
-                                    if !cs.active_redefined_vars.contains(mv) {
-                                        cs.active_redefined_vars.push(mv.clone())
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !cs.top_nested_macro_checks.is_empty() && (!cs.active_redefined_vars.is_empty() || cs.all_vars_redefined) {
-                for ci in 0..cs.top_nested_macro_checks.len() {
-                    let rec = cs.top_nested_macro_checks[ci]
-                    jolt.comp.katamari_check.check_expanded_nested_form(
-                        mut vm, cs.exp.current_ns, cs.file, rec.0, rec.1.view_of(), rec.2, cs.active_redefined_vars.view_of(), cs.all_vars_redefined, rec.3.view_of()
-                    )?
-                }
-            }
-        }
+        propagate_call_mutations(mut vm, mut cs, head_id)?
     }
     let inlined = match args.len() {
         1 => try_inline_escape(vm, mut cs, head_pc, base, dst, do_tail)
@@ -5960,20 +5971,16 @@ priv fn compile_call(
     }
     reset_regs_to(mut cs, saved)
     let ret_jt: jolt.comp.jvm_signatures.JvmType = .Unknown
-    if jolt.comp.form.symbol_parts(vm.heap, head) is .Some((hns, hnm)) {
-        let is_loc = hns.is_none() && jolt.comp.expander.is_local(cs.exp, hnm)
-        if !is_loc {
-            let is_core = match hns {
-                .None => is_unshadowed_in_cur_ns_cached(vm.env, cs.cur_ns_id, hnm)
-                .Some(ns_s) => ns_s == "clojure.core"
-            }
-            if is_core {
-                ret_jt = core_call_jvm_ret(hnm, arg_jts.view_of())
-            }
-            if ret_jt is .Unknown {
-                if resolve_var_id_cached(vm.env, cs.cur_ns_id, hns, hnm) is .Some(vid) {
-                    ret_jt = var_call_return_jvm_type(vm, vid, args.len())
-                }
+    if head_id is .Some(id) {
+        let sym = vm.heap.intern.sym_spellings.entries[id.to_u64()]
+        let is_core = match sym.ns {
+            .None => is_unshadowed_in_cur_ns_cached(vm.env, cs.cur_ns_id, sym.name)
+            .Some(ns_s) => ns_s == "clojure.core"
+        }
+        if is_core { ret_jt = core_call_jvm_ret(sym.name, arg_jts.view_of()) }
+        if ret_jt is .Unknown {
+            if resolve_var_id_cached(vm.env, cs.cur_ns_id, sym.ns, sym.name) is .Some(vid) {
+                ret_jt = var_call_return_jvm_type(vm, vid, args.len())
             }
         }
     }
@@ -6983,6 +6990,16 @@ priv fn compile_set_bang(
             }
         }
         if resolve_var_id_cached(vm.env, cs.cur_ns_id, ns_o, nm) is .Some(vid) {
+            // Record this while compiling the expanded code. This covers
+            // nested functions and untaken branches, and skips quoted data.
+            let target = vm.env.vars[vid.to_u64()]
+            if target.name == "*warn-on-reflection*" && target.ns_name == "clojure.core" {
+                cs.reflection_write = if form.word == cs.top_form_word && (args[1].is_nil() || args[1].is_bool()) {
+                    .Literal
+                } else {
+                    .Dynamic
+                }
+            }
             emit_abx_or_wide(mut cs, jolt.vm.bytecode.OP_SET_VAR, dst, vid)
             return .Ok(())
         }
@@ -9648,7 +9665,7 @@ priv fn compile_proto_inner(
     warn_on_reflection: bool,
     form_warn_mode: jolt.comp.jvm_signatures.WarnMode,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
-) -> Result<(u32, Vec<jolt.comp.jvm_signatures.ReflectionFinding>), CompileDiag> {
+) -> Result<(u32, Vec<jolt.comp.jvm_signatures.ReflectionFinding>, ReflectionWrite), CompileDiag> {
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form)
     vm.gc_inhibit += 1u32
@@ -9670,7 +9687,7 @@ priv fn compile_proto_inner_body(
     warn_on_reflection: bool,
     form_warn_mode: jolt.comp.jvm_signatures.WarnMode,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
-) -> Result<(u32, Vec<jolt.comp.jvm_signatures.ReflectionFinding>), CompileDiag> {
+) -> Result<(u32, Vec<jolt.comp.jvm_signatures.ReflectionFinding>, ReflectionWrite), CompileDiag> {
     ensure_compiler_runtime(mut vm)
     let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
     let force_wide = false
@@ -9692,6 +9709,8 @@ priv fn compile_proto_inner_body(
             in_owned_chain: false
             last_jvm_type: .Unknown
             warn_on_reflection
+            top_form_word: form.word
+            reflection_write: .None
             form_warn_mode
             reflection_findings: []
             string_narrowed_locals: Set.new()
@@ -9778,7 +9797,7 @@ priv fn compile_proto_inner_body(
             }
         }
         return match jolt.vm.eval.register_proto(mut vm, move proto) {
-            .Ok(pid) => .Ok((pid, move findings))
+            .Ok(pid) => .Ok((pid, move findings, cs.reflection_write))
             .Err(msg) => .Err(mk_diag(msg, file, 0, 0))
         }
     }
@@ -9882,7 +9901,7 @@ priv fn eval_form_inner(
         false
     }
     let pid = match compile_proto_inner(mut vm, ns_name, form, "__eval__", file, true, warn_on, .Inherited, host_dispatch) {
-        .Ok((p, _)) => p
+        .Ok((p, _, _)) => p
         .Err(d) => {
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Err(d)
@@ -10041,6 +10060,18 @@ pub fn read_ctx_for_forms(
     move rctx
 }
 
+pub fn compile_loader_form(
+    mut vm: jolt.vm.eval.Vm,
+    ns_name: str,
+    form: jolt.vm.value.JVal,
+    file: str,
+    warn_on_reflection: bool,
+    form_warn_mode: jolt.comp.jvm_signatures.WarnMode,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<(u32, Vec<jolt.comp.jvm_signatures.ReflectionFinding>, ReflectionWrite), CompileDiag> {
+    compile_proto_inner(mut vm, ns_name, form, "__loader_eval__", file, true, warn_on_reflection, form_warn_mode, host_dispatch)
+}
+
 pub fn compile_form_to_proto_full(
     mut vm: jolt.vm.eval.Vm,
     ns_name: str,
@@ -10051,7 +10082,8 @@ pub fn compile_form_to_proto_full(
     form_warn_mode: jolt.comp.jvm_signatures.WarnMode,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<(u32, Vec<jolt.comp.jvm_signatures.ReflectionFinding>), CompileDiag> {
-    compile_proto_inner(mut vm, ns_name, form, fn_name, file, true, warn_on_reflection, form_warn_mode, host_dispatch)
+    let (pid, findings, _) = compile_proto_inner(mut vm, ns_name, form, fn_name, file, true, warn_on_reflection, form_warn_mode, host_dispatch)?
+    .Ok((pid, move findings))
 }
 
 pub fn compile_form_to_proto_with(
@@ -10067,7 +10099,7 @@ pub fn compile_form_to_proto_with(
         false
     }
     match compile_proto_inner(mut vm, ns_name, form, fn_name, "", true, warn_on, .Inherited, host_dispatch) {
-        .Ok((pid, _)) => .Ok(pid)
+        .Ok((pid, _, _)) => .Ok(pid)
         .Err(d) => .Err(d)
     }
 }
