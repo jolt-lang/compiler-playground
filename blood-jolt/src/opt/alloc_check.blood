@@ -41,25 +41,52 @@ priv fn bitset_clear(mut words: Vec<u64>, base: u64, bit_idx: u32) {
     words[base + w] = words[base + w] & ~(1u64 << b)
 }
 
-priv fn is_valid_alloc_reg(class: jolt.opt.lir.RegClass, r: u8) -> bool {
+priv fn is_valid_home_reg(abi: jolt.opt.abi.TargetAbi, class: jolt.opt.lir.RegClass, r: u8) -> bool {
     if r >= 32u8 { return false }
     if class is .Gp {
-        (jolt.opt.abi.ALLOC_GP_MASK & reg_bit(r)) != 0u32
+        (abi.home_gp_mask & reg_bit(r)) != 0u32
     } else {
-        (jolt.opt.abi.ALLOC_FP_MASK & reg_bit(r)) != 0u32
+        (abi.home_fp_mask & reg_bit(r)) != 0u32
     }
 }
 
-priv fn is_valid_copy_reg(class: jolt.opt.lir.RegClass, r: u8) -> bool {
-    if is_valid_alloc_reg(class, r) { return true }
+priv fn is_valid_alloc_reg(abi: jolt.opt.abi.TargetAbi, class: jolt.opt.lir.RegClass, r: u8) -> bool {
+    if r >= 32u8 { return false }
     if class is .Gp {
-        r == jolt.opt.abi.REG_SCRATCH0 || r == jolt.opt.abi.REG_SCRATCH1
+        (abi.alloc_gp_mask & reg_bit(r)) != 0u32
     } else {
-        r == jolt.opt.abi.REG_FP_SCRATCH
+        (abi.alloc_fp_mask & reg_bit(r)) != 0u32
     }
 }
 
-priv fn check_copy(label: str, c: jolt.opt.regalloc.EdgeCopy, spill_count: u32) -> Result<(), str> {
+priv fn is_valid_copy_reg(abi: jolt.opt.abi.TargetAbi, class: jolt.opt.lir.RegClass, r: u8) -> bool {
+    if is_valid_alloc_reg(abi, class, r) { return true }
+    if class is .Gp {
+        r == abi.reg_scratch0 || r == abi.reg_scratch1
+    } else {
+        r == abi.reg_fp_scratch
+    }
+}
+
+priv fn required_inst_clobber_gp(abi: jolt.opt.abi.TargetAbi, op: jolt.opt.lir.LirOp) -> u32 {
+    if !(abi.arch is .X86_64) { return 0u32 }
+    match op {
+        .I64Quot | .I64Rem | .I64Mod => (1u32 << 0u32) | (1u32 << 2u32)
+        .I64Shl | .I64Shr | .I64UShr => 1u32 << 1u32
+        .MathCall1 | .MathCall2 | .CallDirectNative => abi.call_clobber_gp_mask
+        _ => 0u32
+    }
+}
+
+priv fn required_inst_clobber_fp(abi: jolt.opt.abi.TargetAbi, op: jolt.opt.lir.LirOp) -> u32 {
+    if !(abi.arch is .X86_64) { return 0u32 }
+    match op {
+        .MathCall1 | .MathCall2 | .CallDirectNative => abi.call_clobber_fp_mask
+        _ => 0u32
+    }
+}
+
+priv fn check_copy(abi: jolt.opt.abi.TargetAbi, label: str, c: jolt.opt.regalloc.EdgeCopy, spill_count: u32) -> Result<(), str> {
     if (c.src is .Unassigned) || (c.dst is .Unassigned) {
         return .Err("alloc_check: $label has Unassigned copy operand")
     }
@@ -71,7 +98,7 @@ priv fn check_copy(label: str, c: jolt.opt.regalloc.EdgeCopy, spill_count: u32) 
     }
     match c.src {
         .Reg(r) => {
-            if !is_valid_copy_reg(c.class, r) {
+            if !is_valid_copy_reg(abi, c.class, r) {
                 return .Err("alloc_check: $label copy src uses forbidden reg $r")
             }
         }
@@ -84,7 +111,7 @@ priv fn check_copy(label: str, c: jolt.opt.regalloc.EdgeCopy, spill_count: u32) 
     }
     match c.dst {
         .Reg(r) => {
-            if !is_valid_copy_reg(c.class, r) {
+            if !is_valid_copy_reg(abi, c.class, r) {
                 return .Err("alloc_check: $label copy dst uses forbidden reg $r")
             }
         }
@@ -231,8 +258,42 @@ priv fn check_recompute_liveness(
     (live_in, live_out)
 }
 
+priv fn check_vclosure_resolved_stream(
+    recs: [jolt.opt.regalloc.ResolvedRec],
+    rec_start: u64,
+    rec_count: u64,
+    k: u64,
+    depth: u32
+) -> Option<u64> {
+    if depth > 16u32 || k >= rec_count { return .None }
+    let rec = recs[rec_start + k]
+    if !(rec.kind is .VirtualClosure) || !(rec.loc is .Unassigned) || (rec.const_bits >> 32u64) == 0u64 {
+        return .None
+    }
+    let cnt = rec.aux.to_u64()
+    let cur = k + 1u64
+    for _ in 0u64..cnt {
+        if cur >= rec_count { return .None }
+        let crec = recs[rec_start + cur]
+        if crec.vm_reg != 0xFFFFu16 { return .None }
+        if crec.kind is .VirtualClosure {
+            let .Some(nk) = check_vclosure_resolved_stream(recs, rec_start, rec_count, cur, depth + 1u32) else {
+                return .None
+            }
+            cur = nk
+        } else if crec.kind is .NodeVal {
+            if crec.loc is .Unassigned { return .None }
+            cur += 1u64
+        } else {
+            return .None
+        }
+    }
+    .Some(cur)
+}
+
 pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), str> {
     let lir = alloc.lir
+    let abi = jolt.opt.abi.TargetAbi.for_arch(lir.target_arch)
     let nv = lir.vreg_class.len()
     let nb = lir.blocks.len()
     let ni = lir.insts.len()
@@ -253,6 +314,12 @@ pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), st
     if alloc.inst_after_start.len() != ni || alloc.inst_after_count.len() != ni {
         return .Err("alloc_check: inst_after table length mismatch")
     }
+    if (alloc.used_callee_gp_mask & ~abi.callee_saved_gp_mask) != 0u32 {
+        return .Err("alloc_check: used_callee_gp_mask contains non-callee-saved bits")
+    }
+    if (alloc.used_callee_fp_mask & ~abi.callee_saved_fp_mask) != 0u32 {
+        return .Err("alloc_check: used_callee_fp_mask contains non-callee-saved bits")
+    }
 
     // 1. Validate every vreg_home location, reserved regs, spill bounds, and callee masks.
     for v in 0..nv {
@@ -260,19 +327,19 @@ pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), st
         match alloc.vreg_home[v] {
             .Unassigned => return .Err("alloc_check: v$v has Unassigned home")
             .Reg(r) => {
-                if !is_valid_alloc_reg(cls, r) {
-                    return .Err("alloc_check: v$v home uses forbidden reg $r")
+                if !is_valid_home_reg(abi, cls, r) {
+                    return .Err("alloc_check: v$v home uses non-home reg $r")
                 }
                 if cls is .Gp {
-                    if (jolt.opt.abi.CALLEE_SAVED_GP_MASK & reg_bit(r)) != 0u32 {
+                    if (abi.callee_saved_gp_mask & reg_bit(r)) != 0u32 {
                         if (alloc.used_callee_gp_mask & reg_bit(r)) == 0u32 {
-                            return .Err("alloc_check: used_callee_gp_mask missing x$r")
+                            return .Err("alloc_check: used_callee_gp_mask missing ${abi.gp_reg_name(r)}")
                         }
                     }
                 } else {
-                    if (jolt.opt.abi.CALLEE_SAVED_FP_MASK & reg_bit(r)) != 0u32 {
+                    if (abi.callee_saved_fp_mask & reg_bit(r)) != 0u32 {
                         if (alloc.used_callee_fp_mask & reg_bit(r)) == 0u32 {
-                            return .Err("alloc_check: used_callee_fp_mask missing d$r")
+                            return .Err("alloc_check: used_callee_fp_mask missing ${abi.fp_reg_name(r)}")
                         }
                     }
                 }
@@ -294,7 +361,7 @@ pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), st
         }
         match loc {
             .Reg(r) => {
-                if !is_valid_alloc_reg(op.class, r) {
+                if !is_valid_alloc_reg(abi, op.class, r) {
                     return .Err("alloc_check: operand $oi (v${op.vreg}) uses forbidden reg $r")
                 }
             }
@@ -317,16 +384,45 @@ pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), st
 
     // 3. Validate all edge copies and per-instruction split/reload moves.
     for i in 0..alloc.edge_copies.len() {
-        check_copy("edge_copy[$i]", alloc.edge_copies[i], alloc.spill_count)?
+        check_copy(abi, "edge_copy[$i]", alloc.edge_copies[i], alloc.spill_count)?
     }
     for i in 0..alloc.inst_moves.len() {
-        check_copy("inst_move[$i]", alloc.inst_moves[i], alloc.spill_count)?
+        check_copy(abi, "inst_move[$i]", alloc.inst_moves[i], alloc.spill_count)?
     }
     for i in 0..alloc.inst_after_moves.len() {
-        check_copy("inst_after_move[$i]", alloc.inst_after_moves[i], alloc.spill_count)?
+        check_copy(abi, "inst_after_move[$i]", alloc.inst_after_moves[i], alloc.spill_count)?
     }
 
     // 4. Validate all exit recovery records.
+    for ei in 0..lir.exits.len() {
+        let ex = lir.exits[ei]
+        let rs = ex.rec_start.to_u64()
+        let rc = ex.rec_count.to_u64()
+        if rs + rc > alloc.exit_recs_resolved.len() {
+            return .Err("alloc_check: exit $ei recovery slice out of bounds")
+        }
+        let k: u64 = 0u64
+        while k < rc {
+            let rec = alloc.exit_recs_resolved[rs + k]
+            if rec.kind is .VirtualClosure {
+                let .Some(nk) = check_vclosure_resolved_stream(alloc.exit_recs_resolved.view_of(), rs, rc, k, 0u32) else {
+                    return .Err("alloc_check: exit $ei malformed VirtualClosure stream")
+                }
+                k = nk
+            } else if rec.kind.has_flat_operands() || rec.kind is .VirtualRecord {
+                if !(rec.loc is .Unassigned) {
+                    return .Err("alloc_check: exit $ei virtual aggregate header must be Unassigned")
+                }
+                let cnt = rec.aux.to_u64()
+                if k + cnt >= rc {
+                    return .Err("alloc_check: exit $ei virtual aggregate span out of bounds")
+                }
+                k += 1u64 + cnt
+            } else {
+                k += 1u64
+            }
+        }
+    }
     for ri in 0..alloc.exit_recs_resolved.len() {
         let rec = alloc.exit_recs_resolved[ri]
         if rec.kind is .NodeVal {
@@ -335,7 +431,7 @@ pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), st
             match rec.loc {
                 .Unassigned => return .Err("alloc_check: exit rec $ri (vm r${rec.vm_reg}) is Unassigned")
                 .Reg(r) => {
-                    if !is_valid_alloc_reg(cls, r) {
+                    if !is_valid_alloc_reg(abi, cls, r) {
                         return .Err("alloc_check: exit rec $ri uses forbidden reg $r")
                     }
                 }
@@ -411,8 +507,19 @@ pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), st
                     }
                 }
 
-                // Call-clobber check: no vreg surviving across a call may reside in a clobbered reg.
-                if inst.clobber_gp != 0u32 || inst.clobber_fp != 0u32 {
+                // Clobber check: verify required target clobbers are recorded and no surviving
+                // vreg (including LirExit recovery values!) resides in any clobbered register.
+                let req_gp = required_inst_clobber_gp(abi, inst.op)
+                let req_fp = required_inst_clobber_fp(abi, inst.op)
+                if (inst.clobber_gp & req_gp) != req_gp {
+                    return .Err("alloc_check: i$ii missing required GP clobber mask")
+                }
+                if (inst.clobber_fp & req_fp) != req_fp {
+                    return .Err("alloc_check: i$ii missing required FP clobber mask")
+                }
+                let eff_clobber_gp = inst.clobber_gp | req_gp
+                let eff_clobber_fp = inst.clobber_fp | req_fp
+                if eff_clobber_gp != 0u32 || eff_clobber_fp != 0u32 {
                     for w in 0..words {
                         let bits = live[w]
                         if bits == 0u64 { continue }
@@ -422,11 +529,11 @@ pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), st
                                 if v >= nv { continue }
                                 if alloc.vreg_home[v] is .Reg(r) {
                                     let cls = lir.vreg_class[v]
-                                    if cls is .Gp && (inst.clobber_gp & reg_bit(r)) != 0u32 {
-                                        return .Err("alloc_check: v$v in caller-saved x$r survives call at i$ii")
+                                    if cls is .Gp && (eff_clobber_gp & reg_bit(r)) != 0u32 {
+                                        return .Err("alloc_check: v$v in clobbered ${abi.gp_reg_name(r)} survives i$ii")
                                     }
-                                    if cls is .Fp && (inst.clobber_fp & reg_bit(r)) != 0u32 {
-                                        return .Err("alloc_check: v$v in caller-saved d$r survives call at i$ii")
+                                    if cls is .Fp && (eff_clobber_fp & reg_bit(r)) != 0u32 {
+                                        return .Err("alloc_check: v$v in clobbered ${abi.fp_reg_name(r)} survives i$ii")
                                     }
                                 }
                             }

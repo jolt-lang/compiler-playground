@@ -1,0 +1,1675 @@
+namespace jolt.opt.training
+
+// Comprehensive test suite and test-only byte codec wrappers for the
+// standalone bounded "JTR1" v1 PGO training profile codec & hot-region selector
+// (Epic #11, workstreams #21-train / #21b).
+//
+// Production entrypoints live in `training.blood` and are wired into
+// `src/jolt_cli.blood`. Raw byte codec wrappers (`encode_training_profile`,
+// `decode_training_profile`) remain private test wrappers below so
+// `blood lint` remains at 0 `unwired_export` findings.
+
+// ============================================================================
+// Test-Only Codec Wrappers (same namespace `jolt.opt.training`)
+// ============================================================================
+
+priv fn encode_training_profile(profile: TrainingProfile) -> Result<Vec<u8>, TrainingError> {
+    encode_training_profile_impl(profile)
+}
+
+priv fn decode_training_profile(bytes: [u8]) -> Result<TrainingProfile, TrainingError> {
+    decode_training_profile_impl(bytes)
+}
+
+// ============================================================================
+// Test Helpers: binary patching, checksum recomputation, VM boot & eval
+// ============================================================================
+
+@overflow(wrap)
+priv fn patch_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn patch_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    patch_u32_le(mut buf, off, (v & 0xFFFF_FFFFu64).to_u32())
+    patch_u32_le(mut buf, off + 4u64, (v >> 32u64).to_u32())
+}
+
+priv fn recompute_header_checksum(mut buf: Vec<u8>) {
+    let hdr_chk = jolt.vm.image.fnv1a_64(buf.view_of()[0u64..56u64])
+    patch_u64_le(mut buf, 56u64, hdr_chk)
+}
+
+priv fn recompute_payload_and_header_checksums(mut buf: Vec<u8>) {
+    patch_u64_le(mut buf, 32u64, buf.len())
+    let pchk = jolt.vm.image.fnv1a_64(buf.view_of()[TRAINING_HEADER_SIZE..buf.len()])
+    patch_u64_le(mut buf, 40u64, pchk)
+    recompute_header_checksum(mut buf)
+}
+
+priv fn mk_record(
+    ns_name: str,
+    proto_name: str,
+    proto_index: u32,
+    entry_pc: u32,
+    kind: jolt.opt.ir.OptRegionKind,
+    arity_idx: u16,
+    param_count: u16,
+    proto_bytecode_hash: u64,
+    call_count: u64,
+    backedge_count: u64
+) -> HotRegionRecord {
+    HotRegionRecord {
+        ns_name: ns_name.clone()
+        proto_name: proto_name.clone()
+        proto_index
+        entry_pc
+        kind
+        arity_idx
+        param_count
+        proto_bytecode_hash
+        call_count
+        backedge_count
+        total_weight: saturating_add_u64(call_count, backedge_count)
+    }
+}
+
+priv fn build_raw_container(
+    format_version: u32,
+    flags: u32,
+    record_count: u32,
+    run_count: u32,
+    reserved0: u32,
+    min_threshold: u64,
+    reserved1: u64,
+    payload: [u8]
+) -> Vec<u8> {
+    let total_file_len = TRAINING_HEADER_SIZE + payload.len()
+    let pchk = jolt.vm.image.fnv1a_64(payload)
+    let out = std.bytes.Bytes.with_capacity(total_file_len)
+    out.push_byte('J')
+    out.push_byte('T')
+    out.push_byte('R')
+    out.push_byte('1')
+    out.push_u32_le(format_version)
+    out.push_u32_le(flags)
+    out.push_u32_le(record_count)
+    out.push_u32_le(run_count)
+    out.push_u32_le(reserved0)
+    out.push_u64_le(min_threshold)
+    out.push_u64_le(total_file_len)
+    out.push_u64_le(pchk)
+    out.push_u64_le(reserved1)
+    let hchk = jolt.vm.image.fnv1a_64(out.view_of())
+    out.push_u64_le(hchk)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_raw_record_bytes(
+    mut out: std.bytes.Bytes,
+    ns_name: str,
+    proto_name: str,
+    proto_index: u32,
+    entry_pc: u32,
+    kind_tag: u8,
+    arity_idx: u16,
+    param_count: u16,
+    proto_bytecode_hash: u64,
+    call_count: u64,
+    backedge_count: u64,
+    total_weight: u64
+) {
+    out.push_u32_le(ns_name.len().to_u32())
+    out.push_str(ns_name)
+    out.push_u32_le(proto_name.len().to_u32())
+    out.push_str(proto_name)
+    out.push_u32_le(proto_index)
+    out.push_u32_le(entry_pc)
+    out.push_byte(kind_tag)
+    out.push_u16_le(arity_idx)
+    out.push_u16_le(param_count)
+    out.push_u64_le(proto_bytecode_hash)
+    out.push_u64_le(call_count)
+    out.push_u64_le(backedge_count)
+    out.push_u64_le(total_weight)
+}
+
+priv fn pjoin(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn list_dir_count(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return 0u64
+    }
+    entries.len()
+}
+
+priv fn boot_training_vm() -> (jolt.vm.eval.Vm, jolt.rt.core_natives.RuntimeHost) {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    (move vm, move rt)
+}
+
+priv fn eval_forms_in_ns(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    src: str
+) -> Result<jolt.vm.value.JVal, str> {
+    let _nid = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
+    let sbytes: [u8] = src
+    let tree = jolt.parser.parse_bytes(sbytes) catch {
+        perr => return .Err("parse error: ${perr.message()}")
+    }
+    let rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, ns_name, "train_test.clj", false)
+    rctx.set_source(src)
+    let last_v = jolt.vm.value.JVal.nil()
+    for i in 0u64..tree.roots.len() {
+        let rr = jolt.comp.form.convert_root(mut vm.heap, mut rctx, tree, tree.roots[i], sbytes)
+        if !rr.diags.is_empty() {
+            return .Err("read error: ${rr.diags[0u64].message}")
+        }
+        if rr.forms.is_empty() {
+            continue
+        }
+        let exp_ctx = jolt.comp.expander.ExpandCtx.new(ns_name)
+        let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, rr.forms[0u64]) { mut vm2, hid, hargs =>
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        }
+        let expanded = match move exp_res {
+            .Ok(e) => e
+            .Err(msg) => return .Err("expand error: $msg")
+        }
+        let comp_res = jolt.comp.compiler.compile_form_to_proto_with(mut vm, ns_name, expanded, "__train_eval__") { mut vm2, hid, hargs =>
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        }
+        let pid = match move comp_res {
+            .Ok(p) => p
+            .Err(d) => return .Err("compile error: ${d.message}")
+        }
+        match jolt.rt.core_natives.exec_proto_with_host(mut vm, mut rt, pid, []) {
+            .Ok(v) => last_v = v
+            .Err(_) => return .Err("runtime error during eval")
+        }
+    }
+    .Ok(last_v)
+}
+
+priv fn var_i64(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Option<i64> {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else { return .None }
+    jolt.vm.ops.as_i64_exact(vm.heap, vm.env.vars[vid.to_u64()].root)
+}
+
+priv fn atom_i64(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Option<i64> {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else { return .None }
+    let root = vm.env.vars[vid.to_u64()].root
+    if !root.is_obj() { return .None }
+    let u = root.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+    if vm.heap.objs[u].obj is .Atom { val, .. } {
+        return jolt.vm.ops.as_i64_exact(vm.heap, val)
+    }
+    .None
+}
+
+// ============================================================================
+// 1. Header Byte Layout (exact 64B offsets) & Round-Trip Tests
+// ============================================================================
+
+test "jtr1_header_layout_and_full_roundtrip" {
+    let r_fn = mk_record(
+        "app.math",
+        "dot-product",
+        3u32,
+        0u32,
+        .Function,
+        0u16,
+        2u16,
+        0x1122_3344_5566_7788u64,
+        1_250u64,
+        400u64
+    )
+    let r_loop = mk_record(
+        "app.math",
+        "dot-product",
+        3u32,
+        12u32,
+        .NaturalLoop,
+        0u16,
+        0u16,
+        0x1122_3344_5566_7788u64,
+        1_250u64,
+        95_000u64
+    )
+    let r_anon = mk_record(
+        "app.core",
+        "",
+        0u32,
+        4u32,
+        .Function,
+        1u16,
+        3u16,
+        0xabcd_ef01_2345_6789u64,
+        50u64,
+        0u64
+    )
+    let profile = TrainingProfile {
+        flags: FLAG_MERGED | FLAG_CANONICAL
+        run_count: 7u32
+        min_threshold: 64u64
+        records: [r_fn, r_loop, r_anon]
+    }
+
+    let .Ok(bytes) = encode_training_profile(profile) else {
+        assert false
+        return
+    }
+    let v = bytes.view_of()
+    assert v.len() > TRAINING_HEADER_SIZE
+
+    // Verify exact 64-byte header offsets
+    assert v[0u64] == 'J'
+    assert v[1u64] == 'T'
+    assert v[2u64] == 'R'
+    assert v[3u64] == '1'
+    assert le_u32(v, 4u64) == TRAINING_FORMAT_VERSION
+    assert le_u32(v, 8u64) == (FLAG_MERGED | FLAG_CANONICAL)
+    assert le_u32(v, 12u64) == 3u32
+    assert le_u32(v, 16u64) == 7u32
+    assert le_u32(v, 20u64) == 0u32 // reserved0
+    assert le_u64(v, 24u64) == 64u64 // min_threshold
+    assert le_u64(v, 32u64) == v.len() // total_file_len
+    assert le_u64(v, 40u64) == jolt.vm.image.fnv1a_64(v[TRAINING_HEADER_SIZE..v.len()]) // payload_checksum
+    assert le_u64(v, 48u64) == 0u64 // reserved1
+    assert le_u64(v, 56u64) == jolt.vm.image.fnv1a_64(v[0u64..56u64]) // header_checksum
+
+    let .Ok(decoded) = decode_training_profile(v) else {
+        assert false
+        return
+    }
+    assert decoded == profile
+}
+
+test "jtr1_empty_profile_roundtrip" {
+    let empty = TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 0u32
+        min_threshold: 0u64
+        records: []
+    }
+    let .Ok(bytes) = encode_training_profile(empty) else {
+        assert false
+        return
+    }
+    assert bytes.len() == TRAINING_HEADER_SIZE
+    assert le_u32(bytes.view_of(), 12u64) == 0u32
+    assert le_u64(bytes.view_of(), 32u64) == TRAINING_HEADER_SIZE
+    let .Ok(decoded) = decode_training_profile(bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert decoded == empty
+
+    let summary = format_training_summary(decoded)
+    assert summary.contains("runs=0")
+    assert summary.contains("records=0")
+    assert summary.contains("functions=0 loops=0")
+}
+
+// ============================================================================
+// 2. Deterministic Canonical Ranking & Full Tie-Breaking Matrix
+// ============================================================================
+
+test "jtr1_canonical_ranking_and_tie_breakers" {
+    // Higher weight always comes first; equal weights tie-break strictly ascending by:
+    // ns_name, proto_name, proto_index, entry_pc, kind, arity_idx, param_count, proto_bytecode_hash
+    let r0 = mk_record("z.ns", "heavy", 9u32, 99u32, .NaturalLoop, 5u16, 5u16, 999u64, 500u64, 500u64) // weight 1000
+    let r1 = mk_record("a.ns", "alpha", 0u32, 0u32, .Function, 0u16, 1u16, 10u64, 100u64, 0u64)
+    let r2 = mk_record("a.ns", "alpha", 0u32, 0u32, .Function, 0u16, 1u16, 20u64, 100u64, 0u64) // hash tie-break
+    let r3 = mk_record("a.ns", "alpha", 0u32, 0u32, .Function, 0u16, 2u16, 1u64, 100u64, 0u64)  // param_count tie-break
+    let r4 = mk_record("a.ns", "alpha", 0u32, 0u32, .Function, 1u16, 0u16, 1u64, 100u64, 0u64)  // arity_idx tie-break
+    let r5 = mk_record("a.ns", "alpha", 0u32, 0u32, .NaturalLoop, 0u16, 0u16, 1u64, 100u64, 0u64) // kind tie-break (.Function < .NaturalLoop)
+    let r6 = mk_record("a.ns", "alpha", 0u32, 8u32, .Function, 0u16, 0u16, 1u64, 100u64, 0u64)  // entry_pc tie-break
+    let r7 = mk_record("a.ns", "alpha", 1u32, 0u32, .Function, 0u16, 0u16, 1u64, 100u64, 0u64)  // proto_index tie-break
+    let r8 = mk_record("a.ns", "beta", 0u32, 0u32, .Function, 0u16, 0u16, 1u64, 100u64, 0u64)   // proto_name tie-break
+    let r9 = mk_record("b.ns", "alpha", 0u32, 0u32, .Function, 0u16, 0u16, 1u64, 100u64, 0u64)  // ns_name tie-break
+    let r10 = mk_record("a.ns", "aaa", 0u32, 0u32, .Function, 0u16, 0u16, 1u64, 50u64, 0u64)    // weight 50
+
+    let expected: Vec<HotRegionRecord> = [
+        r0.clone(), r1.clone(), r2.clone(), r3.clone(), r4.clone(),
+        r5.clone(), r6.clone(), r7.clone(), r8.clone(), r9.clone(), r10.clone()
+    ]
+
+    // Reverse input order
+    let prof_rev = TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 1u32
+        min_threshold: 10u64
+        records: [
+            r10.clone(), r9.clone(), r8.clone(), r7.clone(), r6.clone(),
+            r5.clone(), r4.clone(), r3.clone(), r2.clone(), r1.clone(), r0.clone()
+        ]
+    }
+    let ranked_rev = select_precompile_targets(prof_rev, 100u64, 0u64)
+    assert ranked_rev == expected
+
+    // Scrambled input order
+    let prof_mix = TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 1u32
+        min_threshold: 10u64
+        records: [r5, r2, r10, r0, r8, r1, r7, r4, r9, r3, r6]
+    }
+    let ranked_mix = select_precompile_targets(prof_mix, 100u64, 0u64)
+    assert ranked_mix == expected
+}
+
+// ============================================================================
+// 3. Multi-Run Merge & Saturating Arithmetic
+// ============================================================================
+
+test "jtr1_merge_multi_run_and_saturating_u64" {
+    // Empty merge
+    let empty_list: Vec<TrainingProfile> = []
+    let m_empty = merge_training_profiles(empty_list.view_of())
+    assert m_empty.run_count == 0u32
+    assert m_empty.min_threshold == 0u64
+    assert m_empty.flags == FLAG_NONE
+    assert m_empty.records.is_empty()
+
+    // Disjoint + matching records across 3 runs with mixed min_threshold (0, 100, 25 -> 25)
+    let shared_fn = mk_record("app.k", "kernel", 1u32, 0u32, .Function, 0u16, 2u16, 0xaa01u64, 100u64, 200u64)
+    let shared_fn_run2 = mk_record("app.k", "kernel", 1u32, 0u32, .Function, 0u16, 2u16, 0xaa01u64, 250u64, 300u64)
+    let only_run1 = mk_record("app.a", "init", 0u32, 0u32, .Function, 0u16, 0u16, 0xbb02u64, 40u64, 0u64)
+    let only_run3 = mk_record("app.k", "kernel", 1u32, 16u32, .NaturalLoop, 0u16, 0u16, 0xaa01u64, 10u64, 5_000u64)
+
+    let p1 = TrainingProfile { flags: FLAG_NONE, run_count: 1u32, min_threshold: 100u64, records: [only_run1, shared_fn] }
+    let p2 = TrainingProfile { flags: FLAG_CANONICAL, run_count: 2u32, min_threshold: 0u64, records: [shared_fn_run2] }
+    let p3 = TrainingProfile { flags: FLAG_NONE, run_count: 3u32, min_threshold: 25u64, records: [only_run3] }
+
+    let merged = merge_training_profiles([p1, p2, p3])
+    assert merged.run_count == 6u32
+    assert merged.min_threshold == 25u64
+    assert (merged.flags & FLAG_MERGED) != 0u32
+    assert (merged.flags & FLAG_CANONICAL) != 0u32
+    assert merged.records.len() == 3u64
+    // Ranked descending by total_weight:
+    // 0: kernel loop (weight 5010)
+    // 1: kernel fn   (calls 350, backedges 500, weight 850)
+    // 2: init fn     (calls 40, backedges 0, weight 40)
+    assert merged.records[0u64].kind is .NaturalLoop
+    assert merged.records[0u64].total_weight == 5_010u64
+    assert merged.records[1u64].proto_name == "kernel"
+    assert merged.records[1u64].kind is .Function
+    assert merged.records[1u64].call_count == 350u64
+    assert merged.records[1u64].backedge_count == 500u64
+    assert merged.records[1u64].total_weight == 850u64
+    assert merged.records[2u64].proto_name == "init"
+    assert merged.records[2u64].total_weight == 40u64
+
+    // Saturating u64::MAX + u32::MAX merge (no overflow!)
+    let sat1 = mk_record("app.sat", "hot", 0u32, 0u32, .Function, 0u16, 1u16, 0x1234u64, std.u64.MAX - 10u64, 50u64)
+    let sat2 = mk_record("app.sat", "hot", 0u32, 0u32, .Function, 0u16, 1u16, 0x1234u64, 100u64, std.u64.MAX - 20u64)
+    let ps1 = TrainingProfile { flags: FLAG_NONE, run_count: std.u32.MAX - 1u32, min_threshold: 5u64, records: [sat1] }
+    let ps2 = TrainingProfile { flags: FLAG_NONE, run_count: 10u32, min_threshold: 2u64, records: [sat2] }
+    let m_sat = merge_training_profiles([ps1, ps2])
+    assert m_sat.run_count == std.u32.MAX
+    assert m_sat.min_threshold == 2u64
+    assert m_sat.records.len() == 1u64
+    assert m_sat.records[0u64].call_count == std.u64.MAX
+    assert m_sat.records[0u64].backedge_count == std.u64.MAX
+    assert m_sat.records[0u64].total_weight == std.u64.MAX
+
+    // Saturated profile must still encode & decode cleanly!
+    let .Ok(sat_bytes) = encode_training_profile(m_sat) else {
+        assert false
+        return
+    }
+    let .Ok(sat_rt) = decode_training_profile(sat_bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert sat_rt == m_sat
+}
+
+// ============================================================================
+// 4. Budget Cap & min_weight Filtering (`select_precompile_targets`)
+// ============================================================================
+
+test "jtr1_select_precompile_targets_budget_and_min_weight" {
+    let r_low = mk_record("app.t", "f1", 0u32, 0u32, .Function, 0u16, 1u16, 1u64, 10u64, 0u64)
+    let r_eq = mk_record("app.t", "f2", 1u32, 0u32, .Function, 0u16, 1u16, 2u64, 100u64, 0u64)
+    let r_mid = mk_record("app.t", "f3", 2u32, 0u32, .Function, 0u16, 1u16, 3u64, 250u64, 0u64)
+    let r_hi = mk_record("app.t", "f4", 3u32, 4u32, .NaturalLoop, 0u16, 0u16, 4u64, 5u64, 995u64)
+
+    let prof = TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 1u32
+        min_threshold: 10u64
+        records: [r_low, r_eq, r_hi, r_mid]
+    }
+
+    // max_regions = 0 -> always empty
+    assert select_precompile_targets(prof, 0u64, 0u64).is_empty()
+
+    // min_weight = 100 excludes r_low (10), includes r_eq (100), r_mid (250), r_hi (1000)
+    let all_ge_100 = select_precompile_targets(prof, 10u64, 100u64)
+    assert all_ge_100.len() == 3u64
+    assert all_ge_100[0u64].proto_name == "f4"
+    assert all_ge_100[1u64].proto_name == "f3"
+    assert all_ge_100[2u64].proto_name == "f2"
+
+    // Budget cap max_regions = 2 keeps top 2 hottest
+    let top2 = select_precompile_targets(prof, 2u64, 100u64)
+    assert top2.len() == 2u64
+    assert top2[0u64].proto_name == "f4"
+    assert top2[1u64].proto_name == "f3"
+
+    // High min_weight filters out everything
+    assert select_precompile_targets(prof, 10u64, 5_000u64).is_empty()
+}
+
+// ============================================================================
+// 5. Pure Live-VM Collection (Zero Side-Effect Leakage)
+// ============================================================================
+
+test "jtr1_collect_from_live_vm_pure_and_symbolic" {
+    let (vm, rt) = boot_training_vm()
+    let first_user_pid = vm.protos.len().to_u32()
+
+    let src = """
+    (def cfg-val 99)
+    (def side-atom (atom 42))
+    (defn hot-add [x y] (+ x y))
+    (defn hot-loop [n]
+      (loop [i 0 acc 0]
+        (if (< i n)
+          (recur (inc i) (+ acc i))
+          acc)))
+    (defn cold-fn [x] (* x 2))
+    (dotimes [k 35]
+      (hot-add k 1))
+    (hot-loop 120)
+    (hot-loop 120)
+    """
+    assert eval_forms_in_ns(mut vm, mut rt, "app.pgo", src).is_ok()
+
+    // Snapshot mutable VM state BEFORE collection to prove 100% purity
+    let protos_len_before = vm.protos.len()
+    let calls_before: Vec<u64> = Vec.with_capacity(protos_len_before)
+    let backedges_before: Vec<u64> = Vec.with_capacity(protos_len_before)
+    for i in 0u64..protos_len_before {
+        calls_before.push(vm.protos[i].call_count)
+        backedges_before.push(vm.protos[i].backedge_count)
+    }
+    let steps_before = vm.step_count
+    let objs_before = vm.heap.objs.len()
+    let cfg_before = var_i64(vm, "app.pgo", "cfg-val")
+    let atom_before = atom_i64(vm, "app.pgo", "side-atom")
+    assert cfg_before == .Some(99i64)
+    assert atom_before == .Some(42i64)
+
+    // Collect hot functions (min_calls = 15) and hot loops (min_backedges = 100)
+    let profile = collect_training_profile_from_vm(vm, first_user_pid, 15u64, 100u64)
+
+    // Verify ZERO mutation of VM counters, heap, vars, or atoms
+    assert vm.protos.len() == protos_len_before
+    for i in 0u64..protos_len_before {
+        assert vm.protos[i].call_count == calls_before[i]
+        assert vm.protos[i].backedge_count == backedges_before[i]
+    }
+    assert vm.step_count == steps_before
+    assert vm.heap.objs.len() == objs_before
+    assert var_i64(vm, "app.pgo", "cfg-val") == .Some(99i64)
+    assert atom_i64(vm, "app.pgo", "side-atom") == .Some(42i64)
+
+    // Verify symbolic hot regions captured accurately
+    assert profile.run_count == 1u32
+    assert profile.min_threshold == 15u64
+    let saw_hot_add_fn = false
+    let saw_hot_loop_nl = false
+    let saw_hot_loop_fn = false
+    let saw_cold = false
+    for i in 0u64..profile.records.len() {
+        let rec = profile.records[i]
+        assert rec.ns_name == "app.pgo"
+        assert rec.total_weight == saturating_add_u64(rec.call_count, rec.backedge_count)
+        if rec.proto_name == "hot-add" && (rec.kind is .Function) {
+            saw_hot_add_fn = true
+            assert rec.arity_idx == 0u16
+            assert rec.param_count == 2u16
+            assert rec.call_count >= 35u64
+            assert rec.proto_bytecode_hash != 0u64
+        }
+        if rec.proto_name == "hot-loop" && (rec.kind is .NaturalLoop) {
+            saw_hot_loop_nl = true
+            assert rec.arity_idx == 0u16
+            assert rec.param_count == 0u16
+            assert rec.backedge_count >= 200u64
+            assert rec.proto_bytecode_hash != 0u64
+        }
+        if rec.proto_name == "hot-loop" && (rec.kind is .Function) {
+            saw_hot_loop_fn = true
+        }
+        if rec.proto_name == "cold-fn" {
+            saw_cold = true
+        }
+    }
+    assert saw_hot_add_fn
+    assert saw_hot_loop_nl
+    assert !saw_hot_loop_fn // called only twice (< min_calls=15)
+    assert !saw_cold        // never called
+
+    // Collected profile encodes, decodes, and summarizes cleanly
+    let .Ok(encoded) = encode_training_profile(profile) else {
+        assert false
+        return
+    }
+    let .Ok(decoded) = decode_training_profile(encoded.view_of()) else {
+        assert false
+        return
+    }
+    assert decoded == profile
+
+    let summary = format_training_summary(profile)
+    assert summary.contains("JTR1 training profile:")
+    assert summary.contains("runs=1")
+    assert summary.contains("min_threshold=15")
+}
+
+test "jtr1_proto_index_is_namespace_local_not_raw_proto_id" {
+    let vm1 = jolt.vm.eval.Vm.new()
+    let vm2 = jolt.vm.eval.Vm.new()
+    let base1 = vm1.protos.len().to_u32()
+
+    let dummy_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+
+    // Insert unrelated vars, ICs, and protos into vm2 before "app.target" so every
+    // process-local var_id, IC slot, and closure proto_id differs between vm1 and vm2.
+    let base2 = vm2.protos.len().to_u32()
+    let _ = jolt.vm.var_ns.intern_ns(mut vm2.env, "app.other")
+    for k in 0u32..5u32 {
+        let ov = jolt.vm.var_ns.intern_var(mut vm2.env, "app.other", "other-var-$k")
+        vm2.ics.get_var.push(jolt.vm.bytecode.GetVarIC {
+            var_id: ov
+            root_version: 0u64
+            cached_val: jolt.vm.value.JVal.unbound()
+        })
+        vm2.ics.call_direct.push(jolt.vm.bytecode.CallDirectIC {
+            var_id: ov
+            root_version: 0u64
+            callee: jolt.vm.value.JVal.unbound()
+        })
+        vm2.protos.push(jolt.vm.bytecode.FnProto {
+            id: base2 + k
+            name: "other-$k"
+            ns_name: "app.other"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }]
+            max_regs: 1u16
+            code: dummy_code.clone()
+            consts: []
+            upvalues: []
+            switches: []
+            handlers: []
+            line_table: []
+            call_count: 0u64
+            backedge_count: 0u64
+            jit_entry: 0u64
+            jit_disabled: false
+        })
+    }
+
+    // Create identical symbolic vars, IC entries, child closure, and target fn in both VMs.
+    let _ = jolt.vm.var_ns.intern_ns(mut vm1.env, "app.target")
+    let _ = jolt.vm.var_ns.intern_ns(mut vm2.env, "app.target")
+    let v_shared1 = jolt.vm.var_ns.intern_var(mut vm1.env, "app.target", "shared-val")
+    let v_shared2 = jolt.vm.var_ns.intern_var(mut vm2.env, "app.target", "shared-val")
+    let v_helper1 = jolt.vm.var_ns.intern_var(mut vm1.env, "app.target", "helper")
+    let v_helper2 = jolt.vm.var_ns.intern_var(mut vm2.env, "app.target", "helper")
+    assert v_shared1 != v_shared2
+    assert v_helper1 != v_helper2
+
+    let gic1 = vm1.ics.get_var.len().to_u16()
+    let gic2 = vm2.ics.get_var.len().to_u16()
+    vm1.ics.get_var.push(jolt.vm.bytecode.GetVarIC { var_id: v_shared1, root_version: 0u64, cached_val: jolt.vm.value.JVal.unbound() })
+    vm2.ics.get_var.push(jolt.vm.bytecode.GetVarIC { var_id: v_shared2, root_version: 0u64, cached_val: jolt.vm.value.JVal.unbound() })
+    assert gic1 != gic2
+
+    let cic1 = vm1.ics.call_direct.len().to_u8()
+    let cic2 = vm2.ics.call_direct.len().to_u8()
+    vm1.ics.call_direct.push(jolt.vm.bytecode.CallDirectIC { var_id: v_helper1, root_version: 0u64, callee: jolt.vm.value.JVal.unbound() })
+    vm2.ics.call_direct.push(jolt.vm.bytecode.CallDirectIC { var_id: v_helper2, root_version: 0u64, callee: jolt.vm.value.JVal.unbound() })
+    assert cic1 != cic2
+
+    let child1_id = vm1.protos.len().to_u32()
+    let child2_id = vm2.protos.len().to_u32()
+    assert child1_id != child2_id
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: child1_id
+        name: "inner"
+        ns_name: "app.target"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }]
+        max_regs: 1u16
+        code: dummy_code.clone()
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    })
+    vm2.protos.push(jolt.vm.bytecode.FnProto {
+        id: child2_id
+        name: "inner"
+        ns_name: "app.target"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }]
+        max_regs: 1u16
+        code: dummy_code.clone()
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    })
+
+    // Add 260 dummy keyword ICs in vm2 so the target keyword IC crosses 255 -> 256 (narrow 1-word -> wide 3-word).
+    let kw1 = jolt.vm.intern.intern_keyword(mut vm1.heap.intern.keywords, .None, "k")
+    let _ = jolt.vm.intern.intern_keyword(mut vm2.heap.intern.keywords, .None, "pad-kw")
+    let kw2 = jolt.vm.intern.intern_keyword(mut vm2.heap.intern.keywords, .None, "k")
+    assert kw1 != kw2
+    let kic1 = vm1.ics.get_keyword.len().to_u16()
+    vm1.ics.get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: kw1, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    for _ in 0u32..260u32 {
+        vm2.ics.get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: 0u32, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    }
+    let kic2 = vm2.ics.get_keyword.len().to_u32()
+    vm2.ics.get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: kw2, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    assert kic1 < 256u16 && kic2 >= 256u32
+
+    let code1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 0u8, gic1),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_KEYWORD_IC, 0u8, 0u8, kic1.to_u8()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 0u8, cic1, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, child1_id.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let code2: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 0u8, gic2),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, 3i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_WIDE_REG, jolt.vm.bytecode.OP_GET_KEYWORD_IC, 0u8, 0u8),
+        jolt.vm.bytecode.enc_u16_pair(0u16, 0u16),
+        kic2,
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 0u8, cic2, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, child2_id.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    assert code1.len() == 6u64 && code2.len() == 8u64
+    assert code1 != code2
+
+    let p1_id = vm1.protos.len().to_u32()
+    let p2_id = vm2.protos.len().to_u32()
+    assert p1_id != p2_id
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: p1_id
+        name: "target-fn"
+        ns_name: "app.target"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }]
+        max_regs: 2u16
+        code: code1
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 100u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    })
+    vm2.protos.push(jolt.vm.bytecode.FnProto {
+        id: p2_id
+        name: "target-fn"
+        ns_name: "app.target"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }]
+        max_regs: 2u16
+        code: code2
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 200u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    })
+
+    let prof1 = collect_training_profile_from_vm(vm1, base1, 10u64, 100u64)
+    let prof2 = collect_training_profile_from_vm(vm2, base2, 10u64, 100u64)
+    assert prof1.records.len() == 1u64
+    assert prof2.records.len() == 1u64
+    // Canonical ordinal is keyed by (ns_name, proto_name, proto_bytecode_hash), so
+    // target-fn is ordinal 0 in both VMs independent of other protos in "app.target".
+    assert prof1.records[0u64].proto_index == 0u32
+    assert prof2.records[0u64].proto_index == 0u32
+    // Canonicalized bytecode hashes match despite shifted var_ids, IC slots, and child proto_ids.
+    assert prof1.records[0u64].proto_bytecode_hash == prof2.records[0u64].proto_bytecode_hash
+
+    // Because symbolic proto_index AND canonical bytecode hash match across VMs, merging combines them!
+    let merged = merge_training_profiles([prof1, prof2])
+    assert merged.records.len() == 1u64
+    assert merged.records[0u64].call_count == 300u64
+    assert merged.records[0u64].total_weight == 300u64
+}
+
+test "jtr1_field_ic_canonical_hash_cold_vs_warm_and_set_literal_idx" {
+    let vm1 = jolt.vm.eval.Vm.new()
+    let vm2 = jolt.vm.eval.Vm.new()
+    let b1 = vm1.protos.len().to_u32()
+    let b2 = vm2.protos.len().to_u32()
+
+    // OP_SET_FIELD_IC uses literal field index C even when vm.ics.get_field is empty.
+    let set0: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SET_FIELD_IC, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let set1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SET_FIELD_IC, 0u8, 1u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    assert vm1.ics.get_field.is_empty()
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1, name: "s0", ns_name: "app.f",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }],
+        max_regs: 2u16, code: set0, consts: [], upvalues: [], switches: [], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 1u32, name: "s1", ns_name: "app.f",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }],
+        max_regs: 2u16, code: set1, consts: [], upvalues: [], switches: [], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    let ps = collect_training_profile_from_vm(vm1, b1, 1u64, 100u64)
+    assert ps.records.len() == 2u64
+    assert ps.records[0u64].proto_bytecode_hash != ps.records[1u64].proto_bytecode_hash
+
+    // OP_GET_FIELD_IC hash ignores mutable cached type_id/field_idx and shifted IC/sym IDs.
+    let fni1 = jolt.vm.intern.intern_sym_spelling(mut vm1.heap.intern.sym_spellings, .None, "x")
+    let _ = jolt.vm.intern.intern_sym_spelling(mut vm2.heap.intern.sym_spellings, .None, "pad-field")
+    let fni2 = jolt.vm.intern.intern_sym_spelling(mut vm2.heap.intern.sym_spellings, .None, "x")
+    assert fni1 != fni2
+    let gf1 = vm1.ics.get_field.len().to_u8()
+    vm1.ics.get_field.push(jolt.vm.bytecode.GetFieldIC { field_name_id: fni1, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    vm2.ics.get_field.push(jolt.vm.bytecode.GetFieldIC { field_name_id: jolt.vm.value.NO_ID, type_id: 99u32, field_idx: 7u16 })
+    let gf2 = vm2.ics.get_field.len().to_u8()
+    vm2.ics.get_field.push(jolt.vm.bytecode.GetFieldIC { field_name_id: fni2, type_id: 3u32, field_idx: 2u16 })
+    assert gf1 != gf2
+
+    let gcode1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, 0u8, 1u8, gf1),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let gcode2: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, 0u8, 1u8, gf2),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let gp1 = vm1.protos.len().to_u32()
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: gp1, name: "get-x", ns_name: "app.g",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }],
+        max_regs: 2u16, code: gcode1, consts: [], upvalues: [], switches: [], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm2.protos.push(jolt.vm.bytecode.FnProto {
+        id: b2, name: "get-x", ns_name: "app.g",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }],
+        max_regs: 2u16, code: gcode2, consts: [], upvalues: [], switches: [], handlers: [], line_table: [],
+        call_count: 20u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    let pg1 = collect_training_profile_from_vm(vm1, gp1, 1u64, 100u64)
+    let pg2 = collect_training_profile_from_vm(vm2, b2, 1u64, 100u64)
+    assert pg1.records.len() == 1u64 && pg2.records.len() == 1u64
+    assert pg1.records[0u64].proto_bytecode_hash == pg2.records[0u64].proto_bytecode_hash
+}
+
+test "jtr1_switch_and_handler_hash_keys_classes_and_table_indices" {
+    let vm1 = jolt.vm.eval.Vm.new()
+    let vm2 = jolt.vm.eval.Vm.new()
+    let b1 = vm1.protos.len().to_u32()
+    let b2 = vm2.protos.len().to_u32()
+
+    let sw_kw_a1 = jolt.vm.intern.intern_keyword(mut vm1.heap.intern.keywords, .None, "alpha")
+    let _ = jolt.vm.intern.intern_keyword(mut vm2.heap.intern.keywords, .None, "pad-sw")
+    let sw_kw_a2 = jolt.vm.intern.intern_keyword(mut vm2.heap.intern.keywords, .None, "alpha")
+    let sw_kw_b1 = jolt.vm.intern.intern_keyword(mut vm1.heap.intern.keywords, .None, "beta")
+    assert sw_kw_a1 != sw_kw_a2
+
+    // Identical destinations, different sparse keys (and different table index bx).
+    let sw_tbl_a1 = jolt.vm.bytecode.SwitchTableEntry {
+        keys: [jolt.vm.value.JVal.keyword_id(sw_kw_a1)], targets: [1u32], default_pc: 1u32,
+        is_int_dense: false, min_int: 0i64, dense_targets: []
+    }
+    let sw_tbl_b1 = jolt.vm.bytecode.SwitchTableEntry {
+        keys: [jolt.vm.value.JVal.keyword_id(sw_kw_b1)], targets: [1u32], default_pc: 1u32,
+        is_int_dense: false, min_int: 0i64, dense_targets: []
+    }
+    let sw_tbl_a2 = jolt.vm.bytecode.SwitchTableEntry {
+        keys: [jolt.vm.value.JVal.keyword_id(sw_kw_a2)], targets: [1u32], default_pc: 1u32,
+        is_int_dense: false, min_int: 0i64, dense_targets: []
+    }
+    let sw_code0: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let sw_code1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    // Switch: vary payload at fixed bx=0, AND vary bx (0 vs 1) on identical two-entry tables.
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1, name: "sw-a-0", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: sw_code0.clone(), consts: [], upvalues: [],
+        switches: [sw_tbl_a1.clone(), sw_tbl_a1.clone()], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 1u32, name: "sw-b-0", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: sw_code0.clone(), consts: [], upvalues: [],
+        switches: [sw_tbl_b1, sw_tbl_a1.clone()], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 2u32, name: "sw-a-1", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: sw_code1, consts: [], upvalues: [],
+        switches: [sw_tbl_a1.clone(), sw_tbl_a1], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm2.protos.push(jolt.vm.bytecode.FnProto {
+        id: b2, name: "sw-a-0", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: sw_code0, consts: [], upvalues: [],
+        switches: [sw_tbl_a2], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+
+    // Handler: vary catch_class at fixed bx=0, AND vary bx (0 vs 1) with identical payload.
+    let h_exc = jolt.vm.bytecode.HandlerSpec {
+        catch_class: jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT)
+        catch_pc: 1u32, finally_pc: 1u32, exc_reg: 0u16, has_catch: true, has_finally: false
+    }
+    let h_arith = jolt.vm.bytecode.HandlerSpec {
+        catch_class: jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_ARITHMETIC)
+        catch_pc: 1u32, finally_pc: 1u32, exc_reg: 0u16, has_catch: true, has_finally: false
+    }
+    let h_code0: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let h_code1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 3u32, name: "h-arg-0", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: h_code0.clone(), consts: [], upvalues: [],
+        switches: [], handlers: [h_exc, h_exc], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 4u32, name: "h-arith-0", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: h_code0, consts: [], upvalues: [],
+        switches: [], handlers: [h_arith, h_exc], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 5u32, name: "h-arg-1", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: h_code1, consts: [], upvalues: [],
+        switches: [], handlers: [h_exc, h_exc], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+
+    let p1 = collect_training_profile_from_vm(vm1, b1, 1u64, 100u64)
+    let p2 = collect_training_profile_from_vm(vm2, b2, 1u64, 100u64)
+    assert p1.records.len() == 6u64 && p2.records.len() == 1u64
+    let h_sw_a0 = 0u64
+    let h_sw_b0 = 0u64
+    let h_sw_a1 = 0u64
+    let h_h_arg0 = 0u64
+    let h_h_arith0 = 0u64
+    let h_h_arg1 = 0u64
+    for r in p1.records {
+        if r.proto_name == "sw-a-0" { h_sw_a0 = r.proto_bytecode_hash }
+        if r.proto_name == "sw-b-0" { h_sw_b0 = r.proto_bytecode_hash }
+        if r.proto_name == "sw-a-1" { h_sw_a1 = r.proto_bytecode_hash }
+        if r.proto_name == "h-arg-0" { h_h_arg0 = r.proto_bytecode_hash }
+        if r.proto_name == "h-arith-0" { h_h_arith0 = r.proto_bytecode_hash }
+        if r.proto_name == "h-arg-1" { h_h_arg1 = r.proto_bytecode_hash }
+    }
+    assert h_sw_a0 != h_sw_b0
+    assert h_sw_a0 != h_sw_a1
+    assert h_sw_a0 == p2.records[0u64].proto_bytecode_hash
+    assert h_h_arg0 != h_h_arith0
+    assert h_h_arg0 != h_h_arg1
+}
+
+// ============================================================================
+// 6. Atomic File Write / Read Round-Trip & Error Paths
+// ============================================================================
+
+test "jtr1_atomic_file_write_read_roundtrip_and_errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jtr1_io_")?
+        defer tmp.close_quiet()
+
+        let r1 = mk_record("app.io", "work", 0u32, 0u32, .Function, 0u16, 1u16, 0x7777u64, 420u64, 80u64)
+        let r2 = mk_record("app.io", "work", 0u32, 8u32, .NaturalLoop, 0u16, 0u16, 0x7777u64, 420u64, 9_000u64)
+        let prof_v1 = TrainingProfile {
+            flags: FLAG_CANONICAL
+            run_count: 1u32
+            min_threshold: 50u64
+            records: [r2.clone(), r1.clone()]
+        }
+        let path = pjoin(tmp.path(), "profile.jtr1")
+
+        // Write v1 atomically and read back
+        let .Ok(n1) = write_training_profile_file(path, prof_v1) else {
+            assert false
+            return
+        }
+        assert n1 > TRAINING_HEADER_SIZE
+        assert list_dir_count(tmp.path()) == 1u64
+
+        let .Ok(loaded1) = read_training_profile_file(path) else {
+            assert false
+            return
+        }
+        assert loaded1 == prof_v1
+
+        // Atomic overwrite with v2 succeeds cleanly with no leftover temp files
+        let prof_v2 = TrainingProfile {
+            flags: FLAG_MERGED
+            run_count: 4u32
+            min_threshold: 10u64
+            records: [r1]
+        }
+        let .Ok(n2) = write_training_profile_file(path, prof_v2) else {
+            assert false
+            return
+        }
+        assert n2 < n1
+        assert list_dir_count(tmp.path()) == 1u64
+
+        let .Ok(loaded2) = read_training_profile_file(path) else {
+            assert false
+            return
+        }
+        assert loaded2 == prof_v2
+
+        // Rejected invalid profile must NOT clobber existing file on disk!
+        let bad_prof = TrainingProfile {
+            flags: 0x80u32
+            run_count: 1u32
+            min_threshold: 1u64
+            records: []
+        }
+        assert write_training_profile_file(path, bad_prof) is .Err(.UnknownHeaderFlags { flags: 0x80u32 })
+        let .Ok(still_v2) = read_training_profile_file(path) else {
+            assert false
+            return
+        }
+        assert still_v2 == prof_v2
+        assert list_dir_count(tmp.path()) == 1u64
+
+        // Empty path, directory target, trailing slash, missing file
+        assert write_training_profile_file("", prof_v2) is .Err(.IoError { kind_label: "Invalid", .. })
+        assert read_training_profile_file("") is .Err(.IoError { kind_label: "Invalid", .. })
+        assert write_training_profile_file(tmp.path(), prof_v2) is .Err(.IoError { kind_label: "IsDir", .. })
+        assert write_training_profile_file("${tmp.path()}/", prof_v2) is .Err(.IoError { kind_label: "IsDir", .. })
+        assert read_training_profile_file(tmp.path()) is .Err(.IoError { kind_label: "IsDir", .. })
+        assert read_training_profile_file(pjoin(tmp.path(), "does_not_exist.jtr1")) is .Err(.IoError { kind_label: "NotFound", .. })
+    }
+}
+
+// ============================================================================
+// 7. Corruption & Integrity-First Validation Matrix
+// ============================================================================
+
+test "jtr1_corruption_and_integrity_first_matrix" {
+    let base_prof = TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 2u32
+        min_threshold: 32u64
+        records: [
+            mk_record("app.sec", "hot", 0u32, 0u32, .Function, 0u16, 2u16, 0x1234_5678u64, 500u64, 100u64)
+        ]
+    }
+    let .Ok(valid) = encode_training_profile(base_prof) else {
+        assert false
+        return
+    }
+
+    // 1. Truncated header (0, 3, 63 bytes)
+    let empty_bytes: Vec<u8> = []
+    assert decode_training_profile(empty_bytes.view_of()) is .Err(.TruncatedHeader { actual: 0u64, expected: 64u64 })
+    assert decode_training_profile(valid.view_of()[0u64..3u64]) is .Err(.TruncatedHeader { actual: 3u64, expected: 64u64 })
+    assert decode_training_profile(valid.view_of()[0u64..63u64]) is .Err(.TruncatedHeader { actual: 63u64, expected: 64u64 })
+
+    // 2. Bad magic
+    let bad_magic = valid.clone()
+    bad_magic[3u64] = '2'
+    assert decode_training_profile(bad_magic.view_of()) is .Err(.BadMagic)
+
+    // 3. Bad header checksum
+    let bad_hdr_chk = valid.clone()
+    bad_hdr_chk[56u64] = bad_hdr_chk[56u64] ^ 0xFFu8
+    assert decode_training_profile(bad_hdr_chk.view_of()) is .Err(.HeaderChecksumMismatch { .. })
+
+    // 4. EXPLICIT INTEGRITY-FIRST: flip version byte WITHOUT recomputing checksum -> checksum error!
+    let flip_ver_no_rechk = valid.clone()
+    flip_ver_no_rechk[4u64] = 99u8
+    assert decode_training_profile(flip_ver_no_rechk.view_of()) is .Err(.HeaderChecksumMismatch { .. })
+
+    // 5. EXPLICIT INTEGRITY-FIRST: version=99 WITH recomputed header checksum, but corrupt payload -> PayloadChecksumMismatch!
+    let bad_ver_bad_pay = valid.clone()
+    patch_u32_le(mut bad_ver_bad_pay, 4u64, 99u32)
+    recompute_header_checksum(mut bad_ver_bad_pay)
+    bad_ver_bad_pay[TRAINING_HEADER_SIZE] = bad_ver_bad_pay[TRAINING_HEADER_SIZE] ^ 0x01u8
+    assert decode_training_profile(bad_ver_bad_pay.view_of()) is .Err(.PayloadChecksumMismatch { .. })
+
+    // 6. EXPLICIT INTEGRITY-FIRST: version=99 AND unknown flags (recomputed header checksum) -> UnknownHeaderFlags!
+    let bad_ver_bad_flags = valid.clone()
+    patch_u32_le(mut bad_ver_bad_flags, 4u64, 99u32)
+    patch_u32_le(mut bad_ver_bad_flags, 8u64, 0x4000u32)
+    recompute_header_checksum(mut bad_ver_bad_flags)
+    assert decode_training_profile(bad_ver_bad_flags.view_of()) is .Err(.UnknownHeaderFlags { flags: 0x4000u32 })
+
+    // 7. EXPLICIT INTEGRITY-FIRST: version=99 AND trailing byte (recomputed header checksum) -> TrailingBytes!
+    let bad_ver_trailing = valid.clone()
+    patch_u32_le(mut bad_ver_trailing, 4u64, 99u32)
+    recompute_header_checksum(mut bad_ver_trailing)
+    bad_ver_trailing.push(0xAAu8)
+    assert decode_training_profile(bad_ver_trailing.view_of()) is .Err(.TrailingBytes { .. })
+
+    // 8. Unsupported format version (valid checksums, valid flags, exact length) -> UnsupportedFormatVersion!
+    let unsupported_ver = valid.clone()
+    patch_u32_le(mut unsupported_ver, 4u64, 2u32)
+    recompute_header_checksum(mut unsupported_ver)
+    assert decode_training_profile(unsupported_ver.view_of()) is .Err(.UnsupportedFormatVersion { found: 2u32, expected: 1u32 })
+
+    // 9. Non-zero reserved0 / reserved1 header bytes (with recomputed header checksum)
+    let bad_res0 = valid.clone()
+    patch_u32_le(mut bad_res0, 20u64, 1u32)
+    recompute_header_checksum(mut bad_res0)
+    assert decode_training_profile(bad_res0.view_of()) is .Err(.NonZeroReservedHeader)
+
+    let bad_res1 = valid.clone()
+    patch_u64_le(mut bad_res1, 48u64, 1u64)
+    recompute_header_checksum(mut bad_res1)
+    assert decode_training_profile(bad_res1.view_of()) is .Err(.NonZeroReservedHeader)
+
+    // 10. Unknown flags (valid version, recomputed header checksum)
+    let bad_flags = valid.clone()
+    patch_u32_le(mut bad_flags, 8u64, 0x04u32)
+    recompute_header_checksum(mut bad_flags)
+    assert decode_training_profile(bad_flags.view_of()) is .Err(.UnknownHeaderFlags { flags: 0x04u32 })
+
+    // 11. Truncated payload (buffer shorter than total_file_len, and total_file_len < 64)
+    let trunc_pay = valid.slice(0u64, valid.len() - 4u64)
+    assert decode_training_profile(trunc_pay.view_of()) is .Err(.TruncatedPayload { .. })
+
+    let bad_tlen_small = valid.clone()
+    patch_u64_le(mut bad_tlen_small, 32u64, 32u64)
+    recompute_header_checksum(mut bad_tlen_small)
+    assert decode_training_profile(bad_tlen_small.view_of()) is .Err(.TruncatedPayload { actual: 32u64, expected: 64u64 })
+
+    // 12. Trailing bytes outside total_file_len
+    let extra_outer = valid.clone()
+    extra_outer.push(0u8)
+    assert decode_training_profile(extra_outer.view_of()) is .Err(.TrailingBytes { .. })
+
+    // 13. Trailing bytes INSIDE payload (with updated total_file_len + payload_checksum + header_checksum)
+    let extra_inner = valid.clone()
+    extra_inner.push(0x99u8)
+    extra_inner.push(0x88u8)
+    recompute_payload_and_header_checksums(mut extra_inner)
+    assert decode_training_profile(extra_inner.view_of()) is .Err(.TrailingPayloadBytes { remaining: 2u64 })
+
+    // 14. Bad payload checksum (flip payload byte without updating payload checksum)
+    let bad_pchk = valid.clone()
+    let last_i = bad_pchk.len() - 1u64
+    bad_pchk[last_i] = bad_pchk[last_i] ^ 0x55u8
+    assert decode_training_profile(bad_pchk.view_of()) is .Err(.PayloadChecksumMismatch { .. })
+
+    // 15. Allocation bomb: total_file_len > MAX_TRAINING_FILE_BYTES
+    let bomb_len = valid.clone()
+    patch_u64_le(mut bomb_len, 32u64, MAX_TRAINING_FILE_BYTES + 1u64)
+    recompute_header_checksum(mut bomb_len)
+    assert decode_training_profile(bomb_len.view_of()) is .Err(.FileTooLarge { .. })
+
+    // 16. Allocation bomb: record_count > MAX_TRAINING_RECORDS
+    let bomb_rc = valid.clone()
+    patch_u32_le(mut bomb_rc, 12u64, (MAX_TRAINING_RECORDS + 1u64).to_u32())
+    recompute_header_checksum(mut bomb_rc)
+    assert decode_training_profile(bomb_rc.view_of()) is .Err(.TooManyRecords { count: 65_537u64, limit: 65_536u64 })
+
+    // 17. Allocation bomb: record_count within MAX_TRAINING_RECORDS but far larger than payload bytes
+    let bomb_rc_small_pay = valid.clone()
+    patch_u32_le(mut bomb_rc_small_pay, 12u64, 50_000u32)
+    recompute_header_checksum(mut bomb_rc_small_pay)
+    assert decode_training_profile(bomb_rc_small_pay.view_of()) is .Err(.CorruptPayload { .. })
+}
+
+test "jtr1_payload_semantic_rejections_and_encoder_bounds" {
+    // 1. Duplicate symbolic identity in decoded payload
+    let dup_pay = std.bytes.Bytes.new()
+    encode_raw_record_bytes(mut dup_pay, "app.dup", "f", 0u32, 0u32, 0u8, 0u16, 1u16, 0x1111u64, 10u64, 20u64, 30u64)
+    encode_raw_record_bytes(mut dup_pay, "app.dup", "f", 0u32, 0u32, 0u8, 0u16, 1u16, 0x1111u64, 40u64, 50u64, 90u64)
+    let dup_bin = build_raw_container(1u32, 0u32, 2u32, 1u32, 0u32, 10u64, 0u64, dup_pay.view_of())
+    assert decode_training_profile(dup_bin.view_of()) is .Err(.DuplicateRecord { index: 1u64, ns_name: "app.dup", proto_name: "f", entry_pc: 0u32 })
+
+    // 2. Invalid OptRegionKind tag
+    let bad_kind_pay = std.bytes.Bytes.new()
+    encode_raw_record_bytes(mut bad_kind_pay, "app.k", "f", 0u32, 0u32, 2u8, 0u16, 1u16, 0x1111u64, 10u64, 0u64, 10u64)
+    let bad_kind_bin = build_raw_container(1u32, 0u32, 1u32, 1u32, 0u32, 1u64, 0u64, bad_kind_pay.view_of())
+    assert decode_training_profile(bad_kind_bin.view_of()) is .Err(.InvalidRegionKind { tag: 2u8 })
+
+    // 3. Empty ns_name in payload (padded with extra byte in proto_name to clear MIN_RECORD_BYTES)
+    let empty_ns_pay = std.bytes.Bytes.new()
+    encode_raw_record_bytes(mut empty_ns_pay, "", "long_proto", 0u32, 0u32, 0u8, 0u16, 1u16, 0x1111u64, 10u64, 0u64, 10u64)
+    let empty_ns_bin = build_raw_container(1u32, 0u32, 1u32, 1u32, 0u32, 1u64, 0u64, empty_ns_pay.view_of())
+    assert decode_training_profile(empty_ns_bin.view_of()) is .Err(.EmptyNamespaceName { index: 0u64 })
+
+    // 4. Inconsistent total_weight
+    let bad_wt_pay = std.bytes.Bytes.new()
+    encode_raw_record_bytes(mut bad_wt_pay, "app.w", "f", 0u32, 0u32, 0u8, 0u16, 1u16, 0x1111u64, 10u64, 20u64, 999u64)
+    let bad_wt_bin = build_raw_container(1u32, 0u32, 1u32, 1u32, 0u32, 1u64, 0u64, bad_wt_pay.view_of())
+    assert decode_training_profile(bad_wt_bin.view_of()) is .Err(.InconsistentWeight { index: 0u64, call_count: 10u64, backedge_count: 20u64, total_weight: 999u64 })
+
+    // 5. Invalid UTF-8 in ns_name
+    let bad_utf8_pay = std.bytes.Bytes.new()
+    bad_utf8_pay.push_u32_le(2u32)
+    bad_utf8_pay.push_byte(0xFFu8)
+    bad_utf8_pay.push_byte(0xFEu8)
+    bad_utf8_pay.push_u32_le(4u32)
+    bad_utf8_pay.push_str("abcd")
+    for _ in 0u64..48u64 {
+        bad_utf8_pay.push_byte(0u8)
+    }
+    let bad_utf8_bin = build_raw_container(1u32, 0u32, 1u32, 1u32, 0u32, 1u64, 0u64, bad_utf8_pay.view_of())
+    assert decode_training_profile(bad_utf8_bin.view_of()) is .Err(.CorruptPayload { .. })
+
+    // 6. String length exceeding MAX_STRING_LEN
+    let huge_str_pay = std.bytes.Bytes.new()
+    huge_str_pay.push_u32_le((MAX_STRING_LEN + 1u64).to_u32())
+    for _ in 0u64..60u64 {
+        huge_str_pay.push_byte(0u8)
+    }
+    let huge_str_bin = build_raw_container(1u32, 0u32, 1u32, 1u32, 0u32, 1u64, 0u64, huge_str_pay.view_of())
+    assert decode_training_profile(huge_str_bin.view_of()) is .Err(.CorruptPayload { .. })
+
+    // 7. Encoder-side validations & BoundedEncoder incremental limit
+    let enc_empty_ns = TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 1u32
+        min_threshold: 0u64
+        records: [mk_record("", "f", 0u32, 0u32, .Function, 0u16, 0u16, 1u64, 1u64, 0u64)]
+    }
+    assert encode_training_profile(enc_empty_ns) is .Err(.EmptyNamespaceName { index: 0u64 })
+
+    let enc_bad_wt = TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 1u32
+        min_threshold: 0u64
+        records: [HotRegionRecord {
+            ns_name: "app.x"
+            proto_name: "f"
+            proto_index: 0u32
+            entry_pc: 0u32
+            kind: .Function
+            arity_idx: 0u16
+            param_count: 0u16
+            proto_bytecode_hash: 1u64
+            call_count: 5u64
+            backedge_count: 7u64
+            total_weight: 100u64
+        }]
+    }
+    assert encode_training_profile(enc_bad_wt) is .Err(.InconsistentWeight { index: 0u64, call_count: 5u64, backedge_count: 7u64, total_weight: 100u64 })
+
+    let dup_rec = mk_record("app.x", "f", 0u32, 0u32, .Function, 0u16, 0u16, 1u64, 5u64, 0u64)
+    let enc_dup = TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 1u32
+        min_threshold: 0u64
+        records: [dup_rec.clone(), dup_rec]
+    }
+    assert encode_training_profile(enc_dup) is .Err(.DuplicateRecord { index: 1u64, .. })
+
+    let tight_prof = TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 1u32
+        min_threshold: 0u64
+        records: [mk_record("app.tight", "fn", 0u32, 0u32, .Function, 0u16, 1u16, 1u64, 1u64, 0u64)]
+    }
+    assert encode_training_profile_with_limit(tight_prof, 16u64) is .Err(.FileTooLarge { .. })
+
+    // 8. Representative error formatting assertions
+    let m_chk = format_training_error(.HeaderChecksumMismatch { expected: 11u64, actual: 22u64 })
+    assert m_chk.starts_with("JTR1 ") && m_chk.contains("11") && m_chk.contains("22")
+    let m_ver = format_training_error(.UnsupportedFormatVersion { found: 9u32, expected: 1u32 })
+    assert m_ver.starts_with("JTR1 ") && m_ver.contains("9") && m_ver.contains("1")
+    let m_wt = format_training_error(.InconsistentWeight { index: 3u64, call_count: 4u64, backedge_count: 5u64, total_weight: 99u64 })
+    assert m_wt.starts_with("JTR1 ") && m_wt.contains("3") && m_wt.contains("99")
+    let m_dup = format_training_error(.DuplicateRecord { index: 2u64, ns_name: "app.ns", proto_name: "fn-a", entry_pc: 8u32 })
+    assert m_dup.starts_with("JTR1 ") && m_dup.contains("app.ns") && m_dup.contains("fn-a") && m_dup.contains("8")
+    let m_io = format_training_error(.IoError { path: "/tmp/x.jtr1", kind_label: "NotFound", detail: "missing" })
+    assert m_io.starts_with("JTR1 ") && m_io.contains("/tmp/x.jtr1") && m_io.contains("NotFound")
+}
+
+// ============================================================================
+// 8. Live-VM Symbolic Matching (`match_training_targets_to_vm`)
+// ============================================================================
+
+test "jtr1_match_training_targets_to_live_vm_and_reject_mismatches" {
+    // VM1 trains on the app and collects a JTR1 profile.
+    let (vm1, rt1) = boot_training_vm()
+    let base1 = vm1.protos.len().to_u32()
+    let app_src = """
+    (defn hot-fn
+      ([x] (+ x 1))
+      ([x y] (+ x y)))
+    (defn hot-loop [n]
+      (loop [i 0 acc 0]
+        (if (< i n)
+          (recur (inc i) (+ acc i))
+          acc)))
+    (defn cold-fn [x] (* x 3))
+    """
+    let train_src = """
+    (dotimes [k 30] (hot-fn k 2))
+    (hot-loop 150)
+    """
+    assert eval_forms_in_ns(mut vm1, mut rt1, "app.match", app_src).is_ok()
+    assert eval_forms_in_ns(mut vm1, mut rt1, "app.match", train_src).is_ok()
+
+    let prof = collect_training_profile_from_vm(vm1, base1, 15u64, 100u64)
+    let targets = select_precompile_targets(prof, 64u64, 1u64)
+    assert targets.len() >= 2u64
+
+    // VM2 loads unrelated filler namespaces first so every raw proto_id differs,
+    // then loads ONLY the clean app (without running train_src!).
+    let (vm2, rt2) = boot_training_vm()
+    let base2 = vm2.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vm2, mut rt2, "app.filler", "(defn f0 [a] (+ a 1)) (defn f1 [a] (+ a 2)) (defn f2 [a] (+ a 3))").is_ok()
+    assert eval_forms_in_ns(mut vm2, mut rt2, "app.match", app_src).is_ok()
+
+    let matched = match_training_targets_to_vm(vm2, base2, targets.view_of())
+    assert matched.len() >= 2u64
+
+    let var_names2 = build_proto_var_names(vm2)
+    let saw_fn = false
+    let saw_loop = false
+    for m in matched {
+        let p = vm2.protos[m.proto_id.to_u64()]
+        assert p.ns_name == "app.match"
+        let resolved_name = if !p.name.is_empty() && p.name != "fn" {
+            p.name.clone()
+        } else if var_names2.get_cloned(m.proto_id) is .Some(pair) {
+            pair.1
+        } else {
+            p.name.clone()
+        }
+        assert resolved_name != "cold-fn"
+        if resolved_name == "hot-fn" && (m.kind is .Function) && m.arity_idx == 1u16 && m.param_count == 2u16 {
+            saw_fn = true
+        }
+        if resolved_name == "hot-loop" && (m.kind is .NaturalLoop) {
+            saw_loop = true
+        }
+    }
+    assert saw_fn
+    assert saw_loop
+
+    // Verify strict rejection on each identity field mismatch:
+    // ns_name, proto_bytecode_hash, proto_index, entry_pc, kind, arity_idx.
+    let fn_rec_opt: Option<HotRegionRecord> = for t in targets {
+        if t.proto_name == "hot-fn" && (t.kind is .Function) && t.arity_idx == 1u16 {
+            break .Some(t.clone())
+        }
+    } else {
+        .None
+    }
+    let .Some(fn_rec) = move fn_rec_opt else {
+        assert false
+        return
+    }
+    assert match_training_targets_to_vm(vm2, base2, [fn_rec.clone()]).len() == 1u64
+
+    let bad_ns = fn_rec.clone()
+    bad_ns.ns_name = "app.wrong"
+    assert match_training_targets_to_vm(vm2, base2, [bad_ns]).is_empty()
+
+    let bad_name = fn_rec.clone()
+    bad_name.proto_name = "renamed-fn"
+    assert match_training_targets_to_vm(vm2, base2, [bad_name]).is_empty()
+
+    let bad_hash = fn_rec.clone()
+    bad_hash.proto_bytecode_hash = bad_hash.proto_bytecode_hash ^ 1u64
+    assert match_training_targets_to_vm(vm2, base2, [bad_hash]).is_empty()
+
+    let bad_idx = fn_rec.clone()
+    bad_idx.proto_index = bad_idx.proto_index + 99u32
+    assert match_training_targets_to_vm(vm2, base2, [bad_idx]).is_empty()
+
+    let bad_pc = fn_rec.clone()
+    bad_pc.entry_pc = bad_pc.entry_pc + 1u32
+    assert match_training_targets_to_vm(vm2, base2, [bad_pc]).is_empty()
+
+    let bad_kind = fn_rec.clone()
+    bad_kind.kind = .NaturalLoop
+    bad_kind.arity_idx = 0u16
+    bad_kind.param_count = 0u16
+    assert match_training_targets_to_vm(vm2, base2, [bad_kind]).is_empty()
+
+    let bad_arity = fn_rec.clone()
+    bad_arity.arity_idx = 0u16
+    assert match_training_targets_to_vm(vm2, base2, [bad_arity]).is_empty()
+}
+
+test "jtr1_const_hash_proto_name_and_load_order_independence" {
+    // (a) Changing a floating-point constant changes proto_bytecode_hash and blocks
+    //     stale matching, while shifting its const-pool index keeps the hash identical.
+    let vm_f1 = jolt.vm.eval.Vm.new()
+    let vm_f2 = jolt.vm.eval.Vm.new()
+    let vm_f1_shifted = jolt.vm.eval.Vm.new()
+    let bf1 = vm_f1.protos.len().to_u32()
+    let bf2 = vm_f2.protos.len().to_u32()
+    let bfs = vm_f1_shifted.protos.len().to_u32()
+
+    let c_1_5 = jolt.vm.value.JVal.from_inline_f64_bits((1.5f64).to_bits())
+    let c_2_5 = jolt.vm.value.JVal.from_inline_f64_bits((2.5f64).to_bits())
+    let c_pad = jolt.vm.value.JVal.from_inline_f64_bits((99.0f64).to_bits())
+
+    let load0: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let load1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+
+    vm_f1.protos.push(jolt.vm.bytecode.FnProto {
+        id: bf1, name: "scale", ns_name: "app.fp",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load0.clone(), consts: [c_1_5], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 50u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm_f2.protos.push(jolt.vm.bytecode.FnProto {
+        id: bf2, name: "scale", ns_name: "app.fp",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load0.clone(), consts: [c_2_5], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm_f1_shifted.protos.push(jolt.vm.bytecode.FnProto {
+        id: bfs, name: "scale", ns_name: "app.fp",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load1, consts: [c_pad, c_1_5], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+
+    let fp_prof = collect_training_profile_from_vm(vm_f1, bf1, 10u64, 100u64)
+    assert fp_prof.records.len() == 1u64
+    // Changed float constant at the same const-pool index MUST produce a different hash and block matching.
+    let .Some(hf1) = hash_canonical_proto_bytecode(vm_f1, bf1, 0u32) else { assert false; return }
+    let .Some(hf2) = hash_canonical_proto_bytecode(vm_f2, bf2, 0u32) else { assert false; return }
+    let .Some(hfs) = hash_canonical_proto_bytecode(vm_f1_shifted, bfs, 0u32) else { assert false; return }
+    assert hf1 != hf2
+    assert match_training_targets_to_vm(vm_f2, bf2, fp_prof.records.view_of()).is_empty()
+    // Same float constant moved to consts[1] MUST produce the exact same hash and match!
+    assert hf1 == hfs
+    let m_shifted = match_training_targets_to_vm(vm_f1_shifted, bfs, fp_prof.records.view_of())
+    assert m_shifted.len() == 1u64 && m_shifted[0u64].proto_id == bfs
+
+    // BigInt, Ratio, and BigDecimal literal changes MUST produce distinct hashes and block stale matching.
+    let (vbi1, rbi1) = boot_training_vm()
+    let bbi1 = vbi1.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vbi1, mut rbi1, "app.num", "(defn big-fn [] 1000000000000000000000000N) (dotimes [i 20] (big-fn))").is_ok()
+    let pbi1 = collect_training_profile_from_vm(vbi1, bbi1, 10u64, 100u64)
+    assert pbi1.records.len() == 1u64
+    let (vbi2, rbi2) = boot_training_vm()
+    let bbi2 = vbi2.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vbi2, mut rbi2, "app.num", "(defn big-fn [] 1000000000000000000000001N)").is_ok()
+    assert match_training_targets_to_vm(vbi2, bbi2, pbi1.records.view_of()).is_empty()
+
+    let (vrat1, rrat1) = boot_training_vm()
+    let brat1 = vrat1.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vrat1, mut rrat1, "app.num", "(defn rat-fn [] 1/3) (dotimes [i 20] (rat-fn))").is_ok()
+    let prat1 = collect_training_profile_from_vm(vrat1, brat1, 10u64, 100u64)
+    assert prat1.records.len() == 1u64
+    let (vrat2, rrat2) = boot_training_vm()
+    let brat2 = vrat2.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vrat2, mut rrat2, "app.num", "(defn rat-fn [] 2/3)").is_ok()
+    assert match_training_targets_to_vm(vrat2, brat2, prat1.records.view_of()).is_empty()
+
+    let (vbd1, rbd1) = boot_training_vm()
+    let bbd1 = vbd1.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vbd1, mut rbd1, "app.num", "(defn dec-fn [] 1.25M) (dotimes [i 20] (dec-fn))").is_ok()
+    let pbd1 = collect_training_profile_from_vm(vbd1, bbd1, 10u64, 100u64)
+    assert pbd1.records.len() == 1u64
+    let (vbd2, rbd2) = boot_training_vm()
+    let bbd2 = vbd2.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vbd2, mut rbd2, "app.num", "(defn dec-fn [] 1.50M)").is_ok()
+    assert match_training_targets_to_vm(vbd2, bbd2, pbd1.records.view_of()).is_empty()
+
+    // Unsupported heap constant (e.g. Atom in proto.consts) MUST be rejected conservatively (.None).
+    let vm_unsup = jolt.vm.eval.Vm.new()
+    let buns = vm_unsup.protos.len().to_u32()
+    let atom_val = jolt.vm.heap.alloc_obj(mut vm_unsup.heap, .Atom {
+        val: jolt.vm.value.JVal.fixnum(1i64)
+        meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil()
+        watches: jolt.vm.value.JVal.nil()
+    })
+    vm_unsup.protos.push(jolt.vm.bytecode.FnProto {
+        id: buns, name: "atom-const", ns_name: "app.unsup",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load0, consts: [atom_val], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 50u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    assert hash_canonical_proto_bytecode(vm_unsup, buns, 0u32).is_none()
+    assert collect_training_profile_from_vm(vm_unsup, buns, 10u64, 100u64).records.is_empty()
+
+    // Vector and ArrayMap constants with identical contents but different metadata
+    // MUST produce distinct hashes and block stale matching.
+    let load_meta: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let vm_vm1 = jolt.vm.eval.Vm.new()
+    let vm_vm2 = jolt.vm.eval.Vm.new()
+    let bvm1 = vm_vm1.protos.len().to_u32()
+    let bvm2 = vm_vm2.protos.len().to_u32()
+    let vec_m1 = jolt.vm.heap.alloc_obj(mut vm_vm1.heap, .Vector {
+        meta: jolt.vm.value.JVal.fixnum(1i64), count: 0u32, root: jolt.vm.value.NO_ID,
+        tail_off: 0u32, hash_cache: 0i32, shift: 0u8, tail_len: 0u8, has_hash: false
+    })
+    let vec_m2 = jolt.vm.heap.alloc_obj(mut vm_vm2.heap, .Vector {
+        meta: jolt.vm.value.JVal.fixnum(2i64), count: 0u32, root: jolt.vm.value.NO_ID,
+        tail_off: 0u32, hash_cache: 0i32, shift: 0u8, tail_len: 0u8, has_hash: false
+    })
+    vm_vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: bvm1, name: "vec-meta", ns_name: "app.meta",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load_meta.clone(), consts: [vec_m1], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 50u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm_vm2.protos.push(jolt.vm.bytecode.FnProto {
+        id: bvm2, name: "vec-meta", ns_name: "app.meta",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load_meta.clone(), consts: [vec_m2], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    let pv_m1 = collect_training_profile_from_vm(vm_vm1, bvm1, 10u64, 100u64)
+    assert pv_m1.records.len() == 1u64
+    assert hash_canonical_proto_bytecode(vm_vm1, bvm1, 0u32) != hash_canonical_proto_bytecode(vm_vm2, bvm2, 0u32)
+    assert match_training_targets_to_vm(vm_vm2, bvm2, pv_m1.records.view_of()).is_empty()
+
+    let vm_am1 = jolt.vm.eval.Vm.new()
+    let vm_am2 = jolt.vm.eval.Vm.new()
+    let bam1 = vm_am1.protos.len().to_u32()
+    let bam2 = vm_am2.protos.len().to_u32()
+    let map_m1 = jolt.vm.heap.alloc_obj(mut vm_am1.heap, .ArrayMap {
+        meta: jolt.vm.value.JVal.fixnum(1i64), off: 0u32, hash_cache: 0i32, len: 0u8, has_hash: false
+    })
+    let map_m2 = jolt.vm.heap.alloc_obj(mut vm_am2.heap, .ArrayMap {
+        meta: jolt.vm.value.JVal.fixnum(2i64), off: 0u32, hash_cache: 0i32, len: 0u8, has_hash: false
+    })
+    vm_am1.protos.push(jolt.vm.bytecode.FnProto {
+        id: bam1, name: "map-meta", ns_name: "app.meta",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load_meta.clone(), consts: [map_m1], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 50u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm_am2.protos.push(jolt.vm.bytecode.FnProto {
+        id: bam2, name: "map-meta", ns_name: "app.meta",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load_meta, consts: [map_m2], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    let pm_m1 = collect_training_profile_from_vm(vm_am1, bam1, 10u64, 100u64)
+    assert pm_m1.records.len() == 1u64
+    assert hash_canonical_proto_bytecode(vm_am1, bam1, 0u32) != hash_canonical_proto_bytecode(vm_am2, bam2, 0u32)
+    assert match_training_targets_to_vm(vm_am2, bam2, pm_m1.records.view_of()).is_empty()
+
+    // End-to-end Clojure float constant change also blocks stale matching.
+    let (vma, rta) = boot_training_vm()
+    let ba = vma.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vma, mut rta, "app.fpclj", "(defn f [x] (* x 1.25)) (dotimes [i 20] (f 2.0))").is_ok()
+    let pa = collect_training_profile_from_vm(vma, ba, 10u64, 100u64)
+    assert !pa.records.is_empty()
+    let (vmb, rtb) = boot_training_vm()
+    let bb = vmb.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vmb, mut rtb, "app.fpclj", "(defn f [x] (* x 2.25))").is_ok()
+    assert match_training_targets_to_vm(vmb, bb, pa.records.view_of()).is_empty()
+
+    // (b) Replacing a function with a different proto_name (same bytecode & position) blocks matching.
+    let (vm_orig, rt_orig) = boot_training_vm()
+    let b_orig = vm_orig.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vm_orig, mut rt_orig, "app.ren", "(defn orig-fn [x] (+ x 1)) (dotimes [i 20] (orig-fn i))").is_ok()
+    let p_orig = collect_training_profile_from_vm(vm_orig, b_orig, 10u64, 100u64)
+    assert p_orig.records.len() == 1u64 && p_orig.records[0u64].proto_name == "orig-fn"
+
+    let (vm_ren, rt_ren) = boot_training_vm()
+    let b_ren = vm_ren.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vm_ren, mut rt_ren, "app.ren", "(defn renamed-fn [x] (+ x 1))").is_ok()
+    assert match_training_targets_to_vm(vm_ren, b_ren, p_orig.records.view_of()).is_empty()
+
+    // (c) Matching works identically regardless of closure vs enclosing form order in vm.protos.
+    let vm_ord1 = jolt.vm.eval.Vm.new()
+    let vm_ord2 = jolt.vm.eval.Vm.new()
+    let bo1 = vm_ord1.protos.len().to_u32()
+    let bo2 = vm_ord2.protos.len().to_u32()
+
+    let child_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 7i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let unrelated_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 42i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+
+    // VM1 order: [child_closure, outer_fn] (child before enclosing form)
+    let child1_pid = bo1
+    let outer1_pid = bo1 + 1u32
+    let outer1_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 0u8, child1_pid.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    vm_ord1.protos.push(jolt.vm.bytecode.FnProto {
+        id: child1_pid, name: "child-fn", ns_name: "app.order",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: child_code.clone(), consts: [], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 40u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm_ord1.protos.push(jolt.vm.bytecode.FnProto {
+        id: outer1_pid, name: "outer-fn", ns_name: "app.order",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: outer1_code, consts: [], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 80u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+
+    // VM2 order: [unrelated_fn, outer_fn, child_closure] (extra proto + enclosing before child!)
+    let unrel2_pid = bo2
+    let outer2_pid = bo2 + 1u32
+    let child2_pid = bo2 + 2u32
+    let outer2_code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 0u8, child2_pid.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    vm_ord2.protos.push(jolt.vm.bytecode.FnProto {
+        id: unrel2_pid, name: "extra-init", ns_name: "app.order",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: unrelated_code, consts: [], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm_ord2.protos.push(jolt.vm.bytecode.FnProto {
+        id: outer2_pid, name: "outer-fn", ns_name: "app.order",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: outer2_code, consts: [], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm_ord2.protos.push(jolt.vm.bytecode.FnProto {
+        id: child2_pid, name: "child-fn", ns_name: "app.order",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: child_code, consts: [], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+
+    let ord_prof = collect_training_profile_from_vm(vm_ord1, bo1, 10u64, 100u64)
+    assert ord_prof.records.len() == 2u64
+    let matched_ord = match_training_targets_to_vm(vm_ord2, bo2, ord_prof.records.view_of())
+    assert matched_ord.len() == 2u64
+    assert matched_ord[0u64].proto_id == outer2_pid
+    assert matched_ord[1u64].proto_id == child2_pid
+}

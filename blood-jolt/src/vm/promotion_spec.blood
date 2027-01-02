@@ -1,0 +1,564 @@
+namespace jolt.vm.promotion_spec
+
+// Bounded model check & conformance verification for ABCL-style on-demand
+// Tier 2 native entry materialization (`jolt.opt.promotion`).
+//
+// Models two concurrent fibers (FiberA, FiberB), reentrant loading by the
+// resolving owner fiber, JNC1 cache hit vs compile miss, epoch invalidation
+// during resolution, failed loads, monotonic generation tracking, Clojure Var
+// identity preservation, and safe Sparkplug fallback across every state.
+
+const MAX_GEN: u8 = 3u8
+const MAX_EPOCH: u8 = 2u8
+
+@derive(Copy, Eq, Hash, Show)
+priv enum EntryPhase { Cold, Resolving, Ready, Failed }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum OwnerTag { None, FiberA, FiberB }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ExecTier { Sparkplug, OptReady }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CacheKind { Miss, WarmHit }
+
+@derive(Copy, Eq, Hash)
+priv struct PromoObs {
+    phase: EntryPhase
+    owner: OwnerTag
+    gen: u8
+    epoch: u8
+    resolve_epoch: u8
+    fail_epoch: u8
+    published_gen: u8
+    pub_count_cur_gen: u8
+    visible_entry: bool
+    var_id_intact: bool
+    cache: CacheKind
+    last_tier: ExecTier
+}
+
+@derive(Copy, Eq, Show)
+priv enum PromoAction {
+    TriggerA
+    TriggerB
+    CompleteCacheHit
+    CompleteCompileMiss
+    CompleteFailLoad
+    InvalidateEpoch
+    RunFiberA
+    RunFiberB
+}
+
+priv fn init_obs() -> PromoObs {
+    PromoObs {
+        phase: .Cold
+        owner: .None
+        gen: 0u8
+        epoch: 0u8
+        resolve_epoch: 0u8
+        fail_epoch: 0u8
+        published_gen: 0u8
+        pub_count_cur_gen: 0u8
+        visible_entry: false
+        var_id_intact: true
+        cache: .Miss
+        last_tier: .Sparkplug
+    }
+}
+
+@derive(Copy)
+priv struct PromoModel {}
+
+impl verify.Model<PromoObs, PromoAction> for PromoModel {
+    fn init(_m: Self, mut out: Vec<PromoObs>) {
+        out.push(init_obs())
+    }
+
+    fn actions(_m: Self, s: PromoObs, mut out: Vec<PromoAction>) {
+        out.push(.RunFiberA)
+        out.push(.RunFiberB)
+        match s.phase {
+            .Cold => {
+                if s.gen < MAX_GEN {
+                    out.push(.TriggerA)
+                    out.push(.TriggerB)
+                }
+            }
+            .Failed => {
+                if s.fail_epoch == s.epoch || s.gen < MAX_GEN {
+                    out.push(.TriggerA)
+                    out.push(.TriggerB)
+                }
+            }
+            .Resolving => {
+                // Both concurrent (other fiber) and reentrant (same owner fiber) triggers.
+                out.push(.TriggerA)
+                out.push(.TriggerB)
+                if s.cache == .WarmHit {
+                    out.push(.CompleteCacheHit)
+                }
+                out.push(.CompleteCompileMiss)
+                out.push(.CompleteFailLoad)
+            }
+            .Ready => {
+                out.push(.TriggerA)
+                out.push(.TriggerB)
+            }
+        }
+        if s.epoch < MAX_EPOCH {
+            out.push(.InvalidateEpoch)
+        }
+    }
+
+    fn step(_m: Self, s: PromoObs, a: PromoAction) -> Option<PromoObs> {
+        let nxt = s
+        match a {
+            .TriggerA | .TriggerB => {
+                let caller: OwnerTag = if a == .TriggerA { .FiberA } else { .FiberB }
+                match s.phase {
+                    .Cold => {
+                        nxt.phase = .Resolving
+                        nxt.owner = caller
+                        nxt.gen = s.gen + 1u8
+                        nxt.resolve_epoch = s.epoch
+                        nxt.fail_epoch = 0u8
+                        nxt.pub_count_cur_gen = 0u8
+                        nxt.visible_entry = false
+                        nxt.last_tier = .Sparkplug
+                    }
+                    .Failed => {
+                        if s.fail_epoch != s.epoch {
+                            nxt.phase = .Resolving
+                            nxt.owner = caller
+                            nxt.gen = s.gen + 1u8
+                            nxt.resolve_epoch = s.epoch
+                            nxt.fail_epoch = 0u8
+                            nxt.pub_count_cur_gen = 0u8
+                            nxt.visible_entry = false
+                            nxt.last_tier = .Sparkplug
+                        } else {
+                            nxt.last_tier = .Sparkplug
+                        }
+                    }
+                    .Resolving => {
+                        // Single-flight: concurrent & reentrant calls fall back to Sparkplug.
+                        nxt.last_tier = .Sparkplug
+                    }
+                    .Ready => {
+                        nxt.last_tier = .OptReady
+                    }
+                }
+            }
+            .CompleteCacheHit => {
+                if s.epoch != s.resolve_epoch {
+                    nxt.phase = .Cold
+                    nxt.owner = .None
+                    nxt.resolve_epoch = 0u8
+                    nxt.visible_entry = false
+                    nxt.pub_count_cur_gen = 0u8
+                    nxt.last_tier = .Sparkplug
+                } else {
+                    nxt.phase = .Ready
+                    nxt.owner = .None
+                    nxt.resolve_epoch = 0u8
+                    nxt.published_gen = s.gen
+                    nxt.pub_count_cur_gen = 1u8
+                    nxt.visible_entry = true
+                    nxt.last_tier = .OptReady
+                }
+            }
+            .CompleteCompileMiss => {
+                if s.epoch != s.resolve_epoch {
+                    nxt.phase = .Cold
+                    nxt.owner = .None
+                    nxt.resolve_epoch = 0u8
+                    nxt.visible_entry = false
+                    nxt.pub_count_cur_gen = 0u8
+                    nxt.last_tier = .Sparkplug
+                } else {
+                    nxt.phase = .Ready
+                    nxt.owner = .None
+                    nxt.resolve_epoch = 0u8
+                    nxt.published_gen = s.gen
+                    nxt.pub_count_cur_gen = 1u8
+                    nxt.visible_entry = true
+                    nxt.cache = .WarmHit
+                    nxt.last_tier = .OptReady
+                }
+            }
+            .CompleteFailLoad => {
+                if s.epoch != s.resolve_epoch {
+                    nxt.phase = .Cold
+                    nxt.owner = .None
+                    nxt.resolve_epoch = 0u8
+                    nxt.fail_epoch = 0u8
+                    nxt.visible_entry = false
+                    nxt.pub_count_cur_gen = 0u8
+                    nxt.last_tier = .Sparkplug
+                } else {
+                    nxt.phase = .Failed
+                    nxt.owner = .None
+                    nxt.resolve_epoch = 0u8
+                    nxt.fail_epoch = s.epoch
+                    nxt.visible_entry = false
+                    nxt.pub_count_cur_gen = 0u8
+                    nxt.last_tier = .Sparkplug
+                }
+            }
+            .InvalidateEpoch => {
+                nxt.epoch = s.epoch + 1u8
+                if s.phase == .Ready {
+                    nxt.phase = .Cold
+                    nxt.visible_entry = false
+                    nxt.pub_count_cur_gen = 0u8
+                }
+                nxt.last_tier = .Sparkplug
+            }
+            .RunFiberA | .RunFiberB => {
+                nxt.last_tier = if s.phase == .Ready && s.visible_entry {
+                    .OptReady
+                } else {
+                    .Sparkplug
+                }
+            }
+        }
+        .Some(nxt)
+    }
+
+    fn check(_m: Self, s: PromoObs, mut broken: Vec<verify.FailureId>) {
+        if s.pub_count_cur_gen > 1u8 {
+            broken.push(verify.FailureId.invariant("promotion", .Custom("duplicate_publish_per_gen")))
+        }
+        if s.visible_entry != (s.phase == .Ready) {
+            broken.push(verify.FailureId.invariant("promotion", .Custom("partial_or_stale_code_exposure")))
+        }
+        if (s.phase == .Resolving) != (s.owner != .None) {
+            broken.push(verify.FailureId.invariant("promotion", .Custom("stuck_or_ownerless_resolving")))
+        }
+        if s.phase != .Ready && s.last_tier != .Sparkplug {
+            broken.push(verify.FailureId.invariant("promotion", .Custom("invalid_non_ready_exec_tier")))
+        }
+        if s.published_gen > s.gen {
+            broken.push(verify.FailureId.invariant("promotion", .Custom("non_monotonic_generation")))
+        }
+        if s.phase == .Ready && (s.published_gen != s.gen || s.gen == 0u8 || s.pub_count_cur_gen != 1u8) {
+            broken.push(verify.FailureId.invariant("promotion", .Custom("ready_gen_publish_mismatch")))
+        }
+        if !s.var_id_intact {
+            broken.push(verify.FailureId.invariant("promotion", .Custom("var_identity_mutated")))
+        }
+    }
+}
+
+impl verify.Named<PromoAction> for PromoModel {
+    fn action_name(_m: Self, a: PromoAction) -> str {
+        match a {
+            .TriggerA => "trigger_a"
+            .TriggerB => "trigger_b"
+            .CompleteCacheHit => "complete_cache_hit"
+            .CompleteCompileMiss => "complete_compile_miss"
+            .CompleteFailLoad => "complete_fail_load"
+            .InvalidateEpoch => "invalidate_epoch"
+            .RunFiberA => "run_fiber_a"
+            .RunFiberB => "run_fiber_b"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PromoPred { IsResolving, NotResolving }
+
+@derive(Copy, Eq)
+priv enum PromoFair { OwnerComplete }
+
+impl verify.Temporal<PromoObs, PromoAction, PromoPred, PromoFair> for PromoModel {
+    fn holds(_m: Self, pred: PromoPred, s: PromoObs) -> bool {
+        match pred {
+            .IsResolving => s.phase == .Resolving
+            .NotResolving => s.phase != .Resolving
+        }
+    }
+
+    fn law(_m: Self, a: PromoAction) -> Option<PromoFair> {
+        match a {
+            .CompleteCacheHit | .CompleteCompileMiss | .CompleteFailLoad => .Some(.OwnerComplete)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: Self, fair: PromoFair) -> u8 {
+        match fair {
+            .OwnerComplete => 0u8
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<PromoPred>>, mut fair: Vec<verify.Fairness<PromoFair>>) {
+        props.push(.LeadsTo { trigger: .IsResolving, response: .NotResolving })
+        fair.push(.Weak { law: .OwnerComplete })
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum FaultMode {
+    None
+    ExposePartialWhileResolving
+    PublishStaleAfterEpochDrift
+    DoublePublishSameGen
+    MutateVarIdentity
+}
+
+priv struct PromoDriver {
+    vm: jolt.vm.eval.Vm
+    mgr: jolt.opt.promotion.PromotionManager
+    key: jolt.opt.promotion.RegionKey
+    fid_a: u64
+    fid_b: u64
+    var_id: u32
+    orig_var_word: u64
+    base_epoch: u64
+    active_owner: u64
+    active_gen: u64
+    visible_entry: bool
+    pub_count_cur_gen: u8
+    cache: CacheKind
+    last_tier: ExecTier
+    fault: FaultMode
+}
+
+priv fn init_driver_state(mut d: PromoDriver) {
+    let vm = jolt.vm.eval.Vm.new()
+    let (_sa, fid_a, _ha) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let (_sb, fid_b, _hb) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let var_id = jolt.vm.var_ns.intern_var(mut vm.env, "user", "spec-target")
+    let orig_word = jolt.vm.value.JVal.fixnum(4242i64).word
+    jolt.vm.var_ns.set_var_root(mut vm.env, var_id, jolt.vm.value.JVal { word: orig_word })
+    let base_epoch = vm.env.var_epoch
+
+    let opts = jolt.opt.runtime.OptCompileOpts.default_opts(10u32)
+    let mgr = jolt.opt.promotion.PromotionManager.new(10u32, 64u64, opts)
+    mgr.enabled = true
+    mgr.host_supported = true
+
+    d.vm = move vm
+    d.mgr = move mgr
+    d.key = jolt.opt.promotion.RegionKey { proto_id: 10u32, entry_pc: 0u32, kind: .Function }
+    d.fid_a = fid_a
+    d.fid_b = fid_b
+    d.var_id = var_id
+    d.orig_var_word = orig_word
+    d.base_epoch = base_epoch
+    d.active_owner = 0u64
+    d.active_gen = 0u64
+    d.visible_entry = false
+    d.pub_count_cur_gen = 0u8
+    d.cache = .Miss
+    d.last_tier = .Sparkplug
+}
+
+priv fn new_promo_driver(fault: FaultMode) -> PromoDriver {
+    let d = PromoDriver {
+        vm: jolt.vm.eval.Vm.new()
+        mgr: jolt.opt.promotion.PromotionManager.disabled()
+        key: jolt.opt.promotion.RegionKey { proto_id: 10u32, entry_pc: 0u32, kind: .Function }
+        fid_a: 1u64
+        fid_b: 2u64
+        var_id: 0u32
+        orig_var_word: 0u64
+        base_epoch: 0u64
+        active_owner: 0u64
+        active_gen: 0u64
+        visible_entry: false
+        pub_count_cur_gen: 0u8
+        cache: .Miss
+        last_tier: .Sparkplug
+        fault
+    }
+    init_driver_state(mut d)
+    move d
+}
+
+impl verify.Sut<PromoObs, PromoAction> for PromoDriver {
+    fn reset(mut d: Self) {
+        init_driver_state(mut d)
+    }
+
+    fn apply(mut d: Self, a: PromoAction) fails { verify.Refused } {
+        let ep = jolt.opt.promotion.EpochStamp.from_vm(d.vm)
+        match a {
+            .TriggerA | .TriggerB => {
+                let caller_fid = if a == .TriggerA { d.fid_a } else { d.fid_b }
+                match jolt.opt.promotion.begin_resolve(mut d.mgr, d.key, caller_fid, ep) {
+                    .Acquired { gen } => {
+                        d.active_owner = caller_fid
+                        d.active_gen = gen
+                        d.pub_count_cur_gen = 0u8
+                        d.visible_entry = d.fault == .ExposePartialWhileResolving
+                        d.last_tier = .Sparkplug
+                    }
+                    .InFlightOther { owner_fiber, .. } => {
+                        if owner_fiber == caller_fid { fail verify.Refused {} }
+                        d.last_tier = .Sparkplug
+                    }
+                    .ReentrantSameFiber { owner_fiber, .. } => {
+                        if owner_fiber != caller_fid { fail verify.Refused {} }
+                        d.last_tier = .Sparkplug
+                    }
+                    .AlreadyFailed { .. } => {
+                        d.last_tier = .Sparkplug
+                    }
+                    .AlreadyReady { .. } => {
+                        d.last_tier = .OptReady
+                    }
+                    .Disabled => {
+                        fail verify.Refused {}
+                    }
+                }
+            }
+            .CompleteCacheHit | .CompleteCompileMiss => {
+                let uidx = d.active_gen.to_u32()
+                let out = jolt.opt.promotion.commit_ready(
+                    mut d.mgr,
+                    d.key,
+                    d.active_owner,
+                    d.active_gen,
+                    uidx,
+                    0u32,
+                    .Function,
+                    ep,
+                    120u64
+                )
+                match out {
+                    .Published { gen } => {
+                        if gen != d.active_gen { fail verify.Refused {} }
+                        d.visible_entry = true
+                        d.pub_count_cur_gen += 1u8
+                        if d.fault == .DoublePublishSameGen {
+                            d.pub_count_cur_gen += 1u8
+                        }
+                        d.active_owner = 0u64
+                        d.last_tier = .OptReady
+                        if a == .CompleteCompileMiss {
+                            d.cache = .WarmHit
+                        }
+                        if d.fault == .MutateVarIdentity {
+                            jolt.vm.var_ns.set_var_root(mut d.vm.env, d.var_id, jolt.vm.value.JVal.fixnum(9999i64))
+                        }
+                    }
+                    .StaleEpochRolledBack { .. } => {
+                        d.active_owner = 0u64
+                        if d.fault == .PublishStaleAfterEpochDrift {
+                            d.visible_entry = true
+                            d.pub_count_cur_gen = 1u8
+                            d.last_tier = .OptReady
+                        } else {
+                            d.visible_entry = false
+                            d.pub_count_cur_gen = 0u8
+                            d.last_tier = .Sparkplug
+                        }
+                    }
+                    .NotOwnerOrStaleGen => {
+                        fail verify.Refused {}
+                    }
+                }
+            }
+            .CompleteFailLoad => {
+                let ok = jolt.opt.promotion.fail_resolve(
+                    mut d.mgr,
+                    d.key,
+                    d.active_owner,
+                    d.active_gen,
+                    .CacheLoadFailed,
+                    ep,
+                    40u64
+                )
+                if !ok { fail verify.Refused {} }
+                d.active_owner = 0u64
+                d.visible_entry = false
+                d.pub_count_cur_gen = 0u8
+                d.last_tier = .Sparkplug
+            }
+            .InvalidateEpoch => {
+                d.vm.env.var_epoch += 1u64
+                if jolt.opt.promotion.entry_state_of(d.mgr, d.key) is .Ready { .. } {
+                    jolt.opt.promotion.invalidate_ready_entry(mut d.mgr, d.key.proto_id, d.key.entry_pc)
+                    d.visible_entry = false
+                    d.pub_count_cur_gen = 0u8
+                }
+                d.last_tier = .Sparkplug
+            }
+            .RunFiberA | .RunFiberB => {
+                d.last_tier = if d.visible_entry { .OptReady } else { .Sparkplug }
+            }
+        }
+    }
+
+    fn observe(d: Self) -> PromoObs {
+        let st = jolt.opt.promotion.entry_state_of(d.mgr, d.key)
+        let (phase, owner, resolve_epoch, fail_epoch): (EntryPhase, OwnerTag, u8, u8) = match st {
+            .Cold => (.Cold, .None, 0u8, 0u8)
+            .Resolving { owner_fiber, epochs, .. } => {
+                let ot: OwnerTag = if owner_fiber == d.fid_a {
+                    .FiberA
+                } else if owner_fiber == d.fid_b {
+                    .FiberB
+                } else {
+                    .None
+                }
+                (.Resolving, ot, (epochs.var_epoch - d.base_epoch).to_u8(), 0u8)
+            }
+            .Ready { .. } => (.Ready, .None, 0u8, 0u8)
+            .Failed { epochs, .. } => (.Failed, .None, 0u8, (epochs.var_epoch - d.base_epoch).to_u8())
+        }
+        let cur_var_word = d.vm.env.vars[d.var_id.to_u64()].root.word
+        PromoObs {
+            phase
+            owner
+            gen: jolt.opt.promotion.gen_of(d.mgr, d.key).to_u8()
+            epoch: (d.vm.env.var_epoch - d.base_epoch).to_u8()
+            resolve_epoch
+            fail_epoch
+            published_gen: jolt.opt.promotion.published_gen_of(d.mgr, d.key).to_u8()
+            pub_count_cur_gen: d.pub_count_cur_gen
+            visible_entry: d.visible_entry
+            var_id_intact: cur_var_word == d.orig_var_word
+            cache: d.cache
+            last_tier: d.last_tier
+        }
+    }
+}
+
+test "jolt_vm on-demand promotion satisfies safety, conformance, liveness and catches faults" {
+    let spec = verify.spec<PromoModel, PromoObs, PromoAction>(PromoModel {})
+    let space = spec.explore(.{ name: "jolt_on_demand_promotion", deadlock: true })
+    assert space.states_len() == 61
+    assert space.generated_edges() == 336
+
+    let drv = new_promo_driver(.None)
+    spec.conform(space, mut drv, .{ name: "jolt_on_demand_promotion_conform" })
+    spec.liveness(space, .{ name: "jolt_on_demand_promotion_liveness" })
+
+    // Verify dropping OwnerComplete fairness yields a stuck-Resolving starvation lasso.
+    let props: Vec<verify.Property<PromoPred>> = [.LeadsTo { trigger: .IsResolving, response: .NotResolving }]
+    let no_fair: Vec<verify.Fairness<PromoFair>> = []
+    let stuck = spec.try_liveness_of(space, props, no_fair, .{ name: "jolt_promotion_no_owner_fairness" })
+    verify.breaks("stuck resolving without owner completion fairness", stuck, kind: .Some(.Liveness)).assert_caught()
+
+    // Negative conformance checks proving broken drivers / invariant violations are caught.
+    let bad_partial = new_promo_driver(.ExposePartialWhileResolving)
+    let drift_partial = spec.try_conform(space, mut bad_partial, .{ name: "jolt_promotion_expose_partial" })
+    verify.breaks("exposing partial native entry while Resolving", drift_partial, kind: .Some(.ConformDrift)).assert_caught()
+
+    let bad_stale = new_promo_driver(.PublishStaleAfterEpochDrift)
+    let drift_stale = spec.try_conform(space, mut bad_stale, .{ name: "jolt_promotion_publish_stale" })
+    verify.breaks("publishing stale entry after mid-resolution epoch drift", drift_stale, kind: .Some(.ConformDrift)).assert_caught()
+
+    let bad_dup = new_promo_driver(.DoublePublishSameGen)
+    let drift_dup = spec.try_conform(space, mut bad_dup, .{ name: "jolt_promotion_double_publish" })
+    verify.breaks("duplicate publication for same generation", drift_dup, kind: .Some(.ConformDrift)).assert_caught()
+
+    let bad_var = new_promo_driver(.MutateVarIdentity)
+    let drift_var = spec.try_conform(space, mut bad_var, .{ name: "jolt_promotion_mutate_var" })
+    verify.breaks("mutating Var identity during promotion", drift_var, kind: .Some(.ConformDrift)).assert_caught()
+}

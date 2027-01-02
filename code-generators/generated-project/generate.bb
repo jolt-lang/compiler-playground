@@ -8,6 +8,9 @@
             [clojure.string :as str]))
 
 (def kit (fs/parent (fs/absolutize *file*)))
+(def annotations-file (fs/file kit "../../katamari/benchmarks/annotations.bb"))
+(load-file (str annotations-file))
+(alias 'ann 'generated-project.annotations)
 (load-file (str (fs/path kit "profiles.bb")))
 (load-file (str (fs/path kit "features.bb")))
 (load-file (str (fs/path kit "watch-stream.bb")))
@@ -27,11 +30,13 @@
   --namespace-lines N    Target nonblank lines per worker namespace (default 400, min 200)
   --preset NAME          Calibrated workload preset (see --list-codes; default calibrated)
   --code CODE            Colorado-style hunt code, e.g. M2D3B2P2U3G2R3 or partial T3C3
+  --annotation-mode MODE  checked (default) or probe all fixed arities, including unsupported bodies
+  --annotation-return T   infer (default) or int (stricter return proof, may be rejected)
   --watch-steps N        Generate watch-stream.edn with N semantic mutation steps + oracle checksums
   --watch-seed N         Seed for watch-stream.edn (defaults to --seed)
   --watch-errors         Inject syntax errors + recovery into watch-stream.edn
   --no-pipelines         Omit workload.pipelines (large collection/transducer kernels)
-  --list-codes           Print the full 14-axis hunt-code matrix and all named presets
+  --list-codes           Print the full 15-axis hunt-code matrix and all named presets
   --help                 Show this help")
 
 (defn size-number [s]
@@ -59,12 +64,12 @@
           (throw (ex-info "--namespace-lines must be 200..20000" {})))
         (when (and (:watch-steps options) (not (<= 1 (:watch-steps options) 500)))
           (throw (ex-info "--watch-steps must be 1..500" {})))
-        options)
+        (ann/validate-options options))
       (= arg "--help") {:help true}
       (= arg "--list-codes") {:list-codes true}
       (= arg "--watch-errors") (recur more (assoc options :watch-errors true))
       (= arg "--no-pipelines") (recur more (assoc options :pipelines false))
-      (#{"--preset" "--code"} arg)
+      (#{"--preset" "--code" "--annotation-mode" "--annotation-return"} arg)
       (let [v (first more)]
         (when (or (nil? v) (str/blank? v)) (throw (ex-info (str "Missing value for " arg) {})))
         (recur (rest more) (assoc options (keyword (subs arg 2)) v)))
@@ -856,7 +861,9 @@ object number string run main tag api api-value" #"\s+"))))
       :local (y (:name n))
       :dyn (gref rc (:var n))
       :add (let [xs (mapv r (:xs n))]
-             (case (if (direct? rc) 0 (s 3))
+             ;; A watch edit may wrap a result whose type is still unknown.
+             ;; Use the existing modular add function for that delta.
+             (case (cond (:via-add? n) 1 (direct? rc) 0 :else (s 3))
                0 (norm-of rc (apply list '+ xs))
                1 (if (= 2 (count xs)) (apply list add xs) (L 'reduce add xs))
                2 (L '-> (first xs) (apply list '+ (rest xs)) (C rc "norm"))))
@@ -2195,7 +2202,7 @@ object number string run main tag api api-value" #"\s+"))))
           (for [[_ t] (:types model)] (:body t))
           (keep (comp :body :invoke val) (:records model))))
 
-(defn project [{:keys [seed lines namespace-lines profile pipelines watch-steps watch-seed watch-errors]}]
+(defn project [{:keys [seed lines namespace-lines profile pipelines watch-steps watch-seed watch-errors] :as options}]
   (let [S (cond-> {:rng (java.util.Random. seed)
                    :api-rng (java.util.Random. (bit-xor seed 0x4a4f4c54))
                    :W (atom (new-world))
@@ -2245,9 +2252,11 @@ object number string run main tag api api-value" #"\s+"))))
                                    :fn-form fn-form :defmethod-form defmethod-form
                                    :protocol-form protocol-form :render-macro-src render-macro-source
                                    :render-pipelines-src render-pipelines-source})))]
-            (cond-> {:model model :files files :markers @(:markers S) :waste-trees @(:waste-trees S)}
-              reload-plan (assoc :reload-plan reload-plan)
-              watch-stream (assoc :watch-stream watch-stream)))
+            (ann/decorate
+             (cond-> {:model model :files files :markers @(:markers S) :waste-trees @(:waste-trees S)}
+               reload-plan (assoc :reload-plan reload-plan)
+               watch-stream (assoc :watch-stream watch-stream))
+             options @(:infos S) node-seq))
           (let [new-macro (when (and macro-enabled? (zero? (mod n macro-every))) (macro-ns! S))
                 macro (when macro-enabled? (or new-macro macro))
                 deps (pick-worker-deps rng n profile)
@@ -2286,12 +2295,14 @@ object number string run main tag api api-value" #"\s+"))))
 (defn generated-readme [{:keys [seed lines namespace-lines profile]} manifest]
   (str "# Generated Jolt workload (" (:code profile) ")\n\n"
        (prof/describe-profile profile) "\n\n"
+       (when-let [a (:annotations manifest)] (str (ann/describe a) "\n\n"))
        "Seed " seed ", requested " lines " nonblank lines, " namespace-lines " lines/worker.\n"
        "Actual: " (:code-lines manifest) " nonblank lines, " (:bytes manifest) " bytes, "
        (:worker-namespaces manifest) " worker namespaces.\n\n"
        "```sh\n"
        "bb oracle.bb 42 3\n"
-       "jolt run measure.clj 42 3 <<< 'run'\n"
+       "jolt " (when (pos? (get-in manifest [:annotations :signed] 0)) "-A:chez ")
+       "run measure.clj 42 3 <<< 'run'\n"
        "target/blood-jolt/jolt run measure.clj 42 3 <<< 'run'\n"
        (when (:reload-plan-steps manifest)
          "bb reload-bench.bb --blood /path/to/blood-jolt --chez jolt\n")
@@ -2302,8 +2313,9 @@ object number string run main tag api api-value" #"\s+"))))
     (when (and (fs/exists? root)
                (or (not (fs/directory? root)) (seq (fs/list-dir root))))
       (throw (ex-info "Output directory must be absent or empty; nothing was overwritten" {:output output})))
-    (let [{:keys [files model markers waste-trees reload-plan watch-stream]} (project options)
+    (let [{:keys [files model markers waste-trees reload-plan watch-stream annotations]} (project options)
           profile (:profile options)
+          signed? (pos? (:signed annotations 0))
           sources (map :source files)
           metrics (source-metrics sources)
           api-call-sites (into (sorted-map) (frequencies (keep :method (mapcat node-seq (live-trees model)))))
@@ -2312,7 +2324,9 @@ object number string run main tag api api-value" #"\s+"))))
                      :hunt-code (:code profile)
                      :profile (select-keys profile [:code :preset :segments])
                      :generator-options (-> (dissoc options :output :profile) (assoc :code (:code profile)))
-                     :generator-sha256 (into (sorted-map)
+                     :generator-sha256 (into (cond-> (sorted-map)
+                                               annotations (assoc "katamari/benchmarks/annotations.bb"
+                                                                  (sha256 (slurp annotations-file))))
                                              (for [file (cond-> ["generate.bb" "profiles.bb" "features.bb" "oracle.bb" "measure.clj" "watch-stream.bb"]
                                                           (or reload-plan watch-stream) (conj "reload-bench.bb"))
                                                    :when (fs/exists? (fs/file kit file))]
@@ -2327,6 +2341,7 @@ object number string run main tag api api-value" #"\s+"))))
                                     (-> file (dissoc :source)
                                         (assoc :sha256 (sha256 source) :code-lines (code-lines source)
                                                :bytes (count (.getBytes ^String source "UTF-8"))))) files)}
+                    (when annotations {:annotations annotations})
                     (when reload-plan {:reload-plan-steps (count (:steps reload-plan))})
                     (when watch-stream {:watch-stream-steps (count (:steps watch-stream))})
                     metrics)]
@@ -2341,7 +2356,12 @@ object number string run main tag api api-value" #"\s+"))))
         (write-file! root "watch-stream.edn" (str (pr-str watch-stream) "\n")))
       (when (and (or reload-plan watch-stream) (fs/exists? (fs/file kit "reload-bench.bb")))
         (write-file! root "reload-bench.bb" (slurp (fs/file kit "reload-bench.bb"))))
-      (write-file! root "deps.edn" (edn-text {:paths ["src"]}))
+      ;; Only Chez needs a namespace stub. Blood must load the real validators.
+      (when signed?
+        (write-file! root "chez-support/katamari/types.jolt" "(ns katamari.types)\n"))
+      (write-file! root "deps.edn"
+                   (edn-text (cond-> {:paths ["src"]}
+                               signed? (assoc :aliases {:chez {:extra-paths ["chez-support"]}}))))
       (write-file! root ".gitignore" ".cpcache/\n.jolt/\n.reload-bench-cache*/\n")
       (write-file! root "README.md" (generated-readme options manifest))
       manifest)))
@@ -2355,6 +2375,7 @@ object number string run main tag api api-value" #"\s+"))))
         :else
         (let [manifest (generate! options)]
           (println (str "Profile: " (prof/describe-profile (:profile options))))
+          (when-let [a (:annotations manifest)] (println (ann/describe a)))
           (println (format "Generated %d nonblank lines (%d physical, %d bytes, %d top-level forms), %d worker namespaces in %s"
                            (:code-lines manifest) (:physical-lines manifest) (:bytes manifest)
                            (:top-level-forms manifest) (:worker-namespaces manifest) (:output options)))

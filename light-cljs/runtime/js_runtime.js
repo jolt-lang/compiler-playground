@@ -145,7 +145,7 @@
   const isEntryCell = value => value != null && value.cljs$lang$kind$$LKEY === 3 && (value.cnt$LKEY !== undefined || "cnt$LKEY" in value);
   //@unit vectorCells requires: holdsVector
   const vectorCells = Object.freeze({has: holdsVector});
-  //@unit VectorCellCopy
+  //@unit VectorCellCopy requires: externalStorageSym
   // A new value of a vector cell's prototype with its fields, its metadata
   // and hash included, built by a constructor (so the compile-time runtime
   // stamps it), for `withMeta` and `clone`; the copy constructors keep no
@@ -153,11 +153,14 @@
   function VectorCellCopy(v) {
     this.meta$LKEY = v.meta$LKEY; this.cnt$LKEY = v.cnt$LKEY; this.shift$LKEY = v.shift$LKEY; this.root$LKEY = v.root$LKEY; this.tail$LKEY = v.tail$LKEY; this.hash$LKEY = v.hash$LKEY;
     if (v.callerTail$LKEY) this.callerTail$LKEY = true;
+    if (v[externalStorageSym] === true) Object.defineProperty(this, externalStorageSym, {value: true});
     /*@brand*/
   }
-  //@unit VectorViewCopy
+  //@unit VectorViewCopy requires: externalStorageSym
   function VectorViewCopy(v) {
-    this.meta$LKEY = v.meta$LKEY; this.cnt$LKEY = v.cnt$LKEY; this.sub$LKEY = v.sub$LKEY; this.begin$LKEY = v.begin$LKEY; this.built$LKEY = v.built$LKEY; this.hash$LKEY = v.hash$LKEY; /*@brand*/
+    this.meta$LKEY = v.meta$LKEY; this.cnt$LKEY = v.cnt$LKEY; this.sub$LKEY = v.sub$LKEY; this.begin$LKEY = v.begin$LKEY; this.built$LKEY = v.built$LKEY; this.hash$LKEY = v.hash$LKEY;
+    if (v[externalStorageSym] === true) Object.defineProperty(this, externalStorageSym, {value: true});
+    /*@brand*/
   }
   //@unit VectorCell
   // A persistent vector, upstream's PersistentVector: its own keyed fields
@@ -853,11 +856,12 @@
   // Generic operations' branches for one kind, installed by the kind's builders.
   const kindHooks = {};
   //@unit VectorCell.copy effect: VectorCell when: collectionWithMeta, copyCollection, withMetaSlot
-  //@ requires: hostExt, ifnValues, kindHooks, protocolImplementations, slotFirst, VectorCell
+  //@ requires: externalStorageSym, hostExt, ifnValues, kindHooks, protocolImplementations, slotFirst, VectorCell
   kindHooks.vectorCellCopy = (v, m) => {
     if (Object.getPrototypeOf(v) !== VectorCell.prototype) return undefined;
     const c = new VectorCell(m, v.cnt$LKEY, v.shift$LKEY, v.root$LKEY, v.tail$LKEY, v.hash$LKEY);
     if (v.callerTail$LKEY) c.callerTail$LKEY = true;
+    if (v[externalStorageSym] === true) Object.defineProperty(c, externalStorageSym, {value: true});
     return c;
   };
   kindHooks.vectorWithMeta = (v, m, chk) =>
@@ -876,12 +880,14 @@
     return value.sub$LKEY !== undefined ? Reflect.construct(VectorViewCopy, [value], Type) : Reflect.construct(VectorCellCopy, [value], Type);
   };
   //@unit mapCellCopy effect: ArrayMapCell, makeMap, PersistentArrayMapValue, PersistentHashMapValue,
-  //@ treeMapConstructor when: copyCollection requires: kindHooks, mapKinds, mapTypes
+  //@ treeMapConstructor when: copyCollection requires: externalStorageSym, kindHooks, mapKinds, mapTypes
   kindHooks.mapCopy = value => {
     const Cell = mapTypes[mapKinds.get(value)].prototype.cljs$lang$cell$$LKEY, kind = value.cljs$lang$kind$$LKEY;
-    return kind === 28 ? new Cell(value.cnt$LKEY, value.arr$LKEY)
+    const copy = kind === 28 ? new Cell(value.cnt$LKEY, value.arr$LKEY)
       : kind === 29 ? new Cell(value.cnt$LKEY, value.root$LKEY, value.nil$LKEY, value.lit$LKEY)
       : new Cell(value.comp$LKEY, value.tree$LKEY, value.cnt$LKEY, value.pageStore$LKEY);
+    if (value[externalStorageSym] === true) Object.defineProperty(copy, externalStorageSym, {value: true});
+    return copy;
   };
   //@unit setQueueCopy effect: makeSet, queueFromArray, treeSetConstructor when: copyCollection
   //@ requires: kindHooks, queues, setCellOf, treeSetOf
@@ -993,6 +999,12 @@
   const hostExtPrintEscaped = null;
   //@unit hostExtPrintEscaped.on effect: hostExtPrintEscaped when: hostExt requires: hostExt
   hostExt.p0 = hostExt.p0 | -2147483648;
+  //@unit hostExtRecordEscaped
+  // IRecord is a marker. Publishing its host table affects record? alone,
+  // so sequence operations and metadata reads can still use their slots.
+  const hostExtRecordEscaped = null;
+  //@unit hostExtRecordEscaped.on effect: hostExtRecordEscaped when: hostExt requires: hostExt
+  hostExt.p0 = hostExt.p0 | 67108864;
   //@unit tabledKind
   // Whether a keyed kind is one whose type had a kind table number until
   // light-cljs-1015 removed the tables: vectors, subvectors and map entries
@@ -1324,7 +1336,7 @@
   //@unit LazySeq.type effect: LazySeq requires: builtinType, LazySeq, LazySeqCell,
   //@ sequencePrototype, viewType
   viewType(builtinType(LazySeq, sequencePrototype), LazySeqCell, 16);
-  //@unit arrayChunk.type effect: arrayChunk requires: arrayChunk, ArrayChunkCell, viewType
+  //@unit arrayChunk.type effect: arrayChunk, internalArrayChunk requires: arrayChunk, ArrayChunkCell, viewType
   // A chunk's JSON is its own properties but its keyed fields, as before it
   // had them (docs/value-layout.md, question 3); so is a chunk buffer's.
   viewType(arrayChunk, ArrayChunkCell, 18);
@@ -1648,7 +1660,7 @@
     if (metadata !== null) setMeta(value, metadata);
     return value;
   }
-  //@unit PersistentVectorValue requires: hostExt, makeVector, VectorCell
+  //@unit PersistentVectorValue requires: externalStorageSym, hostExt, makeVector, VectorCell
   // Root slots are opaque canonical tokens, never an upstream trie-node ABI:
   // a token names the private root of the vector whose `root` field gave it
   // in its own field `vroot`, which is not enumerable.
@@ -1662,6 +1674,7 @@
     store.callerTail$LKEY = true;
     const value = makeVector(null, store);
     value.slots$LKEY = {cnt, shift, root, tail};
+    Object.defineProperty(value, externalStorageSym, {value: true});
     return value;
   }
   //@unit subvecOfTrie requires: SubvecCell, VectorCell
@@ -1669,7 +1682,7 @@
   // items a protocol implementation gave (`subvec`), or of getters
   // (`SubvecValue`).
   const subvecOfTrie = (trie, meta, hash) => Reflect.construct(VectorCell, [meta, trie.cnt$LKEY, trie.shift$LKEY, trie.root$LKEY, trie.tail$LKEY, hash], SubvecCell);
-  //@unit SubvecValue requires: hostExt, methodKeys, nth, protocolHooks, subvecOfTrie, vectorStore,
+  //@unit SubvecValue requires: externalStorageSym, hostExt, methodKeys, nth, protocolHooks, subvecOfTrie, vectorStore,
   //@ vectorTrie, vectorView
   function SubvecValue(metadata, source, start, end, cachedHash) {
     if (metadata === undefined) hostExt.imeta.on = true;
@@ -1690,16 +1703,18 @@
       };
       value = subvecOfTrie(vectorTrie(getters(0, cnt), null, getters), metadata, cachedHash);
       value.callerTail$LKEY = true;
+      Object.defineProperty(value, externalStorageSym, {value: true});
     }
     value.v$LKEY = source;
     value.slots$LKEY = {start, end};
     return value;
   }
-  //@unit ChunkedSeqValue requires: ChunkedSeqCell, metaFields
+  //@unit ChunkedSeqValue requires: ChunkedSeqCell, externalStorageSym, metaFields
   // Its metadata and hash are kept as given, an undefined one too.
   function ChunkedSeqValue(source, node, index, offset, metadata, cachedHash) {
     const value = metaFields(new ChunkedSeqCell(node, offset, source, index), metadata, cachedHash);
     Object.defineProperty(value, "callerArr$LKEY", {value: true});
+    Object.defineProperty(value, externalStorageSym, {value: true});
     return value;
   }
   //@unit PersistentQueueValue requires: constructorSlots, queueFromArray
@@ -1713,14 +1728,16 @@
   function PersistentArrayMapValue(metadata, cnt, array, cachedHash) {
     return typeHooks.arrayMap(metadata, cnt, array, cachedHash);
   }
-  //@unit publicArrayMap requires: ArrayMapCell, constructorSlots
+  //@unit publicArrayMap requires: ArrayMapCell, constructorSlots, externalStorageSym
   // The public constructor, whose maps keep the positional array and count it
   // received as their `arr` and `cnt`, in their fields as in the slots.
   // Positional arrays retain duplicate keys and their first-match lookup.
   function publicArrayMap(metadata, cnt, array, cachedHash) {
     // A missing array throws, as before the map held it.
     void array.length;
-    return constructorSlots(new ArrayMapCell(cnt, array), {cnt, arr: array}, metadata, cachedHash);
+    const value = constructorSlots(new ArrayMapCell(cnt, array), {cnt, arr: array}, metadata, cachedHash);
+    Object.defineProperty(value, externalStorageSym, {value: true});
+    return value;
   }
   //@unit PersistentHashMapValue requires: constructorSlots, ensureHashRoot, hash, isHashMap,
   //@ makeMap, mapPairs
@@ -1892,7 +1909,7 @@
     const Cell = Type.prototype.cljs$lang$cell$$LKEY;
     return new Cell(storage, offset, indexed, kind);
   }
-  //@unit viewAt
+  //@unit viewAt requires: externalStorageSym
   // A view of `slice`'s class, storage and kind from `offset`; a chunked
   // seq's class takes its vector and base where the others take `indexed`
   // and the kind.
@@ -1901,6 +1918,7 @@
     if (slice.view$LKEY === "chunked") {
       const next = new Cell(slice.arr$LKEY, offset, slice.vec$LKEY, slice.base$LKEY);
       if (slice.callerArr$LKEY) Object.defineProperty(next, "callerArr$LKEY", {value: true});
+      if (slice[externalStorageSym] === true) Object.defineProperty(next, externalStorageSym, {value: true});
       return next;
     }
     return new Cell(slice.arr$LKEY, offset, slice.indexed$LKEY, slice.view$LKEY);
@@ -2251,12 +2269,13 @@
     return slice.view$LKEY === "queue" ? kindHooks.restQueue(tail, current) : tail;
   }
   //@unit ChunkedSeqValue.restChunked effect: ChunkedSeqValue when: restSeq requires: ChunkedSeqCell,
-  //@ chunkedVectorRest, kindHooks
+  //@ chunkedVectorRest, externalStorageSym, kindHooks
   // A chunked seq with a vector (`ChunkedSeqCell`) continues past its leaf.
   kindHooks.restChunkedSeq = slice => {
     if (slice.i$LKEY + 1 >= slice.arr$LKEY.length) return chunkedVectorRest(slice);
     const next = new ChunkedSeqCell(slice.arr$LKEY, slice.i$LKEY + 1, slice.vec$LKEY, slice.base$LKEY);
     if (slice.callerArr$LKEY) Object.defineProperty(next, "callerArr$LKEY", {value: true});
+    if (slice[externalStorageSym] === true) Object.defineProperty(next, externalStorageSym, {value: true});
     return next;
   };
   //@unit queueFromArray.rest effect: queueFromArray when: restSeq requires: collectionWithMeta,
@@ -4802,12 +4821,12 @@
     return makeMap(PersistentHashMapValue, hashTrie(entries), "hash-map");
   }
 
-  //@unit constantMapFromArray requires: publicArrayMap
+  //@unit constantMapFromArray requires: ArrayMapCell, constructorSlots
   // The analyzer has checked distinct source constants. Character/string and
   // numeric reader categories can lower to equal JS values, so literal storage
   // retains positional entries and the array map's first-match lookup.
   function constantMapFromArray(pairs) {
-    return publicArrayMap(null, pairs.length / 2, pairs, null);
+    return constructorSlots(new ArrayMapCell(pairs.length / 2, pairs), {cnt: pairs.length / 2, arr: pairs}, null, null);
   }
 
   //@unit constantSetFromArray requires: constantMapFromArray, publicHashSet
@@ -5956,7 +5975,7 @@
   //@unit vectorItems requires: vectorSlice, vectorStore
   // A new array of a vector's items.
   const vectorItems = value => vectorSlice(vectorStore(value), 0, vectorStore(value).cnt$LKEY);
-  //@unit vectorView requires: SubvecCell
+  //@unit vectorView requires: externalStorageSym, SubvecCell
   // A subvector (`SubvecCell`), or with `Cell` another view class
   // (`VectorViewCell`), of `cnt` items of a store from its index `start`,
   // which shares that store: a view of a view is a view of the store that
@@ -5965,7 +5984,10 @@
   // `root`, `tail`) reads those of one it builds of its items (`viewTrie`).
   function vectorView(store, start, cnt, meta, hash) {
     const sub = store.sub$LKEY;
-    return sub ? new SubvecCell(meta, cnt, sub, store.begin$LKEY + start, hash) : new SubvecCell(meta, cnt, store, start, hash);
+    const base = sub ?? store;
+    const view = new SubvecCell(meta, cnt, base, sub ? store.begin$LKEY + start : start, hash);
+    if (base.callerTail$LKEY || base[externalStorageSym] === true) Object.defineProperty(view, externalStorageSym, {value: true});
+    return view;
   }
   //@unit viewTrie requires: vectorSlice, vectorTrie
   // A store with the trie's fields: itself, or for a view a vector of its
@@ -6107,17 +6129,22 @@
     copy[at] = level ? vectorAssocNode(level - 5, node[at], i, item, edit) : item;
     return copy;
   }
-  //@unit vectorAssoc requires: vectorAssocNode, VectorCell, vectorTailOffset, VectorViewCell
+  //@unit vectorAssoc requires: externalStorageSym, vectorAssocNode, VectorCell, vectorTailOffset, VectorViewCell
   // A vector of `store`'s items with `item` at its index `i`; of a view, a
   // view (`VectorViewCell`) of the store it views with that item. A tail the
   // caller gave (`callerTail`) stays marked where it is kept.
   function vectorAssoc(store, i, item, meta) {
     const cnt = store.cnt$LKEY;
-    if (store.sub$LKEY) return new VectorViewCell(meta, cnt, vectorAssoc(store.sub$LKEY, store.begin$LKEY + i, item, null), store.begin$LKEY, null);
+    if (store.sub$LKEY) {
+      const view = new VectorViewCell(meta, cnt, vectorAssoc(store.sub$LKEY, store.begin$LKEY + i, item, null), store.begin$LKEY, null);
+      if (store[externalStorageSym] === true || store.sub$LKEY.callerTail$LKEY || store.sub$LKEY[externalStorageSym] === true) Object.defineProperty(view, externalStorageSym, {value: true});
+      return view;
+    }
     const shift = store.shift$LKEY;
     if (i < vectorTailOffset(cnt)) {
       const result = new VectorCell(meta, cnt, shift, vectorAssocNode(shift, store.root$LKEY, i, item), store.tail$LKEY, null);
       if (store.callerTail$LKEY) result.callerTail$LKEY = true;
+      if (store.callerTail$LKEY || store[externalStorageSym] === true) Object.defineProperty(result, externalStorageSym, {value: true});
       return result;
     }
     const tail = store.tail$LKEY.slice();
@@ -6136,19 +6163,28 @@
     if (child) copy.push(child);
     return copy;
   }
-  //@unit vectorPop requires: VectorCell, vectorLeaf, vectorPopTail, vectorTailOffset, VectorViewCell
+  //@unit vectorPop requires: externalStorageSym, VectorCell, vectorLeaf, vectorPopTail, vectorTailOffset, VectorViewCell
   // A vector of `store`'s items, of which it has at least one, without its
   // last: where the tail empties, the trie's last leaf becomes the tail and
   // the trie loses a level where its root is left with one child. Of a
   // view, a view (`VectorViewCell`) of one item fewer.
   function vectorPop(store, meta) {
     const cnt = store.cnt$LKEY;
-    if (store.sub$LKEY) return new VectorViewCell(meta, cnt - 1, store.sub$LKEY, store.begin$LKEY, null);
+    if (store.sub$LKEY) {
+      const view = new VectorViewCell(meta, cnt - 1, store.sub$LKEY, store.begin$LKEY, null);
+      if (store[externalStorageSym] === true || store.sub$LKEY.callerTail$LKEY || store.sub$LKEY[externalStorageSym] === true) Object.defineProperty(view, externalStorageSym, {value: true});
+      return view;
+    }
     const shift = store.shift$LKEY, root = store.root$LKEY, tail = store.tail$LKEY;
     if (cnt === 1) return new VectorCell(meta, 0, 5, [], [], null);
     if (cnt - vectorTailOffset(cnt) > 1) return new VectorCell(meta, cnt - 1, shift, root, tail.slice(0, -1), null);
     const popped = vectorPopTail(cnt, shift, root) ?? [], shrink = shift > 5 && popped.length < 2;
-    return new VectorCell(meta, cnt - 1, shrink ? shift - 5 : shift, shrink ? popped[0] : popped, vectorLeaf(store, cnt - 2), null);
+    const result = new VectorCell(meta, cnt - 1, shrink ? shift - 5 : shift, shrink ? popped[0] : popped, vectorLeaf(store, cnt - 2), null);
+    if (store.callerTail$LKEY || store[externalStorageSym] === true) {
+      if (store.callerTail$LKEY) result.callerTail$LKEY = true;
+      Object.defineProperty(result, externalStorageSym, {value: true});
+    }
+    return result;
   }
   //@unit vector requires: makeVector
   function vector(...items) {
@@ -6375,6 +6411,16 @@
     }
     if (notFound === missing) return outOfBounds();
     return notFound;
+  }
+
+  //@unit vectorNthUnchecked requires: vectorTailOffset
+  function vectorNthUnchecked(store, index) {
+    const tail = store.tail$LKEY;
+    if (tail === undefined && store.sub$LKEY !== undefined) return vectorNthUnchecked(store.sub$LKEY, store.begin$LKEY + index);
+    if (index >= vectorTailOffset(store.cnt$LKEY)) return tail[index & 31];
+    let node = store.root$LKEY;
+    for (let level = store.shift$LKEY; level > 0; level -= 5) node = node[(index >>> level) & 31];
+    return node[index & 31];
   }
 
   //@unit nth requires: nthOf, slotFirst
@@ -7115,17 +7161,17 @@
   //@ countSlot requires: transientCountSlot, TransientHashSetType
   TransientHashSetType.prototype.cljs$core$ICounted$_count$arity$1$LKEY = transientCountSlot;
   //@unit TransientArrayMapType.nth effect: TransientArrayMapType when: mapConj, nth, nthOf,
-  //@ nthProtocolSite2, nthSite, nthSite3, ownEntryItems, treeMapConjSlot
+  //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot
   //@ requires: TransientArrayMapType, transientNthSlots
   TransientArrayMapType.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = transientNthSlots[0];
   TransientArrayMapType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY = transientNthSlots[1];
   //@unit TransientHashMapType.nth effect: TransientHashMapType when: mapConj, nth, nthOf,
-  //@ nthProtocolSite2, nthSite, nthSite3, ownEntryItems, treeMapConjSlot
+  //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot
   //@ requires: TransientHashMapType, transientNthSlots
   TransientHashMapType.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = transientNthSlots[0];
   TransientHashMapType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY = transientNthSlots[1];
   //@unit TransientHashSetType.nth effect: TransientHashSetType when: mapConj, nth, nthOf,
-  //@ nthProtocolSite2, nthSite, nthSite3, ownEntryItems, treeMapConjSlot
+  //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot
   //@ requires: TransientHashSetType, transientNthSlots
   TransientHashSetType.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = transientNthSlots[0];
   TransientHashSetType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY = transientNthSlots[1];
@@ -8103,7 +8149,7 @@
   //@ viewFirstSlot
   ChunkedSeqValue.prototype.cljs$core$ISeq$_first$arity$1$LKEY = viewFirstSlot;
   //@unit ChunkedSeqValue.rest effect: ChunkedSeqValue when: rest, restOf, restSite requires: builtinSlot,
-  //@ ChunkedSeqCell, ChunkedSeqValue, chunkedVectorRest, emptyList, restSeq
+  //@ ChunkedSeqCell, ChunkedSeqValue, chunkedVectorRest, emptyList, externalStorageSym, restSeq
   ChunkedSeqValue.prototype.cljs$core$ISeq$_rest$arity$1$LKEY = builtinSlot(function (self) {
     const arr = self.arr$LKEY;
     const vec = self.vec$LKEY, i = self.i$LKEY + 1;
@@ -8112,6 +8158,7 @@
     if (i < arr.length) {
       const next = new ChunkedSeqCell(arr, i, vec, self.base$LKEY);
       if (self.callerArr$LKEY) Object.defineProperty(next, "callerArr$LKEY", {value: true});
+      if (self[externalStorageSym] === true) Object.defineProperty(next, externalStorageSym, {value: true});
       return next;
     }
     return chunkedVectorRest(self);
@@ -8120,7 +8167,7 @@
   //@ viewSeqSlot
   ChunkedSeqValue.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY = viewSeqSlot;
   //@unit ChunkedSeqValue.next effect: ChunkedSeqValue when: next, nextSite requires: builtinSlot,
-  //@ ChunkedSeqCell, ChunkedSeqValue, chunkedVectorRest, fieldComparisons, hostExt, ownSeqs, rest,
+  //@ ChunkedSeqCell, ChunkedSeqValue, chunkedVectorRest, externalStorageSym, fieldComparisons, hostExt, ownSeqs, rest,
   //@ seq, slotFirst
   // The seq of its rest: advance directly within the current leaf, or delegate
   // chunk boundaries through `seq(chunkedVectorRest(self))`, when `self` is a
@@ -8137,6 +8184,7 @@
         if (i < arr.length) {
           const next = new ChunkedSeqCell(arr, i, vec, self.base$LKEY);
           if (self.callerArr$LKEY) Object.defineProperty(next, "callerArr$LKEY", {value: true});
+          if (self[externalStorageSym] === true) Object.defineProperty(next, externalStorageSym, {value: true});
           return next;
         }
         if (i === arr.length) return seq(chunkedVectorRest(self));
@@ -8603,8 +8651,8 @@
   });
   //@unit ChunkedCons.rest effect: ChunkedCons when: rest, restOf, restSite requires: ArrayChunkCell,
   //@ arrayChunkCountSlot, arrayChunkDropFirstSlot, builtinSlot, chunkDropFirst, ChunkedCons,
-  //@ ChunkedConsCell, chunkedConsRest, countOf, dropFirstProtocol, emptyChunk, emptyList, noBranch,
-  //@ protocolHooks, slotFirst
+  //@ ChunkedConsCell, chunkedConsRest, countOf, dropFirstProtocol, emptyChunk, emptyList,
+  //@ externalStorageSym, noBranch, protocolHooks, slotFirst
   ChunkedCons.prototype.cljs$core$ISeq$_rest$arity$1$LKEY = builtinSlot(function (self) {
     if (slotFirst.on) {
       const chunk = self.chunk$LKEY;
@@ -8621,6 +8669,7 @@
               }
               const nextChunk = new ArrayChunkCell(chunk.arr$LKEY, chunk.off$LKEY + 1, chunk.end$LKEY,
                 chunk.step$LKEY !== null ? chunk.first$LKEY + chunk.step$LKEY : chunk.first$LKEY, chunk.step$LKEY);
+              if (chunk[externalStorageSym] === true) Object.defineProperty(nextChunk, externalStorageSym, { value: true });
               return new ChunkedConsCell(nextChunk, self.more$LKEY, null);
             }
             const d = dm ? dm.call(chunk, chunk) : noBranch;
@@ -8636,8 +8685,8 @@
   });
   //@unit ChunkedCons.next effect: ChunkedCons when: next, nextSite requires: ArrayChunkCell,
   //@ arrayChunkCountSlot, arrayChunkDropFirstSlot, builtinSlot, chunkDropFirst, ChunkedCons,
-  //@ ChunkedConsCell, countOf, dropFirstProtocol, emptyChunk, emptyList, emptySeqSlot, noBranch,
-  //@ protocolHooks, rest, restOf, selfSeqSlot, seq, seqOf, slotFirst
+  //@ ChunkedConsCell, countOf, dropFirstProtocol, emptyChunk, emptyList, emptySeqSlot,
+  //@ externalStorageSym, noBranch, protocolHooks, rest, restOf, selfSeqSlot, seq, seqOf, slotFirst
   ChunkedCons.prototype.cljs$core$INext$_next$arity$1$LKEY = builtinSlot((ownRest => function (self) {
     if (slotFirst.on) {
       const rm = self.cljs$core$ISeq$_rest$arity$1$LKEY;
@@ -8659,6 +8708,7 @@
                 }
                 nextChunk = new ArrayChunkCell(chunk.arr$LKEY, chunk.off$LKEY + 1, chunk.end$LKEY,
                   chunk.step$LKEY !== null ? chunk.first$LKEY + chunk.step$LKEY : chunk.first$LKEY, chunk.step$LKEY);
+                if (chunk[externalStorageSym] === true) Object.defineProperty(nextChunk, externalStorageSym, { value: true });
               } else {
                 const d = dm ? dm.call(chunk, chunk) : noBranch;
                 nextChunk = d === noBranch ? dropFirstProtocol(chunk) : d;
@@ -8717,11 +8767,11 @@
   ChunkedSeqValue.prototype.cljs$core$IChunkedNext$_chunked_next$arity$1$LKEY = builtinSlot(function (self) {
     return self.arr$LKEY === undefined ? noBranch : seq(ownedChunkRest(self));
   });
-  //@unit IntegerRangeValue.chunkedFirst effect: IntegerRangeValue when: chunkFirst requires: arrayChunk,
-  //@ builtinSlot, IntegerRangeValue, noBranch
+  //@unit IntegerRangeValue.chunkedFirst effect: IntegerRangeValue when: chunkFirst requires:
+  //@ builtinSlot, IntegerRangeValue, internalArrayChunk, noBranch
   IntegerRangeValue.prototype.cljs$core$IChunkedSeq$_chunked_first$arity$1$LKEY = builtinSlot(function (self) {
     if (self.step$LKEY === undefined) return noBranch;
-    const chunk = arrayChunk([], 0, Math.min(32, self.count$LKEY));
+    const chunk = internalArrayChunk([], 0, Math.min(32, self.count$LKEY));
     chunk.first$LKEY = self.first$LKEY; chunk.step$LKEY = self.step$LKEY;
     return chunk;
   });
@@ -8756,10 +8806,10 @@
   const arrayChunkCountSlot = builtinSlot(function (self) {
     return self.end$LKEY - self.off$LKEY;
   });
-  //@unit arrayChunk.countSlot effect: arrayChunk when: count, countOf, countSite, countSlot
+  //@unit arrayChunk.countSlot effect: arrayChunk, internalArrayChunk when: count, countOf, countSite, countSlot
   //@ requires: arrayChunk, arrayChunkCountSlot
   arrayChunk.prototype.cljs$core$ICounted$_count$arity$1$LKEY = arrayChunkCountSlot;
-  //@unit arrayChunk.firstSlot effect: arrayChunk when: first, firstOf, firstSite requires: arrayChunk,
+  //@unit arrayChunk.firstSlot effect: arrayChunk, internalArrayChunk when: first, firstOf, firstSite requires: arrayChunk,
   //@ builtinSlot, firstOf
   // A range's chunk (an integer chunk) is a seq of its items, whose first
   // `first` gave before light-cljs-1054; an array chunk takes `first`'s
@@ -8771,7 +8821,7 @@
   const arrayChunkNth2Slot = builtinSlot(function (self, index) {
     return chunkNth(self, index, missing);
   });
-  //@unit arrayChunk.nthSlot effect: arrayChunk when: mapConj, nth, nthOf, nthProtocolSite2,
+  //@unit arrayChunk.nthSlot effect: arrayChunk, internalArrayChunk when: mapConj, nth, nthOf, nthProtocolSite2,
   //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot requires: arrayChunk, arrayChunkNth2Slot,
   //@ builtinSlot, chunkNth
   arrayChunk.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = arrayChunkNth2Slot;
@@ -8787,7 +8837,7 @@
   const arrayChunkDropFirstSlot = builtinSlot(function (self) {
     return !("arr$LKEY" in self) ? noBranch : dropFirstChunk(self);
   });
-  //@unit arrayChunk.dropFirstSlot effect: arrayChunk when: chunkDropFirst requires: arrayChunk,
+  //@unit arrayChunk.dropFirstSlot effect: arrayChunk, internalArrayChunk when: chunkDropFirst requires: arrayChunk,
   //@ arrayChunkDropFirstSlot
   arrayChunk.prototype.cljs$core$IChunk$_drop_first$arity$1$LKEY = arrayChunkDropFirstSlot;
   // A list, a cons, a range and the other seqs of `cellOf` answer `first`,
@@ -9134,7 +9184,7 @@
   //@unit CycleValue.reduceSlot effect: CycleValue when: reduce, reduceOf
   //@ requires: cycleReduce, CycleValue, reduceSlot
   CycleValue.prototype.cljs$core$IReduce$_reduce$arity$2$LKEY = CycleValue.prototype.cljs$core$IReduce$_reduce$arity$3$LKEY = reduceSlot(cycleReduce);
-  //@unit arrayChunk.reduceSlot effect: arrayChunk when: reduce, reduceOf
+  //@unit arrayChunk.reduceSlot effect: arrayChunk, internalArrayChunk when: reduce, reduceOf
   //@ requires: arrayChunk, chunkReduce, reduceSlot
   arrayChunk.prototype.cljs$core$IReduce$_reduce$arity$2$LKEY = arrayChunk.prototype.cljs$core$IReduce$_reduce$arity$3$LKEY = reduceSlot(chunkReduce);
   //@unit LazySeq.reduceSlot effect: LazySeq when: reduce, reduceOf, reduceSite3
@@ -9157,8 +9207,16 @@
   //@unit nthSite3 requires: nth
   const nthSite3 = (value, index, notFound) => value != null && typeof index === "number" && value.cljs$core$IIndexed$_nth$arity$3$LKEY
     ? value.cljs$core$IIndexed$_nth$arity$3$LKEY(value, index, notFound) : nth(value, index, notFound);
-  //@unit nthProtocolSite2 requires: nthProtocol
-  const nthProtocolSite2 = (v, i) => typeof i === "number" && v != null && v.cljs$core$IIndexed$_nth$arity$2$LKEY ? v.cljs$core$IIndexed$_nth$arity$2$LKEY(v, i) : nthProtocol(v, i);
+  //@unit nthProtocolSite2 requires: nthProtocol, slotFirst
+  function nthProtocolSite2(value, index) {
+    // Transient maps and sets have nth slots but do not implement IIndexed.
+    if (typeof index === "number" && value != null && slotFirst.on && value.cljs$lang$kind$$LKEY !== undefined
+        && (value.cljs$lang$protocol_mask$partition0$$LKEY & 16)) {
+      const method = value.cljs$core$IIndexed$_nth$arity$2$LKEY;
+      if (method) return method.call(value, value, index);
+    }
+    return nthProtocol(value, index);
+  }
   //@unit getSite requires: get
   const getSite = (value, key) => value != null && value.cljs$core$ILookup$_lookup$arity$2$LKEY
     ? value.cljs$core$ILookup$_lookup$arity$2$LKEY(value, key) : get(value, key);
@@ -9630,8 +9688,8 @@
     const has = (entries, key) => Array.isArray(entries) ? entryIndex(entries, key) >= 0 : trieEntry(entries, key) != null;
     return distinctXfUsing(() => [], has, putMember);
   }
-  //@unit distinctUsing requires: arrayChunk, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
-  //@ cons, count, distinctXfUsing, first, invalidArity, isChunkedSeq, lazySequence, rest, seq
+  //@unit distinctUsing requires: chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
+  //@ cons, count, distinctXfUsing, first, internalArrayChunk, invalidArity, isChunkedSeq, lazySequence, rest, seq
   function distinctUsing(coll, arity, emptySeen, has, add, emptyMut, hasMut, addMut) {
     if (arity === 0) return distinctXfUsing(emptyMut, hasMut, addMut);
     if (arity !== 1) return invalidArity(arity);
@@ -9648,7 +9706,7 @@
               else out.push(value);
             }
           }
-          if (out !== null) return chunkCons(arrayChunk(out), step(chunkRest(s), nextSeen));
+          if (out !== null) return chunkCons(internalArrayChunk(out), step(chunkRest(s), nextSeen));
           seen = nextSeen;
           s = seq(chunkRest(s));
         } else {
@@ -10229,8 +10287,9 @@
   // its identity's, a counter's next value it keeps weakly. Weak identity
   // bookkeeping never reads or mutates foreign object fields.
   function objectHash(value) {
-    if (!identityHashes.has(value)) identityHashes.set(value, ++identityCounter);
-    return identityHashes.get(value);
+    let hash = identityHashes.get(value);
+    if (hash === undefined) identityHashes.set(value, hash = ++identityCounter);
+    return hash;
   }
   //@unit hashPath requires: hashStructural, methodKeys, protocolHooks, protocolSentinel, slotFirst
   // `hash`'s own path over the runtime's classes (`operationPaths`).
@@ -11626,6 +11685,19 @@
   //@unit PersistentVectorValue.withMetaSlot effect: PersistentVectorValue when: withMetaProtocol,
   //@ withMetaSlot requires: PersistentVectorValue, withMetaSlot
   PersistentVectorValue.prototype.cljs$core$IWithMeta$_with_meta$arity$2$LKEY = withMetaSlot;
+  //@unit SymbolValue.withMetaSlot effect: SymbolValue when: withMetaProtocol, collectionWithMeta
+  //@ requires: copyWithMeta, ifnValues, protocolImplementations, SymbolCell, symbolOf, SymbolValue
+  // A symbol always gets a fresh cell, even when the metadata is equal.
+  // Keep the general copier for decorated and reflected values.
+  SymbolValue.prototype.cljs$core$IWithMeta$_with_meta$arity$2$LKEY = function (self, metadata) {
+    const inherited = Object.prototype.cljs$core$IWithMeta$_with_meta$arity$2$LKEY;
+    if (inherited) return inherited.call(self, self, metadata);
+    if (metadata !== undefined && symbolOf(self) !== undefined && Object.getPrototypeOf(self) === SymbolCell.prototype
+        && !("slots$LKEY" in self) && !("v$LKEY" in self) && !("token$LKEY" in self)
+        && !protocolImplementations.has(self) && !ifnValues.has(self))
+      return new SymbolCell(self.ns$LKEY, self.name$LKEY, self.str$LKEY, self.hash$LKEY, metadata);
+    return copyWithMeta(self, metadata);
+  };
   //@unit PersistentArrayMapValue.withMetaSlot effect: PersistentArrayMapValue when: withMetaProtocol,
   //@ withMetaSlot requires: PersistentArrayMapValue, withMetaSlot
   PersistentArrayMapValue.prototype.cljs$core$IWithMeta$_with_meta$arity$2$LKEY = withMetaSlot;
@@ -13927,10 +13999,11 @@
     return iterateNode(c.f$LKEY, c.prev$LKEY, c.seed$LKEY, c.realized$LKEY, c.next$LKEY);
   };
   //@unit ChunkedSeqValue.meta effect: ChunkedSeqValue when: collectionWithMeta requires: ChunkedSeqCell,
-  //@ kindHooks, metaFields
+  //@ externalStorageSym, kindHooks, metaFields
   kindHooks.withMetaChunkedSeq = (value, metadata) => {
     const next = metaFields(new ChunkedSeqCell(value.arr$LKEY, value.i$LKEY, value.vec$LKEY, value.base$LKEY), metadata, null);
     if (value.callerArr$LKEY) Object.defineProperty(next, "callerArr$LKEY", {value: true});
+    if (value[externalStorageSym] === true) Object.defineProperty(next, externalStorageSym, {value: true});
     return next;
   };
   //@unit cycleNode.meta effect: cycleNode when: collectionWithMeta requires: cellOf, cycleNode,
@@ -14537,7 +14610,7 @@
       }
     };
   }
-  //@unit chunkIteratorSequence requires: arrayChunk, chunkCons, lazySequence
+  //@unit chunkIteratorSequence requires: chunkCons, internalArrayChunk, lazySequence
   function chunkIteratorSequence(iter) {
     return lazySequence(() => {
       if (!iter.hasNext()) return null;
@@ -14545,7 +14618,7 @@
       // The CLJS condition probes the iterator BEFORE checking the chunk
       // size, caching one extra output for the following chunk.
       while (iter.hasNext() && values.length < 32) values.push(iter.next());
-      return chunkCons(arrayChunk(values), chunkIteratorSequence(iter));
+      return chunkCons(internalArrayChunk(values), chunkIteratorSequence(iter));
     });
   }
   //@unit sequence requires: callable, chunkIteratorSequence, emptyList, isSeq, seq,
@@ -16037,19 +16110,36 @@
   }
   //@unit iterate requires: iterateNode
   function iterate(fn, seed) { return iterateNode(fn, null, seed, true); }
-  //@unit ChunkBuffer requires: ChunkBufferCell
+  //@unit ChunkBuffer requires: ChunkBufferCell, externalStorageSym
   // A chunk buffer (`ChunkBufferCell`): an array it fills from `end`.
-  function ChunkBuffer(array, end) { return new ChunkBufferCell(array, end); }
-  //@unit chunkBuffer requires: ChunkBuffer
-  function chunkBuffer(capacity) { return new ChunkBuffer(new Array(capacity), 0); }
+  function ChunkBuffer(array, end) {
+    const cb = new ChunkBufferCell(array, end);
+    Object.defineProperty(cb, externalStorageSym, { value: true });
+    return cb;
+  }
+  //@unit chunkBuffer requires: ChunkBuffer, ChunkBufferCell
+  function chunkBuffer(capacity) { void ChunkBuffer; return new ChunkBufferCell(new Array(capacity), 0); }
   //@unit chunkAppend requires: chunkBufferOf
   function chunkAppend(buffer, item) { const state = chunkBufferOf(buffer); state.buf$LKEY[state.end$LKEY] = item; return ++state.end$LKEY; }
-  //@unit chunk requires: arrayChunk, chunkBufferOf
-  function chunk(buffer) { const state = chunkBufferOf(buffer), value = arrayChunk(state.buf$LKEY, 0, state.end$LKEY); state.buf$LKEY = null; return value; }
-  //@unit arrayChunk requires: ArrayChunkCell
+  //@unit chunk requires: chunkBufferOf, externalStorageSym, internalArrayChunk
+  function chunk(buffer) {
+    const state = chunkBufferOf(buffer), value = internalArrayChunk(state.buf$LKEY, 0, state.end$LKEY);
+    if (buffer[externalStorageSym] === true) Object.defineProperty(value, externalStorageSym, { value: true });
+    state.buf$LKEY = null;
+    return value;
+  }
+  //@unit externalStorageSym
+  const externalStorageSym = Symbol.for("light-cljs.external-storage");
+  //@unit internalArrayChunk requires: ArrayChunkCell
+  function internalArrayChunk(array, offset = 0, end = array.length) { return new ArrayChunkCell(array, offset, end, null, null); }
+  //@unit arrayChunk requires: ArrayChunkCell, externalStorageSym
   // Chunk values expose indexed/count/reduce protocols, without being seqs:
   // an `ArrayChunkCell`, whose items are `array`'s from `offset` to `end`.
-  function arrayChunk(array, offset = 0, end = array.length) { return new ArrayChunkCell(array, offset, end, null, null); }
+  function arrayChunk(array, offset = 0, end = array.length) {
+    const c = new ArrayChunkCell(array, offset, end, null, null);
+    Object.defineProperty(c, externalStorageSym, { value: true });
+    return c;
+  }
   //@unit chunkNth requires: chunkOf, missing
   function chunkNth(chunk, i, fallback = missing) {
     const state = chunkOf(chunk), size = state.end$LKEY - state.off$LKEY, integer = state.step$LKEY !== null;
@@ -16059,7 +16149,7 @@
     // ArrayChunk's two-argument -nth reads the backing array directly.
     return state.arr$LKEY?.[state.off$LKEY + i];
   }
-  //@unit arrayChunk.nth effect: arrayChunk, ownedChunkFirst, dropFirstChunk when: nthPath requires: chunkNth,
+  //@unit arrayChunk.nth effect: arrayChunk, internalArrayChunk, ownedChunkFirst, dropFirstChunk when: nthPath requires: chunkNth,
   //@ kindHooks
   kindHooks.nthChunk = chunkNth;
   //@unit makeTransient.nth effect: makeTransient when: nthPath requires: kindHooks, transientNth
@@ -16110,14 +16200,14 @@
     }
     return dropFirstProtocol(chunk);
   }
-  //@unit ownedChunkFirst requires: arrayChunk, cellOf, chunkedConsOf, forceRangeChunk, viewOf
+  //@unit ownedChunkFirst requires: cellOf, chunkedConsOf, externalStorageSym, forceRangeChunk, internalArrayChunk, viewOf
   function ownedChunkFirst(value) {
     const chunked = chunkedConsOf(value);
     if (chunked !== undefined) return chunked.chunk$LKEY;
     const cell = cellOf(value);
     if (cell?.cell$LKEY === "range") {
       if (cell.integer$LKEY) {
-        const chunk = arrayChunk([], 0, Math.min(32, cell.count$LKEY));
+        const chunk = internalArrayChunk([], 0, Math.min(32, cell.count$LKEY));
         chunk.first$LKEY = cell.first$LKEY; chunk.step$LKEY = cell.step$LKEY;
         return chunk;
       }
@@ -16125,18 +16215,19 @@
     }
     const slice = viewOf(value);
     if (slice.view$LKEY === "chunked" || value?.slots$LKEY) {
-      const arr = slice.arr$LKEY, chunk = arrayChunk(arr, slice.i$LKEY), vec = slice.vec$LKEY;
+      const arr = slice.arr$LKEY, chunk = internalArrayChunk(arr, slice.i$LKEY), vec = slice.vec$LKEY;
       if (!slice.callerArr$LKEY && !arr?.callerArr$LKEY && !(vec?.callerTail$LKEY && arr === vec.tail$LKEY)) chunk.first$LKEY = 1;
+      else Object.defineProperty(chunk, externalStorageSym, { value: true });
       return chunk;
     }
     const end = Math.min(slice.arr$LKEY.length, slice.i$LKEY + 32 - slice.i$LKEY % 32);
-    const chunk = arrayChunk(slice.arr$LKEY, slice.i$LKEY, end);
+    const chunk = internalArrayChunk(slice.arr$LKEY, slice.i$LKEY, end);
     if (slice.indexed$LKEY === 2) chunk.first$LKEY = 1;
     return chunk;
   }
   //@unit rangeChunks
   const rangeChunks = new WeakMap();
-  //@unit forceRangeChunk requires: arrayChunk, emptyList, rangeChunks, rangeNode
+  //@unit forceRangeChunk requires: emptyList, internalArrayChunk, rangeChunks, rangeNode
   function forceRangeChunk(cell) {
     if (!rangeChunks.has(cell) || rangeChunks.get(cell).chunk == null) {
       const step = cell.step$LKEY, end = cell.end$LKEY, values = []; let current = cell.first$LKEY;
@@ -16144,7 +16235,7 @@
       while (values.length < 32 && (step > 0 ? current < end : current > end));
       const tail = (step > 0 ? current < end : current > end) ? rangeNode(current, end, step, false) : emptyList;
       const state = rangeChunks.get(cell) ?? {};
-      state.chunk = arrayChunk(values);
+      state.chunk = internalArrayChunk(values);
       if (values.length === 32 && tail !== emptyList) state.tail = tail;
       rangeChunks.set(cell, state);
     }
@@ -16180,13 +16271,14 @@
   //@unit chunkItem requires: nth
   // Item `i` of a chunk, below its count: from `store`, its `chunkStore`.
   function chunkItem(chunk, store, i) { return store === undefined ? nth(chunk, i) : store.step$LKEY !== null ? store.first$LKEY + i * store.step$LKEY : store.arr$LKEY[store.off$LKEY + i]; }
-  //@unit dropFirstChunk requires: arrayChunk, chunkOf, count, emptyChunk, protocolHooks
+  //@unit dropFirstChunk requires: chunkOf, count, emptyChunk, externalStorageSym, internalArrayChunk, protocolHooks
   // A runtime chunk without its first item.
   function dropFirstChunk(value) {
     const c = chunkOf(value), integer = c.step$LKEY !== null;
     const size = protocolHooks.programMethod ? count(value) : c.end$LKEY - c.off$LKEY;
     if (integer ? size <= 1 : size === 0) emptyChunk();
-    const result = arrayChunk(c.arr$LKEY, c.off$LKEY + 1, c.end$LKEY);
+    const result = internalArrayChunk(c.arr$LKEY, c.off$LKEY + 1, c.end$LKEY);
+    if (value[externalStorageSym] === true) Object.defineProperty(result, externalStorageSym, { value: true });
     if (integer) { result.first$LKEY = c.first$LKEY + c.step$LKEY; result.step$LKEY = c.step$LKEY; }
     else if (c.first$LKEY !== null) result.first$LKEY = c.first$LKEY;
     return result;
@@ -16247,13 +16339,14 @@
     return i < cell.pairs$LKEY.length ? new ArrayMapIndexCell(cell.pairs$LKEY, i, cell.root$LKEY) : null;
   };
   //@unit ChunkedSeqValue.drop effect: ChunkedSeqValue when: dropOwned requires: ChunkedSeqCell,
-  //@ count, kindHooks, vectorChunk
+  //@ count, externalStorageSym, kindHooks, vectorChunk
   // A chunked seq with a vector (`ChunkedSeqCell`) drops into later leaves.
   kindHooks.dropChunkedSeq = (slice, n) => {
     const vec = slice.vec$LKEY, offset = slice.i$LKEY + n;
     if (offset < slice.arr$LKEY.length) {
       const next = new ChunkedSeqCell(slice.arr$LKEY, offset, vec, slice.base$LKEY);
       if (slice.callerArr$LKEY) Object.defineProperty(next, "callerArr$LKEY", {value: true});
+      if (slice[externalStorageSym] === true) Object.defineProperty(next, externalStorageSym, {value: true});
       return next;
     }
     const i = slice.base$LKEY + offset, newOffset = i % 32;
@@ -16312,8 +16405,8 @@
     if (protocolHooks.implements?.(methodKeys(13), coll) ?? dropValue(coll)) return (n > 0 ? dropProtocol(coll, Math.ceil(n)) : seq(coll)) ?? emptyList;
     return lazySequence(() => { let s = seq(coll), remaining = n; while (remaining > 0 && s !== null) { s = seq(rest(s)); remaining--; } return s; });
   }
-  //@unit mapSeq requires: apply, arrayChunk, call0, call1, callable2, chunkCons, chunkFirst, chunkItem,
-  //@ chunkRest, chunkStore, cons, count, first, fixedFn1, fixedFn2, isChunkedSeq,
+  //@unit mapSeq requires: apply, call0, call1, callable2, chunkCons, chunkFirst, chunkItem,
+  //@ chunkRest, chunkStore, cons, count, first, fixedFn1, fixedFn2, internalArrayChunk, isChunkedSeq,
   //@ lazySequence, listFromArray, mapManySteps, rest, seq, transform
   function mapSeq(fn, c1, c2, c3) {
     const argc = arguments.length;
@@ -16344,7 +16437,7 @@
       if (isChunkedSeq(s)) {
         const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), items = new Array(size);
         for (let i = 0; i < size; i++) items[i] = fn.call(null, chunkItem(chunk, store, i));
-        return chunkCons(arrayChunk(items), mapSeq1(fn, chunkRest(s)));
+        return chunkCons(internalArrayChunk(items), mapSeq1(fn, chunkRest(s)));
       }
       return cons(fn.call(null, first(s)), mapSeq1(fn, rest(s)));
     });
@@ -16363,8 +16456,8 @@
       return every(x => x, sources) ? cons(mapSeq(first, sources), mapManySteps(mapSeq(rest, sources))) : null;
     });
   }
-  //@unit indexedSequence requires: arrayChunk, chunkCons, chunkFirst, chunkItem, chunkRest,
-  //@ chunkStore, cons, count, first, isChunkedSeq, lazySequence, rest, seq
+  //@unit indexedSequence requires: chunkCons, chunkFirst, chunkItem, chunkRest,
+  //@ chunkStore, cons, count, first, internalArrayChunk, isChunkedSeq, lazySequence, rest, seq
   function indexedSequence(fn, coll, index, keepOnly, indexed = true) {
     return lazySequence(() => {
       const s = seq(coll), at = index;
@@ -16372,7 +16465,7 @@
         if (isChunkedSeq(s)) {
           const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), values = [];
           for (let i = 0; i < size; i++) { const value = indexed ? fn.call(null, at + i, chunkItem(chunk, store, i)) : fn.call(null, chunkItem(chunk, store, i)); if (!keepOnly || value != null) values.push(value); }
-          return chunkCons(arrayChunk(values), indexedSequence(fn, chunkRest(s), at + size, keepOnly, indexed));
+          return chunkCons(internalArrayChunk(values), indexedSequence(fn, chunkRest(s), at + size, keepOnly, indexed));
         }
         const value = indexed ? fn.call(null, at, first(s)) : fn.call(null, first(s)), tail = rest(s);
         if (!keepOnly || value != null) return cons(value, indexedSequence(fn, tail, at + 1, keepOnly, indexed));
@@ -16405,9 +16498,9 @@
     });
   };
   //@unit filterSeq.chunked effect: filterSeq when: ChunkedCons, ChunkedSeqValue, extendInstance,
-  //@ extendType, IChunkedSeq, makeVector, rangeNode unless: filter requires: arrayChunk, call1,
+  //@ extendType, IChunkedSeq, makeVector, rangeNode unless: filter requires: call1,
   //@ chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore, cons, count, filterSeq, first,
-  //@ isChunkedSeq, lazySequence, rest, seq, truth
+  //@ internalArrayChunk, isChunkedSeq, lazySequence, rest, seq, truth
   filterSeq = function filterSeqChunked(pred, coll) {
     return lazySequence(() => {
       const s = seq(coll);
@@ -16415,7 +16508,7 @@
         if (isChunkedSeq(s)) {
           const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), values = [];
           for (let i = 0; i < size; i++) { const v = chunkItem(chunk, store, i); if (truth(pred.call(null, v))) values.push(v); }
-          return chunkCons(arrayChunk(values), filterSeqChunked(pred, chunkRest(s)));
+          return chunkCons(internalArrayChunk(values), filterSeqChunked(pred, chunkRest(s)));
         }
         const value = first(s), tail = rest(s);
         if (truth(call1(pred, value))) return cons(value, filterSeqChunked(pred, tail));
@@ -16432,8 +16525,8 @@
     neg.cljs$core$IFn$_invoke$arity$1 = m1;
     return filterSeq(neg, coll);
   }
-  //@unit filter requires: arrayChunk, call1, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
-  //@ collectionArity, cons, count, first, fixedFn1, fixedFn2, isChunkedSeq, lazySequence,
+  //@unit filter requires: call1, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
+  //@ collectionArity, cons, count, first, fixedFn1, fixedFn2, internalArrayChunk, isChunkedSeq, lazySequence,
   //@ reducingFunction, rest, seq, transform, truth
   function filter(pred, coll) {
     if (arguments.length === 1) {
@@ -16450,7 +16543,7 @@
         if (isChunkedSeq(s)) {
           const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), values = [];
           for (let i = 0; i < size; i++) { const v = chunkItem(chunk, store, i); if (truth(pred.call(null, v))) values.push(v); }
-          return chunkCons(arrayChunk(values), filter(pred, chunkRest(s)));
+          return chunkCons(internalArrayChunk(values), filter(pred, chunkRest(s)));
         }
         const value = first(s), tail = rest(s);
         if (truth(call1(pred, value))) return cons(value, filter(pred, tail));
@@ -16659,6 +16752,45 @@
     const f1 = fixedFn1(fn), step = (v, x) => truth(f1 ? f1(x) : fn.call(null, x)) ? conjBangOwn(v, x) : v;
     step.cljs$core$IFn$_invoke$arity$2 = step;
     return persistentBang(reduce(step, transient(vector()), coll));
+  }
+  //@unit bufMapv requires: fixedFn1, reduce
+  function bufMapv(fn, coll) {
+    const f1 = fixedFn1(fn), out = [];
+    const step = (_, x) => { out.push(f1 ? f1(x) : fn.call(null, x)); return null; };
+    step.cljs$core$IFn$_invoke$arity$2 = step;
+    reduce(step, null, coll);
+    return out;
+  }
+  //@unit bufFilterv requires: fixedFn1, reduce, truth
+  function bufFilterv(fn, coll) {
+    const f1 = fixedFn1(fn), out = [];
+    const step = (_, x) => { if (truth(f1 ? f1(x) : fn.call(null, x))) out.push(x); return null; };
+    step.cljs$core$IFn$_invoke$arity$2 = step;
+    reduce(step, null, coll);
+    return out;
+  }
+  //@unit bufFiltervInPlace requires: fixedFn1, truth
+  function bufFiltervInPlace(fn, buf) {
+    const f1 = fixedFn1(fn), len = buf.length;
+    let write = 0;
+    for (let i = 0; i < len; i++) {
+      const x = buf[i];
+      if (truth(f1 ? f1(x) : fn.call(null, x))) buf[write++] = x;
+    }
+    buf.length = write;
+    return buf;
+  }
+  //@unit bufMapvInPlace requires: fixedFn1
+  function bufMapvInPlace(fn, buf) {
+    const f1 = fixedFn1(fn), len = buf.length;
+    for (let i = 0; i < len; i++) {
+      buf[i] = f1 ? f1(buf[i]) : fn.call(null, buf[i]);
+    }
+    return buf;
+  }
+  //@unit bufToVector requires: vectorFromArray
+  function bufToVector(buf) {
+    return vectorFromArray(buf);
   }
   //@unit cat requires: fixedFn2, isReduced, reduce, reduced, reducingFunction
   function cat(rf) {
@@ -17647,7 +17779,12 @@
       : sequential(value) || maps.has(value) || sets.has(value) ? kindHooks.strCollection(value) : String(value);
   }
   //@unit str requires: strOne
-  function str(...values) { let text = ""; for (let i = 0; i < values.length; i++) text += strOne(values[i]); return text; }
+  function str(...values) {
+    if (values.length === 2 && typeof values[0] === "string" && typeof values[1] === "string") return values[0] + values[1];
+    let text = "";
+    for (let i = 0; i < values.length; i++) text += strOne(values[i]);
+    return text;
+  }
   //@unit str.collections effect: applyDirect, arrayMapSeq, arrayMapSeqNext, bSetCursor, hashMapSeq,
   //@ hashMapSeqNext, makeVector, mapEntry, emptyList, Cons, ListValue, EmptyListValue, RepeatValue,
   //@ cons, listFromArray, compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor,
@@ -17838,27 +17975,51 @@
   function jsKeys(object) { const keys = []; for (const key in object) keys.push(key); return keys; }
   //@unit jsInvoke
   function jsInvoke(object, key, ...args) { return object[key].apply(object, args); }
-  //@unit keyToJs requires: cljToJs, encodeJsProtocol, methodKeys, namedOf, protocolHooks, prStr
+  //@unit encodesJs requires: methodKeys, ownedKind, protocolHooks
+  // IEncodeJS has no mask bit or native implementation. For values owned
+  // by the runtime only the marker (including specify!) can supply it.
+  function encodesJs(value) {
+    const p = protocolHooks.pred;
+    if (p && p.slot.on && value != null && ownedKind(value.cljs$lang$kind$$LKEY))
+      return value.cljs$core$IEncodeJS$$LKEY === p.sentinel;
+    return protocolHooks.satisfies?.(methodKeys(17), value);
+  }
+  //@unit keyToJs requires: cljToJs, encodeJsProtocol, encodesJs, namedOf, prStr
   function keyToJs(key, primitive = cljToJs) {
-    if (protocolHooks.satisfies?.(methodKeys(17), key)) return encodeJsProtocol(key);
+    if (encodesJs(key)) return encodeJsProtocol(key);
     return typeof key === "string" || typeof key === "number" || namedOf(key) !== undefined ? primitive.call(null, key) : prStr(key);
   }
-  //@unit cljToJs requires: encodeJsProtocol, first, get, isColl, isMap, keyToJs, keyword,
-  //@ keywordOf, listFromArray, mapSeq, methodKeys, name, next, nth, protocolHooks, seq, seqToMap,
-  //@ str, symbolOf, toArray
+  //@unit cljToJs requires: chunkFirst, chunkItem, chunkRest, chunkStore, count, encodeJsProtocol,
+  //@ encodesJs, first, get, isChunkedSeq, isColl, isMap, keyToJs, keyword, keywordOf, listFromArray,
+  //@ name, next, nth, rest, seq, seqToMap, symbolOf
   function cljToJs(value, ...options) {
     const opts = seqToMap(listFromArray(options)), keywordFn = get(opts, keyword(null, "keyword-fn"), name);
     const convert = value => {
       if (value == null) return null;
-      if (protocolHooks.satisfies?.(methodKeys(17), value)) return encodeJsProtocol(value);
+      if (encodesJs(value)) return encodeJsProtocol(value);
       if (keywordOf(value) !== undefined) return keywordFn.call(null, value);
-      if (symbolOf(value) !== undefined) return str(value);
+      if (symbolOf(value) !== undefined) return String(value);
       if (isMap(value)) {
         const result = {};
         for (let s = seq(value); s !== null; s = next(s)) { const entry = first(s); result[keyToJs(nth(entry, 0), convert)] = convert(nth(entry, 1)); }
         return result;
       }
-      if (isColl(value)) return toArray(mapSeq(convert, value));
+      if (isColl(value)) {
+        // Fuse mapSeq1 with its eager consumer, keeping chunk and rest
+        // dispatch in the same order without allocating an intermediate seq.
+        const result = [];
+        for (let s = seq(value); s !== null;) {
+          if (isChunkedSeq(s)) {
+            const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk);
+            for (let i = 0; i < size; i++) result.push(convert(chunkItem(chunk, store, i)));
+            s = seq(chunkRest(s));
+          } else {
+            result.push(convert(first(s)));
+            s = seq(rest(s));
+          }
+        }
+        return result;
+      }
       return value;
     };
     return convert(value);
@@ -18565,7 +18726,7 @@
     add(value) { return chunkAppend(this, value); },
     chunk() { return chunk(this); }
   }));
-  //@unit arrayChunk.fields effect: arrayChunk when: member_arr, member_off, member_end requires: arrayChunk,
+  //@unit arrayChunk.fields effect: arrayChunk, internalArrayChunk when: member_arr, member_off, member_end requires: arrayChunk,
   //@ chunkOf
   for (const [field, key] of Object.entries({arr: "arr$LKEY", off: "off$LKEY", end: "end$LKEY"})) Object.defineProperty(arrayChunk.prototype, field, {
     configurable: true,
@@ -18647,7 +18808,7 @@
   // through a cell so `set!` reaches it. The `core` hub extends this object.
   const coreCells = {
     replOne: null, replTwo: null, replThree: null, replError: null, sourceFile: null,
-    uncheckedArrays: false, commandLineArgs: null, printFn: null, printErrFn: null, printNewline: true,
+    uncheckedArrays: false, warnOnInfer: false, commandLineArgs: null, printFn: null, printErrFn: null, printNewline: true,
     printReadably: true, printLength: null, printLevel: null, printNamespaceMaps: false,
     printMeta: false, printDup: false, flushOnNewline: true, printFnBodies: false,
     readerCurrentInputValue: null, currentNs: null, assertions: true,
@@ -19491,7 +19652,7 @@
       }
       if (opts.profile === 'code' && ch === '"') return rePattern(quoted(s, true));
       if (opts.profile === 'code' && ch === "'") { take(s); return rt.listFromArray([rt.symbol(null, 'var'), required(depth + 1)]); }
-      if (ch == null || whitespace(ch) || /[=!?('"+\-]/.test(ch)) fail(s, 'Unsupported dispatch syntax');
+      if (ch == null || whitespace(ch) || (/[=!?('"+\-]/.test(ch) && !(ch === '=' && opts.profile === 'reader' && (opts.readers.has('=') || opts.fallback != null)))) fail(s, 'Unsupported dispatch syntax');
       const tag = token(s, opts.profile === 'code'); if (tag.startsWith(':')) fail(s, 'Invalid data tag');
       const symbol = named(s, tag), value = required(depth + 1);
       if (suppressTags) return value;

@@ -3,10 +3,17 @@
 Experimental Blood-hosted Jolt compiler, explicit-stack Scheme-style register bytecode VM (Tier 0), Sparkplug-style ARM64/x86-64 baseline JIT (Tier 1), and experimental optimizing SSA IR -> ARM64 compiler spike (`compile`, `src/opt/`).
 
 Build, check, test, and run from this directory with **Blood `0.0.26`**, a C compiler and libffi.
-The [workspace](../workspace.blood) resolves the shared reader, numbers
-and regex code from [Katamari](../katamari/README.md).
+The [workspace](../workspace.blood) resolves the shared reader, numbers,
+regex code and [type contracts](../katamari/README.md#checking-a-function)
+from Katamari.
 On macOS the Command Line Tools SDK supplies libffi. On Ubuntu install `libffi-dev`.
 Git dependencies also need `git` for uncached checkouts.
+
+Use `jolt explain FILE` to inspect inferred results, checked boundaries,
+selected JVM descriptors and calls that still use reflection. Set
+`(set! *warn-on-reflection* true)` in source to enable reflection warnings.
+The [interop probe](../benchmarks/katamari-types/README.md) compares
+selection, warnings, mutations and exceptions with JVM Clojure.
 
 ```sh
 blood pkg fetch
@@ -24,6 +31,8 @@ blood build jolt.cli.main --opt 3 --lto thin -o ../target/blood-jolt/jolt
 Run `jolt -M:dev:check arg` in the project directory to combine the aliases' source paths and dependencies. The last selected `:main-opts` supplies the entry point. Arguments following `-M:…` go to that entry point. Use `-A:dev` to select an alias alongside an explicit command. An alias with `:replace-deps` replaces the project dependencies before the resolver adds `:extra-deps` from the selected aliases.
 
 The resolver follows `:local/root` and pinned Git dependencies, including their own `deps.edn` files and optional `:deps/root`. Use a full `:git/sha`, or a prefix with `:git/tag`. Supply `:git/url` explicitly or use a host-prefixed library name such as `io.github.owner/repo`. The resolver reuses matching checkouts under `~/.gitlibs/libs` and writes new ones under `~/.jolt/gitlibs`. Set `JOLT_GITLIBS_DIR` to change the latter location.
+
+With the bytecode cache enabled, an ordinary `run` writes JBC1 bytecode and skips optimizer summaries. A later `compile` can generate missing JOS1 summaries from that bytecode without recompiling the namespace. Standard `compile` and `bundle` commands generate summaries by default. Use `--summary` or `JOLT_OPT_SUMMARIES=1` to request them for a run, or `--no-summary` or `JOLT_OPT_SUMMARIES=0` to disable them. Command-line flags take precedence.
 
 ### Native calls
 
@@ -55,6 +64,17 @@ See [VERIFICATION.md](VERIFICATION.md) for bounded model checks and property tes
 
 Blood Jolt combines V8-style tiered compilation and inline caches with register-VM, Scheme, Clojure, and modern fast-compiling SSA ideas.
 
+### Compiler IR and compatibility
+
+Blood Jolt compiles expanded forms directly to [register bytecode](src/comp/compiler.blood).
+The optimizing compiler lifts selected bytecode into its own [SSA graph](src/opt/ir.blood).
+Use `jolt compile --dump-ir=hir,lir,asm` to inspect those stages.
+
+The portable analyzer's `jolt.ir` map format is outside Blood Jolt's public
+compiler API. We will consider an adapter if a specific tool or interoperability
+requirement needs it. Benchmarks that traverse tagged Clojure maps measure
+collection performance and impose no compiler IR compatibility requirement.
+
 ### Baseline VM, Runtime & Sparkplug Tier 1 (Existing Stack)
 
 | Layer | Inspiration | Implementation in `blood-jolt/` |
@@ -74,10 +94,19 @@ Blood Jolt combines V8-style tiered compilation and inline caches with register-
 | **Dominators & CFG** | **Cooper, Harvey & Kennedy (2001)** | Iterative RPO dominators for natural-loop detection, dominator-scoped GVN, LICM, and SSA/safepoint verification ([decode.blood](src/opt/decode.blood), [verify.blood](src/opt/verify.blood)). |
 | **Type Inference & Range Analysis** | **Julia**, **SBCL**, **Chez Scheme** (`cptypes` / `jolt.passes.numeric`) | Worklist abstract interpretation over `(TypeTag, shape_id, IntRange, known_const, non_nil)` with `PiRefine` branch narrowing and bounded loop widening to prove fixnum bounds and feed BCE ([optimize.blood](src/opt/optimize.blood)). |
 | **Deferred Representation Selection (Unboxing)** | **V8 Maglev** (`PhiUntagging`), **LuaJIT 2** | Keeps loop-carried block parameters unboxed (`I64`, `F64`, `F32`, `Bool`) after inlining, scalar replacement, and abstract interpretation, pushing boxing to returns and cold exit stubs ([optimize.blood](src/opt/optimize.blood)). |
-| **Scalar Replacement & Allocation Sinking** | **Graal Partial Escape Analysis (PEA)**, **LuaJIT 2** | Eliminates non-escaping `MakeVec(3)`, records, and dead capture-free closures, lazily materializing them from snapshot metadata (`.VirtualVec3`, `.VirtualRecord`, `.VirtualClosure`) on cold exits ([optimize.blood](src/opt/optimize.blood), [runtime.blood](src/opt/runtime.blood)). |
+| **Scalar Replacement & Allocation Sinking** | **Graal Partial Escape Analysis (PEA)**, **LuaJIT 2** | Eliminates private keyword maps, small vectors, records and eligible closures. Deoptimization snapshots preserve their values and reconstruct shared references on exit ([optimize.blood](src/opt/optimize.blood), [runtime.blood](src/opt/runtime.blood)). |
 | **Closed-World Devirtualization & Dependencies** | **Chez Jolt** (`--closed-world`), **Self / HotSpot / V8** code dependencies | Monomorphic protocol devirtualization and immutable record-field hoisting backed by revocable `VarDep`/`ProtocolDep`/`BuiltinDep`/`ShapeDep`/`ProtoDep` guards ([module.blood](src/opt/module.blood), [runtime.blood](src/opt/runtime.blood)). |
 | **Machine LIR, Register Allocation & Verification** | **Wimmer & Franz (2010)**, **Cranelift** (`regalloc2` checker) | Constrained ARM64 LIR with fixed-register/clobber annotations and compare-branch fusion ([lir.blood](src/opt/lir.blood)), SSA linear scan with live-range splitting and cycle-breaking parallel copies ([regalloc.blood](src/opt/regalloc.blood)), checked by an independent symbolic verifier ([alloc_check.blood](src/opt/alloc_check.blood)). |
-| **Direct Emission, Private ABI & Scoped Bridge** | **TPDE**, **Chez Scheme** | Direct single-pass ARM64 emission, private internal calling convention with direct `BL` self-recursion and cold out-of-line exit stubs ([abi.blood](src/opt/abi.blood), [arm64_emit.blood](src/opt/arm64_emit.blood)), statically verified scoped raw-pointer array/field binding (`verify_no_ptr_across_safepoints` in [verify.blood](src/opt/verify.blood)), and bit-exact `@c_fn` `std.f64.*` math wrappers ([math.blood](src/opt/math.blood)). |
+| **Direct Emission, Private ABI & Scoped Bridge** | **TPDE**, **Chez Scheme** | Direct single-pass ARM64 emission, private internal calling convention with direct `BL` self-recursion and cold out-of-line exit stubs ([abi.blood](src/opt/abi.blood), [arm64_emit.blood](src/opt/arm64_emit.blood)), statically verified scoped raw-pointer array/field binding (`verify_no_ptr_across_safepoints` in [verify.blood](src/opt/verify.blood)), and a math table matching `std.f64.*` ([math.blood](src/opt/math.blood), [pow.c](native/pow.c)). |
+
+Tier 2 selects a scalar `pow` implementation when initializing the math table.
+On ARM64 and x86-64 with FMA it uses the reduction and rounding steps from
+Blood 0.0.26 for common positive bases. Inputs outside the fast path and
+ambiguous rounding cases go to `std.f64.pow`. When upgrading Blood, compare
+`std.pow_pos64_norm` with [pow.c](native/pow.c) and run
+`blood test blood-jolt/src/ -k opt_abi_pow_matches_blood_bits --release`.
+Regenerate the checked-in tables with `python3 blood-jolt/scripts/gen_pow_tables.py`
+using Python 3.11 or newer.
 
 ### Deliberately Rejected Alternatives
 

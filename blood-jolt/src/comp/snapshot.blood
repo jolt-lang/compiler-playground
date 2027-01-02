@@ -1,0 +1,3208 @@
+namespace jolt.comp.snapshot
+
+// Checksummed "JAPP" v1 binary application snapshot codec (Epic #11, Issue #21a).
+//
+// Wraps a validated "JIMG" v1 VM image (`jolt.vm.image.freeze_vm`) together with
+// application metadata, persisted `VmLoadState` (loaded namespace identities,
+// source/macro fingerprints, and deterministic init trace), deterministic
+// ordered restore hooks, and an optional reserved native-cache manifest section
+// for `#21b`/`#19` linkage.
+//
+// Fixed aligned header layout (96 bytes, little-endian):
+//   [0..4]   magic                : "JAPP" (4 bytes)
+//   [4..8]   format_version       : u32 = APP_SNAPSHOT_FORMAT_VERSION (1)
+//   [8..12]  image_format_version : u32 = jolt.vm.image.FORMAT_VERSION (1)
+//   [12..16] value_layout_version : u32 = jolt.vm.image.VALUE_LAYOUT_VERSION (1)
+//   [16..20] opcode_version       : u32 = jolt.vm.image.OPCODE_VERSION (1)
+//   [20..24] heap_schema_version  : u32 = jolt.vm.image.HEAP_SCHEMA_VERSION
+//   [24..28] host_abi_version     : u32 = jolt.vm.image.HOST_ABI_VERSION (3)
+//   [28..32] flags                : u32 (SNAPSHOT_FLAG_*; unknown bits rejected)
+//   [32..40] build_fingerprint    : u64
+//   [40..48] total_file_len       : u64 (must match exact byte length)
+//   [48..56] section_table_offset : u64 (= 96)
+//   [56..60] section_count        : u32 (4 required, or 5 with SEC_NATIVE_MANIFEST)
+//   [60..64] reserved0            : u32 (= 0)
+//   [64..72] reserved1            : u64 (= 0)
+//   [72..80] reserved2            : u64 (= 0)
+//   [80..88] payload_checksum     : u64 (FNV-1a 64-bit over bytes[96..total_file_len])
+//   [88..96] header_checksum      : u64 (FNV-1a 64-bit over header[0..88])
+//
+// Section table entry layout (32 bytes each, 8-byte aligned):
+//   [0..4]   section_id : u32 (SEC_META..=SEC_NATIVE_MANIFEST)
+//   [4..8]   flags      : u32 (= 0 in v1)
+//   [8..16]  offset     : u64 (8-byte aligned, >= table_end)
+//   [16..24] length     : u64 (overflow-checked offset + length <= total_file_len)
+//   [24..32] checksum   : u64 (FNV-1a 64-bit over bytes[offset..offset+length])
+//
+// Validation order (critical):
+//   All container integrity checks (minimum size, magic, exact total_file_len,
+//   header_checksum, known flags, reserved zero fields, section table bounds,
+//   alignment, overflow-checked offsets, required section presence, pairwise
+//   non-overlap, every per-section checksum, and payload_checksum) execute BEFORE
+//   checking schema/format versions or build_fingerprint, so corrupted files are
+//   never misclassified as stale snapshots.
+//
+// Training side-effect boundary:
+//   PGO / training runs (`#21b`) execute in an isolated pass to collect offline
+//   profiles. Application snapshots ONLY freeze clean post-init state with
+//   `training_side_effects_excluded = true` (recorded both in header flag bit 0
+//   and in `SEC_META`). Any VM where `jolt.snapshot/*training-active*` is bound
+//   and truthy or `opts.training_side_effects_present` is set is rejected before
+//   encoding or touching the filesystem.
+//
+// Restore-hook discovery schema (`jolt.snapshot/*restore-hooks*`):
+//   Accepts `nil` or a sequential collection (vector/list/cons) of:
+//     - Map: `{:ns "my.app" :var "reopen!" :order 10 :description "..."}`
+//       (`:ns` / `:var` may be string or symbol; `:fn` may be a qualified symbol
+//       or Var instead of `:ns`+`:var`; `:order` defaults to 0; `:description`
+//       defaults to "")
+//     - Pair/Tuple vector: `[ns var]`, `[ns var order]`, or `[ns var order desc]`
+//     - Direct Var `#'my.app/reopen!` or namespace-qualified symbol `'my.app/reopen!`
+//   Explicit freeze-time hooks and var-discovered hooks are merged and sorted
+//   strictly by `(order, ns_name, var_name)` before serialization and execution.
+//
+// Public API layout (Blood 0.0.26 `unwired_export` discipline):
+//   Production entrypoints called by `jolt_cli.blood` (`check_snapshot_saveable`,
+//   `format_reject_reason`, `format_snapshot_error`, `is_stale_or_version_error`,
+//   `write_app_snapshot_file`, `read_app_snapshot_file_io`) are exported directly
+//   from this module. Test-only inspection/in-memory wrappers remain in
+//   `snapshot_tests.blood` (same namespace `jolt.comp.snapshot`).
+
+pub const APP_SNAPSHOT_FORMAT_VERSION: u32 = 1
+pub const APP_SNAPSHOT_HEADER_SIZE: u64 = 96
+pub const SECTION_ENTRY_SIZE: u64 = 32
+pub const SECTION_ALIGNMENT: u64 = 8
+pub const SAVEABLE_POLICY_VERSION: u32 = 1
+
+pub const SNAPSHOT_FLAG_TRAINING_SIDE_EFFECTS_EXCLUDED: u32 = 1
+pub const SNAPSHOT_FLAG_HAS_RESTORE_HOOKS: u32 = 2
+pub const SNAPSHOT_FLAG_HAS_NATIVE_MANIFEST: u32 = 4
+const SNAPSHOT_FLAGS_KNOWN_MASK: u32 = 7
+
+pub const SEC_META: u32 = 1
+pub const SEC_VM_IMAGE: u32 = 2
+pub const SEC_LOAD_STATE: u32 = 3
+pub const SEC_RESTORE_HOOKS: u32 = 4
+pub const SEC_NATIVE_MANIFEST: u32 = 5
+
+const REQUIRED_SECTION_COUNT: u32 = 4
+const MAX_SECTION_COUNT: u32 = 5
+
+const SEC_META_VERSION: u32 = 1
+const SEC_LOAD_STATE_LEGACY: u32 = 1
+const SEC_LOAD_STATE_VERSION: u32 = 2
+const SEC_RESTORE_HOOKS_VERSION: u32 = 1
+const SEC_NATIVE_MANIFEST_VERSION: u32 = 1
+
+const CLAIM_TAG_UNLOADED: u8 = 0
+const CLAIM_TAG_LOADED: u8 = 1
+
+const ORIGIN_BUILTIN: u8 = 0
+const ORIGIN_SOURCE: u8 = 1
+const ORIGIN_CACHE: u8 = 2
+const ORIGIN_BUNDLE: u8 = 3
+const ORIGIN_BUNDLE_FALLBACK: u8 = 4
+const ORIGIN_EMBEDDED: u8 = 5
+
+const MAX_REJECT_REASONS: u64 = 64
+
+pub const RESTORE_HOOKS_NS: str = "jolt.snapshot"
+pub const RESTORE_HOOKS_VAR: str = "*restore-hooks*"
+pub const TRAINING_ACTIVE_VAR: str = "*training-active*"
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SnapshotHeader {
+    pub format_version: u32
+    pub image_format_version: u32
+    pub value_layout_version: u32
+    pub opcode_version: u32
+    pub heap_schema_version: u32
+    pub host_abi_version: u32
+    pub flags: u32
+    pub build_fingerprint: u64
+    pub total_file_len: u64
+    pub section_table_offset: u64
+    pub section_count: u32
+    pub payload_checksum: u64
+    pub header_checksum: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SnapshotSectionEntry {
+    pub section_id: u32
+    pub flags: u32
+    pub offset: u64
+    pub length: u64
+    pub checksum: u64
+}
+
+@derive(Eq, Show)
+pub struct SnapshotMeta {
+    pub app_name: str
+    pub main_ns: str
+    pub created_unix_ms: u64
+    pub training_side_effects_excluded: bool
+    pub training_trace_count: u64
+    pub loaded_ns_count: u64
+    pub restore_hook_count: u64
+    pub policy_version: u32
+    pub gensym_counter: u64
+    pub first_user_proto_id: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct RestoreHookSpec {
+    pub ns_name: str
+    pub var_name: str
+    pub order: i64
+    pub description: str
+}
+
+@derive(Eq, Show)
+pub struct NativeManifestRef {
+    pub manifest_version: u32
+    pub cache_fingerprint: u64
+    pub manifest_checksum: u64
+    pub entry_count: u64
+    pub manifest_path: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct SnapshotPolicyInfo {
+    pub policy_version: u32
+    pub allows_persistent_data_and_code: bool
+    pub allows_realized_promises_and_futures: bool
+    pub rejects_open_io_handles: bool
+    pub rejects_active_fibers_and_threads: bool
+    pub rejects_live_channels: bool
+    pub rejects_unrealized_promises_and_futures: bool
+    pub rejects_live_transients: bool
+    pub rejects_timers_monitors_continuations_bindings: bool
+    pub rejects_active_stm_agents_offloads: bool
+    pub requires_training_side_effects_excluded: bool
+}
+
+@derive(Eq, Show)
+pub enum SnapshotRejectReason {
+    OpenIoHandle { slot_idx: u64, handle_kind: str, target: str }
+    ActiveFiber { fiber_id: u64, slot_idx: u32, state_label: str }
+    LiveFiberHandle { slot_idx: u64, fiber_id: u64 }
+    ActiveThreadOrExecutor { slot_idx: u64, resource_name: str }
+    LiveChannel { chan_id: u32, closed: bool, buffered_items: u64, pending_waiters: u64 }
+    LivePromise { slot_idx: u64, realized: bool, waiter_count: u64 }
+    UnrealizedFuture { slot_idx: u64, cancelled: bool, waiter_count: u64 }
+    LiveTransient { slot_idx: u64, kind: str }
+    ActiveTimer { timer_count: u64, earliest_deadline_ms: u64 }
+    ActiveMonitor { held_count: u64 }
+    LiveContinuation { slot_idx: u64, kind: str }
+    LiveDynamicBinding { slot_idx: u64, kind: str }
+    LiveSyncPrimitive { slot_idx: u64, resource_name: str }
+    LiveHostResource { slot_idx: u64, resource_name: str }
+    LiveJvmObject { slot_idx: u64, kind: u32, class_name: str }
+    ActiveTransaction { txn_count: u64 }
+    ActiveAgentWork { agent_id: u32, pending_actions: u64 }
+    ActiveOffloadJob { job_count: u64 }
+    ActiveBackgroundTask { task_name: str }
+    ActiveNamespaceLoad { ns_name: str }
+    ActiveLazyRealization { count: u64 }
+    ActiveMulticoreDomain
+    ActiveArena { depth: u32 }
+    TrainingSideEffectsActive { detail: str }
+}
+
+@derive(Eq, Show)
+pub enum SnapshotError {
+    Rejected(Vec<SnapshotRejectReason>)
+    TruncatedHeader { actual_len: u64, min_len: u64 }
+    InvalidMagic
+    LengthMismatch { header_len: u64, actual_len: u64 }
+    HeaderChecksumMismatch { expected: u64, got: u64 }
+    UnknownFlags { flags: u32 }
+    CorruptContainer { detail: str }
+    SectionChecksumMismatch { section_id: u32, expected: u64, got: u64 }
+    PayloadChecksumMismatch { expected: u64, got: u64 }
+    VersionMismatch { field: str, image: u32, expected: u32 }
+    StaleFingerprint { image: u64, expected: u64 }
+    CorruptSection { section_id: u32, detail: str }
+    PolicyViolation { detail: str }
+    VmImageError { detail: str }
+    RehydrateError { detail: str }
+    RestoreHookMissing { ns_name: str, var_name: str, order: i64 }
+    RestoreHookUncallable { ns_name: str, var_name: str, order: i64, value_type: str }
+    RestoreHookFailed { ns_name: str, var_name: str, order: i64, message: str }
+    IoError { path: str, kind_label: str, detail: str }
+}
+
+pub struct SnapshotFreezeOptions {
+    pub app_name: str = ""
+    pub main_ns: str = ""
+    pub created_unix_ms: u64 = 0
+    pub build_fingerprint: u64 = 0
+    pub restore_hooks: Vec<RestoreHookSpec> = []
+    pub discover_restore_hooks: bool = true
+    pub exclude_training_side_effects: bool = true
+    pub training_side_effects_present: bool = false
+    pub training_trace_count: u64 = 0
+    pub gc_before_freeze: bool = true
+    pub native_manifest: Option<NativeManifestRef> = .None
+    pub include_empty_native_manifest_section: bool = false
+    pub first_user_proto_id: u32 = 0u32
+}
+
+pub struct SnapshotThawOptions {
+    pub expected_fingerprint: u64
+    pub host_lookup: Map<str, u32>
+    pub run_restore_hooks: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SnapshotInspection {
+    pub header: SnapshotHeader
+    pub sections: Vec<SnapshotSectionEntry>
+    pub meta: SnapshotMeta
+    pub restore_hooks: Vec<RestoreHookSpec>
+    pub native_manifest: Option<NativeManifestRef>
+    pub vm_image_bytes_len: u64
+    pub load_state_bytes_len: u64
+}
+
+pub struct ThawedAppSnapshot {
+    pub vm: jolt.vm.eval.Vm
+    pub rt: jolt.rt.core_natives.RuntimeHost
+    pub header: SnapshotHeader
+    pub meta: SnapshotMeta
+    pub executed_hooks: Vec<RestoreHookSpec>
+    pub native_manifest: Option<NativeManifestRef>
+    pub pre_restore_init_events: u64
+}
+
+// ============================================================================
+// Policy Metadata & Formatting Helpers
+// ============================================================================
+
+priv fn snapshot_policy_info_impl() -> SnapshotPolicyInfo {
+    SnapshotPolicyInfo {
+        policy_version: SAVEABLE_POLICY_VERSION
+        allows_persistent_data_and_code: true
+        allows_realized_promises_and_futures: true
+        rejects_open_io_handles: true
+        rejects_active_fibers_and_threads: true
+        rejects_live_channels: true
+        rejects_unrealized_promises_and_futures: true
+        rejects_live_transients: true
+        rejects_timers_monitors_continuations_bindings: true
+        rejects_active_stm_agents_offloads: true
+        requires_training_side_effects_excluded: true
+    }
+}
+
+priv fn format_reject_reason_impl(reason: SnapshotRejectReason) -> str {
+    match reason {
+        .OpenIoHandle { slot_idx, handle_kind, target } => {
+            if target.is_empty() {
+                "open I/O handle $handle_kind (slot $slot_idx)"
+            } else {
+                "open I/O handle $handle_kind '$target' (slot $slot_idx)"
+            }
+        }
+        .ActiveFiber { fiber_id, slot_idx, state_label } => {
+            "active non-finished fiber id=$fiber_id slot=$slot_idx state=$state_label"
+        }
+        .LiveFiberHandle { slot_idx, fiber_id } => {
+            "live FiberHandle for fiber id=$fiber_id (slot $slot_idx)"
+        }
+        .ActiveThreadOrExecutor { slot_idx, resource_name } => {
+            "active thread/executor $resource_name (slot $slot_idx)"
+        }
+        .LiveChannel { chan_id, closed, buffered_items, pending_waiters } => {
+            "live channel id=$chan_id (closed=$closed, buffered=$buffered_items, waiters=$pending_waiters)"
+        }
+        .LivePromise { slot_idx, realized, waiter_count } => {
+            "live Promise (slot $slot_idx, realized=$realized, waiters=$waiter_count)"
+        }
+        .UnrealizedFuture { slot_idx, cancelled, waiter_count } => {
+            "unrealized Future (slot $slot_idx, cancelled=$cancelled, waiters=$waiter_count)"
+        }
+        .LiveTransient { slot_idx, kind } => {
+            "live transient $kind (slot $slot_idx)"
+        }
+        .ActiveTimer { timer_count, earliest_deadline_ms } => {
+            "active timers (count=$timer_count, earliest_deadline_ms=$earliest_deadline_ms)"
+        }
+        .ActiveMonitor { held_count } => {
+            "active held/waited object monitors (count=$held_count)"
+        }
+        .LiveContinuation { slot_idx, kind } => {
+            "live continuation $kind (slot $slot_idx)"
+        }
+        .LiveDynamicBinding { slot_idx, kind } => {
+            "live dynamic binding $kind (slot $slot_idx)"
+        }
+        .LiveSyncPrimitive { slot_idx, resource_name } => {
+            "live synchronization primitive $resource_name (slot $slot_idx)"
+        }
+        .LiveHostResource { slot_idx, resource_name } => {
+            "live process-local host resource $resource_name (slot $slot_idx)"
+        }
+        .LiveJvmObject { slot_idx, kind, class_name } => {
+            "live JVM runtime object $class_name (kind=$kind, slot $slot_idx)"
+        }
+        .ActiveTransaction { txn_count } => {
+            "active STM transaction(s) (count=$txn_count)"
+        }
+        .ActiveAgentWork { agent_id, pending_actions } => {
+            "active Agent work for agent=$agent_id (pending_actions=$pending_actions)"
+        }
+        .ActiveOffloadJob { job_count } => {
+            "active offload/foreign callback jobs (count=$job_count)"
+        }
+        .ActiveBackgroundTask { task_name } => {
+            "active background task $task_name"
+        }
+        .ActiveNamespaceLoad { ns_name } => {
+            "namespace load in progress for '$ns_name'"
+        }
+        .ActiveLazyRealization { count } => {
+            "in-flight lazy realizations (count=$count)"
+        }
+        .ActiveMulticoreDomain => "active multicore worker domain"
+        .ActiveArena { depth } => "active allocation arena (depth=$depth)"
+        .TrainingSideEffectsActive { detail } => "training side effects active: $detail"
+    }
+}
+
+priv fn format_snapshot_error_impl(err: SnapshotError) -> str {
+    match err {
+        .Rejected(reasons) => {
+            if reasons.is_empty() {
+                return "snapshot rejected: unsupported live state"
+            }
+            let out = "snapshot rejected (${reasons.len()} live resource(s)): "
+            let limit = if reasons.len() < 4u64 { reasons.len() } else { 4u64 }
+            for i in 0u64..limit {
+                if i > 0u64 {
+                    out.push("; ")
+                }
+                out.push(format_reject_reason_impl(reasons[i]))
+            }
+            if reasons.len() > limit {
+                out.push("; ...")
+            }
+            move out
+        }
+        .TruncatedHeader { actual_len, min_len } => {
+            "truncated JAPP header: got $actual_len bytes, need at least $min_len"
+        }
+        .InvalidMagic => "invalid JAPP magic bytes (expected 'JAPP')"
+        .LengthMismatch { header_len, actual_len } => {
+            "JAPP total_file_len mismatch: header=$header_len, actual=$actual_len"
+        }
+        .HeaderChecksumMismatch { expected, got } => {
+            "JAPP header checksum mismatch: expected=$expected, got=$got"
+        }
+        .UnknownFlags { flags } => "JAPP header contains unknown flag bits: $flags"
+        .CorruptContainer { detail } => "corrupt JAPP container: $detail"
+        .SectionChecksumMismatch { section_id, expected, got } => {
+            "JAPP section $section_id checksum mismatch: expected=$expected, got=$got"
+        }
+        .PayloadChecksumMismatch { expected, got } => {
+            "JAPP payload checksum mismatch: expected=$expected, got=$got"
+        }
+        .VersionMismatch { field, image, expected } => {
+            "JAPP $field mismatch: snapshot=$image, expected=$expected"
+        }
+        .StaleFingerprint { image, expected } => {
+            "JAPP build_fingerprint mismatch: snapshot=$image, expected=$expected"
+        }
+        .CorruptSection { section_id, detail } => {
+            "corrupt JAPP section $section_id: $detail"
+        }
+        .PolicyViolation { detail } => "JAPP snapshot policy violation: $detail"
+        .VmImageError { detail } => "JAPP embedded JIMG v1 error: $detail"
+        .RehydrateError { detail } => "JAPP runtime host rehydration failed: $detail"
+        .RestoreHookMissing { ns_name, var_name, order } => {
+            "restore hook '$ns_name/$var_name' (order=$order) var is missing or unbound"
+        }
+        .RestoreHookUncallable { ns_name, var_name, order, value_type } => {
+            "restore hook '$ns_name/$var_name' (order=$order) is not callable (found $value_type)"
+        }
+        .RestoreHookFailed { ns_name, var_name, order, message } => {
+            "restore hook '$ns_name/$var_name' (order=$order) threw: $message"
+        }
+        .IoError { path, kind_label, detail } => {
+            "JAPP I/O error ($kind_label) at '$path': $detail"
+        }
+    }
+}
+
+priv fn is_stale_or_version_error_impl(err: SnapshotError) -> bool {
+    err is .VersionMismatch { .. } | .StaleFingerprint { .. }
+}
+
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound"
+        .Denied => "Denied"
+        .Exists => "Exists"
+        .NotDir => "NotDir"
+        .IsDir => "IsDir"
+        .Invalid => "Invalid"
+        .NotEmpty => "NotEmpty"
+        .TimedOut => "TimedOut"
+        .BrokenPipe => "BrokenPipe"
+        .UnexpectedEof => "UnexpectedEof"
+        .WouldBlock => "WouldBlock"
+        .NotPermitted => "NotPermitted"
+        .Other { code } => "Other($code)"
+    }
+}
+
+// ============================================================================
+// Little-Endian Primitives & Checked Arithmetic
+// ============================================================================
+
+priv fn checked_add_u64(a: u64, b: u64, ctx: str) -> Result<u64, SnapshotError> {
+    if b > std.u64.MAX - a {
+        return .Err(.CorruptContainer { detail: "integer overflow in $ctx ($a + $b)" })
+    }
+    .Ok(a + b)
+}
+
+priv fn checked_mul_u64(a: u64, b: u64, ctx: str) -> Result<u64, SnapshotError> {
+    if a != 0u64 && b > std.u64.MAX / a {
+        return .Err(.CorruptContainer { detail: "integer overflow in $ctx ($a * $b)" })
+    }
+    .Ok(a * b)
+}
+
+priv fn align_up_8(off: u64) -> Result<u64, SnapshotError> {
+    let rem = off % SECTION_ALIGNMENT
+    if rem == 0u64 {
+        return .Ok(off)
+    }
+    checked_add_u64(off, SECTION_ALIGNMENT - rem, "align_up_8")
+}
+
+@overflow(wrap)
+priv fn le_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8u32)
+        | (data[at + 2].to_u32() << 16u32)
+        | (data[at + 3].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn le_u64(data: [u8], at: u64) -> u64 {
+    let lo = le_u32(data, at).to_u64()
+    let hi = le_u32(data, at + 4).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn push_zero_pad(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0u64..count {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn push_str(mut out: std.bytes.Bytes, s: str, section_id: u32) -> Result<(), SnapshotError> {
+    if s.len() > std.u32.MAX.to_u64() {
+        return .Err(.CorruptSection { section_id, detail: "string exceeds u32 length" })
+    }
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    .Ok(())
+}
+
+priv fn read_u8(data: [u8], mut at: u64, section_id: u32, ctx: str) -> Result<u8, SnapshotError> {
+    if at >= data.len() {
+        return .Err(.CorruptSection { section_id, detail: "truncated u8 in $ctx" })
+    }
+    let b = data[at]
+    at += 1u64
+    .Ok(b)
+}
+
+priv fn read_bool(data: [u8], mut at: u64, section_id: u32, ctx: str) -> Result<bool, SnapshotError> {
+    let b = read_u8(data, mut at, section_id, ctx)?
+    if b > 1u8 {
+        return .Err(.CorruptSection { section_id, detail: "invalid bool byte $b in $ctx" })
+    }
+    .Ok(b == 1u8)
+}
+
+priv fn read_u32(data: [u8], mut at: u64, section_id: u32, ctx: str) -> Result<u32, SnapshotError> {
+    if at > data.len() || data.len() - at < 4u64 {
+        return .Err(.CorruptSection { section_id, detail: "truncated u32 in $ctx" })
+    }
+    let v = le_u32(data, at)
+    at += 4u64
+    .Ok(v)
+}
+
+priv fn read_u64(data: [u8], mut at: u64, section_id: u32, ctx: str) -> Result<u64, SnapshotError> {
+    if at > data.len() || data.len() - at < 8u64 {
+        return .Err(.CorruptSection { section_id, detail: "truncated u64 in $ctx" })
+    }
+    let v = le_u64(data, at)
+    at += 8u64
+    .Ok(v)
+}
+
+priv fn read_i64(data: [u8], mut at: u64, section_id: u32, ctx: str) -> Result<i64, SnapshotError> {
+    let v = read_u64(data, mut at, section_id, ctx)?
+    .Ok(v.to_i64())
+}
+
+priv fn read_str(data: [u8], mut at: u64, section_id: u32, ctx: str) -> Result<str, SnapshotError> {
+    let n = read_u32(data, mut at, section_id, ctx)?.to_u64()
+    if n > data.len() - at {
+        return .Err(.CorruptSection { section_id, detail: "truncated string ($n bytes) in $ctx" })
+    }
+    let s = std.text.from_utf8_slice(data[at..(at + n)]) catch {
+        std.Malformed { .. } => {
+            return .Err(.CorruptSection { section_id, detail: "invalid UTF-8 string in $ctx" })
+        }
+    }
+    at += n
+    .Ok(move s)
+}
+
+// ============================================================================
+// Saveable-State Policy & Live-Resource Rejection
+// ============================================================================
+
+priv fn push_reason(mut reasons: Vec<SnapshotRejectReason>, move reason: SnapshotRejectReason) {
+    if reasons.len() < MAX_REJECT_REASONS {
+        reasons.push(move reason)
+    }
+}
+
+priv fn fiber_state_label(st: jolt.vm.stack.FiberState) -> str {
+    match st {
+        .Ready => "Ready"
+        .Running => "Running"
+        .Parked => "Parked"
+        .Done => "Done"
+        .Dead => "Dead"
+    }
+}
+
+priv fn bitset_is_set(bits: [u64], idx: u64) -> bool {
+    let w = idx / 64u64
+    if w >= bits.len() {
+        return false
+    }
+    let b = idx % 64u64
+    ((bits[w] >> b) & 1u64) != 0u64
+}
+
+priv fn u32_vec_contains(xs: [u32], needle: u32) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn jval_str_or_empty(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    if v.is_string() {
+        return jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id())
+    }
+    ""
+}
+
+priv fn classify_jvm_obj_rejection(
+    rt: jolt.rt.core_natives.RuntimeHost,
+    slot_idx: u64,
+    class_id: u32,
+    kind: u32,
+    payload_idx: u32,
+    mut seen_fis: Set<u32>,
+    mut seen_fos: Set<u32>,
+    mut seen_dir_streams: Set<u32>,
+    mut seen_zip_fs: Set<u32>,
+    mut seen_piped: Set<u32>,
+    mut seen_threads: Set<u32>,
+    mut seen_executors: Set<u32>
+) -> SnapshotRejectReason {
+    let pu = payload_idx.to_u64()
+    match kind {
+        jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM => {
+            let _ = seen_fis.insert(payload_idx)
+            let path = if pu < rt.jvm.fis_list.len() { rt.jvm.fis_list[pu].path.clone() } else { "" }
+            .OpenIoHandle { slot_idx, handle_kind: "FileInputStream", target: move path }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_FILE_OUTPUT_STREAM => {
+            let _ = seen_fos.insert(payload_idx)
+            let path = if pu < rt.jvm.fos_list.len() { rt.jvm.fos_list[pu].path.clone() } else { "" }
+            .OpenIoHandle { slot_idx, handle_kind: "FileOutputStream", target: move path }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_DIRECTORY_STREAM => {
+            let _ = seen_dir_streams.insert(payload_idx)
+            .OpenIoHandle { slot_idx, handle_kind: "DirectoryStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_FILE_SYSTEM => {
+            let _ = seen_zip_fs.insert(payload_idx)
+            let path = if pu < rt.jvm.zip_filesystems.len() {
+                rt.jvm.zip_filesystems[pu].zip_path.clone()
+            } else if pu < rt.jvm.file_systems.len() {
+                rt.jvm.file_systems[pu].clone()
+            } else {
+                ""
+            }
+            .OpenIoHandle { slot_idx, handle_kind: "FileSystem", target: move path }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_PIPED_INPUT_STREAM => {
+            let _ = seen_piped.insert(payload_idx)
+            .OpenIoHandle { slot_idx, handle_kind: "PipedInputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_PIPED_OUTPUT_STREAM => {
+            let _ = seen_piped.insert(payload_idx)
+            .OpenIoHandle { slot_idx, handle_kind: "PipedOutputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_INPUT_STREAM => {
+            .OpenIoHandle { slot_idx, handle_kind: "ByteArrayInputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY_OUTPUT_STREAM => {
+            .OpenIoHandle { slot_idx, handle_kind: "ByteArrayOutputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_STRING_READER => {
+            .OpenIoHandle { slot_idx, handle_kind: "StringReader", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_STRING_WRITER => {
+            .OpenIoHandle { slot_idx, handle_kind: "StringWriter", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_PUSHBACK_READER => {
+            .OpenIoHandle { slot_idx, handle_kind: "PushbackReader", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_INFLATER_INPUT_STREAM => {
+            .OpenIoHandle { slot_idx, handle_kind: "InflaterInputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_GZIP_INPUT_STREAM => {
+            .OpenIoHandle { slot_idx, handle_kind: "GZIPInputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_GZIP_OUTPUT_STREAM => {
+            .OpenIoHandle { slot_idx, handle_kind: "GZIPOutputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_BASE64_INPUT_STREAM => {
+            .OpenIoHandle { slot_idx, handle_kind: "Base64InputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_ZIP_INPUT_STREAM => {
+            .OpenIoHandle { slot_idx, handle_kind: "ZipInputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_ZIP_OUTPUT_STREAM => {
+            .OpenIoHandle { slot_idx, handle_kind: "ZipOutputStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_PRINT_STREAM => {
+            .OpenIoHandle { slot_idx, handle_kind: "PrintStream", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_SCANNER => {
+            .OpenIoHandle { slot_idx, handle_kind: "Scanner", target: "" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_THREAD => {
+            let _ = seen_threads.insert(payload_idx)
+            let name = if pu < rt.jvm.threads.len() { rt.jvm.threads[pu].name.clone() } else { "Thread" }
+            .ActiveThreadOrExecutor { slot_idx, resource_name: "Thread($name)" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR => {
+            let _ = seen_executors.insert(payload_idx)
+            .ActiveThreadOrExecutor { slot_idx, resource_name: "ExecutorService" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_COMPLETABLE_FUTURE => {
+            .LiveSyncPrimitive { slot_idx, resource_name: "CompletableFuture" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK => {
+            .LiveSyncPrimitive { slot_idx, resource_name: "FutureTask" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_BLOCKING_QUEUE => {
+            .LiveSyncPrimitive { slot_idx, resource_name: "BlockingQueue" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_CYCLIC_BARRIER => {
+            .LiveSyncPrimitive { slot_idx, resource_name: "CyclicBarrier" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_SEMAPHORE => {
+            .LiveSyncPrimitive { slot_idx, resource_name: "Semaphore" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_REENTRANT_LOCK => {
+            .LiveSyncPrimitive { slot_idx, resource_name: "ReentrantLock" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_RW_LOCK
+        | jolt.rt.jvm_nio_util.JVM_KIND_RW_READ_LOCK
+        | jolt.rt.jvm_nio_util.JVM_KIND_RW_WRITE_LOCK => {
+            .LiveSyncPrimitive { slot_idx, resource_name: "ReentrantReadWriteLock" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_CONDITION => {
+            .LiveSyncPrimitive { slot_idx, resource_name: "Condition" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_COUNT_DOWN_LATCH => {
+            .LiveSyncPrimitive { slot_idx, resource_name: "CountDownLatch" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_REF_QUEUE => {
+            .LiveHostResource { slot_idx, resource_name: "ReferenceQueue" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_WEAK_REF => {
+            .LiveHostResource { slot_idx, resource_name: "WeakReference" }
+        }
+        jolt.rt.jvm_nio_util.JVM_KIND_CLEANER | jolt.rt.jvm_nio_util.JVM_KIND_CLEANABLE => {
+            .LiveHostResource { slot_idx, resource_name: "Cleaner" }
+        }
+        _ => {
+            let cname = jolt.rt.jvm_classes.class_name_by_id(rt.classes, class_id) ?? "JvmObj"
+            .LiveJvmObject { slot_idx, kind, class_name: move cname }
+        }
+    }
+}
+
+priv fn check_snapshot_saveable_impl(
+    vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost
+) -> Result<(), Vec<SnapshotRejectReason>> {
+    let reasons: Vec<SnapshotRejectReason> = []
+
+    // 1. Live FFI resources & training side-effects marker var (`jolt.snapshot/*training-active*`).
+    let (ffi_cb_n, ffi_pend_n) = jolt.rt.ffi.live_callback_counts(rt.ffi)
+    if ffi_cb_n > 0u64 {
+        push_reason(mut reasons, .LiveHostResource {
+            slot_idx: 0u64
+            resource_name: "jolt.ffi callbacks ($ffi_cb_n)"
+        })
+    }
+    if ffi_pend_n > 0u64 {
+        push_reason(mut reasons, .LiveHostResource {
+            slot_idx: 0u64
+            resource_name: "jolt.ffi pending callback releases ($ffi_pend_n)"
+        })
+    }
+    let (ffi_alloc_n, ffi_size_n) = jolt.rt.ffi.live_registry_counts(rt.ffi.sizes)
+    if ffi_alloc_n > 0u64 {
+        push_reason(mut reasons, .LiveHostResource {
+            slot_idx: 0u64
+            resource_name: "jolt.ffi allocations ($ffi_alloc_n)"
+        })
+    }
+    if ffi_size_n > 0u64 {
+        push_reason(mut reasons, .LiveHostResource {
+            slot_idx: 0u64
+            resource_name: "jolt.ffi remembered pointer sizes ($ffi_size_n)"
+        })
+    }
+    if jolt.vm.var_ns.find_var(vm.env, RESTORE_HOOKS_NS, TRAINING_ACTIVE_VAR) is .Some(tvid) {
+        let cell = vm.env.vars[tvid.to_u64()]
+        if cell.is_bound
+            && cell.root.word != jolt.vm.value.JVal.unbound().word
+            && jolt.vm.value.is_truthy(cell.root)
+        {
+            push_reason(mut reasons, .TrainingSideEffectsActive {
+                detail: "$RESTORE_HOOKS_NS/$TRAINING_ACTIVE_VAR is truthy"
+            })
+        }
+    }
+
+    // 2. Active non-terminal fibers in scheduler table.
+    for i in 0u64..vm.fibers.len() {
+        let fib = vm.fibers[i]
+        if fib.alive && !jolt.vm.fiber.is_terminal_state(fib.state) {
+            push_reason(mut reasons, .ActiveFiber {
+                fiber_id: fib.id
+                slot_idx: i.to_u32()
+                state_label: fiber_state_label(fib.state)
+            })
+        }
+    }
+
+    // 3. Live CSP channels in VM channel table.
+    let seen_chans: Set<u32> = Set.new()
+    for i in 0u64..vm.channels.len() {
+        let ch = vm.channels[i]
+        if ch.alive {
+            let _ = seen_chans.insert(ch.id)
+            let buf_cnt = if ch.buf.len() >= ch.buf_head { ch.buf.len() - ch.buf_head } else { 0u64 }
+            let take_w = if ch.takes.len() >= ch.takes_head { ch.takes.len() - ch.takes_head } else { 0u64 }
+            let put_w = if ch.puts.len() >= ch.puts_head { ch.puts.len() - ch.puts_head } else { 0u64 }
+            push_reason(mut reasons, .LiveChannel {
+                chan_id: ch.id
+                closed: ch.closed
+                buffered_items: buf_cnt
+                pending_waiters: take_w + put_w
+            })
+        }
+    }
+
+    // 4. Open timers, held monitors, active multi-shot continuations.
+    if !vm.timer_heap.is_empty() {
+        let earliest = vm.timer_heap[0].deadline_ms
+        for i in 1u64..vm.timer_heap.len() {
+            if vm.timer_heap[i].deadline_ms < earliest {
+                earliest = vm.timer_heap[i].deadline_ms
+            }
+        }
+        push_reason(mut reasons, .ActiveTimer {
+            timer_count: vm.timer_heap.len()
+            earliest_deadline_ms: earliest
+        })
+    }
+
+    let held_monitors: u64 = 0u64
+    for mon in vm.monitors.values_view() {
+        if mon.hold_count > 0u32 || !mon.waiters.is_empty() {
+            held_monitors += 1u64
+        }
+    }
+    if held_monitors > 0u64 {
+        push_reason(mut reasons, .ActiveMonitor { held_count: held_monitors })
+    }
+
+    for i in 0u64..vm.conts.len() {
+        if vm.conts[i].alive {
+            push_reason(mut reasons, .LiveContinuation {
+                slot_idx: i
+                kind: "MultiShotSnapshot"
+            })
+        }
+    }
+
+    // 5. Active STM transactions, lazy realizations, multicore domain, arenas, in-progress ns loads.
+    let active_txns = if vm.active_txn_count.to_u64() > rt.active_txns.len() {
+        vm.active_txn_count.to_u64()
+    } else {
+        rt.active_txns.len()
+    }
+    if active_txns > 0u64 {
+        push_reason(mut reasons, .ActiveTransaction { txn_count: active_txns })
+    }
+    if !vm.lazy_in_flight.is_empty() {
+        push_reason(mut reasons, .ActiveLazyRealization { count: vm.lazy_in_flight.len() })
+    }
+    if vm.multicore_active {
+        push_reason(mut reasons, .ActiveMulticoreDomain)
+    }
+    if vm.heap.arena_depth > 0u32 {
+        push_reason(mut reasons, .ActiveArena { depth: vm.heap.arena_depth })
+    }
+
+    let claim_ks = vm.load_state.claims.keys_view()
+    let claim_vs = vm.load_state.claims.values_view()
+    for i in 0u64..claim_ks.len() {
+        if claim_vs[i] is .Loading(_) {
+            push_reason(mut reasons, .ActiveNamespaceLoad { ns_name: claim_ks[i].clone() })
+        }
+    }
+    if !vm.load_state.active_fiber_owners.is_empty() {
+        push_reason(mut reasons, .ActiveNamespaceLoad { ns_name: "<active-fiber-loader>" })
+    }
+
+    // 6. Active RuntimeHost background queues (agents, offloads, taps, cleaners, scheme closures).
+    let aq_ks = rt.agent_queues.keys_view()
+    let aq_vs = rt.agent_queues.values_view()
+    for i in 0u64..aq_ks.len() {
+        let aq = aq_vs[i]
+        let pending = if aq.actions.len() >= aq.head { aq.actions.len() - aq.head } else { 0u64 }
+        if aq.running || pending > 0u64 || !aq.await_waiters.is_empty() {
+            push_reason(mut reasons, .ActiveAgentWork {
+                agent_id: aq_ks[i]
+                pending_actions: pending
+            })
+        }
+    }
+    let offload_cnt = rt.offload_entries.len()
+        + rt.pending_offload_submissions.len()
+        + rt.completed_foreign_replies.len()
+    if offload_cnt > 0u64 {
+        push_reason(mut reasons, .ActiveOffloadJob { job_count: offload_cnt })
+    }
+    if rt.tap_runner_active || rt.tap_queue_head < rt.tap_queue.len() {
+        push_reason(mut reasons, .ActiveBackgroundTask { task_name: "tap-queue" })
+    }
+    if rt.cleaner_runner_active
+        || rt.pending_cleaners_head < rt.pending_cleaners.len()
+        || !rt.cleaner_waiters.is_empty()
+    {
+        push_reason(mut reasons, .ActiveBackgroundTask { task_name: "cleaner-queue" })
+    }
+    if !rt.scheme_closures.is_empty() {
+        push_reason(mut reasons, .LiveHostResource {
+            slot_idx: 0u64
+            resource_name: "SchemeClosure(${rt.scheme_closures.len()})"
+        })
+    }
+
+    // 7. Heap object scan: reject live handles, unrealized promises/futures, transients,
+    //    open IoReader/IoWriter deftypes, live JvmObjs, continuations, and dynamic bindings.
+    let seen_fis: Set<u32> = Set.new()
+    let seen_fos: Set<u32> = Set.new()
+    let seen_dir_streams: Set<u32> = Set.new()
+    let seen_zip_fs: Set<u32> = Set.new()
+    let seen_piped: Set<u32> = Set.new()
+    let seen_threads: Set<u32> = Set.new()
+    let seen_executors: Set<u32> = Set.new()
+
+    for i in 0u64..vm.heap.objs.len() {
+        if !vm.heap.objs[i].alive {
+            continue
+        }
+        match vm.heap.objs[i].obj {
+            .FiberHandle { fiber_id, .. } => {
+                push_reason(mut reasons, .LiveFiberHandle { slot_idx: i, fiber_id })
+            }
+            .ChannelHandle { chan_id } => {
+                if !seen_chans.contains(chan_id) {
+                    let _ = seen_chans.insert(chan_id)
+                    push_reason(mut reasons, .LiveChannel {
+                        chan_id
+                        closed: false
+                        buffered_items: 0u64
+                        pending_waiters: 0u64
+                    })
+                }
+            }
+            .Promise { realized, waiters, .. } => {
+                if !realized || !waiters.is_empty() {
+                    push_reason(mut reasons, .LivePromise {
+                        slot_idx: i
+                        realized
+                        waiter_count: waiters.len()
+                    })
+                }
+            }
+            .Future(fb) => {
+                let f = fb.view()
+                if !f.realized || !f.waiters.is_empty() {
+                    push_reason(mut reasons, .UnrealizedFuture {
+                        slot_idx: i
+                        cancelled: f.cancelled
+                        waiter_count: f.waiters.len()
+                    })
+                }
+            }
+            .TransientVector { persisted, .. } => {
+                if !persisted {
+                    push_reason(mut reasons, .LiveTransient { slot_idx: i, kind: "TransientVector" })
+                }
+            }
+            .TransientMap { persisted, .. } => {
+                if !persisted {
+                    push_reason(mut reasons, .LiveTransient { slot_idx: i, kind: "TransientMap" })
+                }
+            }
+            .TransientSet { persisted, .. } => {
+                if !persisted {
+                    push_reason(mut reasons, .LiveTransient { slot_idx: i, kind: "TransientSet" })
+                }
+            }
+            .EscapeToken { .. } => {
+                push_reason(mut reasons, .LiveContinuation { slot_idx: i, kind: "EscapeToken" })
+            }
+            .MultiShotCont { .. } => {
+                push_reason(mut reasons, .LiveContinuation { slot_idx: i, kind: "MultiShotCont" })
+            }
+            .BindingFrame { .. } => {
+                push_reason(mut reasons, .LiveDynamicBinding { slot_idx: i, kind: "BindingFrame" })
+            }
+            .BindingCell { .. } => {
+                push_reason(mut reasons, .LiveDynamicBinding { slot_idx: i, kind: "BindingCell" })
+            }
+            .DeftypeInstance { type_id, fields } => {
+                if rt.io_reader_type_id != jolt.vm.value.NO_ID && type_id == rt.io_reader_type_id {
+                    let is_closed = fields.len() >= 5u64 && fields[4].is_true()
+                    if !is_closed {
+                        let kstr = if !fields.is_empty() { jval_str_or_empty(vm.heap, fields[0]) } else { "" }
+                        let src = if fields.len() >= 2u64 { jval_str_or_empty(vm.heap, fields[1]) } else { "" }
+                        let hkind = if kstr.is_empty() { "IoReader" } else { "IoReader($kstr)" }
+                        push_reason(mut reasons, .OpenIoHandle {
+                            slot_idx: i
+                            handle_kind: move hkind
+                            target: move src
+                        })
+                    }
+                } else if rt.io_writer_type_id != jolt.vm.value.NO_ID && type_id == rt.io_writer_type_id {
+                    let is_closed = fields.len() >= 5u64 && fields[4].is_true()
+                    if !is_closed {
+                        let kstr = if !fields.is_empty() { jval_str_or_empty(vm.heap, fields[0]) } else { "" }
+                        let tgt = if fields.len() >= 2u64 { jval_str_or_empty(vm.heap, fields[1]) } else { "" }
+                        let hkind = if kstr.is_empty() { "IoWriter" } else { "IoWriter($kstr)" }
+                        push_reason(mut reasons, .OpenIoHandle {
+                            slot_idx: i
+                            handle_kind: move hkind
+                            target: move tgt
+                        })
+                    }
+                } else if rt.future_type_id != jolt.vm.value.NO_ID && type_id == rt.future_type_id {
+                    let realized = fields.len() >= 3u64 && jolt.vm.value.is_truthy(fields[2])
+                    let cancelled = fields.len() >= 4u64 && jolt.vm.value.is_truthy(fields[3])
+                    if !realized {
+                        push_reason(mut reasons, .UnrealizedFuture {
+                            slot_idx: i
+                            cancelled
+                            waiter_count: 0u64
+                        })
+                    }
+                }
+            }
+            .JvmObj { class_id, kind, payload_idx } => {
+                let reason = classify_jvm_obj_rejection(
+                    rt,
+                    i,
+                    class_id,
+                    kind,
+                    payload_idx,
+                    mut seen_fis,
+                    mut seen_fos,
+                    mut seen_dir_streams,
+                    mut seen_zip_fs,
+                    mut seen_piped,
+                    mut seen_threads,
+                    mut seen_executors
+                )
+                push_reason(mut reasons, move reason)
+            }
+            _ => ()
+        }
+    }
+
+    // 8. Host-side JvmStore table scan for open handles/threads/executors not already reported.
+    for i in 0u64..rt.jvm.fis_list.len() {
+        let idx = i.to_u32()
+        if !seen_fis.contains(idx) && !rt.jvm.fis_list[i].closed && !u32_vec_contains(rt.jvm.free_fis_list.view_of(), idx) {
+            push_reason(mut reasons, .OpenIoHandle {
+                slot_idx: i
+                handle_kind: "FileInputStream"
+                target: rt.jvm.fis_list[i].path.clone()
+            })
+        }
+    }
+    for i in 0u64..rt.jvm.fos_list.len() {
+        let idx = i.to_u32()
+        if !seen_fos.contains(idx) && !rt.jvm.fos_list[i].closed && !u32_vec_contains(rt.jvm.free_fos_list.view_of(), idx) {
+            push_reason(mut reasons, .OpenIoHandle {
+                slot_idx: i
+                handle_kind: "FileOutputStream"
+                target: rt.jvm.fos_list[i].path.clone()
+            })
+        }
+    }
+    for i in 0u64..rt.jvm.dir_streams.len() {
+        let idx = i.to_u32()
+        if !seen_dir_streams.contains(idx) && !rt.jvm.dir_streams[i].closed && !u32_vec_contains(rt.jvm.free_dir_streams.view_of(), idx) {
+            push_reason(mut reasons, .OpenIoHandle {
+                slot_idx: i
+                handle_kind: "DirectoryStream"
+                target: ""
+            })
+        }
+    }
+    for i in 0u64..rt.jvm.zip_filesystems.len() {
+        let idx = i.to_u32()
+        if !seen_zip_fs.contains(idx)
+            && bitset_is_set(rt.jvm.zip_fs_alloc_bits.view_of(), i)
+            && !rt.jvm.zip_filesystems[i].closed
+        {
+            push_reason(mut reasons, .OpenIoHandle {
+                slot_idx: i
+                handle_kind: "ZipFileSystem"
+                target: rt.jvm.zip_filesystems[i].zip_path.clone()
+            })
+        }
+    }
+    for i in 0u64..rt.jvm.piped_streams.len() {
+        let idx = i.to_u32()
+        if !seen_piped.contains(idx)
+            && bitset_is_set(rt.jvm.piped_alloc_bits.view_of(), i)
+            && (!rt.jvm.piped_streams[i].closed_in || !rt.jvm.piped_streams[i].closed_out)
+        {
+            push_reason(mut reasons, .OpenIoHandle {
+                slot_idx: i
+                handle_kind: "PipedStream"
+                target: ""
+            })
+        }
+    }
+    if !rt.jvm.deferred_close_fds.is_empty() {
+        push_reason(mut reasons, .OpenIoHandle {
+            slot_idx: 0u64
+            handle_kind: "DeferredCloseOsFd"
+            target: "${rt.jvm.deferred_close_fds.len()} pending fd(s)"
+        })
+    }
+    for i in 0u64..rt.jvm.threads.len() {
+        let idx = i.to_u32()
+        if !seen_threads.contains(idx)
+            && rt.jvm.threads[i].alive
+            && !u32_vec_contains(rt.jvm.free_threads.view_of(), idx)
+        {
+            push_reason(mut reasons, .ActiveThreadOrExecutor {
+                slot_idx: i
+                resource_name: "Thread(${rt.jvm.threads[i].name})"
+            })
+        }
+    }
+    for i in 0u64..rt.jvm.executors.len() {
+        let idx = i.to_u32()
+        if !seen_executors.contains(idx)
+            && !rt.jvm.executors[i].terminated
+            && !u32_vec_contains(rt.jvm.free_executors.view_of(), idx)
+        {
+            push_reason(mut reasons, .ActiveThreadOrExecutor {
+                slot_idx: i
+                resource_name: "ExecutorService"
+            })
+        }
+    }
+
+    if reasons.is_empty() {
+        .Ok(())
+    } else {
+        .Err(move reasons)
+    }
+}
+
+// ============================================================================
+// Restore Hook Discovery, Merging & Deterministic Ordering
+// ============================================================================
+
+priv fn clone_hook(h: RestoreHookSpec) -> RestoreHookSpec {
+    RestoreHookSpec {
+        ns_name: h.ns_name.clone()
+        var_name: h.var_name.clone()
+        order: h.order
+        description: h.description.clone()
+    }
+}
+
+priv fn compare_hooks(a: RestoreHookSpec, b: RestoreHookSpec) -> Ordering {
+    if a.order < b.order {
+        Ordering.Less
+    } else if a.order > b.order {
+        Ordering.Greater
+    } else if a.ns_name < b.ns_name {
+        Ordering.Less
+    } else if a.ns_name > b.ns_name {
+        Ordering.Greater
+    } else if a.var_name < b.var_name {
+        Ordering.Less
+    } else if a.var_name > b.var_name {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn extract_unqualified_name(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<str> {
+    if v.is_string() {
+        return .Some(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
+        if ns_o.is_none() {
+            return .Some(move nm)
+        }
+    }
+    .None
+}
+
+priv fn extract_qualified_var_ref(
+    vm: jolt.vm.eval.Vm,
+    v: jolt.vm.value.JVal
+) -> Option<(str, str)> {
+    if v.is_var() {
+        let vid = v.as_var_id().to_u64()
+        if vid < vm.env.vars.len() {
+            let cell = vm.env.vars[vid]
+            return .Some((cell.ns_name.clone(), cell.name.clone()))
+        }
+        return .None
+    }
+    if jolt.comp.form.symbol_parts(vm.heap, v) is .Some((.Some(ns_s), nm)) {
+        return .Some((move ns_s, move nm))
+    }
+    .None
+}
+
+priv fn is_sequential_coll(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() {
+        return false
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return false
+    }
+    match heap.objs[u].obj {
+        .Vector { .. } | .SubVec { .. } | .VecSeq { .. } | .EmptyList { .. } | .List { .. } | .Cons { .. } => true
+        .LazySeq { realized: true, .. } => true
+        _ => false
+    }
+}
+
+priv fn is_map_coll(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() {
+        return false
+    }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return false
+    }
+    heap.objs[u].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
+}
+
+priv fn collect_sequential_items(
+    heap: jolt.vm.heap.Heap,
+    v: jolt.vm.value.JVal
+) -> Result<Vec<jolt.vm.value.JVal>, SnapshotError> {
+    let out: Vec<jolt.vm.value.JVal> = []
+    let cur = v
+    let steps: u64 = 0u64
+    while steps < 65_536u64 {
+        steps += 1u64
+        if cur.is_nil() {
+            return .Ok(move out)
+        }
+        if !cur.is_obj() {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR contains non-sequential tail"
+            })
+        }
+        let u = cur.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR contains invalid or dead sequential tail"
+            })
+        }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => {
+                return .Ok(move out)
+            }
+            .List { first, rest, .. } => {
+                out.push(first)
+                cur = rest
+            }
+            .Cons { first, more, .. } => {
+                out.push(first)
+                cur = more
+            }
+            .Vector { .. } | .SubVec { .. } | .VecSeq { .. } => {
+                let n = jolt.vm.ops.coll_count(heap, cur)
+                for i in 0u32..n {
+                    match jolt.vm.ops.coll_nth(heap, cur, i) {
+                        .Ok(el) => out.push(el)
+                        .Err(_) => {
+                            return .Err(.PolicyViolation {
+                                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR failed to index sequential element $i"
+                            })
+                        }
+                    }
+                }
+                return .Ok(move out)
+            }
+            .LazySeq { realized, seq_val, .. } => {
+                if !realized {
+                    return .Err(.PolicyViolation {
+                        detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR contains unrealized lazy-seq tail"
+                    })
+                }
+                cur = seq_val
+            }
+            _ => {
+                return .Err(.PolicyViolation {
+                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR contains unsupported sequential tail"
+                })
+            }
+        }
+    }
+    .Err(.PolicyViolation {
+        detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR exceeded sequential traversal limit (65536)"
+    })
+}
+
+priv fn parse_hook_entry(
+    vm: jolt.vm.eval.Vm,
+    item: jolt.vm.value.JVal,
+    idx: u64
+) -> Result<RestoreHookSpec, SnapshotError> {
+    // Form 1: Direct Var or namespace-qualified Symbol (`#'app/reopen!` or `'app/reopen!`).
+    if extract_qualified_var_ref(vm, item) is .Some((ns_name, var_name)) {
+        if ns_name.is_empty() || var_name.is_empty() {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] has empty namespace or var name"
+            })
+        }
+        return .Ok(RestoreHookSpec {
+            ns_name: move ns_name
+            var_name: move var_name
+            order: 0i64
+            description: ""
+        })
+    }
+
+    // Form 2: Map `{:ns ... :var ... :order ... :description ...}` (or `:fn`).
+    if is_map_coll(vm.heap, item) {
+        let ns_opt: Option<str> = .None
+        let var_opt: Option<str> = .None
+        let fn_opt: Option<(str, str)> = .None
+        let order: i64 = 0i64
+        let description: str = ""
+        let entries = jolt.vm.ops.map_entries_raw(vm.heap, item)
+        for pair in entries {
+            let .Some((k_ns, k_name)) = jolt.comp.form.keyword_parts(vm.heap, pair.0) else {
+                return .Err(.PolicyViolation {
+                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] map key must be a keyword"
+                })
+            }
+            if k_ns.is_some() {
+                return .Err(.PolicyViolation {
+                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] unexpected qualified keyword key :$k_name"
+                })
+            }
+            match k_name {
+                "ns" => {
+                    let .Some(s) = extract_unqualified_name(vm.heap, pair.1) else {
+                        return .Err(.PolicyViolation {
+                            detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] :ns must be string or symbol"
+                        })
+                    }
+                    ns_opt = .Some(move s)
+                }
+                "var" => {
+                    let .Some(s) = extract_unqualified_name(vm.heap, pair.1) else {
+                        return .Err(.PolicyViolation {
+                            detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] :var must be string or symbol"
+                        })
+                    }
+                    var_opt = .Some(move s)
+                }
+                "fn" => {
+                    let .Some(pair_ref) = extract_qualified_var_ref(vm, pair.1) else {
+                        return .Err(.PolicyViolation {
+                            detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] :fn must be a Var or namespace-qualified symbol"
+                        })
+                    }
+                    fn_opt = .Some(move pair_ref)
+                }
+                "order" => {
+                    let .Some(ord) = jolt.vm.ops.as_i64_exact(vm.heap, pair.1) else {
+                        return .Err(.PolicyViolation {
+                            detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] :order must be an integer"
+                        })
+                    }
+                    order = ord
+                }
+                "description" => {
+                    if !pair.1.is_string() {
+                        return .Err(.PolicyViolation {
+                            detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] :description must be a string"
+                        })
+                    }
+                    description = jolt.vm.intern.get_str(vm.heap.intern.strings, pair.1.as_string_id())
+                }
+                _ => {
+                    return .Err(.PolicyViolation {
+                        detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] unknown map key :$k_name"
+                    })
+                }
+            }
+        }
+        let (ns_name, var_name) = match (move ns_opt, move var_opt, move fn_opt) {
+            (.Some(ns_s), .Some(var_s), .None) => (move ns_s, move var_s)
+            (.None, .None, .Some((fn_ns, fn_var))) => (move fn_ns, move fn_var)
+            (.Some(_), .Some(_), .Some(_)) => {
+                return .Err(.PolicyViolation {
+                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] must specify either :ns/:var or :fn, not both"
+                })
+            }
+            _ => {
+                return .Err(.PolicyViolation {
+                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] map requires :ns and :var (or :fn)"
+                })
+            }
+        }
+        if ns_name.is_empty() || var_name.is_empty() {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] has empty :ns or :var"
+            })
+        }
+        return .Ok(RestoreHookSpec {
+            ns_name: move ns_name
+            var_name: move var_name
+            order
+            description: move description
+        })
+    }
+
+    // Form 3: Tuple `[ns var]`, `[ns var order]`, or `[ns var order description]`.
+    if is_sequential_coll(vm.heap, item) {
+        let parts = collect_sequential_items(vm.heap, item)?
+        if parts.len() < 2u64 || parts.len() > 4u64 {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] vector entry must have 2..=4 elements (got ${parts.len()})"
+            })
+        }
+        let .Some(ns_name) = extract_unqualified_name(vm.heap, parts[0]) else {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] element 0 (ns) must be string or symbol"
+            })
+        }
+        let .Some(var_name) = extract_unqualified_name(vm.heap, parts[1]) else {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] element 1 (var) must be string or symbol"
+            })
+        }
+        let order: i64 = if parts.len() >= 3u64 {
+            let .Some(ord) = jolt.vm.ops.as_i64_exact(vm.heap, parts[2]) else {
+                return .Err(.PolicyViolation {
+                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] element 2 (order) must be an integer"
+                })
+            }
+            ord
+        } else {
+            0i64
+        }
+        let description: str = if parts.len() == 4u64 {
+            if !parts[3].is_string() {
+                return .Err(.PolicyViolation {
+                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] element 3 (description) must be a string"
+                })
+            }
+            jolt.vm.intern.get_str(vm.heap.intern.strings, parts[3].as_string_id())
+        } else {
+            ""
+        }
+        if ns_name.is_empty() || var_name.is_empty() {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] has empty namespace or var name"
+            })
+        }
+        return .Ok(RestoreHookSpec {
+            ns_name: move ns_name
+            var_name: move var_name
+            order
+            description: move description
+        })
+    }
+
+    .Err(.PolicyViolation {
+        detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] must be a map, [ns var ...] vector, Var, or qualified symbol"
+    })
+}
+
+priv fn discover_restore_hooks_impl(vm: jolt.vm.eval.Vm) -> Result<Vec<RestoreHookSpec>, SnapshotError> {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, RESTORE_HOOKS_NS, RESTORE_HOOKS_VAR) else {
+        return .Ok([])
+    }
+    let cell = vm.env.vars[vid.to_u64()]
+    if !cell.is_bound || cell.root.word == jolt.vm.value.JVal.unbound().word || cell.root.is_nil() {
+        return .Ok([])
+    }
+    if !is_sequential_coll(vm.heap, cell.root) {
+        return .Err(.PolicyViolation {
+            detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR must be nil or a sequential collection"
+        })
+    }
+    let raw_items = collect_sequential_items(vm.heap, cell.root)?
+    let out: Vec<RestoreHookSpec> = Vec.with_capacity(raw_items.len())
+    for i in 0u64..raw_items.len() {
+        let spec = parse_hook_entry(vm, raw_items[i], i)?
+        out.push(move spec)
+    }
+    out.sort_by { a, b => compare_hooks(a, b) }
+    .Ok(move out)
+}
+
+priv fn merge_and_sort_restore_hooks(
+    explicit_hooks: [RestoreHookSpec],
+    discovered_hooks: [RestoreHookSpec]
+) -> Result<Vec<RestoreHookSpec>, SnapshotError> {
+    let merged: Vec<RestoreHookSpec> = Vec.with_capacity(explicit_hooks.len() + discovered_hooks.len())
+    let seen: Map<str, u64> = Map.new()
+
+    for h in explicit_hooks {
+        if h.ns_name.is_empty() || h.var_name.is_empty() {
+            return .Err(.PolicyViolation {
+                detail: "restore hook must have non-empty ns_name and var_name"
+            })
+        }
+        let key = "${h.ns_name}/${h.var_name}"
+        if seen.get_view(key) is .Some(prev_idx) {
+            let prev = merged[prev_idx]
+            if prev.order != h.order {
+                return .Err(.PolicyViolation {
+                    detail: "duplicate restore hook '$key' has conflicting order (${prev.order} vs ${h.order})"
+                })
+            }
+            continue
+        }
+        seen.insert(move key, merged.len())
+        merged.push(clone_hook(h))
+    }
+
+    for h in discovered_hooks {
+        if h.ns_name.is_empty() || h.var_name.is_empty() {
+            return .Err(.PolicyViolation {
+                detail: "discovered restore hook must have non-empty ns_name and var_name"
+            })
+        }
+        let key = "${h.ns_name}/${h.var_name}"
+        if seen.get_view(key) is .Some(prev_idx) {
+            let prev = merged[prev_idx]
+            if prev.order != h.order {
+                return .Err(.PolicyViolation {
+                    detail: "duplicate restore hook '$key' has conflicting order (${prev.order} vs ${h.order})"
+                })
+            }
+            if prev.description.is_empty() && !h.description.is_empty() {
+                merged[prev_idx].description = h.description.clone()
+            }
+            continue
+        }
+        seen.insert(move key, merged.len())
+        merged.push(clone_hook(h))
+    }
+
+    merged.sort_by { a, b => compare_hooks(a, b) }
+    .Ok(move merged)
+}
+
+// ============================================================================
+// Section Encoders & Decoders
+// ============================================================================
+
+priv fn origin_to_u8(origin: jolt.vm.load_state.LoadedOrigin) -> u8 {
+    match origin {
+        .Builtin => ORIGIN_BUILTIN
+        .Source => ORIGIN_SOURCE
+        .Cache => ORIGIN_CACHE
+        .Bundle => ORIGIN_BUNDLE
+        .BundleFallback => ORIGIN_BUNDLE_FALLBACK
+        .Embedded => ORIGIN_EMBEDDED
+    }
+}
+
+priv fn origin_from_u8(tag: u8, section_id: u32) -> Result<jolt.vm.load_state.LoadedOrigin, SnapshotError> {
+    match tag {
+        ORIGIN_BUILTIN => .Ok(.Builtin)
+        ORIGIN_SOURCE => .Ok(.Source)
+        ORIGIN_CACHE => .Ok(.Cache)
+        ORIGIN_BUNDLE => .Ok(.Bundle)
+        ORIGIN_BUNDLE_FALLBACK => .Ok(.BundleFallback)
+        ORIGIN_EMBEDDED => .Ok(.Embedded)
+        _ => .Err(.CorruptSection { section_id, detail: "invalid LoadedOrigin tag $tag" })
+    }
+}
+
+priv fn encode_sec_meta(meta: SnapshotMeta) -> Result<Vec<u8>, SnapshotError> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + meta.app_name.len() + meta.main_ns.len())
+    out.push_u32_le(SEC_META_VERSION)
+    out.push_u32_le(meta.policy_version)
+    push_str(mut out, meta.app_name, SEC_META)?
+    push_str(mut out, meta.main_ns, SEC_META)?
+    out.push_u64_le(meta.created_unix_ms)
+    push_bool(mut out, meta.training_side_effects_excluded)
+    out.push_u64_le(meta.training_trace_count)
+    out.push_u64_le(meta.loaded_ns_count)
+    out.push_u64_le(meta.restore_hook_count)
+    out.push_u64_le(meta.gensym_counter)
+    out.push_u32_le(meta.first_user_proto_id)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn decode_sec_meta(sec: [u8]) -> Result<SnapshotMeta, SnapshotError> {
+    let at: u64 = 0u64
+    let ver = read_u32(sec, mut at, SEC_META, "meta_version")?
+    if ver != SEC_META_VERSION {
+        return .Err(.CorruptSection {
+            section_id: SEC_META
+            detail: "unsupported SEC_META version $ver (expected $SEC_META_VERSION)"
+        })
+    }
+    let policy_version = read_u32(sec, mut at, SEC_META, "policy_version")?
+    if policy_version != SAVEABLE_POLICY_VERSION {
+        return .Err(.CorruptSection {
+            section_id: SEC_META
+            detail: "unsupported policy_version $policy_version (expected $SAVEABLE_POLICY_VERSION)"
+        })
+    }
+    let app_name = read_str(sec, mut at, SEC_META, "app_name")?
+    let main_ns = read_str(sec, mut at, SEC_META, "main_ns")?
+    let created_unix_ms = read_u64(sec, mut at, SEC_META, "created_unix_ms")?
+    let training_side_effects_excluded = read_bool(sec, mut at, SEC_META, "training_side_effects_excluded")?
+    let training_trace_count = read_u64(sec, mut at, SEC_META, "training_trace_count")?
+    let loaded_ns_count = read_u64(sec, mut at, SEC_META, "loaded_ns_count")?
+    let restore_hook_count = read_u64(sec, mut at, SEC_META, "restore_hook_count")?
+    let gensym_counter = read_u64(sec, mut at, SEC_META, "gensym_counter")?
+    if gensym_counter == 0u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_META
+            detail: "invalid gensym_counter 0 (must be >= 1)"
+        })
+    }
+    let first_user_proto_id = read_u32(sec, mut at, SEC_META, "first_user_proto_id")?
+    if at != sec.len() {
+        return .Err(.CorruptSection {
+            section_id: SEC_META
+            detail: "trailing bytes in SEC_META ($at != ${sec.len()})"
+        })
+    }
+    .Ok(SnapshotMeta {
+        app_name: move app_name
+        main_ns: move main_ns
+        created_unix_ms
+        training_side_effects_excluded
+        training_trace_count
+        loaded_ns_count
+        restore_hook_count
+        policy_version
+        gensym_counter
+        first_user_proto_id
+    })
+}
+
+priv fn sorted_keys_u64_map(m: Map<str, u64>) -> Vec<str> {
+    let ks = m.keys_view()
+    let out: Vec<str> = Vec.with_capacity(ks.len())
+    for k in ks {
+        out.push(k.clone())
+    }
+    out.sort()
+    move out
+}
+
+// JIMG preserves the prototype and keyword tables in order. Validate both
+// tables and the parameter slot before making any guard candidate visible.
+priv fn validate_snapshot_kw_hints(
+    vm: jolt.vm.eval.Vm,
+    by_proto: Map<u32, Vec<jolt.vm.load_state.EntryKwHint>>
+) -> Result<(), SnapshotError> {
+    for pid in by_proto.keys_view() {
+        if pid.to_u64() >= vm.protos.len() {
+            return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "invalid keyword hint prototype $pid" })
+        }
+        let p = vm.protos[pid.to_u64()]
+        let .Some(hints) = by_proto.get_view(pid) else { continue }
+        for h in hints {
+            if p.arities.len() != 1 || p.arities[0].is_variadic || h.param_idx >= p.arities[0].param_count ||
+                h.kw_id.to_u64() >= vm.heap.intern.keywords.entries.len() {
+                return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "invalid keyword hint for prototype $pid" })
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn encode_sec_load_state(vm: jolt.vm.eval.Vm) -> Result<(Vec<u8>, u64), SnapshotError> {
+    let st = vm.load_state
+    let by_proto = jolt.opt.module.live_kw_hints(vm)
+    validate_snapshot_kw_hints(vm, by_proto)?
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_u32_le(if by_proto.is_empty() { SEC_LOAD_STATE_LEGACY } else { SEC_LOAD_STATE_VERSION })
+    out.push_u64_le(st.next_owner_id)
+    out.push_u64_le(st.next_generation)
+
+    // 1. Claims (sorted deterministically; Loading is rejected).
+    let claim_keys: Vec<str> = Vec.with_capacity(st.claims.len())
+    for k in st.claims.keys_view() {
+        claim_keys.push(k.clone())
+    }
+    claim_keys.sort()
+    out.push_u32_le(claim_keys.len().to_u32())
+    for k in claim_keys {
+        let .Some(cst) = st.claims.lookup(k) else {
+            return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "missing claim for $k" })
+        }
+        let tag = match cst {
+            .Unloaded => CLAIM_TAG_UNLOADED
+            .Loaded => CLAIM_TAG_LOADED
+            .Loading(_) => {
+                return .Err(.Rejected([.ActiveNamespaceLoad { ns_name: k.clone() }]))
+            }
+        }
+        push_str(mut out, k, SEC_LOAD_STATE)?
+        out.push_byte(tag)
+    }
+
+    // 2. Loaded identities (sorted deterministically by ns_name).
+    let ident_keys: Vec<str> = Vec.with_capacity(st.identities.len())
+    for k in st.identities.keys_view() {
+        ident_keys.push(k.clone())
+    }
+    ident_keys.sort()
+    let loaded_ident_count = ident_keys.len()
+    out.push_u32_le(loaded_ident_count.to_u32())
+    for k in ident_keys {
+        let .Some(ident) = st.identities.get_view(k) else {
+            return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "missing identity for $k" })
+        }
+        push_str(mut out, ident.ns_name, SEC_LOAD_STATE)?
+        out.push_byte(origin_to_u8(ident.origin))
+        push_str(mut out, ident.path, SEC_LOAD_STATE)?
+        out.push_u64_le(ident.source_hash)
+        out.push_u64_le(ident.source_fingerprint)
+        out.push_u64_le(ident.macro_fingerprint)
+        out.push_u64_le(ident.dep_macro_hash)
+        out.push_u64_le(ident.generation)
+    }
+
+    // 3. Macro fingerprints (sorted).
+    let mac_keys = sorted_keys_u64_map(st.macro_fingerprints)
+    out.push_u32_le(mac_keys.len().to_u32())
+    for k in mac_keys {
+        push_str(mut out, k, SEC_LOAD_STATE)?
+        out.push_u64_le(st.macro_fingerprints.get_view(k) ?? 0u64)
+    }
+
+    // 4. Source fingerprints (sorted).
+    let src_keys = sorted_keys_u64_map(st.source_fingerprints)
+    out.push_u32_le(src_keys.len().to_u32())
+    for k in src_keys {
+        push_str(mut out, k, SEC_LOAD_STATE)?
+        out.push_u64_le(st.source_fingerprints.get_view(k) ?? 0u64)
+    }
+
+    // 5. Failed namespaces (sorted).
+    let failed_keys: Vec<str> = Vec.with_capacity(st.failed_ns.len())
+    for k in st.failed_ns.items_view() {
+        failed_keys.push(k.clone())
+    }
+    failed_keys.sort()
+    out.push_u32_le(failed_keys.len().to_u32())
+    for k in failed_keys {
+        push_str(mut out, k, SEC_LOAD_STATE)?
+    }
+
+    // 6. Init trace events (preserve exact initialization order).
+    out.push_u32_le(st.init_events.len().to_u32())
+    for ev in st.init_events {
+        push_str(mut out, ev.ns_name, SEC_LOAD_STATE)?
+        out.push_byte(origin_to_u8(ev.origin))
+    }
+    let flushed = if st.flushed_init_events <= st.init_events.len() {
+        st.flushed_init_events
+    } else {
+        st.init_events.len()
+    }
+    out.push_u64_le(flushed)
+
+    // 7. Guard candidates, ordered by prototype. Persist no inferred
+    // bounds or proof that a value actually satisfies a type.
+    if !by_proto.is_empty() {
+        let pids: Vec<u32> = Vec.with_capacity(by_proto.len())
+        for pid in by_proto.keys_view() { pids.push(pid) }
+        pids.sort()
+        out.push_u32_le(pids.len().to_u32())
+        for pid in pids {
+            let .Some(hints) = by_proto.get_view(pid) else { continue }
+            out.push_u32_le(pid)
+            out.push_u32_le(hints.len().to_u32())
+            for h in hints {
+                out.push_u32_le(h.param_idx.to_u32())
+                out.push_u32_le(h.kw_id)
+            }
+        }
+    }
+
+    .Ok((std.bytes.Bytes.into_vec(move out), loaded_ident_count))
+}
+
+priv fn decode_sec_load_state(sec: [u8]) -> Result<(jolt.vm.load_state.VmLoadState, u64), SnapshotError> {
+    let at: u64 = 0u64
+    let ver = read_u32(sec, mut at, SEC_LOAD_STATE, "load_state_version")?
+    if ver != SEC_LOAD_STATE_LEGACY && ver != SEC_LOAD_STATE_VERSION {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "unsupported SEC_LOAD_STATE version $ver (expected $SEC_LOAD_STATE_VERSION)"
+        })
+    }
+    let next_owner_id = read_u64(sec, mut at, SEC_LOAD_STATE, "next_owner_id")?
+    let next_generation = read_u64(sec, mut at, SEC_LOAD_STATE, "next_generation")?
+    if next_owner_id < 2u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "invalid next_owner_id $next_owner_id (< 2)"
+        })
+    }
+    if next_generation < 1u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "invalid next_generation $next_generation (< 1)"
+        })
+    }
+
+    let st = jolt.vm.load_state.VmLoadState.new()
+    st.next_owner_id = next_owner_id
+    st.next_generation = next_generation
+
+    // 1. Claims.
+    let claim_cnt = read_u32(sec, mut at, SEC_LOAD_STATE, "claims.count")?.to_u64()
+    if claim_cnt > (sec.len() - at) / 5u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "truncated claims table ($claim_cnt entries)"
+        })
+    }
+    for _ in 0u64..claim_cnt {
+        let ns_name = read_str(sec, mut at, SEC_LOAD_STATE, "claims.ns_name")?
+        let tag = read_u8(sec, mut at, SEC_LOAD_STATE, "claims.tag")?
+        if st.claims.contains(ns_name) {
+            return .Err(.CorruptSection {
+                section_id: SEC_LOAD_STATE
+                detail: "duplicate claim entry for '$ns_name'"
+            })
+        }
+        let cst: jolt.vm.load_state.LoadClaimState = match tag {
+            CLAIM_TAG_UNLOADED => .Unloaded
+            CLAIM_TAG_LOADED => .Loaded
+            _ => {
+                return .Err(.CorruptSection {
+                    section_id: SEC_LOAD_STATE
+                    detail: "invalid claim state tag $tag for '$ns_name'"
+                })
+            }
+        }
+        st.claims.insert(move ns_name, cst)
+    }
+
+    // 2. Loaded identities.
+    let ident_cnt = read_u32(sec, mut at, SEC_LOAD_STATE, "identities.count")?.to_u64()
+    if ident_cnt > (sec.len() - at) / 49u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "truncated identities table ($ident_cnt entries)"
+        })
+    }
+    for _ in 0u64..ident_cnt {
+        let ns_name = read_str(sec, mut at, SEC_LOAD_STATE, "ident.ns_name")?
+        let origin_tag = read_u8(sec, mut at, SEC_LOAD_STATE, "ident.origin")?
+        let origin = origin_from_u8(origin_tag, SEC_LOAD_STATE)?
+        let path = read_str(sec, mut at, SEC_LOAD_STATE, "ident.path")?
+        let source_hash = read_u64(sec, mut at, SEC_LOAD_STATE, "ident.source_hash")?
+        let source_fingerprint = read_u64(sec, mut at, SEC_LOAD_STATE, "ident.source_fingerprint")?
+        let macro_fingerprint = read_u64(sec, mut at, SEC_LOAD_STATE, "ident.macro_fingerprint")?
+        let dep_macro_hash = read_u64(sec, mut at, SEC_LOAD_STATE, "ident.dep_macro_hash")?
+        let generation = read_u64(sec, mut at, SEC_LOAD_STATE, "ident.generation")?
+        if generation >= next_generation {
+            return .Err(.CorruptSection {
+                section_id: SEC_LOAD_STATE
+                detail: "identity '$ns_name' generation $generation >= next_generation $next_generation"
+            })
+        }
+        if st.identities.contains(ns_name) {
+            return .Err(.CorruptSection {
+                section_id: SEC_LOAD_STATE
+                detail: "duplicate identity entry for '$ns_name'"
+            })
+        }
+        st.identities.insert(ns_name.clone(), jolt.vm.load_state.LoadedNsIdentity {
+            ns_name: move ns_name
+            origin
+            path: move path
+            source_hash
+            source_fingerprint
+            macro_fingerprint
+            dep_macro_hash
+            generation
+        })
+    }
+
+    // 3. Macro fingerprints.
+    let mac_cnt = read_u32(sec, mut at, SEC_LOAD_STATE, "macro_fps.count")?.to_u64()
+    if mac_cnt > (sec.len() - at) / 12u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "truncated macro_fingerprints table ($mac_cnt entries)"
+        })
+    }
+    for _ in 0u64..mac_cnt {
+        let ns_name = read_str(sec, mut at, SEC_LOAD_STATE, "macro_fps.ns_name")?
+        let fp = read_u64(sec, mut at, SEC_LOAD_STATE, "macro_fps.fp")?
+        if st.macro_fingerprints.contains(ns_name) {
+            return .Err(.CorruptSection {
+                section_id: SEC_LOAD_STATE
+                detail: "duplicate macro_fingerprint entry for '$ns_name'"
+            })
+        }
+        st.macro_fingerprints.insert(move ns_name, fp)
+    }
+
+    // 4. Source fingerprints.
+    let src_cnt = read_u32(sec, mut at, SEC_LOAD_STATE, "source_fps.count")?.to_u64()
+    if src_cnt > (sec.len() - at) / 12u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "truncated source_fingerprints table ($src_cnt entries)"
+        })
+    }
+    for _ in 0u64..src_cnt {
+        let ns_name = read_str(sec, mut at, SEC_LOAD_STATE, "source_fps.ns_name")?
+        let fp = read_u64(sec, mut at, SEC_LOAD_STATE, "source_fps.fp")?
+        if st.source_fingerprints.contains(ns_name) {
+            return .Err(.CorruptSection {
+                section_id: SEC_LOAD_STATE
+                detail: "duplicate source_fingerprint entry for '$ns_name'"
+            })
+        }
+        st.source_fingerprints.insert(move ns_name, fp)
+    }
+
+    // 5. Failed namespaces.
+    let fail_cnt = read_u32(sec, mut at, SEC_LOAD_STATE, "failed_ns.count")?.to_u64()
+    if fail_cnt > (sec.len() - at) / 4u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "truncated failed_ns table ($fail_cnt entries)"
+        })
+    }
+    for _ in 0u64..fail_cnt {
+        let ns_name = read_str(sec, mut at, SEC_LOAD_STATE, "failed_ns.ns_name")?
+        let _ = st.failed_ns.insert(move ns_name)
+    }
+
+    // 6. Init trace events.
+    let ev_cnt = read_u32(sec, mut at, SEC_LOAD_STATE, "init_events.count")?.to_u64()
+    if ev_cnt > (sec.len() - at) / 5u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "truncated init_events table ($ev_cnt entries)"
+        })
+    }
+    for _ in 0u64..ev_cnt {
+        let ns_name = read_str(sec, mut at, SEC_LOAD_STATE, "init_events.ns_name")?
+        let origin_tag = read_u8(sec, mut at, SEC_LOAD_STATE, "init_events.origin")?
+        let origin = origin_from_u8(origin_tag, SEC_LOAD_STATE)?
+        st.init_events.push(jolt.vm.load_state.InitTraceEvent {
+            ns_name: move ns_name
+            origin
+        })
+    }
+    let flushed = read_u64(sec, mut at, SEC_LOAD_STATE, "flushed_init_events")?
+    if flushed > st.init_events.len() {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "flushed_init_events ($flushed) exceeds init_events.len() (${st.init_events.len()})"
+        })
+    }
+    st.flushed_init_events = flushed
+
+    if ver == SEC_LOAD_STATE_VERSION {
+        let count = read_u32(sec, mut at, SEC_LOAD_STATE, "hint_prototypes.count")?.to_u64()
+        if count > (sec.len() - at) / 16u64 {
+            return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "truncated hint prototype table" })
+        }
+        for _ in 0u64..count {
+            let pid = read_u32(sec, mut at, SEC_LOAD_STATE, "hint_prototypes.id")?
+            let n = read_u32(sec, mut at, SEC_LOAD_STATE, "keyword_hints.count")?.to_u64()
+            if n == 0 || n > (sec.len() - at) / 8u64 || st.katamari_proto_kw_hints.contains(pid) {
+                return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "invalid keyword hint table for prototype $pid" })
+            }
+            let hints: Vec<jolt.vm.load_state.EntryKwHint> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let param = read_u32(sec, mut at, SEC_LOAD_STATE, "keyword_hints.param")?
+                let kw_id = read_u32(sec, mut at, SEC_LOAD_STATE, "keyword_hints.keyword")?
+                if param > std.u16.MAX.to_u32() {
+                    return .Err(.CorruptSection { section_id: SEC_LOAD_STATE, detail: "invalid keyword hint parameter $param" })
+                }
+                hints.push(jolt.vm.load_state.EntryKwHint { param_idx: param.to_u16(), kw_id })
+            }
+            st.katamari_proto_kw_hints.insert(pid, move hints)
+        }
+    }
+
+    if at != sec.len() {
+        return .Err(.CorruptSection {
+            section_id: SEC_LOAD_STATE
+            detail: "trailing bytes in SEC_LOAD_STATE ($at != ${sec.len()})"
+        })
+    }
+
+    .Ok((move st, ident_cnt))
+}
+
+priv fn encode_sec_restore_hooks(hooks: [RestoreHookSpec]) -> Result<Vec<u8>, SnapshotError> {
+    let out = std.bytes.Bytes.with_capacity(8u64 + hooks.len() * 32u64)
+    out.push_u32_le(SEC_RESTORE_HOOKS_VERSION)
+    out.push_u32_le(hooks.len().to_u32())
+    for h in hooks {
+        out.push_u64_le(h.order.to_u64())
+        push_str(mut out, h.ns_name, SEC_RESTORE_HOOKS)?
+        push_str(mut out, h.var_name, SEC_RESTORE_HOOKS)?
+        push_str(mut out, h.description, SEC_RESTORE_HOOKS)?
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn decode_sec_restore_hooks(sec: [u8]) -> Result<Vec<RestoreHookSpec>, SnapshotError> {
+    let at: u64 = 0u64
+    let ver = read_u32(sec, mut at, SEC_RESTORE_HOOKS, "hooks_version")?
+    if ver != SEC_RESTORE_HOOKS_VERSION {
+        return .Err(.CorruptSection {
+            section_id: SEC_RESTORE_HOOKS
+            detail: "unsupported SEC_RESTORE_HOOKS version $ver (expected $SEC_RESTORE_HOOKS_VERSION)"
+        })
+    }
+    let cnt = read_u32(sec, mut at, SEC_RESTORE_HOOKS, "hooks.count")?.to_u64()
+    if cnt > (sec.len() - at) / 20u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_RESTORE_HOOKS
+            detail: "truncated restore hooks table ($cnt entries)"
+        })
+    }
+    let out: Vec<RestoreHookSpec> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let order = read_i64(sec, mut at, SEC_RESTORE_HOOKS, "hook.order")?
+        let ns_name = read_str(sec, mut at, SEC_RESTORE_HOOKS, "hook.ns_name")?
+        let var_name = read_str(sec, mut at, SEC_RESTORE_HOOKS, "hook.var_name")?
+        let description = read_str(sec, mut at, SEC_RESTORE_HOOKS, "hook.description")?
+        if ns_name.is_empty() || var_name.is_empty() {
+            return .Err(.CorruptSection {
+                section_id: SEC_RESTORE_HOOKS
+                detail: "restore hook[$i] has empty ns_name or var_name"
+            })
+        }
+        let spec = RestoreHookSpec {
+            ns_name: move ns_name
+            var_name: move var_name
+            order
+            description: move description
+        }
+        if i > 0u64 {
+            let cmp = compare_hooks(out[i - 1u64], spec)
+            if !(cmp is .Less) {
+                return .Err(.CorruptSection {
+                    section_id: SEC_RESTORE_HOOKS
+                    detail: "restore hooks are not strictly sorted in canonical (order, ns_name, var_name) order at index $i"
+                })
+            }
+        }
+        out.push(move spec)
+    }
+    if at != sec.len() {
+        return .Err(.CorruptSection {
+            section_id: SEC_RESTORE_HOOKS
+            detail: "trailing bytes in SEC_RESTORE_HOOKS ($at != ${sec.len()})"
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn encode_sec_native_manifest(manifest: NativeManifestRef) -> Result<Vec<u8>, SnapshotError> {
+    if manifest.manifest_version != SEC_NATIVE_MANIFEST_VERSION {
+        return .Err(.PolicyViolation {
+            detail: "unsupported NativeManifestRef version ${manifest.manifest_version} (expected $SEC_NATIVE_MANIFEST_VERSION)"
+        })
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64 + manifest.manifest_path.len())
+    out.push_u32_le(manifest.manifest_version)
+    out.push_u64_le(manifest.cache_fingerprint)
+    out.push_u64_le(manifest.manifest_checksum)
+    out.push_u64_le(manifest.entry_count)
+    push_str(mut out, manifest.manifest_path, SEC_NATIVE_MANIFEST)?
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn decode_sec_native_manifest(sec: [u8]) -> Result<Option<NativeManifestRef>, SnapshotError> {
+    if sec.is_empty() {
+        return .Ok(.None)
+    }
+    let at: u64 = 0u64
+    let manifest_version = read_u32(sec, mut at, SEC_NATIVE_MANIFEST, "manifest_version")?
+    if manifest_version != SEC_NATIVE_MANIFEST_VERSION {
+        return .Err(.CorruptSection {
+            section_id: SEC_NATIVE_MANIFEST
+            detail: "unsupported SEC_NATIVE_MANIFEST version $manifest_version (expected $SEC_NATIVE_MANIFEST_VERSION)"
+        })
+    }
+    let cache_fingerprint = read_u64(sec, mut at, SEC_NATIVE_MANIFEST, "cache_fingerprint")?
+    let manifest_checksum = read_u64(sec, mut at, SEC_NATIVE_MANIFEST, "manifest_checksum")?
+    let entry_count = read_u64(sec, mut at, SEC_NATIVE_MANIFEST, "entry_count")?
+    let manifest_path = read_str(sec, mut at, SEC_NATIVE_MANIFEST, "manifest_path")?
+    if at != sec.len() {
+        return .Err(.CorruptSection {
+            section_id: SEC_NATIVE_MANIFEST
+            detail: "trailing bytes in SEC_NATIVE_MANIFEST ($at != ${sec.len()})"
+        })
+    }
+    .Ok(.Some(NativeManifestRef {
+        manifest_version
+        cache_fingerprint
+        manifest_checksum
+        entry_count
+        manifest_path: move manifest_path
+    }))
+}
+
+// ============================================================================
+// Container Assembly & Strict Integrity-First Validation
+// ============================================================================
+
+priv fn section_slice(sections: [SnapshotSectionEntry], sec_id: u32) -> Option<SnapshotSectionEntry> {
+    for s in sections {
+        if s.section_id == sec_id {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn validate_japp_container(
+    bytes: [u8],
+    expected_fingerprint: u64
+) -> Result<(SnapshotHeader, Vec<SnapshotSectionEntry>), SnapshotError> {
+    // STEP 1: Minimum size.
+    if bytes.len() < APP_SNAPSHOT_HEADER_SIZE {
+        return .Err(.TruncatedHeader {
+            actual_len: bytes.len()
+            min_len: APP_SNAPSHOT_HEADER_SIZE
+        })
+    }
+
+    // STEP 2: Magic bytes.
+    if bytes[0] != 'J' || bytes[1] != 'A' || bytes[2] != 'P' || bytes[3] != 'P' {
+        return .Err(.InvalidMagic)
+    }
+
+    // STEP 3: Exact total_file_len match (rejects both truncated files and trailing bytes).
+    let total_file_len = le_u64(bytes, 40u64)
+    if total_file_len != bytes.len() {
+        return .Err(.LengthMismatch {
+            header_len: total_file_len
+            actual_len: bytes.len()
+        })
+    }
+
+    // STEP 4: Header checksum over bytes[0..88] BEFORE interpreting version/fingerprint/flags.
+    let header_checksum = le_u64(bytes, 88u64)
+    let got_hdr_csum = jolt.vm.image.fnv1a_64(bytes[0u64..88u64])
+    if got_hdr_csum != header_checksum {
+        return .Err(.HeaderChecksumMismatch {
+            expected: header_checksum
+            got: got_hdr_csum
+        })
+    }
+
+    // STEP 5: Known flags & zero reserved fields.
+    let flags = le_u32(bytes, 28u64)
+    if (flags & (SNAPSHOT_FLAGS_KNOWN_MASK ^ 0xffff_ffffu32)) != 0u32 {
+        return .Err(.UnknownFlags { flags })
+    }
+    let reserved0 = le_u32(bytes, 60u64)
+    let reserved1 = le_u64(bytes, 64u64)
+    let reserved2 = le_u64(bytes, 72u64)
+    if reserved0 != 0u32 || reserved1 != 0u64 || reserved2 != 0u64 {
+        return .Err(.CorruptContainer {
+            detail: "non-zero reserved header bytes (r0=$reserved0, r1=$reserved1, r2=$reserved2)"
+        })
+    }
+
+    // STEP 6: Section table bounds, alignment, checked overflow arithmetic, required sections, non-overlap.
+    let section_table_offset = le_u64(bytes, 48u64)
+    let section_count = le_u32(bytes, 56u64)
+    if section_table_offset != APP_SNAPSHOT_HEADER_SIZE {
+        return .Err(.CorruptContainer {
+            detail: "unexpected section_table_offset $section_table_offset (expected $APP_SNAPSHOT_HEADER_SIZE)"
+        })
+    }
+    if section_count < REQUIRED_SECTION_COUNT || section_count > MAX_SECTION_COUNT {
+        return .Err(.CorruptContainer {
+            detail: "invalid section_count $section_count (expected $REQUIRED_SECTION_COUNT..=$MAX_SECTION_COUNT)"
+        })
+    }
+    let table_bytes = checked_mul_u64(section_count.to_u64(), SECTION_ENTRY_SIZE, "section_table_bytes")?
+    let table_end = checked_add_u64(section_table_offset, table_bytes, "section_table_end")?
+    if table_end > total_file_len {
+        return .Err(.CorruptContainer {
+            detail: "section table end $table_end exceeds total_file_len $total_file_len"
+        })
+    }
+
+    let seen_ids: Vec<bool> = Vec.filled(MAX_SECTION_COUNT.to_u64() + 1u64, false)
+    let sections: Vec<SnapshotSectionEntry> = Vec.with_capacity(section_count.to_u64())
+    for i in 0u64..section_count.to_u64() {
+        let base = section_table_offset + i * SECTION_ENTRY_SIZE
+        let sec_id = le_u32(bytes, base)
+        let sec_flags = le_u32(bytes, base + 4u64)
+        let offset = le_u64(bytes, base + 8u64)
+        let length = le_u64(bytes, base + 16u64)
+        let checksum = le_u64(bytes, base + 24u64)
+
+        if sec_id < SEC_META || sec_id > SEC_NATIVE_MANIFEST {
+            return .Err(.CorruptContainer { detail: "unknown section_id $sec_id at entry $i" })
+        }
+        if sec_flags != 0u32 {
+            return .Err(.CorruptContainer { detail: "non-zero flags $sec_flags on section $sec_id" })
+        }
+        let sid_u = sec_id.to_u64()
+        if seen_ids[sid_u] {
+            return .Err(.CorruptContainer { detail: "duplicate section_id $sec_id" })
+        }
+        seen_ids[sid_u] = true
+
+        if (offset % SECTION_ALIGNMENT) != 0u64 {
+            return .Err(.CorruptContainer {
+                detail: "misaligned section $sec_id offset $offset (must be $SECTION_ALIGNMENT-byte aligned)"
+            })
+        }
+        if offset < table_end {
+            return .Err(.CorruptContainer {
+                detail: "section $sec_id offset $offset overlaps header/section table (end=$table_end)"
+            })
+        }
+        let end = checked_add_u64(offset, length, "section[$sec_id].bounds")?
+        if end > total_file_len {
+            return .Err(.CorruptContainer {
+                detail: "section $sec_id range [$offset..$end) exceeds total_file_len $total_file_len"
+            })
+        }
+        sections.push(SnapshotSectionEntry {
+            section_id: sec_id
+            flags: sec_flags
+            offset
+            length
+            checksum
+        })
+    }
+
+    for req_id in 1u64..=4u64 {
+        if !seen_ids[req_id] {
+            return .Err(.CorruptContainer { detail: "missing required section_id $req_id" })
+        }
+    }
+    let has_native_sec = seen_ids[SEC_NATIVE_MANIFEST.to_u64()]
+    let flag_native = (flags & SNAPSHOT_FLAG_HAS_NATIVE_MANIFEST) != 0u32
+    if has_native_sec != flag_native {
+        return .Err(.CorruptContainer {
+            detail: "SNAPSHOT_FLAG_HAS_NATIVE_MANIFEST ($flag_native) disagrees with SEC_NATIVE_MANIFEST presence ($has_native_sec)"
+        })
+    }
+
+    // Pairwise non-overlapping validation across all sections.
+    for i in 0u64..sections.len() {
+        let a = sections[i]
+        let a_end = a.offset + a.length
+        for j in (i + 1u64)..sections.len() {
+            let b = sections[j]
+            let b_end = b.offset + b.length
+            let overlaps = if a.length > 0u64 && b.length > 0u64 {
+                a.offset < b_end && b.offset < a_end
+            } else if a.length == 0u64 && b.length > 0u64 {
+                b.offset < a.offset && a.offset < b_end
+            } else if b.length == 0u64 && a.length > 0u64 {
+                a.offset < b.offset && b.offset < a_end
+            } else {
+                false
+            }
+            if overlaps {
+                return .Err(.CorruptContainer {
+                    detail: "overlapping sections ${a.section_id} [${a.offset}..$a_end) and ${b.section_id} [${b.offset}..$b_end)"
+                })
+            }
+        }
+    }
+
+    // STEP 7: Per-section checksums AND payload checksum BEFORE version / fingerprint checks!
+    for s in sections {
+        let got_sec = jolt.vm.image.fnv1a_64(bytes[s.offset..(s.offset + s.length)])
+        if got_sec != s.checksum {
+            return .Err(.SectionChecksumMismatch {
+                section_id: s.section_id
+                expected: s.checksum
+                got: got_sec
+            })
+        }
+    }
+    let payload_checksum = le_u64(bytes, 80u64)
+    let got_payload_csum = jolt.vm.image.fnv1a_64(bytes[APP_SNAPSHOT_HEADER_SIZE..total_file_len])
+    if got_payload_csum != payload_checksum {
+        return .Err(.PayloadChecksumMismatch {
+            expected: payload_checksum
+            got: got_payload_csum
+        })
+    }
+
+    // STEP 8: Version & build_fingerprint checks (only reached for intact containers!).
+    let format_version = le_u32(bytes, 4u64)
+    if format_version != APP_SNAPSHOT_FORMAT_VERSION {
+        return .Err(.VersionMismatch {
+            field: "format_version"
+            image: format_version
+            expected: APP_SNAPSHOT_FORMAT_VERSION
+        })
+    }
+    let image_format_version = le_u32(bytes, 8u64)
+    if image_format_version != jolt.vm.image.FORMAT_VERSION {
+        return .Err(.VersionMismatch {
+            field: "image_format_version"
+            image: image_format_version
+            expected: jolt.vm.image.FORMAT_VERSION
+        })
+    }
+    let value_layout_version = le_u32(bytes, 12u64)
+    if value_layout_version != jolt.vm.image.VALUE_LAYOUT_VERSION {
+        return .Err(.VersionMismatch {
+            field: "value_layout_version"
+            image: value_layout_version
+            expected: jolt.vm.image.VALUE_LAYOUT_VERSION
+        })
+    }
+    let opcode_version = le_u32(bytes, 16u64)
+    if opcode_version != jolt.vm.image.OPCODE_VERSION {
+        return .Err(.VersionMismatch {
+            field: "opcode_version"
+            image: opcode_version
+            expected: jolt.vm.image.OPCODE_VERSION
+        })
+    }
+    let heap_schema_version = le_u32(bytes, 20u64)
+    if heap_schema_version != jolt.vm.image.HEAP_SCHEMA_VERSION {
+        return .Err(.VersionMismatch {
+            field: "heap_schema_version"
+            image: heap_schema_version
+            expected: jolt.vm.image.HEAP_SCHEMA_VERSION
+        })
+    }
+    let host_abi_version = le_u32(bytes, 24u64)
+    if host_abi_version != jolt.vm.image.HOST_ABI_VERSION {
+        return .Err(.VersionMismatch {
+            field: "host_abi_version"
+            image: host_abi_version
+            expected: jolt.vm.image.HOST_ABI_VERSION
+        })
+    }
+    let build_fingerprint = le_u64(bytes, 32u64)
+    if build_fingerprint != expected_fingerprint {
+        return .Err(.StaleFingerprint {
+            image: build_fingerprint
+            expected: expected_fingerprint
+        })
+    }
+
+    let hdr = SnapshotHeader {
+        format_version
+        image_format_version
+        value_layout_version
+        opcode_version
+        heap_schema_version
+        host_abi_version
+        flags
+        build_fingerprint
+        total_file_len
+        section_table_offset
+        section_count
+        payload_checksum
+        header_checksum
+    }
+    .Ok((move hdr, move sections))
+}
+
+// ============================================================================
+// Freeze, Inspect & Thaw Implementations
+// ============================================================================
+
+priv fn emit_aligned_section(mut p: std.bytes.Bytes, target_off: u64, body: [u8]) {
+    let cur_abs = APP_SNAPSHOT_HEADER_SIZE + p.len()
+    if target_off > cur_abs {
+        push_zero_pad(mut p, target_off - cur_abs)
+    }
+    p.push_bytes(body)
+}
+
+priv fn freeze_app_snapshot_core(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    opts: SnapshotFreezeOptions,
+    run_gc: bool
+) -> Result<Vec<u8>, SnapshotError> {
+    // 1. Enforce training side-effect exclusion policy before touching anything.
+    if !opts.exclude_training_side_effects {
+        return .Err(.PolicyViolation {
+            detail: "application snapshots require exclude_training_side_effects = true"
+        })
+    }
+    if opts.training_side_effects_present {
+        return .Err(.Rejected([.TrainingSideEffectsActive {
+            detail: "caller marked VM with active training side effects"
+        }]))
+    }
+
+    // 2. Optionally run GC so ephemeral dead fiber handles / temporary objects from init
+    //    are reclaimed before saveable-state inspection.
+    if run_gc {
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    }
+
+    // 3. Explicit saveable-state & live-resource rejection check.
+    match check_snapshot_saveable_impl(vm, rt) {
+        .Ok(()) => ()
+        .Err(reasons) => return .Err(.Rejected(move reasons))
+    }
+
+    // 4. Discover & canonically sort restore hooks.
+    let discovered: Vec<RestoreHookSpec> = if opts.discover_restore_hooks {
+        discover_restore_hooks_impl(vm)?
+    } else {
+        []
+    }
+    let hooks = merge_and_sort_restore_hooks(opts.restore_hooks.view_of(), discovered.view_of())?
+
+    // 5. Encode wrapped JIMG v1 bytes, load state, hooks, metadata, and optional native manifest.
+    let vm_img_bytes = match jolt.vm.image.freeze_vm(vm, opts.build_fingerprint) {
+        .Ok(b) => move b
+        .Err(msg) => return .Err(.VmImageError { detail: move msg })
+    }
+    let (load_state_bytes, loaded_ns_count) = encode_sec_load_state(vm)?
+    let hooks_bytes = encode_sec_restore_hooks(hooks.view_of())?
+
+    if rt.gensym_counter == 0u64 {
+        return .Err(.PolicyViolation {
+            detail: "RuntimeHost.gensym_counter must be >= 1"
+        })
+    }
+    let meta = SnapshotMeta {
+        app_name: opts.app_name.clone()
+        main_ns: opts.main_ns.clone()
+        created_unix_ms: opts.created_unix_ms
+        training_side_effects_excluded: true
+        training_trace_count: opts.training_trace_count
+        loaded_ns_count
+        restore_hook_count: hooks.len()
+        policy_version: SAVEABLE_POLICY_VERSION
+        gensym_counter: rt.gensym_counter
+        first_user_proto_id: opts.first_user_proto_id
+    }
+    let meta_bytes = encode_sec_meta(meta)?
+
+    let include_native_sec = opts.native_manifest.is_some() || opts.include_empty_native_manifest_section
+    let native_bytes: Vec<u8> = match opts.native_manifest {
+        .Some(nm) => encode_sec_native_manifest(nm)?
+        .None => []
+    }
+
+    // 6. Compute exact 8-byte-aligned section offsets & checksums.
+    let sec_count: u32 = if include_native_sec { MAX_SECTION_COUNT } else { REQUIRED_SECTION_COUNT }
+    let table_bytes = checked_mul_u64(sec_count.to_u64(), SECTION_ENTRY_SIZE, "freeze.table_bytes")?
+    let cursor = checked_add_u64(APP_SNAPSHOT_HEADER_SIZE, table_bytes, "freeze.table_end")?
+
+    let entries: Vec<SnapshotSectionEntry> = Vec.with_capacity(sec_count.to_u64())
+
+    let meta_off = align_up_8(cursor)?
+    let meta_csum = jolt.vm.image.fnv1a_64(meta_bytes.view_of())
+    entries.push(SnapshotSectionEntry {
+        section_id: SEC_META
+        flags: 0u32
+        offset: meta_off
+        length: meta_bytes.len()
+        checksum: meta_csum
+    })
+    cursor = checked_add_u64(meta_off, meta_bytes.len(), "freeze.meta_end")?
+
+    let img_off = align_up_8(cursor)?
+    let img_csum = jolt.vm.image.fnv1a_64(vm_img_bytes.view_of())
+    entries.push(SnapshotSectionEntry {
+        section_id: SEC_VM_IMAGE
+        flags: 0u32
+        offset: img_off
+        length: vm_img_bytes.len()
+        checksum: img_csum
+    })
+    cursor = checked_add_u64(img_off, vm_img_bytes.len(), "freeze.img_end")?
+
+    let ls_off = align_up_8(cursor)?
+    let ls_csum = jolt.vm.image.fnv1a_64(load_state_bytes.view_of())
+    entries.push(SnapshotSectionEntry {
+        section_id: SEC_LOAD_STATE
+        flags: 0u32
+        offset: ls_off
+        length: load_state_bytes.len()
+        checksum: ls_csum
+    })
+    cursor = checked_add_u64(ls_off, load_state_bytes.len(), "freeze.load_state_end")?
+
+    let hooks_off = align_up_8(cursor)?
+    let hooks_csum = jolt.vm.image.fnv1a_64(hooks_bytes.view_of())
+    entries.push(SnapshotSectionEntry {
+        section_id: SEC_RESTORE_HOOKS
+        flags: 0u32
+        offset: hooks_off
+        length: hooks_bytes.len()
+        checksum: hooks_csum
+    })
+    cursor = checked_add_u64(hooks_off, hooks_bytes.len(), "freeze.hooks_end")?
+
+    let native_off: u64 = 0u64
+    if include_native_sec {
+        native_off = align_up_8(cursor)?
+        let native_csum = jolt.vm.image.fnv1a_64(native_bytes.view_of())
+        entries.push(SnapshotSectionEntry {
+            section_id: SEC_NATIVE_MANIFEST
+            flags: 0u32
+            offset: native_off
+            length: native_bytes.len()
+            checksum: native_csum
+        })
+        cursor = checked_add_u64(native_off, native_bytes.len(), "freeze.native_end")?
+    }
+    let total_file_len = cursor
+
+    // 7. Assemble payload (section table + aligned sections with zero padding).
+    let payload_cap = total_file_len - APP_SNAPSHOT_HEADER_SIZE
+    let payload = std.bytes.Bytes.with_capacity(payload_cap)
+    for e in entries {
+        payload.push_u32_le(e.section_id)
+        payload.push_u32_le(e.flags)
+        payload.push_u64_le(e.offset)
+        payload.push_u64_le(e.length)
+        payload.push_u64_le(e.checksum)
+    }
+
+    emit_aligned_section(mut payload, meta_off, meta_bytes.view_of())
+    emit_aligned_section(mut payload, img_off, vm_img_bytes.view_of())
+    emit_aligned_section(mut payload, ls_off, load_state_bytes.view_of())
+    emit_aligned_section(mut payload, hooks_off, hooks_bytes.view_of())
+    if include_native_sec {
+        emit_aligned_section(mut payload, native_off, native_bytes.view_of())
+    }
+
+    let payload_slice = payload.view_of()
+    let payload_checksum = jolt.vm.image.fnv1a_64(payload_slice)
+
+    let flags: u32 = SNAPSHOT_FLAG_TRAINING_SIDE_EFFECTS_EXCLUDED
+    if !hooks.is_empty() {
+        flags = flags | SNAPSHOT_FLAG_HAS_RESTORE_HOOKS
+    }
+    if include_native_sec {
+        flags = flags | SNAPSHOT_FLAG_HAS_NATIVE_MANIFEST
+    }
+
+    // 8. Assemble 96-byte aligned header + payload.
+    let out = std.bytes.Bytes.with_capacity(total_file_len)
+    out.push_byte('J')
+    out.push_byte('A')
+    out.push_byte('P')
+    out.push_byte('P')
+    out.push_u32_le(APP_SNAPSHOT_FORMAT_VERSION)
+    out.push_u32_le(jolt.vm.image.FORMAT_VERSION)
+    out.push_u32_le(jolt.vm.image.VALUE_LAYOUT_VERSION)
+    out.push_u32_le(jolt.vm.image.OPCODE_VERSION)
+    out.push_u32_le(jolt.vm.image.HEAP_SCHEMA_VERSION)
+    out.push_u32_le(jolt.vm.image.HOST_ABI_VERSION)
+    out.push_u32_le(flags)
+    out.push_u64_le(opts.build_fingerprint)
+    out.push_u64_le(total_file_len)
+    out.push_u64_le(APP_SNAPSHOT_HEADER_SIZE)
+    out.push_u32_le(sec_count)
+    out.push_u32_le(0u32) // reserved0
+    out.push_u64_le(0u64) // reserved1
+    out.push_u64_le(0u64) // reserved2
+    out.push_u64_le(payload_checksum)
+    let hdr_csum = jolt.vm.image.fnv1a_64(out.view_of())
+    out.push_u64_le(hdr_csum)
+    out.push_bytes(payload_slice)
+
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn freeze_app_snapshot_impl(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    opts: SnapshotFreezeOptions
+) -> Result<Vec<u8>, SnapshotError> {
+    freeze_app_snapshot_core(mut vm, mut rt, opts, opts.gc_before_freeze)
+}
+
+priv fn validate_and_decode_metadata_sections(
+    bytes: [u8],
+    header: SnapshotHeader,
+    sections: [SnapshotSectionEntry]
+) -> Result<(
+    SnapshotMeta,
+    SnapshotSectionEntry,
+    jolt.vm.load_state.VmLoadState,
+    Vec<RestoreHookSpec>,
+    Option<NativeManifestRef>
+), SnapshotError> {
+    let .Some(s_meta) = section_slice(sections, SEC_META) else {
+        return .Err(.CorruptContainer { detail: "missing SEC_META" })
+    }
+    let .Some(s_img) = section_slice(sections, SEC_VM_IMAGE) else {
+        return .Err(.CorruptContainer { detail: "missing SEC_VM_IMAGE" })
+    }
+    let .Some(s_ls) = section_slice(sections, SEC_LOAD_STATE) else {
+        return .Err(.CorruptContainer { detail: "missing SEC_LOAD_STATE" })
+    }
+    let .Some(s_hooks) = section_slice(sections, SEC_RESTORE_HOOKS) else {
+        return .Err(.CorruptContainer { detail: "missing SEC_RESTORE_HOOKS" })
+    }
+
+    if s_img.length < jolt.vm.image.HEADER_SIZE {
+        return .Err(.CorruptSection {
+            section_id: SEC_VM_IMAGE
+            detail: "embedded JIMG v1 section too short (${s_img.length} < ${jolt.vm.image.HEADER_SIZE})"
+        })
+    }
+    let img_head = bytes[s_img.offset..(s_img.offset + 4u64)]
+    if img_head[0] != 'J' || img_head[1] != 'I' || img_head[2] != 'M' || img_head[3] != 'G' {
+        return .Err(.CorruptSection {
+            section_id: SEC_VM_IMAGE
+            detail: "embedded VM image section missing 'JIMG' magic"
+        })
+    }
+
+    let meta = decode_sec_meta(bytes[s_meta.offset..(s_meta.offset + s_meta.length)])?
+    let (load_state, loaded_ident_cnt) = decode_sec_load_state(bytes[s_ls.offset..(s_ls.offset + s_ls.length)])?
+    let hooks = decode_sec_restore_hooks(bytes[s_hooks.offset..(s_hooks.offset + s_hooks.length)])?
+    let native_manifest: Option<NativeManifestRef> = match section_slice(sections, SEC_NATIVE_MANIFEST) {
+        .Some(s_nat) => decode_sec_native_manifest(bytes[s_nat.offset..(s_nat.offset + s_nat.length)])?
+        .None => .None
+    }
+
+    // Cross-check header flags vs section metadata invariants.
+    let flag_excl = (header.flags & SNAPSHOT_FLAG_TRAINING_SIDE_EFFECTS_EXCLUDED) != 0u32
+    if flag_excl != meta.training_side_effects_excluded {
+        return .Err(.CorruptSection {
+            section_id: SEC_META
+            detail: "training_side_effects_excluded (${meta.training_side_effects_excluded}) disagrees with header flag ($flag_excl)"
+        })
+    }
+    if !meta.training_side_effects_excluded {
+        return .Err(.PolicyViolation {
+            detail: "snapshot does not exclude training side effects"
+        })
+    }
+    if meta.loaded_ns_count != loaded_ident_cnt {
+        return .Err(.CorruptSection {
+            section_id: SEC_META
+            detail: "loaded_ns_count (${meta.loaded_ns_count}) disagrees with SEC_LOAD_STATE identities ($loaded_ident_cnt)"
+        })
+    }
+    if meta.restore_hook_count != hooks.len() {
+        return .Err(.CorruptSection {
+            section_id: SEC_META
+            detail: "restore_hook_count (${meta.restore_hook_count}) disagrees with SEC_RESTORE_HOOKS (${hooks.len()})"
+        })
+    }
+    let flag_hooks = (header.flags & SNAPSHOT_FLAG_HAS_RESTORE_HOOKS) != 0u32
+    if flag_hooks != !hooks.is_empty() {
+        return .Err(.CorruptSection {
+            section_id: SEC_RESTORE_HOOKS
+            detail: "SNAPSHOT_FLAG_HAS_RESTORE_HOOKS ($flag_hooks) disagrees with hook count (${hooks.len()})"
+        })
+    }
+
+    .Ok((move meta, s_img, move load_state, move hooks, move native_manifest))
+}
+
+priv fn inspect_app_snapshot_impl(
+    bytes: [u8],
+    expected_fingerprint: u64
+) -> Result<SnapshotInspection, SnapshotError> {
+    let (header, sections) = validate_japp_container(bytes, expected_fingerprint)?
+    let (meta, s_img, _load_state, hooks, native_manifest) =
+        validate_and_decode_metadata_sections(bytes, header, sections.view_of())?
+    let ls_len = match section_slice(sections.view_of(), SEC_LOAD_STATE) {
+        .Some(s) => s.length
+        .None => 0u64
+    }
+    .Ok(SnapshotInspection {
+        header: move header
+        sections: move sections
+        meta: move meta
+        restore_hooks: move hooks
+        native_manifest: move native_manifest
+        vm_image_bytes_len: s_img.length
+        load_state_bytes_len: ls_len
+    })
+}
+
+// ============================================================================
+// Restore Hook Resolution & Execution
+// ============================================================================
+
+priv fn describe_jval_type(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    if v.is_nil() { return "nil" }
+    if v.is_bool() { return "boolean" }
+    if v.is_fixnum() { return "integer" }
+    if v.is_inline_double() || v.is_float32() { return "double" }
+    if v.is_char() { return "char" }
+    if v.is_string() { return "string" }
+    if v.is_keyword() { return "keyword" }
+    if v.is_sym_spelling() { return "symbol" }
+    if v.is_var() { return "var" }
+    if v.is_host_fn() { return "host-fn" }
+    if v.is_class() { return "class" }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            return match heap.objs[u].obj {
+                .Long64(_) | .BigInt(_) | .Ratio { .. } | .BigDecimal { .. } | .RawDouble { .. } => "number"
+                .Symbol { .. } => "symbol"
+                .EmptyList { .. } | .List { .. } | .Cons { .. } => "list"
+                .Vector { .. } | .SubVec { .. } => "vector"
+                .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => "map"
+                .HashSet { .. } | .SortedSet { .. } => "set"
+                .Atom { .. } => "atom"
+                .Volatile { .. } => "volatile"
+                .Closure { .. } => "fn"
+                .Multimethod(_) => "multimethod"
+                .RecordInstance { .. } => "record"
+                .DeftypeInstance { .. } => "deftype"
+                _ => "object"
+            }
+        }
+    }
+    "value"
+}
+
+priv fn resolve_callable_hook(
+    vm: jolt.vm.eval.Vm,
+    hook: RestoreHookSpec
+) -> Result<jolt.vm.value.JVal, SnapshotError> {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, hook.ns_name, hook.var_name) else {
+        return .Err(.RestoreHookMissing {
+            ns_name: hook.ns_name.clone()
+            var_name: hook.var_name.clone()
+            order: hook.order
+        })
+    }
+    let cell = vm.env.vars[vid.to_u64()]
+    if !cell.is_bound || cell.root.word == jolt.vm.value.JVal.unbound().word {
+        return .Err(.RestoreHookMissing {
+            ns_name: hook.ns_name.clone()
+            var_name: hook.var_name.clone()
+            order: hook.order
+        })
+    }
+    let cur = cell.root
+    let hops: u32 = 0u32
+    while cur.is_var() {
+        hops += 1u32
+        if hops > 16u32 {
+            return .Err(.RestoreHookFailed {
+                ns_name: hook.ns_name.clone()
+                var_name: hook.var_name.clone()
+                order: hook.order
+                message: "cyclic var indirection"
+            })
+        }
+        let next_vid = cur.as_var_id().to_u64()
+        if next_vid >= vm.env.vars.len() {
+            return .Err(.RestoreHookMissing {
+                ns_name: hook.ns_name.clone()
+                var_name: hook.var_name.clone()
+                order: hook.order
+            })
+        }
+        let next_cell = vm.env.vars[next_vid]
+        if !next_cell.is_bound || next_cell.root.word == jolt.vm.value.JVal.unbound().word {
+            return .Err(.RestoreHookMissing {
+                ns_name: hook.ns_name.clone()
+                var_name: hook.var_name.clone()
+                order: hook.order
+            })
+        }
+        cur = next_cell.root
+    }
+
+    if cur.is_host_fn() {
+        return .Ok(cur)
+    }
+    if cur.is_obj() {
+        let u = cur.as_obj_id().to_u64()
+        if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+            if vm.heap.objs[u].obj is .Closure { .. } | .Multimethod(_) {
+                return .Ok(cur)
+            }
+        }
+    }
+    .Err(.RestoreHookUncallable {
+        ns_name: hook.ns_name.clone()
+        var_name: hook.var_name.clone()
+        order: hook.order
+        value_type: describe_jval_type(vm.heap, cur)
+    })
+}
+
+priv fn format_thrown_hook_error(
+    vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    exc: jolt.vm.value.JVal
+) -> str {
+    if exc.is_obj() {
+        let u = exc.as_obj_id().to_u64()
+        if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+            if vm.heap.objs[u].obj is .Throwable { message, data, .. } {
+                let msg = if message.is_string() {
+                    jolt.vm.intern.get_str(vm.heap.intern.strings, message.as_string_id())
+                } else if !message.is_nil() {
+                    jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, message)
+                } else {
+                    "Throwable"
+                }
+                if !data.is_nil() {
+                    let dstr = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, data)
+                    return "$msg ($dstr)"
+                }
+                return move msg
+            }
+        }
+    }
+    jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, exc)
+}
+
+priv fn thaw_core_before_hooks(
+    bytes: [u8],
+    opts: SnapshotThawOptions
+) -> Result<(
+    jolt.vm.eval.Vm,
+    jolt.rt.core_natives.RuntimeHost,
+    SnapshotHeader,
+    SnapshotMeta,
+    Vec<RestoreHookSpec>,
+    Option<NativeManifestRef>,
+    u64
+), SnapshotError> {
+    let (header, sections) = validate_japp_container(bytes, opts.expected_fingerprint)?
+    let (meta, s_img, load_state, hooks, native_manifest) =
+        validate_and_decode_metadata_sections(bytes, header, sections.view_of())?
+
+    // Thaw embedded JIMG v1 VM image.
+    let img_slice = bytes[s_img.offset..(s_img.offset + s_img.length)]
+    let vm = match jolt.vm.image.thaw_vm(img_slice, opts.expected_fingerprint, opts.host_lookup) {
+        .Ok(v) => move v
+        .Err(msg) => return .Err(.VmImageError { detail: move msg })
+    }
+
+    // Restore persisted VmLoadState; mark pre-snapshot init events as already flushed
+    // so post-restore `--trace-init` emits only namespaces loaded after thaw.
+    validate_snapshot_kw_hints(vm, load_state.katamari_proto_kw_hints)?
+    let pre_restore_init_events = load_state.init_events.len()
+    load_state.flushed_init_events = pre_restore_init_events
+    vm.load_state = move load_state
+
+    // Rehydrate RuntimeHost internal type/proto handles and global hierarchy.
+    let rt = jolt.rt.core_natives.RuntimeHost.new()
+    match jolt.rt.core_natives.rehydrate_runtime_host(mut vm, mut rt) {
+        .Ok(()) => ()
+        .Err(msg) => return .Err(.RehydrateError { detail: move msg })
+    }
+    rt.gensym_counter = meta.gensym_counter
+
+    .Ok((move vm, move rt, move header, move meta, move hooks, move native_manifest, pre_restore_init_events))
+}
+
+priv fn thaw_app_snapshot_impl(
+    bytes: [u8],
+    opts: SnapshotThawOptions
+) -> Result<ThawedAppSnapshot, SnapshotError> {
+    let run_hooks = opts.run_restore_hooks
+    let (vm, rt, header, meta, hooks, native_manifest, pre_restore_init_events) =
+        thaw_core_before_hooks(bytes, opts)?
+
+    let executed: Vec<RestoreHookSpec> = []
+    if run_hooks {
+        for hook in hooks {
+            let callee = resolve_callable_hook(vm, hook)?
+            match jolt.rt.core_natives.call_with_host(mut vm, mut rt, callee, []) {
+                .Ok(_) => executed.push(clone_hook(hook))
+                .Err(exc) => {
+                    let msg = format_thrown_hook_error(vm, rt, exc)
+                    return .Err(.RestoreHookFailed {
+                        ns_name: hook.ns_name.clone()
+                        var_name: hook.var_name.clone()
+                        order: hook.order
+                        message: move msg
+                    })
+                }
+            }
+        }
+    }
+
+    .Ok(ThawedAppSnapshot {
+        vm: move vm
+        rt: move rt
+        header: move header
+        meta: move meta
+        executed_hooks: move executed
+        native_manifest: move native_manifest
+        pre_restore_init_events
+    })
+}
+
+pub fn cleanup_io_fds(mut rt: jolt.rt.core_natives.RuntimeHost) needs { std.sys.Fs } {
+    for i in 0u64..rt.jvm.fis_list.len() {
+        let raw = rt.jvm.fis_list[i].raw_fd
+        if raw >= 0i32 {
+            rt.jvm.deferred_close_fds.push(raw)
+            rt.jvm.fis_list[i].raw_fd = -1i32
+            rt.jvm.fis_list[i].fd_backed = false
+            rt.jvm.fis_list[i].closed = true
+        }
+    }
+    for i in 0u64..rt.jvm.fos_list.len() {
+        let raw = rt.jvm.fos_list[i].raw_fd
+        if raw >= 0i32 {
+            rt.jvm.deferred_close_fds.push(raw)
+            rt.jvm.fos_list[i].raw_fd = -1i32
+            rt.jvm.fos_list[i].fd_backed = false
+            rt.jvm.fos_list[i].closed = true
+        }
+    }
+    jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+}
+
+priv fn run_hook_io(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, bbp.host.sys.BbpHostSys } {
+    let prev_auto = vm.auto_advance_manual_clock
+    vm.auto_advance_manual_clock = true
+    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, args, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            if hid.to_u64() < vm2.host_fns.len() && vm2.host_fns[hid.to_u64()].name.starts_with("jolt.ffi/") {
+                jolt.rt.core_natives.res_to_step(jolt.rt.ffi.dispatch(mut vm2, mut rt, hid, args))
+            } else {
+                jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, args)
+            }
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, args)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    vm.auto_advance_manual_clock = prev_auto
+}
+
+priv fn call_hook_io(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    callee: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, bbp.host.sys.BbpHostSys } {
+    if rt.tramp_proto_id == jolt.vm.value.NO_ID {
+        return jolt.rt.core_natives.call_with_host(mut vm, mut rt, callee, [])
+    }
+    jolt.rt.core_natives.call_in_fiber(mut vm, mut rt, callee, [], false, run_hook_io)
+}
+
+priv fn thaw_app_snapshot_io_impl(
+    bytes: [u8],
+    opts: SnapshotThawOptions,
+    ffi_sizes: u64
+) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, bbp.host.sys.BbpHostSys } {
+    if ffi_sizes == 0u64 {
+        return .Err(.PolicyViolation {
+            detail: "IO snapshot thaw requires an initialized FFI registry handle"
+        })
+    }
+    let run_hooks = opts.run_restore_hooks
+    let (vm, rt, header, meta, hooks, native_manifest, pre_restore_init_events) =
+        thaw_core_before_hooks(bytes, opts)?
+    rt.ffi.sizes = ffi_sizes
+
+    let executed: Vec<RestoreHookSpec> = []
+    if run_hooks {
+        for hook in hooks {
+            let callee = match resolve_callable_hook(vm, hook) {
+                .Ok(c) => c
+                .Err(e) => {
+                    jolt.rt.ffi.release_owned(mut rt.ffi)
+                    cleanup_io_fds(mut rt)
+                    return .Err(move e)
+                }
+            }
+            match call_hook_io(mut vm, mut rt, callee) {
+                .Ok(_) => executed.push(clone_hook(hook))
+                .Err(exc) => {
+                    let msg = format_thrown_hook_error(vm, rt, exc)
+                    jolt.rt.ffi.release_owned(mut rt.ffi)
+                    cleanup_io_fds(mut rt)
+                    return .Err(.RestoreHookFailed {
+                        ns_name: hook.ns_name.clone()
+                        var_name: hook.var_name.clone()
+                        order: hook.order
+                        message: move msg
+                    })
+                }
+            }
+        }
+    }
+
+    .Ok(ThawedAppSnapshot {
+        vm: move vm
+        rt: move rt
+        header: move header
+        meta: move meta
+        executed_hooks: move executed
+        native_manifest: move native_manifest
+        pre_restore_init_events
+    })
+}
+
+// ============================================================================
+// Atomic File Write & File Read Implementations
+// ============================================================================
+
+priv fn write_app_snapshot_file_impl(
+    path: str,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    opts: SnapshotFreezeOptions
+) -> Result<u64, SnapshotError> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err(.IoError {
+            path: ""
+            kind_label: "Invalid"
+            detail: "snapshot output path must not be empty"
+        })
+    }
+
+    // Drain any deferred OS fds reclaimed by a preceding GC when gc_before_freeze is enabled.
+    if opts.gc_before_freeze {
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+    }
+
+    // Freeze & validate ALL snapshot bytes in memory BEFORE touching the filesystem,
+    // so live-resource rejections or policy errors never create or clobber any file.
+    let bytes = freeze_app_snapshot_core(mut vm, mut rt, opts, false)?
+
+    // Reject directory targets cleanly before creating any sibling temp file.
+    if path.ends_with("/") {
+        return .Err(.IoError {
+            path: path.clone()
+            kind_label: "IsDir"
+            detail: "snapshot target path ends with directory separator"
+        })
+    }
+    let exists_res: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        err => .Err(move err)
+    }
+    match move exists_res {
+        .Ok(true) => {
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.stat(path)?)
+            } catch {
+                err => .Err(move err)
+            }
+            match move st_res {
+                .Ok(st) => {
+                    if st.kind is .Dir {
+                        return .Err(.IoError {
+                            path: path.clone()
+                            kind_label: "IsDir"
+                            detail: "snapshot target path is a directory"
+                        })
+                    }
+                }
+                .Err(err) => {
+                    return .Err(.IoError {
+                        path: err.path.clone()
+                        kind_label: io_kind_label(err.kind)
+                        detail: "failed to stat snapshot target"
+                    })
+                }
+            }
+        }
+        .Ok(false) => ()
+        .Err(err) => {
+            return .Err(.IoError {
+                path: err.path.clone()
+                kind_label: io_kind_label(err.kind)
+                detail: "failed to inspect snapshot target path"
+            })
+        }
+    }
+
+    // Atomic sibling temp file (O_EXCL) + close linear Fd + rename + unlink-on-error.
+    let n = bytes.len()
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        err => {
+            return .Err(.IoError {
+                path: err.path.clone()
+                kind_label: io_kind_label(err.kind)
+                detail: "atomic snapshot write failed"
+            })
+        }
+    }
+    .Ok(n)
+}
+
+priv fn read_app_snapshot_file_impl(
+    path: str,
+    opts: SnapshotThawOptions
+) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        err => {
+            return .Err(.IoError {
+                path: err.path.clone()
+                kind_label: io_kind_label(err.kind)
+                detail: "failed to read snapshot file"
+            })
+        }
+    }
+    thaw_app_snapshot_impl(bytes.view_of(), opts)
+}
+
+priv fn read_app_snapshot_file_io_impl(
+    path: str,
+    opts: SnapshotThawOptions,
+    ffi_sizes: u64
+) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, bbp.host.sys.BbpHostSys } {
+    let bytes = std.sys.Fs.read(path) catch {
+        err => {
+            return .Err(.IoError {
+                path: err.path.clone()
+                kind_label: io_kind_label(err.kind)
+                detail: "failed to read snapshot file"
+            })
+        }
+    }
+    thaw_app_snapshot_io_impl(bytes.view_of(), opts, ffi_sizes)
+}
+
+// ============================================================================
+// Production Public API (wired by `jolt_cli.blood`)
+// ============================================================================
+
+pub fn format_reject_reason(reason: SnapshotRejectReason) -> str {
+    format_reject_reason_impl(reason)
+}
+
+pub fn format_snapshot_error(err: SnapshotError) -> str {
+    format_snapshot_error_impl(err)
+}
+
+pub fn is_stale_or_version_error(err: SnapshotError) -> bool {
+    is_stale_or_version_error_impl(err)
+}
+
+pub fn check_snapshot_saveable(
+    vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost
+) -> Result<(), Vec<SnapshotRejectReason>> {
+    check_snapshot_saveable_impl(vm, rt)
+}
+
+pub fn write_app_snapshot_file(
+    path: str,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    opts: SnapshotFreezeOptions
+) -> Result<u64, SnapshotError> needs { std.sys.Fs } {
+    write_app_snapshot_file_impl(path, mut vm, mut rt, opts)
+}
+
+pub fn read_app_snapshot_file_io(
+    path: str,
+    opts: SnapshotThawOptions,
+    ffi_sizes: u64
+) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, bbp.host.sys.BbpHostSys } {
+    read_app_snapshot_file_io_impl(path, opts, ffi_sizes)
+}

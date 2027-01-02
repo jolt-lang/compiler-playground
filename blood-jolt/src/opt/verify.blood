@@ -30,7 +30,7 @@ priv fn has_non_node_operands(op: jolt.opt.ir.Opcode) -> bool {
     match op {
         .BlockParam
         | .ConstJVal | .ConstI64 | .ConstF64 | .ConstF32 | .ConstBool
-        | .EntryReg | .EntryVarRoot | .EntryRecordField | .EntryArrayPtr | .EntryArrayLen
+        | .EntryReg | .EntryVarRoot | .EntryRecordField | .EntryArrayPtr | .EntryArrayLen | .EntryCollectionVal
         | .GetVar | .GetVarIc | .GetUpval
         | .StepPoll | .Jump | .Deopt | .BailUnsupported => true
         _ => false
@@ -276,6 +276,85 @@ priv fn note_ptr_use(val_id: u32, node_to_ptr: [u32], mut use_acc: Vec<u64>) {
     }
 }
 
+priv fn note_vclosure_ptr_uses(
+    g: jolt.opt.ir.Graph,
+    start: u64,
+    cnt: u64,
+    node_to_ptr: [u32],
+    mut use_acc: Vec<u64>,
+    depth: u32
+) {
+    if depth > 16u32 || start + 3u64 + cnt > g.operands.len() {
+        return
+    }
+    for k in 0u64..cnt {
+        let entry = g.operands[start + 3u64 + k]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 <= g.operands.len() {
+                let child_cnt = g.operands[child_sp + 2u64].to_u64()
+                note_vclosure_ptr_uses(g, child_sp, child_cnt, node_to_ptr, mut use_acc, depth + 1u32)
+            }
+        } else {
+            note_ptr_use(entry, node_to_ptr, mut use_acc)
+        }
+    }
+}
+
+priv fn verify_vclosure_rec(
+    g: jolt.opt.ir.Graph,
+    sidx: u32,
+    id: u32,
+    bi: u32,
+    ni_pos: u32,
+    start: u64,
+    cnt: u64,
+    nn: u64,
+    node_block: [u32],
+    node_pos: [u32],
+    idom: [u32],
+    depth: u32
+) -> Result<(), str> {
+    if depth > 16u32 {
+        return .Err("verify_graph: snapshot $sidx VirtualClosure nesting depth exceeded")
+    }
+    if start + 3u64 + cnt > g.operands.len() {
+        return .Err("verify_graph: snapshot $sidx VirtualClosure operand span [$start..+3+$cnt] out of bounds (${g.operands.len()})")
+    }
+    if g.operands[start + 1u64] == 0u32 {
+        return .Err("verify_graph: snapshot $sidx VirtualClosure has zero identity_key")
+    }
+    if g.operands[start + 2u64].to_u64() != cnt {
+        return .Err("verify_graph: snapshot $sidx VirtualClosure cap_count header mismatch")
+    }
+    for k in 0u64..cnt {
+        let entry = g.operands[start + 3u64 + k]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 > g.operands.len() {
+                return .Err("verify_graph: snapshot $sidx nested VirtualClosure span $child_sp out of bounds")
+            }
+            let child_cnt = g.operands[child_sp + 2u64].to_u64()
+            verify_vclosure_rec(g, sidx, id, bi, ni_pos, child_sp, child_cnt, nn, node_block, node_pos, idom, depth + 1u32)?
+        } else {
+            if entry.to_u64() >= nn {
+                return .Err("verify_graph: snapshot $sidx VirtualClosure cap v$entry out of bounds")
+            }
+            let vn = g.nodes[entry.to_u64()]
+            if (vn.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                return .Err("verify_graph: snapshot $sidx VirtualClosure references dead value v$entry")
+            }
+            if is_raw_ptr_rep(vn.rep) {
+                return .Err("verify_graph: snapshot $sidx VirtualClosure references raw ptr v$entry")
+            }
+            if !def_dominates_use(entry, bi, ni_pos, node_block, node_pos, idom) {
+                return .Err("verify_graph: snapshot $sidx VirtualClosure cap v$entry does not dominate v$id in b$bi")
+            }
+        }
+    }
+    .Ok(())
+}
+
 priv fn note_recovery_ptr_uses(
     g: jolt.opt.ir.Graph,
     re: jolt.opt.ir.RecoveryEntry,
@@ -284,7 +363,7 @@ priv fn note_recovery_ptr_uses(
 ) {
     if re.kind is .NodeVal {
         note_ptr_use(re.value_id, node_to_ptr, mut use_acc)
-    } else if re.kind is .VirtualVec3 {
+    } else if re.kind.has_flat_operands() {
         let start = re.value_id.to_u64()
         for k in 0u64..re.aux.to_u64() {
             if start + k < g.operands.len() {
@@ -298,6 +377,8 @@ priv fn note_recovery_ptr_uses(
                 note_ptr_use(g.operands[start + 1u64 + k], node_to_ptr, mut use_acc)
             }
         }
+    } else if re.kind is .VirtualClosure {
+        note_vclosure_ptr_uses(g, re.value_id.to_u64(), re.aux.to_u64(), node_to_ptr, mut use_acc, 0u32)
     }
 }
 
@@ -661,26 +742,44 @@ pub fn verify_graph(g: jolt.opt.ir.Graph) -> Result<(), str> {
                         if !def_dominates_use(vid, bi, ni.to_u32(), node_block, node_pos, idom) {
                             return .Err("verify_graph: snapshot $sidx value v$vid does not dominate v$id in b$bi")
                         }
-                    } else if re.kind is .VirtualVec3 {
+                    } else if re.kind.has_flat_operands() {
                         let start = re.value_id.to_u64()
                         let cnt = re.aux.to_u64()
+                        if re.kind is .VirtualMap && !jolt.opt.ir.valid_virtual_map_count(cnt) {
+                            return .Err("verify_graph: snapshot $sidx invalid VirtualMap operand count $cnt")
+                        }
                         if start + cnt > g.operands.len() {
-                            return .Err("verify_graph: snapshot $sidx VirtualVec3 operand span [$start..+$cnt] out of bounds (${g.operands.len()})")
+                            return .Err("verify_graph: snapshot $sidx ${re.kind} operand span [$start..+$cnt] out of bounds (${g.operands.len()})")
                         }
                         for k in 0u64..cnt {
                             let vid = g.operands[start + k]
                             if vid.to_u64() >= nn {
-                                return .Err("verify_graph: snapshot $sidx VirtualVec3 elem v$vid out of bounds")
+                                return .Err("verify_graph: snapshot $sidx ${re.kind} elem v$vid out of bounds")
                             }
                             let vn = g.nodes[vid.to_u64()]
                             if (vn.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
-                                return .Err("verify_graph: snapshot $sidx VirtualVec3 references dead value v$vid")
+                                return .Err("verify_graph: snapshot $sidx ${re.kind} references dead value v$vid")
                             }
                             if is_raw_ptr_rep(vn.rep) {
-                                return .Err("verify_graph: snapshot $sidx VirtualVec3 references raw ptr v$vid")
+                                return .Err("verify_graph: snapshot $sidx ${re.kind} references raw ptr v$vid")
+                            }
+                            if re.kind is .VirtualMap && k % 2u64 == 0u64 {
+                                if !(vn.op is .ConstJVal) || !(vn.rep is .JVal) || vn.aux.to_u64() >= g.constants.len() {
+                                    return .Err("verify_graph: snapshot $sidx VirtualMap key v$vid must be constant")
+                                }
+                                let key = jolt.vm.value.JVal { word: g.constants[vn.aux.to_u64()] }
+                                if !key.is_keyword() {
+                                    return .Err("verify_graph: snapshot $sidx VirtualMap key v$vid must be a keyword")
+                                }
+                                for j in 0u64..(k / 2u64) {
+                                    let prev = g.nodes[g.operands[start + 2u64 * j].to_u64()]
+                                    if g.constants[prev.aux.to_u64()] == key.word {
+                                        return .Err("verify_graph: snapshot $sidx duplicate VirtualMap key v$vid")
+                                    }
+                                }
                             }
                             if !def_dominates_use(vid, bi, ni.to_u32(), node_block, node_pos, idom) {
-                                return .Err("verify_graph: snapshot $sidx VirtualVec3 elem v$vid does not dominate v$id in b$bi")
+                                return .Err("verify_graph: snapshot $sidx ${re.kind} elem v$vid does not dominate v$id in b$bi")
                             }
                         }
                     } else if re.kind is .VirtualRecord {
@@ -705,6 +804,21 @@ pub fn verify_graph(g: jolt.opt.ir.Graph) -> Result<(), str> {
                                 return .Err("verify_graph: snapshot $sidx VirtualRecord field v$vid does not dominate v$id in b$bi")
                             }
                         }
+                    } else if re.kind is .VirtualClosure {
+                        verify_vclosure_rec(
+                            g,
+                            sidx,
+                            id,
+                            bi,
+                            ni.to_u32(),
+                            re.value_id.to_u64(),
+                            re.aux.to_u64(),
+                            nn,
+                            node_block,
+                            node_pos,
+                            idom,
+                            0u32
+                        )?
                     }
                 }
             }
@@ -765,6 +879,55 @@ pub fn verify_graph(g: jolt.opt.ir.Graph) -> Result<(), str> {
                 }
                 if !def_dominates_use(arg_id, bi, last_live_pos, node_block, node_pos, idom) {
                     return .Err("verify_graph: edge b$bi -> b${e.target} arg v$arg_id does not dominate edge")
+                }
+            }
+        }
+    }
+
+    // Validate CallSiteSig annotations for internal unboxed CallDirectNative sites.
+    for si in 0u64..g.call_site_sigs.len() {
+        let cs = g.call_site_sigs[si]
+        if cs.node_id.to_u64() >= nn {
+            return .Err("verify_graph: call_site_sigs[$si] node v${cs.node_id} out of bounds ($nn)")
+        }
+        let cn = g.nodes[cs.node_id.to_u64()]
+        if (cn.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 || !(cn.op is .CallDirectNative) {
+            return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} is not a live CallDirectNative")
+        }
+        if !jolt.opt.ir.sig_is_valid_for_abi(cs.sig_bits) {
+            return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} has invalid ABI signature")
+        }
+        let ret_rep = jolt.opt.ir.sig_ret_rep(cs.sig_bits)
+        if cn.rep != ret_rep {
+            return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} return rep mismatch")
+        }
+        let sig_ac = jolt.opt.ir.sig_argc(cs.sig_bits).to_u64()
+        if (cn.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+            if cn.b.to_u64() != sig_ac {
+                return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} argc mismatch (${cn.b} != $sig_ac)")
+            }
+            for k in 0u64..sig_ac {
+                let arg_nid = g.operands[cn.a.to_u64() + k]
+                let want_r = jolt.opt.ir.sig_arg_rep(cs.sig_bits, k)
+                if g.nodes[arg_nid.to_u64()].rep != want_r {
+                    return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} arg $k rep mismatch")
+                }
+            }
+        } else {
+            let actual_ac: u64 = (if cn.a != no_id { 1u64 } else { 0u64 }) + (if cn.b != no_id { 1u64 } else { 0u64 })
+            if actual_ac != sig_ac {
+                return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} argc mismatch ($actual_ac != $sig_ac)")
+            }
+            let arg_i: u64 = 0u64
+            if cn.a != no_id {
+                if g.nodes[cn.a.to_u64()].rep != jolt.opt.ir.sig_arg_rep(cs.sig_bits, arg_i) {
+                    return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} arg 0 rep mismatch")
+                }
+                arg_i += 1u64
+            }
+            if cn.b != no_id {
+                if g.nodes[cn.b.to_u64()].rep != jolt.opt.ir.sig_arg_rep(cs.sig_bits, arg_i) {
+                    return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} arg $arg_i rep mismatch")
                 }
             }
         }

@@ -125,7 +125,7 @@
                   [new-body new-model new-exp]
                   (if (not= e1 prev-exp)
                     [cand1 m1 e1]
-                    (let [cand2 (wrap-body-delta rng old-body)
+                    (let [cand2 (assoc (wrap-body-delta rng old-body) :via-add? (contains? (:segments profile) :A))
                           m2 (assoc-in model [:fns ref :arities 0 :body] cand2)]
                       [cand2 m2 (eval-inputs oracle-expected m2 inputs)]))
                   rc (make-rc (java.util.Random. (+ watch-seed (* 7919 (inc step-idx)) kidx)) ns alias new-model profile)
@@ -160,7 +160,8 @@
                               (assoc-in [:fns h-ref] {:arities [{:params ["__wx"]
                                                                  :body {:op :add :xs [{:op :local :name "__wx"} {:op :lit :v delta}]}}]})
                               (assoc-in [:fns ref :arities 0 :body]
-                                        {:op :add :xs [{:op :call :fn h-ref :args [{:op :local :name param}]} old-body]}))
+                                        {:op :add :via-add? (contains? (:segments profile) :A)
+                                         :xs [{:op :call :fn h-ref :args [{:op :local :name param}]} old-body]}))
                   rc2 (make-rc (java.util.Random. (+ watch-seed (* 104729 (inc step-idx)) kidx)) ns alias h-model profile)
                   new-k-form (pretty (fn-form rc2 fn-name
                                               [{:params [param]

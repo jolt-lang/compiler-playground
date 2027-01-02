@@ -8,6 +8,7 @@ namespace jolt.opt.module
 @derive(Copy, Eq, Show)
 pub enum CoreOp {
     None
+    Get
     Aget
     Aset
     Alength
@@ -39,10 +40,9 @@ pub enum CoreOp {
     RecordGet
 }
 
+@derive(Copy)
 pub struct VarInfo {
     pub var_id: u32
-    pub ns_name: str
-    pub sym_name: str
     pub root: jolt.vm.value.JVal
     pub root_version: u64
     pub is_dynamic: bool
@@ -69,15 +69,17 @@ pub struct ModuleIndex {
     pub core_hids: Map<u32, CoreOp>
     pub core_var_ids: Map<u32, CoreOp>
     pub proto_wrappers: Map<u32, ProtocolMethodInfo>
+    pub proto_wrappers_by_sub_pid: Map<u32, ProtocolMethodInfo>
     pub proto_param_hints: Map<u64, Vec<jolt.opt.ir.TypeTag>>
+    pub proto_kw_hints: Map<u32, Vec<jolt.vm.load_state.EntryKwHint>>
     pub type_fields: Vec<Vec<u32>>
     pub type_mutables: Vec<Vec<bool>>
     pub type_is_record: Vec<bool>
-    pub user_proto_ids: Vec<u32>
 }
 
 priv fn match_core_op_name(name: str) -> CoreOp {
     match name {
+        "get" => .Get
         "aget" => .Aget
         "aset" => .Aset
         "alength" => .Alength
@@ -109,8 +111,13 @@ priv fn match_core_op_name(name: str) -> CoreOp {
     }
 }
 
+pub fn has_core_lowering(ns_name: str, name: str) -> bool {
+    ns_name == "clojure.core" && !(match_core_op_name(name) is .None)
+}
+
 priv fn match_core_host_name(name: str) -> CoreOp {
     match name {
+        "clojure.core/get" | "__st/get" => .Get
         "clojure.core/aget" | "__core/aget" => .Aget
         "clojure.core/aset" | "__core/aset" => .Aset
         "clojure.core/alength" | "__core/alength" => .Alength
@@ -144,35 +151,32 @@ priv fn match_core_host_name(name: str) -> CoreOp {
     }
 }
 
-priv fn is_bare_kw_named(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
-    if !v.is_keyword() { return false }
-    let id = v.as_keyword_id().to_u64()
-    if id >= heap.intern.keywords.entries.len() { return false }
-    let kw = heap.intern.keywords.entries[id]
-    kw.ns.is_none() && kw.name == target
+// Look up the four bare metadata keys once per snapshot. An absent
+// keyword cannot occur in the metadata of a live Var in this VM.
+priv fn meta_key(heap: jolt.vm.heap.Heap, name: str) -> jolt.vm.value.JVal {
+    if heap.intern.keywords.bare_index.get_view(name) is .Some(kid) {
+        return jolt.vm.value.JVal.keyword_id(kid)
+    }
+    jolt.vm.value.JVal.nil()
 }
 
-priv fn meta_has_truthy_kw(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal, target: str) -> bool {
-    if !meta.is_obj() { return false }
+priv fn meta_value(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if key.is_nil() || !meta.is_obj() { return jolt.vm.value.JVal.nil() }
     let oid = meta.as_obj_id().to_u64()
-    if oid >= heap.objs.len() || !heap.objs[oid].alive { return false }
+    if oid >= heap.objs.len() || !heap.objs[oid].alive { return jolt.vm.value.JVal.nil() }
     if heap.objs[oid].obj is .ArrayMap { off, len, .. } {
         for i in 0..len.to_u64() {
             let slot = off.to_u64() + i * 2u64
-            let k = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
-            if is_bare_kw_named(heap, k, target) {
-                let v = jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) }
-                return jolt.vm.value.is_truthy(v)
+            if heap.pair_slab.get(slot) == key.word {
+                return jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) }
             }
         }
-        return false
+        return jolt.vm.value.JVal.nil()
     }
     for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
-        if is_bare_kw_named(heap, pair.0, target) {
-            return jolt.vm.value.is_truthy(pair.1)
-        }
+        if pair.0 == key { return pair.1 }
     }
-    false
+    jolt.vm.value.JVal.nil()
 }
 
 pub fn is_builtin_impls_empty(vm: jolt.vm.eval.Vm, builtin_atom_oid: u32) -> bool {
@@ -200,11 +204,10 @@ pub fn is_builtin_impls_empty(vm: jolt.vm.eval.Vm, builtin_atom_oid: u32) -> boo
 }
 
 priv fn inspect_proto_wrapper(vm: jolt.vm.eval.Vm, proto: jolt.vm.bytecode.FnProto) -> Option<ProtocolMethodInfo> {
-    if proto.consts.len() < 3 { return .None }
+    if !jolt.vm.protocol.may_be_wrapper(proto) { return .None }
     let proto_map = proto.consts[0]
     let mname_v = proto.consts[1]
     let bi_atom_v = proto.consts[2]
-    if !proto_map.is_obj() || !mname_v.is_string() || !bi_atom_v.is_obj() { return .None }
     let atom_oid = bi_atom_v.as_obj_id()
     let au = atom_oid.to_u64()
     if au >= vm.heap.objs.len() || !vm.heap.objs[au].alive { return .None }
@@ -281,74 +284,25 @@ priv fn param_hint_key(proto_id: u32, param_count: u16) -> u64 {
 }
 
 priv fn tag_val_to_array_hint(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.opt.ir.TypeTag {
-    if jolt.comp.form.symbol_name(heap, v) is .Some(s) {
-        if s == "doubles" || s == "[D" { return .ArrayDouble }
-        if s == "floats" || s == "[F" { return .ArrayFloat }
-        if s == "longs" || s == "[J" { return .ArrayLong }
-        if s == "ints" || s == "[I" { return .ArrayInt }
+    let s: view str = if jolt.comp.form.symbol_spelling_id(heap, v) is .Some(id) {
+        heap.intern.sym_spellings.entries[id.to_u64()].name
     } else if v.is_string() {
-        let s: view str = jolt.vm.intern.get_str_view(heap.intern.strings, v.as_string_id())
-        if s == "doubles" || s == "[D" { return .ArrayDouble }
-        if s == "floats" || s == "[F" { return .ArrayFloat }
-        if s == "longs" || s == "[J" { return .ArrayLong }
-        if s == "ints" || s == "[I" { return .ArrayInt }
-    }
+        jolt.vm.intern.get_str_view(heap.intern.strings, v.as_string_id())
+    } else { return .Any }
+    if s == "doubles" || s == "[D" { return .ArrayDouble }
+    if s == "floats" || s == "[F" { return .ArrayFloat }
+    if s == "longs" || s == "[J" { return .ArrayLong }
+    if s == "ints" || s == "[I" { return .ArrayInt }
+    if s == "shorts" || s == "[S" { return .ArrayShort }
+    if s == "bytes" || s == "[B" { return .ArrayByte }
     .Any
 }
 
-priv fn meta_tag_value(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
-    if !meta.is_obj() { return jolt.vm.value.JVal.nil() }
-    let oid = meta.as_obj_id().to_u64()
-    if oid >= heap.objs.len() || !heap.objs[oid].alive { return jolt.vm.value.JVal.nil() }
-    if heap.objs[oid].obj is .ArrayMap { off, len, .. } {
-        for i in 0..len.to_u64() {
-            let slot = off.to_u64() + i * 2u64
-            let k = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
-            if is_bare_kw_named(heap, k, "tag") {
-                return jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) }
-            }
-        }
-        return jolt.vm.value.JVal.nil()
-    }
-    for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
-        if is_bare_kw_named(heap, pair.0, "tag") {
-            return pair.1
-        }
-    }
-    jolt.vm.value.JVal.nil()
-}
-
-priv fn meta_arglists_value(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
-    if !meta.is_obj() { return jolt.vm.value.JVal.nil() }
-    let oid = meta.as_obj_id().to_u64()
-    if oid >= heap.objs.len() || !heap.objs[oid].alive { return jolt.vm.value.JVal.nil() }
-    if heap.objs[oid].obj is .ArrayMap { off, len, .. } {
-        for i in 0..len.to_u64() {
-            let slot = off.to_u64() + i * 2u64
-            let k = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
-            if is_bare_kw_named(heap, k, "arglists") {
-                return jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) }
-            }
-        }
-        return jolt.vm.value.JVal.nil()
-    }
-    for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
-        if is_bare_kw_named(heap, pair.0, "arglists") {
-            return pair.1
-        }
-    }
-    jolt.vm.value.JVal.nil()
-}
-
-priv fn is_amp_sym(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
-    if jolt.comp.form.symbol_name(heap, v) is .Some(s) {
-        return s == "&"
-    }
-    false
-}
-
-priv fn extract_param_hints_from_var(vm: jolt.vm.eval.Vm, root: jolt.vm.value.JVal, meta: jolt.vm.value.JVal, mut out: Map<u64, Vec<jolt.opt.ir.TypeTag>>) {
-    if !root.is_obj() || meta.is_nil() { return }
+priv fn extract_param_hints_from_var(vm: jolt.vm.eval.Vm, root: jolt.vm.value.JVal,
+    meta: jolt.vm.value.JVal, args_key: jolt.vm.value.JVal, tag_key: jolt.vm.value.JVal,
+    mut out: Map<u64, Vec<jolt.opt.ir.TypeTag>>
+) {
+    if !root.is_obj() || meta.is_nil() || args_key.is_nil() || tag_key.is_nil() { return }
     let roid = root.as_obj_id().to_u64()
     if roid >= vm.heap.objs.len() || !vm.heap.objs[roid].alive { return }
     let proto_id = match vm.heap.objs[roid].obj {
@@ -358,29 +312,34 @@ priv fn extract_param_hints_from_var(vm: jolt.vm.eval.Vm, root: jolt.vm.value.JV
         }
         _ => return
     }
-    let arglists = meta_arglists_value(vm.heap, meta)
+    let arglists = meta_value(vm.heap, meta, args_key)
     if arglists.is_nil() || !arglists.is_obj() { return }
     let items = jolt.comp.form.seq_items(vm.heap, arglists)
     for ai in 0..items.len() {
         let pv = items[ai]
         if !jolt.comp.form.is_vector(vm.heap, pv) { continue }
-        let syms = jolt.comp.form.seq_items(vm.heap, pv)
-        let variadic = false
-        let has_hint = false
-        let hints: Vec<jolt.opt.ir.TypeTag> = Vec.with_capacity(syms.len())
-        for si in 0..syms.len() {
-            let sym = syms[si]
-            if is_amp_sym(vm.heap, sym) {
-                variadic = true
+        let n = jolt.vm.ops.vec_count(vm.heap, pv)
+        let hints: Vec<jolt.opt.ir.TypeTag> = []
+        for si in 0..n {
+            let sym = jolt.vm.ops.chunked_seq_nth(vm.heap, pv, si)
+            let tv = meta_value(vm.heap, jolt.vm.ops.coll_meta(vm.heap, sym), tag_key)
+            if tv.is_nil() { continue }
+            let ht = tag_val_to_array_hint(vm.heap, tv)
+            if ht is .Any { continue }
+            if hints.is_empty() { hints = Vec.filled(n.to_u64(), jolt.opt.ir.TypeTag.Any) }
+            hints[si.to_u64()] = ht
+        }
+        if hints.is_empty() { continue }
+        // A variadic signature cannot supply array hints. Only inspect
+        // spellings on the rare path that actually found a usable tag.
+        for si in 0..n {
+            let sym = jolt.vm.ops.chunked_seq_nth(vm.heap, pv, si)
+            if jolt.comp.form.symbol_spelling_id(vm.heap, sym) is .Some(id)
+                && vm.heap.intern.sym_spellings.entries[id.to_u64()].name == "&" {
                 break
             }
-            let tv = meta_tag_value(vm.heap, jolt.vm.ops.coll_meta(vm.heap, sym))
-            let ht = tag_val_to_array_hint(vm.heap, tv)
-            if !(ht is .Any) { has_hint = true }
-            hints.push(ht)
-        }
-        if !variadic && has_hint {
-            out.insert(param_hint_key(proto_id, syms.len().to_u16()), move hints)
+        } else {
+            out.insert(param_hint_key(proto_id, n.to_u16()), move hints)
         }
     }
 }
@@ -392,19 +351,29 @@ pub fn ModuleIndex.build(vm: jolt.vm.eval.Vm) -> ModuleIndex {
     let proto_param_hints: Map<u64, Vec<jolt.opt.ir.TypeTag>> = Map.new()
     let unbound_word = jolt.vm.value.JVal.unbound().word
 
+    // Host identities are independent of the current roots of core Vars.
+    for hname in vm.host_fn_by_name.keys_view() {
+        let cop = match_core_host_name(hname)
+        if !(cop is .None) && vm.host_fn_by_name.get_view(hname) is .Some(hid) {
+            core_hids.insert(hid, cop)
+        }
+    }
+
+    let dyn_key = meta_key(vm.heap, "dynamic")
+    let redef_key = meta_key(vm.heap, "redef")
+    let args_key = meta_key(vm.heap, "arglists")
+    let tag_key = meta_key(vm.heap, "tag")
     for i in 0..vm.env.vars.len() {
         let cell = vm.env.vars[i]
-        let is_dyn = cell.is_dynamic || meta_has_truthy_kw(vm.heap, cell.meta, "dynamic")
-        let is_redef = meta_has_truthy_kw(vm.heap, cell.meta, "redef")
+        let is_dyn = cell.is_dynamic || jolt.vm.value.is_truthy(meta_value(vm.heap, cell.meta, dyn_key))
+        let is_redef = jolt.vm.value.is_truthy(meta_value(vm.heap, cell.meta, redef_key))
         let has_root = cell.is_bound && cell.root.word != unbound_word
         let direct = !is_dyn && !is_redef && !cell.ever_bound && has_root
         if has_root {
-            extract_param_hints_from_var(vm, cell.root, cell.meta, mut proto_param_hints)
+            extract_param_hints_from_var(vm, cell.root, cell.meta, args_key, tag_key, mut proto_param_hints)
         }
         vars.push(VarInfo {
             var_id: cell.id
-            ns_name: cell.ns_name.clone()
-            sym_name: cell.name.clone()
             root: cell.root
             root_version: cell.root_version
             is_dynamic: is_dyn
@@ -412,34 +381,26 @@ pub fn ModuleIndex.build(vm: jolt.vm.eval.Vm) -> ModuleIndex {
             ever_bound: cell.ever_bound
             direct_linkable: direct
         })
-        if cell.ns_name == "clojure.core" {
+        // with-redefs can replace a core Var before a hot compilation. Only
+        // the registered implementation has the original intrinsic semantics.
+        if cell.ns_name == "clojure.core" && cell.root.is_host_fn() {
             let cop = match_core_op_name(cell.name)
-            if !(cop is .None) {
+            if !(cop is .None) && core_hids.get_cloned(cell.root.as_host_fn_id()) == .Some(cop) {
                 core_var_ids.insert(cell.id, cop)
-                if cell.root.is_host_fn() {
-                    core_hids.insert(cell.root.as_host_fn_id(), cop)
-                }
-            }
-        }
-    }
-
-    for hname in vm.host_fn_by_name.keys_view() {
-        let cop = match_core_host_name(hname)
-        if !(cop is .None) {
-            if vm.host_fn_by_name.get_view(hname) is .Some(hid) {
-                core_hids.insert(hid, cop)
             }
         }
     }
 
     let proto_wrappers: Map<u32, ProtocolMethodInfo> = Map.new()
-    let user_proto_ids: Vec<u32> = []
-    for pi in 0..vm.protos.len() {
+    let proto_wrappers_by_sub_pid: Map<u32, ProtocolMethodInfo> = Map.new()
+    let prefix = jolt.vm.gc.indexed_prefix(vm.proto_roots, vm.protos.len())
+    let indexed = if prefix == 0 { 0 } else { vm.proto_roots.wrapper_candidates.len() }
+    for i in 0..(indexed + vm.protos.len() - prefix) {
+        let pi = if i < indexed { vm.proto_roots.wrapper_candidates[i].to_u64() } else { prefix + i - indexed }
         let proto = vm.protos[pi]
         if inspect_proto_wrapper(vm, proto) is .Some(info) {
             proto_wrappers.insert(proto.id, info)
-        } else if proto.id > jolt.vm.eval.SHARED_THUNK_PROTO_ID {
-            user_proto_ids.push(proto.id)
+            proto_wrappers_by_sub_pid.insert(info.proto_id_obj, info)
         }
     }
 
@@ -466,12 +427,62 @@ pub fn ModuleIndex.build(vm: jolt.vm.eval.Vm) -> ModuleIndex {
         core_hids: move core_hids
         core_var_ids: move core_var_ids
         proto_wrappers: move proto_wrappers
+        proto_wrappers_by_sub_pid: move proto_wrappers_by_sub_pid
         proto_param_hints: move proto_param_hints
+        proto_kw_hints: live_kw_hints(vm)
         type_fields: move type_fields
         type_mutables: move type_mutables
         type_is_record: move type_is_record
-        user_proto_ids: move user_proto_ids
     }
+}
+
+// Source analysis can observe arguments to variadic functions. Guard slots
+// are defined only for a single fixed arity, including when saving an image.
+priv fn publish_kw_hints(
+    vm: jolt.vm.eval.Vm,
+    pid: u32,
+    hints: [jolt.vm.load_state.EntryKwHint],
+    mut out: Map<u32, Vec<jolt.vm.load_state.EntryKwHint>>
+) {
+    if hints.is_empty() || pid.to_u64() >= vm.protos.len() { return }
+    let p = vm.protos[pid.to_u64()]
+    if p.arities.len() != 1 || p.arities[0].is_variadic { return }
+    let valid: Vec<jolt.vm.load_state.EntryKwHint> = Vec.with_capacity(hints.len())
+    for h in hints {
+        if h.param_idx < p.arities[0].param_count && h.kw_id.to_u64() < vm.heap.intern.keywords.entries.len() {
+            valid.push(h)
+        }
+    }
+    if !valid.is_empty() { out.insert(pid, move valid) }
+}
+
+// Tier 2, JBC and JAPP all use the same prototype identities. Generated
+// implementations and restored code never consult a mutable source name.
+pub fn live_kw_hints(vm: jolt.vm.eval.Vm) -> Map<u32, Vec<jolt.vm.load_state.EntryKwHint>> {
+    let out: Map<u32, Vec<jolt.vm.load_state.EntryKwHint>> = Map.new()
+    for pid in vm.load_state.katamari_proto_kw_hints.keys_view() {
+        let .Some(hints) = vm.load_state.katamari_proto_kw_hints.get_view(pid) else { continue }
+        publish_kw_hints(vm, pid, hints.view_of(), mut out)
+    }
+    if vm.load_state.katamari_entry_kw_facts.is_empty() { return move out }
+    let dyn_key = meta_key(vm.heap, "dynamic")
+    let redef_key = meta_key(vm.heap, "redef")
+    for fq in vm.load_state.katamari_entry_kw_facts.keys_view() {
+        let .Some(source) = vm.load_state.katamari_fn_sources.get_view(fq) else { continue }
+        let .Some(pos) = jolt.vm.intern.qualifier_end(fq) else { continue }
+        let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, fq[0..pos], fq[(pos + 1)..fq.len()]) else { continue }
+        let v = vm.env.vars[vid.to_u64()]
+        // alter-var-root can replace a closure without compiling another defn.
+        if v.root_version != source.root_version || !v.is_bound || v.is_dynamic || v.ever_bound ||
+            jolt.vm.value.is_truthy(meta_value(vm.heap, v.meta, dyn_key)) ||
+            jolt.vm.value.is_truthy(meta_value(vm.heap, v.meta, redef_key)) { continue }
+        if closure_proto_if_no_upvals(vm, v.root) is .Some(pid) && !out.contains(pid) {
+            let .Some(raw) = vm.load_state.katamari_entry_kw_facts.get_view(fq) else { continue }
+            let hints = jolt.vm.load_state.resolve_entry_kw_hints(vm.heap.intern.keywords, raw.view_of())
+            publish_kw_hints(vm, pid, hints.view_of(), mut out)
+        }
+    }
+    move out
 }
 
 pub fn lookup_param_hints(m: ModuleIndex, proto_id: u32, param_count: u16) -> Option<Vec<jolt.opt.ir.TypeTag>> {
@@ -486,20 +497,30 @@ pub fn lookup_param_hints(m: ModuleIndex, proto_id: u32, param_count: u16) -> Op
     .None
 }
 
-pub fn lookup_var(m: ModuleIndex, vid: u32) -> Option<VarInfo> {
-    let u = vid.to_u64()
-    if m.vars.get_view(u) is .Some(v) {
-        return .Some(VarInfo {
-            var_id: v.var_id
-            ns_name: v.ns_name.clone()
-            sym_name: v.sym_name.clone()
-            root: v.root
-            root_version: v.root_version
-            is_dynamic: v.is_dynamic
-            is_redef: v.is_redef
-            ever_bound: v.ever_bound
-            direct_linkable: v.direct_linkable
-        })
+pub fn lookup_var(m: ModuleIndex, vid: u32) -> Option<view VarInfo> {
+    m.vars.get_view(vid.to_u64())
+}
+
+pub fn lookup_var_by_name(vm: jolt.vm.eval.Vm, ns_name: str, sym_name: str) -> Option<u32> {
+    jolt.vm.var_ns.find_var(vm.env, ns_name, sym_name)
+}
+
+pub fn lookup_host_id_by_name(vm: jolt.vm.eval.Vm, host_name: str) -> Option<u32> {
+    if vm.host_fn_by_name.get_view(host_name) is .Some(hid) {
+        .Some(hid)
+    } else {
+        .None
+    }
+}
+
+pub fn closure_proto_if_no_upvals(vm: jolt.vm.eval.Vm, val: jolt.vm.value.JVal) -> Option<u32> {
+    if !val.is_obj() { return .None }
+    let u = val.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+    if vm.heap.objs[u].obj is .Closure { proto_id, upvalues, .. } {
+        if upvalues.is_empty() {
+            return .Some(proto_id)
+        }
     }
     .None
 }
@@ -509,6 +530,16 @@ pub fn lookup_math_member(_vm: jolt.vm.eval.Vm, cls_str: str, mem_str: str, arit
         return jolt.opt.math.lookup_math_slot(mem_str, arity)
     }
     .None
+}
+
+pub fn is_inline_math_member(cls_str: str, mem_str: str, arity: u16) -> bool {
+    if arity != 1u16 || (cls_str != "java.lang.Math" && cls_str != "Math") {
+        return false
+    }
+    match mem_str {
+        "sqrt" | "abs" | "floor" | "ceil" | "rint" => true
+        _ => false
+    }
 }
 
 pub fn recognize_core_op(m: ModuleIndex, vid: u32) -> CoreOp {
@@ -521,6 +552,42 @@ pub fn recognize_core_hid(m: ModuleIndex, hid: u32) -> CoreOp {
 
 pub fn lookup_proto_wrapper(m: ModuleIndex, pid: u32) -> Option<ProtocolMethodInfo> {
     if m.proto_wrappers.get_view(pid) is .Some(info) { .Some(info) } else { .None }
+}
+
+pub fn lookup_proto_wrapper_by_sub_pid(m: ModuleIndex, sub_pid: u32) -> Option<ProtocolMethodInfo> {
+    if m.proto_wrappers_by_sub_pid.get_view(sub_pid) is .Some(info) { .Some(info) } else { .None }
+}
+
+pub fn proto_has_any_capture_free_impl_for_arity(vm: jolt.vm.eval.Vm, sub_pid: u32, argc: u16) -> bool {
+    if sub_pid.to_u64() >= vm.env.protocols.len() { return false }
+    let proto_oid = vm.env.protocols[sub_pid.to_u64()]
+    let pu = proto_oid.to_u64()
+    if pu >= vm.heap.objs.len() || !vm.heap.objs[pu].alive { return false }
+    match vm.heap.objs[pu].obj {
+        .Protocol(pb) => {
+            let pdata = pb.view()
+            for tid in pdata.impls.keys_view() {
+                if pdata.impls.get_view(tid) is .Some(fns) {
+                    if !fns.is_empty() {
+                        if closure_proto_if_no_upvals(vm, fns[0]) is .Some(impl_pid) {
+                            let ipu = impl_pid.to_u64()
+                            if ipu < vm.protos.len() && !vm.protos[ipu].jit_disabled {
+                                let ip = vm.protos[ipu]
+                                for ai in 0u64..ip.arities.len() {
+                                    let ar = ip.arities[ai]
+                                    if !ar.is_variadic && ar.param_count == argc {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
 }
 
 // Returns (impl_proto_id, proto_obj_oid, proto_version) when wrapper_pid dispatches

@@ -1,0 +1,419 @@
+namespace jolt.opt.groups_tests
+
+// Architecture-independent unit tests for bounded hot function group compilation:
+// - Compact ABI signature encoding/decoding and ARM64 register bounds
+// - Iterative Tarjan SCC detection and bounded group partitioning (MAX_GROUP_MEMBERS = 8)
+// - Interprocedural fixed-point specialization planner (shared specs, MAX_SPECS_PER_HELPER = 2,
+//   MAX_SPEC_IR_NODES = 1024, MAX_GROUP_CODE_BYTES = 65_536)
+// - IR verifier enforcement of CallSiteSig invariants
+
+priv fn mk_fn_key(pid: u32, argc: u16) -> jolt.opt.groups.FnKey {
+    jolt.opt.groups.FnKey {
+        proto_id: pid
+        arity_idx: 0u16
+        param_count: argc
+    }
+}
+
+priv fn mk_cg_member(pid: u32, argc: u16, move callees: Vec<u64>, has_self_call: bool) -> jolt.opt.groups.CallGraphMember {
+    jolt.opt.groups.CallGraphMember {
+        key: mk_fn_key(pid, argc)
+        callees: move callees
+        has_self_call
+    }
+}
+
+// Helper to build a synthetic verified Graph for `fn(x) -> callee(x)` or `fn(x) -> x + 1`.
+priv fn mk_synthetic_caller_graph(
+    proto_id: u32,
+    callee_pid: u32,
+    arg_rep: jolt.opt.ir.Rep,
+    call_sig_opt: Option<u64>
+) -> jolt.opt.ir.Graph {
+    let g = jolt.opt.ir.Graph.empty(.Function, proto_id, 0u32, 1u16)
+    g.param_reps = [arg_rep]
+    g.return_rep = .JVal
+    g.origins.push(jolt.opt.ir.Origin { proto_id, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: jolt.opt.ir.NO_ID })
+    g.snapshots.push(jolt.opt.ir.Snapshot {
+        origin_idx: 0u32
+        entry_start: 0u32
+        entry_count: 0u16
+        exit_reason: jolt.opt.abi.EXIT_DEOPT.to_u8()
+        flags: 0u8
+        dst_reg: 0u16
+        pad: 0u16
+    })
+
+    // Node 0: EntryReg(0)
+    let f0: jolt.opt.ir.Fact = match arg_rep {
+        .I64 => jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true }
+        .F64 => jolt.opt.ir.Fact { tag: .F64, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true }
+        .F32 => jolt.opt.ir.Fact { tag: .F32, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true }
+        .Bool => jolt.opt.ir.Fact { tag: .Bool, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true }
+        _ => jolt.opt.ir.Fact.top()
+    }
+    g.nodes.push(jolt.opt.ir.Node { op: .EntryReg, rep: arg_rep, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 })
+    g.facts.push(f0)
+    g.node_origin.push(0u32)
+    g.node_snapshot.push(jolt.opt.ir.NO_ID)
+
+    // Node 1: CallDirectNative(callee_pid, [node 0])
+    let ret_r: jolt.opt.ir.Rep = if call_sig_opt is .Some(sb) { jolt.opt.ir.sig_ret_rep(sb) } else { .JVal }
+    g.operands.push(0u32)
+    g.nodes.push(jolt.opt.ir.Node { op: .CallDirectNative, rep: ret_r, flags: jolt.opt.ir.NODE_FLAG_VARARGS | jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: 0u32, b: 1u32, aux: callee_pid })
+    g.facts.push(jolt.opt.ir.Fact.top())
+    g.node_origin.push(0u32)
+    g.node_snapshot.push(0u32)
+
+    if call_sig_opt is .Some(sb) {
+        g.call_site_sigs.push(jolt.opt.ir.CallSiteSig { node_id: 1u32, sig_bits: sb })
+    }
+
+    // Node 2: Return(node 1)
+    g.return_rep = ret_r
+    g.nodes.push(jolt.opt.ir.Node { op: .Return, rep: .Void, flags: 0u8, a: 1u32, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID })
+    g.facts.push(jolt.opt.ir.Fact.top())
+    g.node_origin.push(0u32)
+    g.node_snapshot.push(0u32)
+
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: 0u32
+        node_count: 3u32
+        first_param: 0u32
+        param_count: 0u16
+        loop_depth: 0u16
+        first_edge: 0u32
+        edge_count: 0u16
+        flags: 0u16
+        idom: jolt.opt.ir.NO_ID
+        bc_pc: 0u32
+    })
+    g.block_order.push(0u32)
+    move g
+}
+
+// Helper to build a synthetic leaf helper graph `fn(x) -> x` with `extra_nops` pure const nodes.
+priv fn mk_synthetic_helper_graph(proto_id: u32, extra_nodes: u32) -> jolt.opt.ir.Graph {
+    let g = jolt.opt.ir.Graph.empty(.Function, proto_id, 0u32, 1u16)
+    g.param_reps = [.JVal]
+    g.return_rep = .JVal
+    g.origins.push(jolt.opt.ir.Origin { proto_id, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: jolt.opt.ir.NO_ID })
+    g.constants.push(1u64)
+
+    g.nodes.push(jolt.opt.ir.Node { op: .EntryReg, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 })
+    g.facts.push(jolt.opt.ir.Fact.top())
+    g.node_origin.push(0u32)
+    g.node_snapshot.push(jolt.opt.ir.NO_ID)
+
+    for _ in 0u32..extra_nodes {
+        g.nodes.push(jolt.opt.ir.Node { op: .ConstI64, rep: .I64, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 })
+        g.facts.push(jolt.opt.ir.Fact.exact_int(1i64))
+        g.node_origin.push(0u32)
+        g.node_snapshot.push(jolt.opt.ir.NO_ID)
+    }
+
+    g.nodes.push(jolt.opt.ir.Node { op: .Return, rep: .Void, flags: 0u8, a: 0u32, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID })
+    g.facts.push(jolt.opt.ir.Fact.top())
+    g.node_origin.push(0u32)
+    g.node_snapshot.push(jolt.opt.ir.NO_ID)
+
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: 0u32
+        node_count: g.nodes.len().to_u32()
+        first_param: 0u32
+        param_count: 0u16
+        loop_depth: 0u16
+        first_edge: 0u32
+        edge_count: 0u16
+        flags: 0u16
+        idom: jolt.opt.ir.NO_ID
+        bc_pc: 0u32
+    })
+    g.block_order.push(0u32)
+    move g
+}
+
+test "opt_groups_sig_encoding_and_abi_bounds" {
+    // 0-arg generic & non-generic
+    let g0 = jolt.opt.ir.generic_sig_bits(0u16)
+    assert jolt.opt.ir.sig_is_generic(g0)
+    assert jolt.opt.ir.sig_is_valid_for_abi(g0)
+    assert jolt.opt.ir.sig_argc(g0) == 0u16
+    assert jolt.opt.ir.sig_ret_rep(g0) is .JVal
+
+    let r0 = jolt.opt.ir.encode_sig_bits([], .F64)
+    assert !jolt.opt.ir.sig_is_generic(r0)
+    assert jolt.opt.ir.sig_is_valid_for_abi(r0)
+    assert jolt.opt.ir.sig_argc(r0) == 0u16
+    assert jolt.opt.ir.sig_ret_rep(r0) is .F64
+    assert jolt.opt.ir.format_sig(r0) == "()->f64"
+
+    // Mixed GP + FP signature round-trip
+    let mixed: Vec<jolt.opt.ir.Rep> = [.I64, .F64, .F32, .Bool, .JVal]
+    let sm = jolt.opt.ir.encode_sig_bits(mixed.view_of(), .I64)
+    assert !jolt.opt.ir.sig_is_generic(sm)
+    assert jolt.opt.ir.sig_is_valid_for_abi(sm)
+    assert jolt.opt.ir.sig_argc(sm) == 5u16
+    assert jolt.opt.ir.sig_ret_rep(sm) is .I64
+    let dec = jolt.opt.ir.sig_decode_arg_reps(sm)
+    assert dec.len() == 5u64
+    assert dec[0] is .I64
+    assert dec[1] is .F64
+    assert dec[2] is .F32
+    assert dec[3] is .Bool
+    assert dec[4] is .JVal
+    assert jolt.opt.ir.format_sig(sm) == "(i64,f64,f32,bool,jval)->i64"
+
+    // Boundary: 8 GP + 8 FP (= 16 args) fits ARM64 ABI exactly.
+    let full16: Vec<jolt.opt.ir.Rep> = [
+        .I64, .I64, .Bool, .JVal, .I64, .I64, .Bool, .JVal,
+        .F64, .F32, .F64, .F32, .F64, .F32, .F64, .F32
+    ]
+    let s16 = jolt.opt.ir.encode_sig_bits(full16.view_of(), .F64)
+    assert jolt.opt.ir.sig_is_valid_for_abi(s16)
+    assert jolt.opt.ir.sig_argc(s16) == 16u16
+
+    // 9 GP args exceeds ARM64 MAX_GP_ARGS (8) -> rejected by ABI validity check.
+    let gp9: Vec<jolt.opt.ir.Rep> = [.I64, .I64, .I64, .I64, .I64, .I64, .I64, .I64, .I64]
+    let s_gp9 = jolt.opt.ir.encode_sig_bits(gp9.view_of(), .I64)
+    assert !jolt.opt.ir.sig_is_valid_for_abi(s_gp9)
+
+    // 9 FP args exceeds ARM64 MAX_FP_ARGS (8) -> rejected by ABI validity check.
+    let fp9: Vec<jolt.opt.ir.Rep> = [.F64, .F64, .F64, .F64, .F64, .F64, .F64, .F64, .F32]
+    let s_fp9 = jolt.opt.ir.encode_sig_bits(fp9.view_of(), .F64)
+    assert !jolt.opt.ir.sig_is_valid_for_abi(s_fp9)
+
+    // TargetAbi x86-64 vs ARM64 ABI bounds & register descriptors.
+    let arm_abi = jolt.opt.abi.TargetAbi.arm64()
+    let x64_abi = jolt.opt.abi.TargetAbi.x64()
+    assert jolt.opt.abi.TargetAbi.for_arch(.Arm64) == arm_abi
+    assert jolt.opt.abi.TargetAbi.for_arch(.X86_64) == x64_abi
+    assert x64_abi.max_gp_args == 6u32
+    assert x64_abi.max_fp_args == 8u32
+    assert x64_abi.callee_saved_fp_mask == 0u32
+    assert x64_abi.call_clobber_fp_mask == 0xFFFFu32
+    assert x64_abi.alloc_gp_mask == 0xC3C7u32
+    assert x64_abi.home_gp_mask == 0xC047u32
+    assert x64_abi.callee_saved_gp_mask == 0xC000u32
+    assert x64_abi.call_clobber_gp_mask == 0x0FC7u32
+    assert x64_abi.gp_arg_reg(0u32) == 7u8
+    assert x64_abi.gp_arg_reg(1u32) == 6u8
+    assert x64_abi.gp_arg_reg(2u32) == 2u8
+    assert x64_abi.gp_arg_reg(3u32) == 1u8
+    assert x64_abi.gp_arg_reg(4u32) == 8u8
+    assert x64_abi.gp_arg_reg(5u32) == 9u8
+
+    // 6 GP + 8 FP (= 14 args) fits BOTH x86-64 and ARM64.
+    let x64_max: Vec<jolt.opt.ir.Rep> = [
+        .I64, .I64, .Bool, .JVal, .I64, .I64,
+        .F64, .F32, .F64, .F32, .F64, .F32, .F64, .F32
+    ]
+    let s_x64_max = jolt.opt.ir.encode_sig_bits(x64_max.view_of(), .F64)
+    assert x64_abi.sig_fits_abi(s_x64_max)
+    assert arm_abi.sig_fits_abi(s_x64_max)
+
+    // 7 GP args fits ARM64 (max 8) but MUST be rejected on x86-64 (max 6).
+    let gp7: Vec<jolt.opt.ir.Rep> = [.I64, .I64, .I64, .I64, .I64, .I64, .I64]
+    let s_gp7 = jolt.opt.ir.encode_sig_bits(gp7.view_of(), .I64)
+    assert arm_abi.sig_fits_abi(s_gp7)
+    assert !x64_abi.sig_fits_abi(s_gp7)
+    assert !x64_abi.sig_fits_abi(s16)
+    assert !x64_abi.sig_fits_abi(s_fp9)
+
+    // Code budget check (64 KiB = 65_536 bytes exact boundary + overflow safety).
+    let cfg = jolt.opt.groups.GroupConfig.default_cfg()
+    assert cfg.max_group_members == 8u64
+    assert cfg.max_specs_per_helper == 2u64
+    assert cfg.max_spec_ir_nodes == 1024u32
+    assert cfg.max_group_code_bytes == 65_536u64
+    assert jolt.opt.groups.check_group_code_budget(0u64, 65_536u64, cfg)
+    assert !jolt.opt.groups.check_group_code_budget(0u64, 65_537u64, cfg)
+    assert jolt.opt.groups.check_group_code_budget(32_768u64, 32_768u64, cfg)
+    assert !jolt.opt.groups.check_group_code_budget(32_768u64, 32_769u64, cfg)
+    assert !jolt.opt.groups.check_group_code_budget(100u64, std.u64.MAX, cfg)
+}
+
+test "opt_groups_scc_detection_and_member_cap" {
+    let cfg = jolt.opt.groups.GroupConfig.default_cfg()
+
+    // 1. Self-recursion + mutual recursion + acyclic diamond + isolated leaf.
+    //    0: self-rec (fib)
+    //    1 <-> 2: mutual rec (ping <-> pong)
+    //    3 -> 5, 4 -> 5: diamond (caller1, caller2 -> helper)
+    //    6: isolated leaf (no internal edges)
+    let members: Vec<jolt.opt.groups.CallGraphMember> = [
+        mk_cg_member(100u32, 1u16, [], true),
+        mk_cg_member(101u32, 2u16, [2u64], false),
+        mk_cg_member(102u32, 2u16, [1u64], false),
+        mk_cg_member(103u32, 1u16, [5u64], false),
+        mk_cg_member(104u32, 1u16, [5u64], false),
+        mk_cg_member(105u32, 1u16, [], false),
+        mk_cg_member(106u32, 1u16, [], false)
+    ]
+    let groups = jolt.opt.groups.build_call_graph_groups(members.view_of(), cfg)
+    assert groups.len() == 3u64
+
+    // Group 0: self-recursive fib
+    assert groups[0].member_indices.len() == 1u64
+    assert groups[0].member_indices[0] == 0u64
+    assert groups[0].has_cycle
+    assert groups[0].scc_count == 1u64
+
+    // Group 1: mutual recursion ping <-> pong in a single SCC
+    assert groups[1].member_indices.len() == 2u64
+    assert groups[1].member_indices[0] == 1u64
+    assert groups[1].member_indices[1] == 2u64
+    assert groups[1].has_cycle
+    assert groups[1].scc_count == 1u64
+
+    // Group 2: diamond (3, 4 -> 5), acyclic, 3 SCCs; isolated node 6 excluded
+    assert groups[2].member_indices.len() == 3u64
+    assert groups[2].member_indices[0] == 3u64
+    assert groups[2].member_indices[1] == 4u64
+    assert groups[2].member_indices[2] == 5u64
+    assert !groups[2].has_cycle
+    assert groups[2].scc_count == 3u64
+
+    // 2. Oversized 12-node call chain must be split into groups <= MAX_GROUP_MEMBERS (8).
+    let chain: Vec<jolt.opt.groups.CallGraphMember> = []
+    for i in 0u64..12u64 {
+        let cs: Vec<u64> = if i + 1u64 < 12u64 { [i + 1u64] } else { [] }
+        chain.push(mk_cg_member(200u32 + i.to_u32(), 1u16, move cs, false))
+    }
+    let chain_groups = jolt.opt.groups.build_call_graph_groups(chain.view_of(), cfg)
+    assert chain_groups.len() >= 2u64
+    for gi in 0u64..chain_groups.len() {
+        assert chain_groups[gi].member_indices.len() <= jolt.opt.groups.MAX_GROUP_MEMBERS
+        assert chain_groups[gi].member_indices.len() >= 2u64
+    }
+
+    // 3. Oversized 11-node single SCC cycle must also respect MAX_GROUP_MEMBERS (8).
+    let big_scc: Vec<jolt.opt.groups.CallGraphMember> = []
+    for i in 0u64..11u64 {
+        let nxt = (i + 1u64) % 11u64
+        big_scc.push(mk_cg_member(300u32 + i.to_u32(), 1u16, [nxt], false))
+    }
+    let scc_groups = jolt.opt.groups.build_call_graph_groups(big_scc.view_of(), cfg)
+    assert scc_groups.len() >= 2u64
+    for gi in 0u64..scc_groups.len() {
+        assert scc_groups[gi].member_indices.len() <= jolt.opt.groups.MAX_GROUP_MEMBERS
+    }
+}
+
+priv fn synth_analyze_identity(g: jolt.opt.ir.Graph, gctx: jolt.opt.optimize.GroupOptContext) -> Result<jolt.opt.ir.Graph, str> {
+    let out = g.clone()
+    if !gctx.seeded_param_reps.is_empty() && !out.nodes.is_empty() && (out.nodes[0].op is .EntryReg) {
+        let sr = gctx.seeded_param_reps[0]
+        out.nodes[0].rep = sr
+        out.param_reps = [sr]
+        out.facts[0] = match sr {
+            .I64 => jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true }
+            .F64 => jolt.opt.ir.Fact { tag: .F64, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true }
+            .F32 => jolt.opt.ir.Fact { tag: .F32, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true }
+            .Bool => jolt.opt.ir.Fact { tag: .Bool, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true }
+            _ => jolt.opt.ir.Fact.top()
+        }
+    }
+    .Ok(move out)
+}
+
+test "opt_groups_planner_shared_spec_and_hard_caps" {
+    let cfg = jolt.opt.groups.GroupConfig.default_cfg()
+
+    // 1. Two callers passing I64 share ONE helper specialization (`shared_spec_count == 1`).
+    let keys_shared: Vec<jolt.opt.groups.FnKey> = [
+        mk_fn_key(400u32, 1u16),
+        mk_fn_key(401u32, 1u16),
+        mk_fn_key(402u32, 1u16)
+    ]
+    let g_c1 = mk_synthetic_caller_graph(400u32, 402u32, .I64, .None)
+    let g_c2 = mk_synthetic_caller_graph(401u32, 402u32, .I64, .None)
+    let g_h = mk_synthetic_helper_graph(402u32, 2u32)
+    let lifted_s: Vec<jolt.opt.ir.Graph> = [g_c1.clone(), g_c2.clone(), g_h.clone()]
+    let pre_s: Vec<jolt.opt.ir.Graph> = [move g_c1, move g_c2, move g_h]
+    let plan_s = jolt.opt.groups.plan_group_specializations(
+        keys_shared.view_of(),
+        lifted_s.view_of(),
+        pre_s.view_of(),
+        cfg
+    ) { g, gctx => synth_analyze_identity(g, gctx) }
+    assert plan_s.specs.len() == 1u64
+    assert plan_s.shared_spec_count == 1u64
+    assert plan_s.specs[0].is_shared
+    assert plan_s.specs[0].caller_count == 2u64
+    assert plan_s.specs[0].ret_rep is .I64
+    let expected_i64_sig = jolt.opt.ir.encode_sig_bits([.I64], .I64)
+    assert plan_s.specs[0].key.sig_bits == expected_i64_sig
+    let q_i64 = jolt.opt.optimize.CallSigQuery {
+        proto_id: 402u32
+        arg_sig_bits: jolt.opt.ir.encode_sig_bits([.I64], .JVal)
+    }
+    assert plan_s.agreed_sigs.get_cloned(q_i64) == .Some(expected_i64_sig)
+
+    // 2. MAX_SPECS_PER_HELPER = 2 cap: 3 callers with distinct reps (I64, F64, Bool) -> 2 specs + >=1 reject.
+    let keys_cap: Vec<jolt.opt.groups.FnKey> = [
+        mk_fn_key(500u32, 1u16),
+        mk_fn_key(501u32, 1u16),
+        mk_fn_key(502u32, 1u16),
+        mk_fn_key(503u32, 1u16)
+    ]
+    let gc_i = mk_synthetic_caller_graph(500u32, 503u32, .I64, .None)
+    let gc_f = mk_synthetic_caller_graph(501u32, 503u32, .F64, .None)
+    let gc_b = mk_synthetic_caller_graph(502u32, 503u32, .Bool, .None)
+    let gh_p = mk_synthetic_helper_graph(503u32, 2u32)
+    let lifted_c: Vec<jolt.opt.ir.Graph> = [gc_i.clone(), gc_f.clone(), gc_b.clone(), gh_p.clone()]
+    let pre_c: Vec<jolt.opt.ir.Graph> = [move gc_i, move gc_f, move gc_b, move gh_p]
+    let plan_c = jolt.opt.groups.plan_group_specializations(
+        keys_cap.view_of(),
+        lifted_c.view_of(),
+        pre_c.view_of(),
+        cfg
+    ) { g, gctx => synth_analyze_identity(g, gctx) }
+    assert plan_c.specs.len() == jolt.opt.groups.MAX_SPECS_PER_HELPER
+    assert plan_c.capped_spec_rejects >= 1u64
+
+    // 3. MAX_SPEC_IR_NODES = 1024 cap: helper with >1024 live nodes is rejected from specialization.
+    let keys_big: Vec<jolt.opt.groups.FnKey> = [
+        mk_fn_key(600u32, 1u16),
+        mk_fn_key(601u32, 1u16)
+    ]
+    let gc_big = mk_synthetic_caller_graph(600u32, 601u32, .I64, .None)
+    let gh_big = mk_synthetic_helper_graph(601u32, 1025u32)
+    assert jolt.opt.optimize.count_live_nodes(gh_big) > jolt.opt.groups.MAX_SPEC_IR_NODES
+    let lifted_b: Vec<jolt.opt.ir.Graph> = [gc_big.clone(), gh_big.clone()]
+    let pre_b: Vec<jolt.opt.ir.Graph> = [move gc_big, move gh_big]
+    let plan_b = jolt.opt.groups.plan_group_specializations(
+        keys_big.view_of(),
+        lifted_b.view_of(),
+        pre_b.view_of(),
+        cfg
+    ) { g, gctx => synth_analyze_identity(g, gctx) }
+    assert plan_b.specs.is_empty()
+    assert plan_b.node_cap_rejects >= 1u64
+}
+
+test "opt_groups_verify_call_site_sig_invariants" {
+    // Valid specialized CallDirectNative graph passes verify_graph.
+    let good_sig = jolt.opt.ir.encode_sig_bits([.I64], .F64)
+    let g_ok = mk_synthetic_caller_graph(700u32, 701u32, .I64, .Some(good_sig))
+    assert jolt.opt.verify.verify_graph(g_ok).is_ok()
+    assert jolt.opt.groups.count_unboxed_internal_calls(g_ok) == 1u64
+    let dump = jolt.opt.ir.dump_graph(g_ok)
+    assert dump.contains("(i64)->f64")
+
+    // Mismatched arg rep (node 0 is I64, sig claims F64) must fail verify_graph.
+    let bad_arg_sig = jolt.opt.ir.encode_sig_bits([.F64], .F64)
+    let g_bad_arg = mk_synthetic_caller_graph(700u32, 701u32, .I64, .Some(bad_arg_sig))
+    assert jolt.opt.verify.verify_graph(g_bad_arg).is_err()
+
+    // Mismatched return rep (CallDirectNative.rep != sig_ret_rep) must fail verify_graph.
+    let g_bad_ret = mk_synthetic_caller_graph(700u32, 701u32, .I64, .Some(good_sig))
+    g_bad_ret.nodes[1].rep = .I64
+    g_bad_ret.return_rep = .I64
+    assert jolt.opt.verify.verify_graph(g_bad_ret).is_err()
+
+    // Mismatched argc (sig claims 2 args, call passes 1) must fail verify_graph.
+    let bad_argc_sig = jolt.opt.ir.encode_sig_bits([.I64, .I64], .F64)
+    let g_bad_argc = mk_synthetic_caller_graph(700u32, 701u32, .I64, .Some(bad_argc_sig))
+    assert jolt.opt.verify.verify_graph(g_bad_argc).is_err()
+}

@@ -1,0 +1,465 @@
+namespace jolt.comp.tests_summary
+
+// Unit tests for JOS1 v1 persisted per-arity optimizer summaries (`jolt.comp.summary`).
+// Covers roundtrip encoding/decoding, JBC1 byte-for-byte preservation, multi-arity
+// shared tails, closures with captures, loop headers, symbolic callee & dependency
+// tables, strict corruption/truncation/version/bounds rejection, and disk sidecar
+// missing/corrupt/directory fallback safety.
+
+priv fn pjoin(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+@overflow(wrap)
+priv fn set_u32_le(mut bytes: Vec<u8>, off: u64, v: u32) {
+    bytes[off] = (v & 0xffu32).to_u8()
+    bytes[off + 1] = ((v >> 8u32) & 0xffu32).to_u8()
+    bytes[off + 2] = ((v >> 16u32) & 0xffu32).to_u8()
+    bytes[off + 3] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn set_u64_le(mut bytes: Vec<u8>, off: u64, v: u64) {
+    set_u32_le(mut bytes, off, (v & 0xffff_ffffu64).to_u32())
+    set_u32_le(mut bytes, off + 4, (v >> 32u64).to_u32())
+}
+
+priv fn recompute_jos1_header_checksum(mut bytes: Vec<u8>) {
+    let chk = jolt.vm.image.fnv1a_64(bytes.view_of()[0..64])
+    set_u64_le(mut bytes, 64, chk)
+}
+
+priv fn compile_ns_for_summary_test(
+    ns_name: str,
+    src: str
+) -> (jolt.vm.eval.Vm, jolt.comp.cache.CachedNsSpec, Vec<u32>, Vec<u32>, u64) {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let _nid = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
+
+    let sbytes: [u8] = src
+    let source_hash = jolt.comp.cache.hash_source_bytes(sbytes)
+    let tree = jolt.parser.parse_bytes(sbytes) catch {
+        _ => {
+            assert false
+            return (move vm, jolt.comp.cache.CachedNsSpec {
+                name: ns_name.clone()
+                doc: .None
+                r#requires: []
+                refer_clojure_excludes: []
+                refer_clojure_renames: Map.new()
+                imports: []
+                has_defmacro: false
+                has_top_level_require: false
+                form_count: 0
+            }, [], [], 0u64)
+        }
+    }
+    let rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, ns_name, "test.clj", false)
+    rctx.set_source(src)
+    let entry_pids: Vec<u32> = []
+    for i in 0u64..tree.roots.len() {
+        let rr = jolt.comp.form.convert_root(mut vm.heap, mut rctx, tree, tree.roots[i], sbytes)
+        assert rr.diags.is_empty()
+        if rr.forms.is_empty() { continue }
+        let form = rr.forms[0]
+        if jolt.comp.form.list_first_head(vm.heap, form) is .Some(hd) {
+            if jolt.comp.form.is_bare_sym_eq(vm.heap, hd, "ns") {
+                continue
+            }
+        }
+        let exp_ctx = jolt.comp.expander.ExpandCtx.new(ns_name)
+        let .Ok(expanded) = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form) { mut vm2, hid, hargs =>
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        } else {
+            assert false
+            continue
+        }
+        let .Ok(pid) = jolt.comp.compiler.compile_form_to_proto_with(mut vm, ns_name, expanded, "__sum_test__") { mut vm2, hid, hargs =>
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        } else {
+            assert false
+            continue
+        }
+        let .Ok(_) = jolt.rt.core_natives.exec_proto_with_host(mut vm, mut rt, pid, []) else {
+            assert false
+            continue
+        }
+        entry_pids.push(pid)
+    }
+
+    let def_vars: Vec<u32> = []
+    if jolt.vm.var_ns.find_ns(vm.env, ns_name) is .Some(nid) {
+        for vid in vm.env.namespaces[nid.to_u64()].mappings.values_view() {
+            def_vars.push(vid)
+        }
+    }
+    let spec = jolt.comp.cache.CachedNsSpec {
+        name: ns_name.clone()
+        doc: .None
+        r#requires: []
+        refer_clojure_excludes: []
+        refer_clojure_renames: Map.new()
+        imports: []
+        has_defmacro: false
+        has_top_level_require: false
+        form_count: entry_pids.len()
+    }
+    (move vm, move spec, move entry_pids, move def_vars, source_hash)
+}
+
+test "jos1_roundtrip_multi_arity_shared_tail_loops_and_captures" {
+    let src = """
+    (ns sum.sample)
+    (defn leaf-inc [x] (+ x 1))
+    (defn sum-loop [n]
+      (loop [i 0 acc 0]
+        (if (< i n)
+          (recur (inc i) (+ acc i))
+          acc)))
+    (defn with-cap [k x]
+      (let [f (fn [y] (+ y k))]
+        (f x)))
+    (defn math-fn [x]
+      (Math/sin (double x)))
+    (defn multi-fn
+      ([x] (multi-fn x 10))
+      ([x y] (loop [i 0 acc y] (if (< i x) (recur (inc i) (+ acc i)) acc))))
+    """
+    let (vm, spec, entry_pids, def_vars, src_hash) = compile_ns_for_summary_test("sum.sample", src)
+
+    // 1. JBC1 artifact produced by encode_cached_ns_with_summary is byte-for-byte identical to encode_cached_ns!
+    let .Ok(plain_jbc1) = jolt.comp.cache.encode_cached_ns(vm, spec, entry_pids.view_of(), def_vars.view_of(), src_hash, 0x1234u64) else {
+        assert false
+        return
+    }
+    let .Ok(with_sum) = jolt.comp.cache.encode_cached_ns_with_summary(vm, spec, entry_pids.view_of(), def_vars.view_of(), src_hash, 0x1234u64) else {
+        assert false
+        return
+    }
+    assert plain_jbc1 == with_sum.artifact_bytes
+    assert with_sum.artifact_bytes.len() >= jolt.comp.cache.HEADER_SIZE
+    assert with_sum.artifact_bytes[0] == 'J' && with_sum.artifact_bytes[1] == 'B' && with_sum.artifact_bytes[2] == 'C' && with_sum.artifact_bytes[3] == '1'
+    assert with_sum.summary_bytes.len() >= jolt.comp.summary.SUMMARY_HEADER_SIZE
+    assert with_sum.summary_bytes[0] == 'J' && with_sum.summary_bytes[1] == 'O' && with_sum.summary_bytes[2] == 'S' && with_sum.summary_bytes[3] == '1'
+
+    // 2. Independently decode JOS1 summary and verify exact re-encode roundtrip.
+    let .Ok(decoded) = jolt.comp.summary.decode_namespace_summary(
+        with_sum.summary_bytes.view_of(),
+        .Some("sum.sample"),
+        .Some(src_hash),
+        .Some(0x1234u64)
+    ) else {
+        assert false
+        return
+    }
+    assert decoded.ns_name == "sum.sample"
+    assert decoded.source_hash == src_hash
+    assert decoded.dep_macro_hash == 0x1234u64
+    assert decoded.encoded_bytes_len == with_sum.summary_bytes.len()
+    assert decoded.protos.len() >= 6u64
+    assert decoded.arities.len() >= 7u64
+
+    // Body spans must be strictly monotonic and non-overlapping.
+    for i in 1u64..decoded.protos.len() {
+        let prev = decoded.protos[i - 1u64]
+        let cur = decoded.protos[i]
+        assert prev.body_len > 0u64
+        assert cur.body_offset >= prev.body_offset + prev.body_len
+    }
+
+    let .Ok(reencoded) = jolt.comp.summary.encode_namespace_summary(decoded) else {
+        assert false
+        return
+    }
+    assert reencoded == with_sum.summary_bytes
+
+    // Verify expected flags across captured protos/arities:
+    // - at least one loop header PC recorded
+    // - at least one inline-linear candidate
+    // - at least one capturing closure child and upvalue_count > 0
+    // - at least one Math static call
+    // - at least one multi-arity proto with 2 arities
+    let saw_loop_hdr = false
+    let saw_inline_linear = false
+    let saw_capturing_child = false
+    let saw_upvalue = false
+    let saw_math_static = false
+    let saw_multi_arity = false
+    for ps in decoded.protos {
+        if ps.arity_count == 2u16 {
+            saw_multi_arity = true
+            let .Some(a0) = decoded.find_arity(ps.local_proto_idx, 0u16) else { assert false; return }
+            let .Some(a1) = decoded.find_arity(ps.local_proto_idx, 1u16) else { assert false; return }
+            assert a0.param_count == 1u16 && a1.param_count == 2u16
+            assert a0.reachable_insn_count > 0u32 && a1.reachable_insn_count > 0u32
+            assert !a1.loop_header_pcs.is_empty()
+        }
+    }
+    for i in 0u64..decoded.arities.len() {
+        let a = decoded.arities[i]
+        if !a.loop_header_pcs.is_empty() && (a.op_flags & jolt.comp.summary.OP_FLAG_LOOPS) != 0u32 {
+            saw_loop_hdr = true
+        }
+        if (a.capture_flags & jolt.comp.summary.CAP_FLAG_INLINE_LINEAR_CANDIDATE) != 0u32 {
+            saw_inline_linear = true
+        }
+        if (a.capture_flags & jolt.comp.summary.CAP_FLAG_HAS_CAPTURING_CHILD) != 0u32 {
+            saw_capturing_child = true
+        }
+        if a.upvalue_count > 0u16 {
+            saw_upvalue = true
+        }
+        if (a.op_flags & jolt.comp.summary.OP_FLAG_MATH) != 0u32 && !a.static_calls.is_empty() {
+            saw_math_static = true
+        }
+    }
+    assert saw_loop_hdr
+    assert saw_inline_linear
+    assert saw_capturing_child
+    assert saw_upvalue
+    assert saw_math_static
+    assert saw_multi_arity
+    assert !decoded.dep_identities.is_empty()
+}
+
+test "jos1_shared_tail_across_arities_computes_per_arity_reachability" {
+    // Construct a synthetic multi-arity FnProto where arity 0 (entry_pc=0) and
+    // arity 1 (entry_pc=2) BOTH jump/fall through into a shared tail loop at pc=4!
+    let vm = jolt.vm.eval.Vm.new()
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let code: Vec<u32> = [
+        // Arity 0 (1 param): load fixnum 10 into r1, jump to shared tail at pc=4
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 10i16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, 2i16),
+        // Arity 1 (2 params): increment r1, fall through to shared tail at pc=4
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        // Shared tail (pc=4..8): loop subtracting 1 from r0 while adding to r1
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 0i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 2u8, 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -5i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let pid = vm.protos.len().to_u32()
+    vm.protos.push(jolt.vm.bytecode.FnProto {
+        id: pid
+        name: "shared-tail"
+        ns_name: "tail.ns"
+        arities: [
+            jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 3u16 },
+            jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 2u32, max_regs: 3u16 }
+        ]
+        max_regs: 3u16
+        code: move code
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    })
+    let live_to_local: Map<u32, u32> = Map.new()
+    live_to_local.insert(pid, 0u32)
+    let spans: Vec<jolt.comp.summary.ProtoBodySpan> = [
+        jolt.comp.summary.ProtoBodySpan { local_proto_idx: 0u32, body_offset: 8u64, body_len: 120u64 }
+    ]
+    let .Ok(sum) = jolt.comp.summary.build_namespace_summary(vm, "tail.ns", 77u64, 0u64, 99u64, [pid], live_to_local, spans.view_of()) else {
+        assert false
+        return
+    }
+    assert sum.protos.len() == 1u64
+    assert sum.protos[0].has_any_loop
+    assert sum.arities.len() == 2u64
+    let .Some(a0) = sum.find_arity(0u32, 0u16) else { assert false; return }
+    let .Some(a1) = sum.find_arity(0u32, 1u16) else { assert false; return }
+    // Both arities reach the shared tail (pc 4..9 = 6 insns) plus their own 2 prologue insns = 8 insns each!
+    assert a0.reachable_insn_count == 8u32
+    assert a1.reachable_insn_count == 8u32
+    // Arity 1 has an extra OP_INC in its prologue -> 4 arith ops vs arity 0's 3 arith ops!
+    assert a0.arith_op_count == 3u32
+    assert a1.arith_op_count == 4u32
+    // Both arities share the loop header at pc=4!
+    assert a0.loop_header_pcs == [4u32]
+    assert a1.loop_header_pcs == [4u32]
+    assert (a0.op_flags & jolt.comp.summary.OP_FLAG_LOOPS) != 0u32
+    assert (a1.op_flags & jolt.comp.summary.OP_FLAG_LOOPS) != 0u32
+}
+
+test "jos1_validation_rejects_corrupt_truncated_bad_version_and_mismatches" {
+    let (vm, spec, entry_pids, def_vars, src_hash) = compile_ns_for_summary_test("sum.bad", "(ns sum.bad)\n(defn f [x] (+ x 1))\n")
+    let .Ok(enc) = jolt.comp.cache.encode_cached_ns_with_summary(vm, spec, entry_pids.view_of(), def_vars.view_of(), src_hash, 99u64) else {
+        assert false
+        return
+    }
+    let valid = enc.summary_bytes
+
+    // Truncated header
+    assert jolt.comp.summary.decode_namespace_summary(valid.view_of()[0..16], .None, .None, .None).is_err()
+
+    // Bad magic
+    let bad_magic = valid.clone()
+    bad_magic[3] = '2'
+    assert jolt.comp.summary.decode_namespace_summary(bad_magic.view_of(), .None, .None, .None).is_err()
+
+    // Bad header checksum
+    let bad_hchk = valid.clone()
+    bad_hchk[64] ^= 0x01u8
+    assert jolt.comp.summary.decode_namespace_summary(bad_hchk.view_of(), .None, .None, .None).is_err()
+
+    // Bad version fields (with recomputed header checksum)
+    let ver_offs: [u64] = [4u64, 8u64, 12u64, 16u64, 20u64, 24u64]
+    for off in ver_offs {
+        let bv = valid.clone()
+        set_u32_le(mut bv, off, 999u32)
+        recompute_jos1_header_checksum(mut bv)
+        assert jolt.comp.summary.decode_namespace_summary(bv.view_of(), .None, .None, .None).is_err()
+    }
+
+    // Unknown header flags
+    let bad_flags = valid.clone()
+    set_u32_le(mut bad_flags, 28u64, 1u32)
+    recompute_jos1_header_checksum(mut bad_flags)
+    assert jolt.comp.summary.decode_namespace_summary(bad_flags.view_of(), .None, .None, .None).is_err()
+
+    // Truncated payload
+    assert jolt.comp.summary.decode_namespace_summary(valid.view_of()[0..(valid.len() - 1)], .None, .None, .None).is_err()
+
+    // Trailing garbage byte
+    let trailing = valid.clone()
+    trailing.push(0xAAu8)
+    assert jolt.comp.summary.decode_namespace_summary(trailing.view_of(), .None, .None, .None).is_err()
+
+    // Corrupt payload byte (fails payload checksum)
+    let bad_pay = valid.clone()
+    let last = bad_pay.len() - 1
+    bad_pay[last] ^= 0xFFu8
+    assert jolt.comp.summary.decode_namespace_summary(bad_pay.view_of(), .None, .None, .None).is_err()
+
+    // Mismatched expected ns / source_hash / dep_macro_hash
+    assert jolt.comp.summary.decode_namespace_summary(valid.view_of(), .Some("other.ns"), .Some(src_hash), .Some(99u64)).is_err()
+    assert jolt.comp.summary.decode_namespace_summary(valid.view_of(), .Some("sum.bad"), .Some(src_hash ^ 1u64), .Some(99u64)).is_err()
+    assert jolt.comp.summary.decode_namespace_summary(valid.view_of(), .Some("sum.bad"), .Some(src_hash), .Some(100u64)).is_err()
+
+    // S2: Recomputed valid JOS1 checksums with overflowing/overlapping proto spans or out-of-range loop header PC.
+    let .Ok(valid_sum) = jolt.comp.summary.decode_namespace_summary(valid.view_of(), .None, .None, .None) else {
+        assert false
+        return
+    }
+    if valid_sum.protos.len() >= 1u64 {
+        let ovf_sum = jolt.comp.summary.NamespaceSummary {
+            ns_name: valid_sum.ns_name.clone()
+            source_hash: valid_sum.source_hash
+            dep_macro_hash: valid_sum.dep_macro_hash
+            jbc1_payload_checksum: valid_sum.jbc1_payload_checksum
+            encoded_bytes_len: 0u64
+            var_refs: valid_sum.var_refs.clone()
+            host_fn_refs: valid_sum.host_fn_refs.clone()
+            protocol_method_refs: valid_sum.protocol_method_refs.clone()
+            static_call_refs: valid_sum.static_call_refs.clone()
+            dep_identities: valid_sum.dep_identities.clone()
+            protos: valid_sum.protos.clone()
+            arities: valid_sum.arities.clone()
+        }
+        ovf_sum.protos[0].body_offset = 0xFFFF_FFFF_FFFF_FFF0u64
+        ovf_sum.protos[0].body_len = 0x20u64
+        let .Ok(ovf_bytes) = jolt.comp.summary.encode_namespace_summary(ovf_sum) else { assert false; return }
+        assert jolt.comp.summary.decode_namespace_summary(ovf_bytes.view_of(), .None, .None, .None).is_err()
+    }
+    if valid_sum.protos.len() >= 2u64 {
+        let ovl_sum = jolt.comp.summary.NamespaceSummary {
+            ns_name: valid_sum.ns_name.clone()
+            source_hash: valid_sum.source_hash
+            dep_macro_hash: valid_sum.dep_macro_hash
+            jbc1_payload_checksum: valid_sum.jbc1_payload_checksum
+            encoded_bytes_len: 0u64
+            var_refs: valid_sum.var_refs.clone()
+            host_fn_refs: valid_sum.host_fn_refs.clone()
+            protocol_method_refs: valid_sum.protocol_method_refs.clone()
+            static_call_refs: valid_sum.static_call_refs.clone()
+            dep_identities: valid_sum.dep_identities.clone()
+            protos: valid_sum.protos.clone()
+            arities: valid_sum.arities.clone()
+        }
+        ovl_sum.protos[0].body_offset = 0u64
+        ovl_sum.protos[0].body_len = 16u64
+        ovl_sum.protos[1].body_offset = 8u64
+        ovl_sum.protos[1].body_len = 16u64
+        let .Ok(ovl_bytes) = jolt.comp.summary.encode_namespace_summary(ovl_sum) else { assert false; return }
+        assert jolt.comp.summary.decode_namespace_summary(ovl_bytes.view_of(), .None, .None, .None).is_err()
+    }
+    if !valid_sum.arities.is_empty() {
+        let bad_lp_sum = jolt.comp.summary.NamespaceSummary {
+            ns_name: valid_sum.ns_name.clone()
+            source_hash: valid_sum.source_hash
+            dep_macro_hash: valid_sum.dep_macro_hash
+            jbc1_payload_checksum: valid_sum.jbc1_payload_checksum
+            encoded_bytes_len: 0u64
+            var_refs: valid_sum.var_refs.clone()
+            host_fn_refs: valid_sum.host_fn_refs.clone()
+            protocol_method_refs: valid_sum.protocol_method_refs.clone()
+            static_call_refs: valid_sum.static_call_refs.clone()
+            dep_identities: valid_sum.dep_identities.clone()
+            protos: valid_sum.protos.clone()
+            arities: valid_sum.arities.clone()
+        }
+        let target_p = bad_lp_sum.arities[0].local_proto_idx.to_u64()
+        let oob_pc = bad_lp_sum.protos[target_p].code_len + 1u32
+        bad_lp_sum.arities[0].loop_header_pcs = [oob_pc]
+        let .Ok(bad_lp_bytes) = jolt.comp.summary.encode_namespace_summary(bad_lp_sum) else { assert false; return }
+        assert jolt.comp.summary.decode_namespace_summary(bad_lp_bytes.view_of(), .None, .None, .None).is_err()
+    }
+}
+
+test "jos1_sidecar_write_read_missing_corrupt_and_directory_fallback" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jos1_sidecar_")?
+        let cfg = jolt.comp.cache.CacheConfig.at(tmp.path())
+        let (vm, spec, entry_pids, def_vars, src_hash) = compile_ns_for_summary_test("sum.disk", "(ns sum.disk)\n(defn f [x] (+ x 2))\n")
+        let .Ok(enc) = jolt.comp.cache.encode_cached_ns_with_summary(vm, spec, entry_pids.view_of(), def_vars.view_of(), src_hash, 0u64) else {
+            assert false
+            tmp.close()?
+            return
+        }
+
+        // Missing sidecar -> clean Err
+        assert jolt.comp.summary.read_summary_entry(cfg, "sum.disk", src_hash, 0u64).is_err()
+
+        // Write and read back
+        let .Ok(path) = jolt.comp.summary.write_summary_entry(cfg, "sum.disk", src_hash, 0u64, enc.summary_bytes.view_of()) else {
+            assert false
+            tmp.close()?
+            return
+        }
+        assert path.ends_with(".jos1")
+        let .Ok(loaded) = jolt.comp.summary.read_summary_entry(cfg, "sum.disk", src_hash, 0u64) else {
+            assert false
+            tmp.close()?
+            return
+        }
+        assert loaded.ns_name == "sum.disk"
+        assert loaded.encoded_bytes_len == enc.summary_bytes.len()
+
+        // Corrupt sidecar -> clean Err
+        let corrupt_bytes: Vec<u8> = ['J', 'O', 'S', '1', 0u8, 1u8, 2u8]
+        std.sys.Fs.write(path, corrupt_bytes) catch { _ => assert false }
+        assert jolt.comp.summary.read_summary_entry(cfg, "sum.disk", src_hash, 0u64).is_err()
+
+        // Directory at sidecar path -> clean Err (no panic)
+        std.sys.Fs.remove(path) catch { _ => assert false }
+        std.sys.Fs.make_dir_all(path) catch { _ => assert false }
+        assert jolt.comp.summary.read_summary_entry(cfg, "sum.disk", src_hash, 0u64).is_err()
+
+        // Cleanup dir before TempDir close
+        let dummy_sub = pjoin(path, "x")
+        let _ = try std.sys.Fs.remove(dummy_sub)
+        tmp.close()?
+    }
+}

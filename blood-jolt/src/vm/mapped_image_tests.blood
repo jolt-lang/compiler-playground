@@ -1,0 +1,1844 @@
+namespace jolt.vm.mapped_image
+
+// Test-only public helpers & comprehensive tests for the experimental
+// "JIMG" v2 memory-mapped core image codec (`jolt.vm.mapped_image`).
+//
+// Production `#20b` entrypoints (`write_mapped_image_file`,
+// `MappedImageHandle.open`, `MappedImageHandle.close`,
+// `MappedImageHandle.thaw_builtin`, `MappedThawStats.format_summary`) live in
+// `mapped_image.blood` and are wired in `jolt_cli.blood`.
+//
+// Test-only helpers (not called by production `jolt.cli.main`) remain staged
+// here in the same `jolt.vm.mapped_image` namespace so `ci/blood-lint.sh` stays
+// at 0 `unwired_export` findings.
+
+// ============================================================================
+// Test-Only Public Helpers (unwired in production CLI)
+// ============================================================================
+
+pub fn current_host_arch() -> u32 {
+    current_host_arch_impl()
+}
+
+pub fn freeze_mapped_vm(vm: jolt.vm.eval.Vm, build_fingerprint: u64) -> Result<Vec<u8>, str> {
+    freeze_mapped_vm_impl(vm, build_fingerprint)
+}
+
+pub fn MappedImageHandle.open_read_map(
+    move map: std.ReadMap,
+    expected_fingerprint: u64
+) -> Result<MappedImageHandle, str> {
+    open_mapped_from_read_map_impl(move map, expected_fingerprint)
+}
+
+pub fn MappedImageHandle.mapped_len(h: MappedImageHandle) -> u64 {
+    mapped_len_impl(h)
+}
+
+pub fn MappedImageHandle.find_section(h: MappedImageHandle, section_id: u32) -> Option<SectionDesc> {
+    find_section_impl(h, section_id)
+}
+
+pub fn MappedImageHandle.inspect_bytecode_word(h: MappedImageHandle, word_idx: u64) -> Option<u32> {
+    inspect_bytecode_word_impl(h, word_idx)
+}
+
+pub fn MappedImageHandle.inspect_string_len(h: MappedImageHandle, str_id: u32) -> Option<u32> {
+    inspect_string_len_impl(h, str_id)
+}
+
+pub fn MappedImageHandle.inspect_string_equals(h: MappedImageHandle, str_id: u32, expected: str) -> bool {
+    inspect_string_equals_impl(h, str_id, expected)
+}
+
+pub fn MappedImageHandle.thaw(
+    h: MappedImageHandle,
+    host_lookup: Map<str, u32>
+) -> Result<(jolt.vm.eval.Vm, MappedThawStats), str> {
+    thaw_mapped_image_impl(h, host_lookup, false)
+}
+
+pub fn thaw_mapped_default(h: MappedImageHandle) -> Result<(jolt.vm.eval.Vm, MappedThawStats), str> {
+    let fresh = jolt.vm.eval.Vm.new()
+    thaw_mapped_image_impl(h, fresh.host_fn_by_name, true)
+}
+
+// ============================================================================
+// Test helpers (binary patching, checksum recomputation, temp paths)
+// ============================================================================
+
+const TEST_FP: u64 = 0x2468_ace0_1357_9bdfu64
+
+priv fn pjoin(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn write_bytes_checked(path: str, data: [u8]) needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, data) catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+@overflow(wrap)
+priv fn patch_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn patch_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    patch_u32_le(mut buf, off, (v & 0xffff_ffffu64).to_u32())
+    patch_u32_le(mut buf, off + 4, (v >> 32u64).to_u32())
+}
+
+priv fn recompute_header_checksum(mut buf: Vec<u8>) {
+    let hdr_csum = jolt.vm.image.fnv1a_64(buf.view_of()[0..88])
+    patch_u64_le(mut buf, 88u64, hdr_csum)
+}
+
+priv fn recompute_image_and_header_checksums(mut buf: Vec<u8>) {
+    let img_csum = jolt.vm.image.fnv1a_64(buf.view_of()[MAPPED_HEADER_SIZE..buf.len()])
+    patch_u64_le(mut buf, 80u64, img_csum)
+    recompute_header_checksum(mut buf)
+}
+
+priv fn section_desc_offset(buf: [u8], target_sec_id: u32) -> Option<u64> {
+    let table_off = le_u64(buf, 48u64)
+    let cnt = le_u64(buf, 56u64)
+    for i in 0..cnt {
+        let base = table_off + i * SECTION_DESC_SIZE
+        if le_u32(buf, base) == target_sec_id {
+            return .Some(base)
+        }
+    }
+    .None
+}
+
+priv fn recompute_section_and_container_checksums(mut buf: Vec<u8>, sec_id: u32) {
+    if section_desc_offset(buf.view_of(), sec_id) is .Some(base) {
+        let off = le_u64(buf.view_of(), base + 16u64)
+        let len = le_u64(buf.view_of(), base + 24u64)
+        let csum = jolt.vm.image.fnv1a_64(buf.view_of()[off..(off + len)])
+        patch_u64_le(mut buf, base + 40u64, csum)
+    }
+    recompute_image_and_header_checksums(mut buf)
+}
+
+priv fn find_u64_le_in_range(buf: [u8], start: u64, end: u64, needle: u64) -> Option<u64> {
+    if end < start + 8u64 || end > buf.len() {
+        return .None
+    }
+    let b0 = (needle & 0xffu64).to_u8()
+    let b1 = ((needle >> 8u64) & 0xffu64).to_u8()
+    let b2 = ((needle >> 16u64) & 0xffu64).to_u8()
+    let b3 = ((needle >> 24u64) & 0xffu64).to_u8()
+    let b4 = ((needle >> 32u64) & 0xffu64).to_u8()
+    let b5 = ((needle >> 40u64) & 0xffu64).to_u8()
+    let b6 = ((needle >> 48u64) & 0xffu64).to_u8()
+    let b7 = ((needle >> 56u64) & 0xffu64).to_u8()
+    let limit = end - 8u64
+    let i = start
+    while i <= limit {
+        if buf[i] == b0 && buf[i + 1] == b1 && buf[i + 2] == b2 && buf[i + 3] == b3
+            && buf[i + 4] == b4 && buf[i + 5] == b5 && buf[i + 6] == b6 && buf[i + 7] == b7
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn expect_open_err(path: str, fp: u64, needle: str) needs { std.sys.Fs } {
+    match MappedImageHandle.open(path, fp) {
+        .Ok(h) => {
+            let _ = MappedImageHandle.close(move h)
+            assert false
+        }
+        .Err(msg) => {
+            assert msg.contains(needle)
+        }
+    }
+}
+
+priv fn expect_thaw_err_from_bytes(path: str, bytes: [u8], fp: u64, needle: str) needs { std.sys.Fs } {
+    write_bytes_checked(path, bytes)
+    match MappedImageHandle.open(path, fp) {
+        .Err(msg) => {
+            assert msg.contains(needle)
+        }
+        .Ok(h) => {
+            let res = thaw_mapped_default(h)
+            let _ = MappedImageHandle.close(move h)
+            match move res {
+                .Ok(_) => assert false
+                .Err(msg) => assert msg.contains(needle)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. Full populated VM round-trip, header/section alignment & zero-copy inspect
+// ============================================================================
+
+test "jolt_mapped_image_full_round_trip_header_sections_and_zero_copy_inspect" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_rt_")?
+        let path = pjoin(tmp.path(), "core_v2.jimg")
+
+        let vm = jolt.vm.eval.Vm.new()
+        let nil_v = jolt.vm.value.JVal.nil()
+
+        // Namespaces, aliases, imports, refers, exclusions, meta.
+        let app_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, "app.core")
+        let util_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, "app.util")
+        let ns_meta_k = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "doc")
+        let ns_meta_v = jolt.vm.heap.alloc_string(mut vm.heap, "Mapped core namespace")
+        let ns_meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(ns_meta_k, ns_meta_v)])
+        vm.env.namespaces[app_ns_id.to_u64()].meta = ns_meta
+        vm.env.namespaces[app_ns_id.to_u64()].aliases.insert("u", util_ns_id)
+        vm.env.namespaces[app_ns_id.to_u64()].imports.insert("ExceptionInfo", jolt.vm.var_ns.CLASS_EXCEPTION_INFO)
+        let _ = vm.env.namespaces[app_ns_id.to_u64()].exclusions.insert("println")
+
+        let helper_var = jolt.vm.var_ns.intern_var(mut vm.env, "app.util", "helper")
+        jolt.vm.var_ns.set_var_root(mut vm.env, helper_var, jolt.vm.value.JVal.fixnum(777))
+        vm.env.namespaces[app_ns_id.to_u64()].refers.insert("helper", helper_var)
+
+        let cfg_var = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "app.core", "*cfg*", jolt.vm.value.JVal.fixnum(10))
+        jolt.vm.var_ns.set_var_root(mut vm.env, cfg_var, jolt.vm.value.JVal.fixnum(42))
+        jolt.vm.var_ns.mark_var_ever_bound(mut vm.env, cfg_var)
+        vm.env.vars[cfg_var.to_u64()].is_macro = true
+        vm.env.vars[cfg_var.to_u64()].is_private = true
+        let expected_root_ver = vm.env.vars[cfg_var.to_u64()].root_version
+
+        // Create GC holes in StringPool & HeapObj slots to verify exact slot/gen preservation.
+        let _dead_s = jolt.vm.heap.alloc_string(mut vm.heap, "ephemeral garbage")
+        let _dead_o = jolt.vm.heap.alloc_obj(mut vm.heap, .Long64(std.i64.MAX))
+        let _gc = jolt.vm.eval.collect_vm_gc(mut vm)
+
+        // Persistent Vector (>64 items) + SubVec.
+        let vec_v = jolt.vm.ops.vec_empty(vm.heap)
+        for i in 0..80 {
+            let .Ok(nv) = jolt.vm.ops.vec_conj(mut vm.heap, vec_v, jolt.vm.value.JVal.fixnum(i.to_i64() * 5i64)) else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            vec_v = nv
+        }
+        let .Ok(subvec_v) = jolt.vm.ops.vec_subvec(mut vm.heap, vec_v, 5u32, 35u32) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        let vec_var = jolt.vm.var_ns.intern_var(mut vm.env, "app.core", "big-vec")
+        jolt.vm.var_ns.set_var_root(mut vm.env, vec_var, vec_v)
+        let subvec_var = jolt.vm.var_ns.intern_var(mut vm.env, "app.core", "sub-vec")
+        jolt.vm.var_ns.set_var_root(mut vm.env, subvec_var, subvec_v)
+
+        // Persistent HashMap (>32 items + nil key).
+        let map_v = jolt.vm.ops.map_empty(vm.heap)
+        for i in 0..40 {
+            let k = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("mns"), "k$i")
+            let s = jolt.vm.heap.alloc_string(mut vm.heap, "v-$i")
+            let .Ok(nm) = jolt.vm.ops.map_assoc(mut vm.heap, map_v, k, s) else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            map_v = nm
+        }
+        let .Ok(map_nil) = jolt.vm.ops.map_assoc(mut vm.heap, map_v, nil_v, jolt.vm.value.JVal.fixnum(888)) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        map_v = map_nil
+        let map_var = jolt.vm.var_ns.intern_var(mut vm.env, "app.core", "big-map")
+        jolt.vm.var_ns.set_var_root(mut vm.env, map_var, map_v)
+
+        // SortedMap, SortedSet, HashSet, List, Cons, Queue, LongRange, ChunkedSeq, ArrayChunk,
+        // LazySeq, MapEntry, Reduced, StringSeq, boxed numbers, Symbol+meta, Record, Deftype,
+        // Protocol, Multimethod, Volatile, Delay, Promise, Throwable, Regex, Scheme*.
+        let set_v = jolt.vm.ops.set_empty(vm.heap)
+        for i in 0..16 {
+            let .Ok(ns_v) = jolt.vm.ops.set_conj(mut vm.heap, set_v, jolt.vm.value.JVal.fixnum(i.to_i64())) else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            set_v = ns_v
+        }
+        let smap_v = jolt.vm.ops.sorted_map_empty(mut vm.heap)
+        let .Ok(smap_v) = jolt.vm.ops.coll_assoc(mut vm.heap, smap_v, jolt.vm.value.JVal.fixnum(30), jolt.vm.value.JVal.fixnum(300)) else { tmp.close_quiet(); assert false; return }
+        let .Ok(smap_v) = jolt.vm.ops.coll_assoc(mut vm.heap, smap_v, jolt.vm.value.JVal.fixnum(10), jolt.vm.value.JVal.fixnum(100)) else { tmp.close_quiet(); assert false; return }
+        let .Ok(smap_v) = jolt.vm.ops.coll_assoc(mut vm.heap, smap_v, jolt.vm.value.JVal.fixnum(20), jolt.vm.value.JVal.fixnum(200)) else { tmp.close_quiet(); assert false; return }
+
+        let sset_v = jolt.vm.ops.sorted_set_empty(mut vm.heap)
+        let .Ok(sset_v) = jolt.vm.ops.coll_conj(mut vm.heap, sset_v, jolt.vm.value.JVal.fixnum(7)) else { tmp.close_quiet(); assert false; return }
+        let .Ok(sset_v) = jolt.vm.ops.coll_conj(mut vm.heap, sset_v, jolt.vm.value.JVal.fixnum(3)) else { tmp.close_quiet(); assert false; return }
+
+        let list_v = jolt.vm.ops.list_from_slice(mut vm.heap, [
+            jolt.vm.value.JVal.fixnum(1),
+            jolt.vm.value.JVal.fixnum(2)
+        ])
+        let cons_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Cons { first: jolt.vm.value.JVal.fixnum(0), more: list_v, meta: nil_v })
+        let q_v = jolt.vm.ops.queue_empty(mut vm.heap)
+        let .Ok(q_v) = jolt.vm.ops.queue_conj(mut vm.heap, q_v, jolt.vm.value.JVal.fixnum(101)) else { tmp.close_quiet(); assert false; return }
+        let .Ok(q_v) = jolt.vm.ops.queue_conj(mut vm.heap, q_v, jolt.vm.value.JVal.fixnum(202)) else { tmp.close_quiet(); assert false; return }
+
+        let range_v = jolt.vm.heap.alloc_obj(mut vm.heap, .LongRange { cur: 0, end: 10, step: 2, meta: nil_v })
+        let chunk_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)])
+        let chunked_v = jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, chunk_vec, 0u32, nil_v, nil_v)
+        let achunk_v = jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayChunk { items: [jolt.vm.value.JVal.fixnum(9)], off: 0u32, end: 1u32 })
+        let lseq_v = jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq { thunk: nil_v, seq_val: list_v, realized: true, meta: nil_v })
+        let mentry_v = jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: ns_meta_k, val: jolt.vm.value.JVal.fixnum(88) })
+        let reduced_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Reduced(jolt.vm.value.JVal.fixnum(55)))
+        let hello_s = jolt.vm.heap.alloc_string(mut vm.heap, "mapped-utf8-π-🚀")
+        let str_seq_v = jolt.vm.heap.alloc_obj(mut vm.heap, .StringSeq { str_val: hello_s, idx: 1u32 })
+
+        let nan_bits: u64 = 0xfff8_0000_0000_0001u64
+        let nan_v = jolt.vm.ops.make_double_raw(mut vm.heap, nan_bits, false)
+        let long64_v = jolt.vm.ops.make_long(mut vm.heap, std.i64.MAX)
+        let .Ok(ratio_v) = jolt.vm.ops.make_ratio(mut vm.heap, jolt.vm.value.JVal.fixnum(7), jolt.vm.value.JVal.fixnum(3)) else { tmp.close_quiet(); assert false; return }
+        let bigint_v = jolt.vm.ops.alloc_bigint(mut vm.heap, jolt.vm.ops.bigint_pow10(25))
+        let bigdec_v = jolt.vm.ops.make_bigdec(mut vm.heap, jolt.vm.value.JVal.fixnum(12345), 2)
+
+        let sym_meta_k = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "line")
+        let sym_meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(sym_meta_k, jolt.vm.value.JVal.fixnum(77))])
+        let sym_v = jolt.vm.heap.alloc_symbol_with_meta(mut vm.heap, .Some("app.core"), "my-sym", sym_meta)
+
+        let rec_tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "app.core", "Point", true, ["x", "y"], [false, false])
+        let rec_v = jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
+            type_id: rec_tid
+            fields: [jolt.vm.value.JVal.fixnum(11), jolt.vm.value.JVal.fixnum(22)]
+            ext_map: jolt.vm.ops.map_empty(vm.heap)
+            meta: nil_v
+        })
+        let dt_tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "app.core", "Cell", false, ["v"], [true])
+        let dt_v = jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+            type_id: dt_tid
+            fields: [jolt.vm.value.JVal.fixnum(99)]
+        })
+
+        // FnProto with SwitchTable, HandlerSpec, line_table, non-zero jit_entry/counters.
+        let sw_code: Vec<u32> = [
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 0u16),
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 1u16),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+        ]
+        let expected_first_sw_word = sw_code[0]
+        let sw_proto = jolt.vm.bytecode.FnProto {
+            id: 0
+            name: "switch-fn"
+            ns_name: "app.core"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 1, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+            max_regs: 2
+            code: move sw_code
+            consts: [jolt.vm.value.JVal.fixnum(100), jolt.vm.value.JVal.fixnum(200)]
+            upvalues: [jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0 }]
+            switches: [jolt.vm.bytecode.SwitchTableEntry {
+                keys: [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)]
+                targets: [1u32, 3u32]
+                default_pc: 3u32
+                is_int_dense: true
+                min_int: 1
+                dense_targets: [1u32, 3u32]
+            }]
+            handlers: [jolt.vm.bytecode.HandlerSpec {
+                catch_class: jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_EXCEPTION)
+                catch_pc: 3u32
+                finally_pc: 0u32
+                exc_reg: 1u16
+                has_catch: true
+                has_finally: false
+            }]
+            line_table: [10u32, 11u32, 12u32, 13u32, 14u32]
+            call_count: 555
+            backedge_count: 666
+            jit_entry: 0xdead_beef_0000_1234u64
+            jit_disabled: false
+        }
+        let words_before_sw: u64 = 0
+        for p in vm.protos {
+            words_before_sw += p.code.len()
+        }
+        let .Ok(sw_pid) = jolt.vm.eval.register_proto(mut vm, move sw_proto) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        let closure_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+            proto_id: sw_pid
+            upvalues: .One(jolt.vm.value.JVal.fixnum(7))
+            meta: nil_v
+        })
+
+        let proto_id = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "app.core", "Greeter", ["greet"])
+        let .Ok(_) = jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, proto_id, rec_tid, [closure_v]) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        let mm_obj_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+            name: "app.core/dispatch"
+            dispatch_fn: closure_v
+            default_val: jolt.vm.heap.intern_keyword(mut vm.heap, .None, "default")
+            hierarchy_var: nil_v
+            method_table: jolt.vm.ops.map_empty(vm.heap)
+            prefer_table: jolt.vm.ops.map_empty(vm.heap)
+            cache_map: nil_v
+            cache_hier: nil_v
+            version: 5
+        })))
+        vm.env.multimethods.push(mm_obj_id)
+
+        let vol_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: jolt.vm.value.JVal.fixnum(321) })
+        let delay_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Delay { fn_val: closure_v, val: nil_v, err: nil_v, realized: false })
+        let promise_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Promise { val: jolt.vm.value.JVal.fixnum(654), realized: true, waiters: [] })
+        let thr_v = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_EXCEPTION_INFO, "boom", map_v)
+        let rx_v = jolt.vm.heap.alloc_obj(mut vm.heap, .RegexObj { pattern: "^[a-z]+$", compiled_id: 7u32, flags: 2 })
+        let sp_v = jolt.vm.heap.alloc_obj(mut vm.heap, .SchemePair { car: jolt.vm.value.JVal.fixnum(1), cdr: jolt.vm.value.JVal.fixnum(2) })
+        let sv_v = jolt.vm.heap.alloc_obj(mut vm.heap, .SchemeVec { items: [jolt.vm.value.JVal.fixnum(3), jolt.vm.value.JVal.fixnum(4)] })
+        let spr_v = jolt.vm.heap.alloc_obj(mut vm.heap, .SchemeProc { name: "cons", proc_id: 12u32 })
+
+        let bundle = jolt.vm.ops.vec_from_slice(mut vm.heap, [
+            set_v, smap_v, sset_v, list_v, cons_v, q_v, range_v, reduced_v, str_seq_v,
+            nan_v, long64_v, ratio_v, bigint_v, bigdec_v, sym_v, rec_v, dt_v,
+            closure_v, jolt.vm.value.JVal.obj_id(mm_obj_id), vol_v, delay_v, promise_v,
+            thr_v, rx_v, sp_v, sv_v, spr_v, chunked_v, achunk_v, lseq_v, mentry_v
+        ])
+        let bundle_var = jolt.vm.var_ns.intern_var(mut vm.env, "app.core", "bundle")
+        jolt.vm.var_ns.set_var_root(mut vm.env, bundle_var, bundle)
+
+        // Warm inline caches (must reset on thaw).
+        let gv_ic = jolt.vm.bytecode.add_get_var_ic(mut vm.ics, cfg_var)
+        vm.ics.get_var[gv_ic.to_u64()] = jolt.vm.bytecode.GetVarIC {
+            var_id: cfg_var
+            root_version: 99
+            cached_val: jolt.vm.value.JVal.fixnum(42)
+        }
+        let cd_ic = jolt.vm.bytecode.add_call_direct_ic(mut vm.ics, cfg_var)
+        vm.ics.call_direct[cd_ic] = jolt.vm.bytecode.CallDirectIC {
+            var_id: cfg_var
+            root_version: 77
+            callee: closure_v
+        }
+        let _ = jolt.vm.bytecode.add_get_keyword_ic(mut vm.ics, ns_meta_k.as_keyword_id())
+        let _ = jolt.vm.bytecode.add_get_field_ic(mut vm.ics)
+        let _ = jolt.vm.bytecode.add_protocol_call_ic(mut vm.ics, proto_id)
+
+        // Write JIMG v2 image to disk and map read-only via std.sys.Fs.open + mmap_ro_fd.
+        let wrote = write_mapped_image_file(path, vm, TEST_FP)
+        let .Ok(file_bytes) = move wrote else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert file_bytes > DEFAULT_PAGE_ALIGNMENT
+
+        let opened = MappedImageHandle.open(path, TEST_FP)
+        let .Ok(h) = move opened else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        // Verify header & section layout invariants.
+        assert h.header.format_version == MAPPED_FORMAT_VERSION
+        assert h.header.endianness == ENDIAN_LITTLE
+        assert h.header.arch == current_host_arch()
+        assert h.header.build_fingerprint == TEST_FP
+        assert h.header.page_alignment == DEFAULT_PAGE_ALIGNMENT
+        assert h.header.section_count == EXPECTED_SECTION_COUNT
+        assert h.header.total_file_size == file_bytes
+        assert h.mapped_len() == file_bytes
+        assert (h.header.immutable_region_end % h.header.page_alignment) == 0u64
+
+        let .Some(bc_sec) = h.find_section(SEC_IMM_BYTECODE) else {
+            let _ = MappedImageHandle.close(move h)
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert bc_sec.flags == SEC_FLAG_IMMUTABLE
+        assert (bc_sec.offset % 4u64) == 0u64
+        assert (bc_sec.length % 4u64) == 0u64
+        assert bc_sec.offset + bc_sec.length <= h.header.immutable_region_end
+
+        let .Some(vars_sec) = h.find_section(SEC_WR_VARS_NS) else {
+            let _ = MappedImageHandle.close(move h)
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert vars_sec.flags == SEC_FLAG_WRITABLE
+        assert vars_sec.offset >= h.header.immutable_region_end
+
+        // Zero-copy inspection via scoped ReadMap.view_of() BEFORE thaw.
+        assert h.inspect_bytecode_word(words_before_sw) == .Some(expected_first_sw_word)
+        assert h.inspect_string_len(hello_s.as_string_id()) == .Some("mapped-utf8-π-🚀".len().to_u32())
+        assert h.inspect_string_equals(hello_s.as_string_id(), "mapped-utf8-π-🚀")
+        assert !h.inspect_string_equals(hello_s.as_string_id(), "wrong")
+
+        // Thaw and verify full VM fidelity + MappedThawStats!
+        let thawed = thaw_mapped_default(h)
+        let close_res = MappedImageHandle.close(move h)
+        assert close_res.is_ok()
+
+        let .Ok((tv, stats)) = move thawed else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        // Verify stats invariants.
+        assert stats.mapped_total_bytes == file_bytes
+        assert stats.zero_copy_inspected_bytes == file_bytes
+        assert stats.immutable_section_bytes > 0u64
+        assert stats.writable_section_bytes > 0u64
+        assert stats.copied_code_bytes == stats.bytecode_section_bytes
+        assert stats.copied_string_bytes > 0u64
+        assert stats.copied_string_bytes < stats.string_pool_section_bytes
+        assert stats.copied_object_count == stats.copied_immutable_object_count + stats.copied_mutable_object_count
+        assert stats.copied_immutable_object_count > 0u64
+        assert stats.copied_mutable_object_count > 0u64
+        assert stats.copied_proto_count == tv.protos.len()
+
+        // Verify B+tree nodes pinned as immutable & shared.
+        assert tv.heap.live_btree_nodes > 0u64
+        let protected = jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+        for node in tv.heap.btree_nodes {
+            assert node.flags == protected && node.local_rc == jolt.vm.heap.RC_PINNED
+        }
+
+        // Verify namespaces, vars, collections, numbers, protocols, execution, and reset caches.
+        let .Some(t_app_ns) = jolt.vm.var_ns.find_ns(tv.env, "app.core") else { tmp.close_quiet(); assert false; return }
+        assert t_app_ns == app_ns_id
+        assert tv.env.namespaces[t_app_ns.to_u64()].aliases.lookup("u") == .Some(util_ns_id)
+        assert tv.env.namespaces[t_app_ns.to_u64()].imports.lookup("ExceptionInfo") == .Some(jolt.vm.var_ns.CLASS_EXCEPTION_INFO)
+        assert tv.env.namespaces[t_app_ns.to_u64()].refers.lookup("helper") == .Some(helper_var)
+        assert tv.env.namespaces[t_app_ns.to_u64()].exclusions.contains("println")
+
+        let t_cfg = tv.env.vars[cfg_var.to_u64()]
+        assert t_cfg.root == jolt.vm.value.JVal.fixnum(42)
+        assert t_cfg.root_version == expected_root_ver
+        assert t_cfg.ever_bound && t_cfg.is_dynamic && t_cfg.is_macro && t_cfg.is_private && t_cfg.is_bound
+
+        let t_vec = tv.env.vars[vec_var.to_u64()].root
+        assert jolt.vm.ops.vec_count(tv.heap, t_vec) == 80u32
+        for i in 0..80 {
+            let .Ok(item) = jolt.vm.ops.vec_nth(tv.heap, t_vec, i.to_u32()) else { tmp.close_quiet(); assert false; return }
+            assert item == jolt.vm.value.JVal.fixnum(i.to_i64() * 5i64)
+        }
+        let t_sub = tv.env.vars[subvec_var.to_u64()].root
+        assert jolt.vm.ops.coll_count(tv.heap, t_sub) == 30u32
+
+        let t_map = tv.env.vars[map_var.to_u64()].root
+        assert jolt.vm.ops.map_count(tv.heap, t_map) == 41u32
+        assert jolt.vm.ops.map_get(tv.heap, t_map, nil_v, jolt.vm.value.JVal.not_found()) == jolt.vm.value.JVal.fixnum(888)
+        for i in 0..40 {
+            let k = jolt.vm.heap.intern_keyword(mut tv.heap, .Some("mns"), "k$i")
+            let got = jolt.vm.ops.map_get(tv.heap, t_map, k, jolt.vm.value.JVal.not_found())
+            assert got.is_string()
+            assert jolt.vm.intern.get_str(tv.heap.intern.strings, got.as_string_id()) == "v-$i"
+        }
+
+        let t_bundle = tv.env.vars[bundle_var.to_u64()].root
+        let .Ok(t_nan) = jolt.vm.ops.vec_nth(tv.heap, t_bundle, 9u32) else { tmp.close_quiet(); assert false; return }
+        assert jolt.vm.ops.double_raw_bits(tv.heap, t_nan) == .Some(nan_bits)
+        let .Ok(t_l64) = jolt.vm.ops.vec_nth(tv.heap, t_bundle, 10u32) else { tmp.close_quiet(); assert false; return }
+        assert jolt.vm.ops.as_i64_exact(tv.heap, t_l64) == .Some(std.i64.MAX)
+        let .Ok(t_rec) = jolt.vm.ops.vec_nth(tv.heap, t_bundle, 15u32) else { tmp.close_quiet(); assert false; return }
+        assert jolt.vm.var_ns.type_id_of_val(tv.heap, t_rec) == rec_tid
+        assert jolt.vm.var_ns.lookup_protocol_method(tv.env, tv.heap, proto_id, rec_tid, 0u16) == .Some(closure_v)
+
+        // Verify FnProto reset & execution after mapping is closed!
+        let t_sw = tv.protos[sw_pid.to_u64()]
+        assert t_sw.jit_entry == 0u64
+        assert t_sw.call_count == 0u64
+        assert t_sw.backedge_count == 0u64
+        assert tv.ics.get_var[0].root_version == 0u64
+        assert tv.ics.get_var[0].cached_val == jolt.vm.value.JVal.unbound()
+        assert tv.ics.call_direct[0].callee == jolt.vm.value.JVal.unbound()
+
+        let .Ok(r1) = jolt.vm.eval.exec_proto(mut tv, sw_pid, [jolt.vm.value.JVal.fixnum(1)]) else { tmp.close_quiet(); assert false; return }
+        assert r1 == jolt.vm.value.JVal.fixnum(100)
+        let .Ok(r2) = jolt.vm.eval.exec_proto(mut tv, sw_pid, [jolt.vm.value.JVal.fixnum(2)]) else { tmp.close_quiet(); assert false; return }
+        assert r2 == jolt.vm.value.JVal.fixnum(200)
+
+        tmp.close()?
+    }
+}
+
+// ============================================================================
+// 2. DAG structural sharing, `identical?` object identity, and interning
+// ============================================================================
+
+test "jolt_mapped_image_dag_sharing_identity_and_interning" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_dag_")?
+        let path = pjoin(tmp.path(), "dag.jimg")
+
+        let vm = jolt.vm.eval.Vm.new()
+        let nil_v = jolt.vm.value.JVal.nil()
+
+        // Shared DAG leaf objects.
+        let shared_str = jolt.vm.heap.alloc_string(mut vm.heap, "shared-dag-string")
+        let kw_a = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("dag.ns"), "alpha")
+        let kw_b = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "beta")
+        let shared_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, [shared_str, kw_a, jolt.vm.value.JVal.fixnum(42)])
+        let shared_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kw_a, shared_vec), (kw_b, shared_str)])
+
+        // Two distinct Symbol objects with the SAME spelling_id but distinct metadata -> NOT identical?
+        let meta1 = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kw_b, jolt.vm.value.JVal.fixnum(1))])
+        let meta2 = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kw_b, jolt.vm.value.JVal.fixnum(2))])
+        let sym1 = jolt.vm.heap.alloc_symbol_with_meta(mut vm.heap, .Some("dag.ns"), "same-name", meta1)
+        let sym2 = jolt.vm.heap.alloc_symbol_with_meta(mut vm.heap, .Some("dag.ns"), "same-name", meta2)
+        assert sym1 != sym2
+
+        // Diamond DAG: top_vec holds [shared_vec, shared_map, shared_vec, sym1, sym1, sym2, shared_str].
+        let top_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, [
+            shared_vec, shared_map, shared_vec, sym1, sym1, sym2, shared_str
+        ])
+        let v1 = jolt.vm.var_ns.intern_var(mut vm.env, "user", "dag-top")
+        let v2 = jolt.vm.var_ns.intern_var(mut vm.env, "user", "dag-alias")
+        jolt.vm.var_ns.set_var_root(mut vm.env, v1, top_vec)
+        jolt.vm.var_ns.set_var_root(mut vm.env, v2, shared_vec)
+
+        let .Ok(_) = write_mapped_image_file(path, vm, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Ok(h) = MappedImageHandle.open(path, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let thawed = thaw_mapped_default(h)
+        let _ = MappedImageHandle.close(move h)
+        let .Ok((tv, _)) = move thawed else { tmp.close_quiet(); assert false; return }
+
+        let t_top = tv.env.vars[v1.to_u64()].root
+        let t_alias = tv.env.vars[v2.to_u64()].root
+        let .Ok(e0) = jolt.vm.ops.vec_nth(tv.heap, t_top, 0u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(e1) = jolt.vm.ops.vec_nth(tv.heap, t_top, 1u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(e2) = jolt.vm.ops.vec_nth(tv.heap, t_top, 2u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(e3) = jolt.vm.ops.vec_nth(tv.heap, t_top, 3u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(e4) = jolt.vm.ops.vec_nth(tv.heap, t_top, 4u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(e5) = jolt.vm.ops.vec_nth(tv.heap, t_top, 5u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(e6) = jolt.vm.ops.vec_nth(tv.heap, t_top, 6u32) else { tmp.close_quiet(); assert false; return }
+
+        // Exact `identical?` preservation across diamond DAG!
+        assert e0 == shared_vec
+        assert e0 == e2
+        assert e0 == t_alias
+        let map_inner_vec = jolt.vm.ops.map_get(tv.heap, e1, kw_a, nil_v)
+        assert map_inner_vec == e0
+        let map_inner_str = jolt.vm.ops.map_get(tv.heap, e1, kw_b, nil_v)
+        assert map_inner_str == e6
+        assert e6 == shared_str
+
+        // Identical vs distinct Symbol instances sharing the same interned spelling_id!
+        assert e3 == e4
+        assert e3 != e5
+        if tv.heap.objs[e3.as_obj_id().to_u64()].obj is .Symbol { spelling_id: sp3, .. } {
+            if tv.heap.objs[e5.as_obj_id().to_u64()].obj is .Symbol { spelling_id: sp5, .. } {
+                assert sp3 == sp5
+                let re_sp = jolt.vm.intern.intern_sym_spelling(mut tv.heap.intern.sym_spellings, .Some("dag.ns"), "same-name")
+                assert re_sp == sp3
+            } else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        } else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        // Keyword interning preserves IDs for existing keywords and allocates fresh IDs for new ones.
+        let re_kw_a = jolt.vm.heap.intern_keyword(mut tv.heap, .Some("dag.ns"), "alpha")
+        let re_kw_b = jolt.vm.heap.intern_keyword(mut tv.heap, .None, "beta")
+        assert re_kw_a == kw_a
+        assert re_kw_b == kw_b
+        let new_kw = jolt.vm.heap.intern_keyword(mut tv.heap, .Some("dag.ns"), "gamma-fresh")
+        assert new_kw != kw_a && new_kw != kw_b
+
+        tmp.close()?
+    }
+}
+
+// ============================================================================
+// 3. Cycles: self-referential Atom, MutCell<->Atom, Volatile, Closure, Var, Delay
+// ============================================================================
+
+test "jolt_mapped_image_cycles_atoms_cells_closures_vars_volatiles" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_cyc_")?
+        let path = pjoin(tmp.path(), "cycles.jimg")
+
+        let vm = jolt.vm.eval.Vm.new()
+        let nil_v = jolt.vm.value.JVal.nil()
+
+        // 1) Self-referential Atom
+        let self_atom_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Atom { val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v })
+        let self_atom_v = jolt.vm.value.JVal.obj_id(self_atom_id)
+        vm.heap.objs[self_atom_id.to_u64()].obj = .Atom { val: self_atom_v, meta: nil_v, validator: nil_v, watches: nil_v }
+
+        // 2) Mutual cycle MutCell <-> Atom
+        let cell_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .MutCell { val: nil_v })
+        let cell_v = jolt.vm.value.JVal.obj_id(cell_id)
+        let pair_atom_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Atom { val: cell_v, meta: nil_v, validator: nil_v, watches: nil_v })
+        let pair_atom_v = jolt.vm.value.JVal.obj_id(pair_atom_id)
+        vm.heap.objs[cell_id.to_u64()].obj = .MutCell { val: pair_atom_v }
+
+        // 3) Self-referential Volatile
+        let vol_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Volatile { val: nil_v })
+        let vol_v = jolt.vm.value.JVal.obj_id(vol_id)
+        vm.heap.objs[vol_id.to_u64()].obj = .Volatile { val: vol_v }
+
+        // 4) Cyclic Closure <-> Atom (closure captures atom, atom holds closure!)
+        let cl_code: Vec<u32> = [
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+        ]
+        let cl_proto = jolt.vm.bytecode.FnProto {
+            id: 0
+            name: "cyclic-fn"
+            ns_name: "user"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+            max_regs: 1
+            code: move cl_code
+            consts: [jolt.vm.value.JVal.fixnum(999)]
+            upvalues: [jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0 }]
+            switches: []
+            handlers: []
+            line_table: []
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: false
+        }
+        let .Ok(cl_pid) = jolt.vm.eval.register_proto(mut vm, move cl_proto) else { tmp.close_quiet(); assert false; return }
+        let cl_atom_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Atom { val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v })
+        let cl_atom_v = jolt.vm.value.JVal.obj_id(cl_atom_id)
+        let cyc_cl_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+            proto_id: cl_pid
+            upvalues: .One(cl_atom_v)
+            meta: nil_v
+        })
+        vm.heap.objs[cl_atom_id.to_u64()].obj = .Atom { val: cyc_cl_v, meta: nil_v, validator: nil_v, watches: nil_v }
+
+        // 5) Cyclic Var -> Atom -> Var
+        let cyc_var = jolt.vm.var_ns.intern_var(mut vm.env, "user", "cyc-var")
+        let var_atom_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+            val: jolt.vm.value.JVal.var_id(cyc_var)
+            meta: nil_v
+            validator: nil_v
+            watches: nil_v
+        })
+        jolt.vm.var_ns.set_var_root(mut vm.env, cyc_var, var_atom_v)
+
+        // 6) Cyclic Delay -> Closure -> Delay
+        let del_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Delay { fn_val: nil_v, val: nil_v, err: nil_v, realized: false })
+        let del_v = jolt.vm.value.JVal.obj_id(del_id)
+        let del_cl_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+            proto_id: cl_pid
+            upvalues: .One(del_v)
+            meta: nil_v
+        })
+        vm.heap.objs[del_id.to_u64()].obj = .Delay { fn_val: del_cl_v, val: nil_v, err: nil_v, realized: false }
+
+        let roots_var = jolt.vm.var_ns.intern_var(mut vm.env, "user", "cycle-roots")
+        let roots_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, [
+            self_atom_v, cell_v, pair_atom_v, vol_v, cl_atom_v, cyc_cl_v, del_v
+        ])
+        jolt.vm.var_ns.set_var_root(mut vm.env, roots_var, roots_vec)
+
+        let .Ok(_) = write_mapped_image_file(path, vm, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Ok(h) = MappedImageHandle.open(path, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let thawed = thaw_mapped_default(h)
+        let _ = MappedImageHandle.close(move h)
+        let .Ok((tv, _)) = move thawed else { tmp.close_quiet(); assert false; return }
+
+        // Run GC first to verify all cyclic graphs remain live and intact!
+        let _gc1 = jolt.vm.eval.collect_vm_gc(mut tv)
+
+        let t_roots = tv.env.vars[roots_var.to_u64()].root
+        let .Ok(t_sa) = jolt.vm.ops.vec_nth(tv.heap, t_roots, 0u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(t_cell) = jolt.vm.ops.vec_nth(tv.heap, t_roots, 1u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(t_pa) = jolt.vm.ops.vec_nth(tv.heap, t_roots, 2u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(t_vol) = jolt.vm.ops.vec_nth(tv.heap, t_roots, 3u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(t_ca) = jolt.vm.ops.vec_nth(tv.heap, t_roots, 4u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(t_ccl) = jolt.vm.ops.vec_nth(tv.heap, t_roots, 5u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(t_del) = jolt.vm.ops.vec_nth(tv.heap, t_roots, 6u32) else { tmp.close_quiet(); assert false; return }
+
+        if tv.heap.objs[t_sa.as_obj_id().to_u64()].obj is .Atom { val, .. } { assert val == t_sa } else { tmp.close_quiet(); assert false; return }
+        if tv.heap.objs[t_cell.as_obj_id().to_u64()].obj is .MutCell { val } { assert val == t_pa } else { tmp.close_quiet(); assert false; return }
+        if tv.heap.objs[t_pa.as_obj_id().to_u64()].obj is .Atom { val, .. } { assert val == t_cell } else { tmp.close_quiet(); assert false; return }
+        if tv.heap.objs[t_vol.as_obj_id().to_u64()].obj is .Volatile { val } { assert val == t_vol } else { tmp.close_quiet(); assert false; return }
+        if tv.heap.objs[t_ca.as_obj_id().to_u64()].obj is .Atom { val, .. } { assert val == t_ccl } else { tmp.close_quiet(); assert false; return }
+        if tv.heap.objs[t_ccl.as_obj_id().to_u64()].obj is .Closure { upvalues, .. } { assert upvalues.get(0) == t_ca } else { tmp.close_quiet(); assert false; return }
+        if tv.heap.objs[t_del.as_obj_id().to_u64()].obj is .Delay { fn_val, .. } {
+            if tv.heap.objs[fn_val.as_obj_id().to_u64()].obj is .Closure { upvalues, .. } {
+                assert upvalues.get(0) == t_del
+            } else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        } else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        let t_var_atom = tv.env.vars[cyc_var.to_u64()].root
+        if tv.heap.objs[t_var_atom.as_obj_id().to_u64()].obj is .Atom { val, .. } {
+            assert val == jolt.vm.value.JVal.var_id(cyc_var)
+        } else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        // Execute cyclic closure's proto!
+        let .Ok(res) = jolt.vm.eval.exec_proto(mut tv, cl_pid, []) else { tmp.close_quiet(); assert false; return }
+        assert res == jolt.vm.value.JVal.fixnum(999)
+
+        tmp.close()?
+    }
+}
+
+// ============================================================================
+// 4. Mutable state isolation across TWO independent thaws from ONE mapped file
+// ============================================================================
+
+test "jolt_mapped_image_mutable_isolation_across_two_thaws" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_iso_")?
+        let path = pjoin(tmp.path(), "iso.jimg")
+
+        let vm = jolt.vm.eval.Vm.new()
+        let nil_v = jolt.vm.value.JVal.nil()
+
+        let atom_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: jolt.vm.value.JVal.fixnum(10), meta: nil_v, validator: nil_v, watches: nil_v })
+        let vol_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: jolt.vm.value.JVal.fixnum(20) })
+        let cell_v = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(30) })
+        let dt_tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "MutBox", false, ["x"], [true])
+        let dt_v = jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance { type_id: dt_tid, fields: [jolt.vm.value.JVal.fixnum(40)] })
+        let svec_v = jolt.vm.heap.alloc_obj(mut vm.heap, .SchemeVec { items: [jolt.vm.value.JVal.fixnum(60), jolt.vm.value.JVal.fixnum(61)] })
+
+        let v_atom = jolt.vm.var_ns.intern_var(mut vm.env, "user", "a")
+        let v_vol = jolt.vm.var_ns.intern_var(mut vm.env, "user", "v")
+        let v_cell = jolt.vm.var_ns.intern_var(mut vm.env, "user", "c")
+        let v_dt = jolt.vm.var_ns.intern_var(mut vm.env, "user", "d")
+        let v_svec = jolt.vm.var_ns.intern_var(mut vm.env, "user", "sv")
+        let v_root = jolt.vm.var_ns.intern_var(mut vm.env, "user", "r")
+        jolt.vm.var_ns.set_var_root(mut vm.env, v_atom, atom_v)
+        jolt.vm.var_ns.set_var_root(mut vm.env, v_vol, vol_v)
+        jolt.vm.var_ns.set_var_root(mut vm.env, v_cell, cell_v)
+        jolt.vm.var_ns.set_var_root(mut vm.env, v_dt, dt_v)
+        jolt.vm.var_ns.set_var_root(mut vm.env, v_svec, svec_v)
+        jolt.vm.var_ns.set_var_root(mut vm.env, v_root, jolt.vm.value.JVal.fixnum(50))
+
+        let .Ok(_) = write_mapped_image_file(path, vm, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Ok(h) = MappedImageHandle.open(path, TEST_FP) else { tmp.close_quiet(); assert false; return }
+
+        let r_a = thaw_mapped_default(h)
+        let r_b = thaw_mapped_default(h)
+        let .Ok((vm_a, _)) = move r_a else {
+            let _ = MappedImageHandle.close(move h)
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        let .Ok((vm_b, _)) = move r_b else {
+            let _ = MappedImageHandle.close(move h)
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        // Verify writable slot flags on mutable objects in both VMs.
+        assert (vm_a.heap.objs[atom_v.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_IMMUTABLE) == 0u8
+        assert (vm_a.heap.objs[vol_v.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_IMMUTABLE) == 0u8
+        assert (vm_a.heap.objs[cell_v.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_IMMUTABLE) == 0u8
+        assert (vm_a.heap.objs[dt_v.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_IMMUTABLE) == 0u8
+        assert (vm_a.heap.objs[svec_v.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_IMMUTABLE) == 0u8
+
+        let base_kw_len = vm_b.heap.intern.keywords.entries.len()
+
+        // Mutate EVERY writable structure in vm_a!
+        vm_a.heap.objs[atom_v.as_obj_id().to_u64()].obj = .Atom { val: jolt.vm.value.JVal.fixnum(1111), meta: nil_v, validator: nil_v, watches: nil_v }
+        vm_a.heap.objs[vol_v.as_obj_id().to_u64()].obj = .Volatile { val: jolt.vm.value.JVal.fixnum(2222) }
+        vm_a.heap.objs[cell_v.as_obj_id().to_u64()].obj = .MutCell { val: jolt.vm.value.JVal.fixnum(3333) }
+        vm_a.heap.objs[dt_v.as_obj_id().to_u64()].obj = .DeftypeInstance { type_id: dt_tid, fields: [jolt.vm.value.JVal.fixnum(4444)] }
+        vm_a.heap.objs[svec_v.as_obj_id().to_u64()].obj = .SchemeVec { items: [jolt.vm.value.JVal.fixnum(6666), jolt.vm.value.JVal.fixnum(6667)] }
+        jolt.vm.var_ns.set_var_root(mut vm_a.env, v_root, jolt.vm.value.JVal.fixnum(5555))
+        let _ = jolt.vm.heap.intern_keyword(mut vm_a.heap, .Some("only-a"), "kw-a")
+        let _ = jolt.vm.eval.collect_vm_gc(mut vm_a)
+
+        // vm_b must be 100% untouched!
+        if vm_b.heap.objs[atom_v.as_obj_id().to_u64()].obj is .Atom { val, .. } { assert val == jolt.vm.value.JVal.fixnum(10) } else { let _ = MappedImageHandle.close(move h); tmp.close_quiet(); assert false; return }
+        if vm_b.heap.objs[vol_v.as_obj_id().to_u64()].obj is .Volatile { val } { assert val == jolt.vm.value.JVal.fixnum(20) } else { let _ = MappedImageHandle.close(move h); tmp.close_quiet(); assert false; return }
+        if vm_b.heap.objs[cell_v.as_obj_id().to_u64()].obj is .MutCell { val } { assert val == jolt.vm.value.JVal.fixnum(30) } else { let _ = MappedImageHandle.close(move h); tmp.close_quiet(); assert false; return }
+        if vm_b.heap.objs[dt_v.as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { assert fields[0] == jolt.vm.value.JVal.fixnum(40) } else { let _ = MappedImageHandle.close(move h); tmp.close_quiet(); assert false; return }
+        if vm_b.heap.objs[svec_v.as_obj_id().to_u64()].obj is .SchemeVec { items } { assert items[0] == jolt.vm.value.JVal.fixnum(60) && items[1] == jolt.vm.value.JVal.fixnum(61) } else { let _ = MappedImageHandle.close(move h); tmp.close_quiet(); assert false; return }
+        assert vm_b.env.vars[v_root.to_u64()].root == jolt.vm.value.JVal.fixnum(50)
+        assert vm_b.heap.intern.keywords.entries.len() == base_kw_len
+
+        // Mutate vm_b independently and verify vm_a retains its own mutated values!
+        vm_b.heap.objs[atom_v.as_obj_id().to_u64()].obj = .Atom { val: jolt.vm.value.JVal.fixnum(9001), meta: nil_v, validator: nil_v, watches: nil_v }
+        if vm_a.heap.objs[atom_v.as_obj_id().to_u64()].obj is .Atom { val, .. } { assert val == jolt.vm.value.JVal.fixnum(1111) } else { let _ = MappedImageHandle.close(move h); tmp.close_quiet(); assert false; return }
+
+        // A third thaw from the SAME handle STILL sees original pristine values!
+        let r_c = thaw_mapped_default(h)
+        assert MappedImageHandle.close(move h).is_ok()
+        let .Ok((vm_c, _)) = move r_c else { tmp.close_quiet(); assert false; return }
+        if vm_c.heap.objs[atom_v.as_obj_id().to_u64()].obj is .Atom { val, .. } { assert val == jolt.vm.value.JVal.fixnum(10) } else { tmp.close_quiet(); assert false; return }
+
+        tmp.close()?
+    }
+}
+
+// ============================================================================
+// 5. Host rebinding with permuted HostFnIds + rewrite stats accounting
+// ============================================================================
+
+test "jolt_mapped_image_host_rebinding_and_stats" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_host_")?
+        let path = pjoin(tmp.path(), "host.jimg")
+
+        let vm = jolt.vm.eval.Vm.new()
+        let nil_v = jolt.vm.value.JVal.nil()
+
+        vm.host_fns = [
+            jolt.vm.eval.HostFnEntry { id: 0u32, name: "host/a", builtin: false },
+            jolt.vm.eval.HostFnEntry { id: 1u32, name: "host/b", builtin: false },
+            jolt.vm.eval.HostFnEntry { id: 2u32, name: "host/c", builtin: false }
+        ]
+        vm.host_fn_by_name = Map.new()
+        vm.host_fn_by_name.insert("host/a", 0u32)
+        vm.host_fn_by_name.insert("host/b", 1u32)
+        vm.host_fn_by_name.insert("host/c", 2u32)
+
+        let ha = jolt.vm.value.JVal.host_fn_id(0u32)
+        let hb = jolt.vm.value.JVal.host_fn_id(1u32)
+        let hc = jolt.vm.value.JVal.host_fn_id(2u32)
+
+        let va = jolt.vm.var_ns.intern_var(mut vm.env, "user", "fn-a")
+        jolt.vm.var_ns.set_var_root(mut vm.env, va, ha)
+        vm.env.vars[va.to_u64()].meta = hb
+        vm.env.vars[va.to_u64()].validator = hc
+
+        // Vector with >32 entries (trie leaves) + HashMap with >8 entries (HAMT nodes).
+        let vec_v = jolt.vm.ops.vec_empty(vm.heap)
+        for i in 0..40 {
+            let hv = if i % 3 == 0 { ha } else if i % 3 == 1 { hb } else { hc }
+            let .Ok(nv) = jolt.vm.ops.vec_conj(mut vm.heap, vec_v, hv) else { tmp.close_quiet(); assert false; return }
+            vec_v = nv
+        }
+        let vec_var = jolt.vm.var_ns.intern_var(mut vm.env, "user", "hvec")
+        jolt.vm.var_ns.set_var_root(mut vm.env, vec_var, vec_v)
+
+        let map_v = jolt.vm.ops.map_empty(vm.heap)
+        for i in 0..16 {
+            let hv = if i % 3 == 0 { ha } else if i % 3 == 1 { hb } else { hc }
+            let .Ok(nm) = jolt.vm.ops.map_assoc(mut vm.heap, map_v, jolt.vm.value.JVal.fixnum(i.to_i64()), hv) else { tmp.close_quiet(); assert false; return }
+            map_v = nm
+        }
+        let map_var = jolt.vm.var_ns.intern_var(mut vm.env, "user", "hmap")
+        jolt.vm.var_ns.set_var_root(mut vm.env, map_var, map_v)
+
+        // Proto 1: contains 2 regular OP_CALL_HOST + 1 wide OP_CALL_HOST = 3 host call sites.
+        let code: Vec<u32> = [
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0u8, 0u8, 0u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1u8, 2u8, 0u8)
+        ]
+        jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 2u16, 1u16, 0u32)
+        code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+        let host_proto = jolt.vm.bytecode.FnProto {
+            id: 0
+            name: "host-caller"
+            ns_name: "user"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 4 }]
+            max_regs: 4
+            code: move code
+            consts: [ha, hb, hc]
+            upvalues: []
+            switches: [jolt.vm.bytecode.SwitchTableEntry {
+                keys: [ha, hb, hc]
+                targets: [0u32, 1u32, 2u32]
+                default_pc: 0u32
+                is_int_dense: false
+                min_int: 0
+                dense_targets: []
+            }]
+            handlers: []
+            line_table: []
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: false
+        }
+        let .Ok(pid) = jolt.vm.eval.register_proto(mut vm, move host_proto) else { tmp.close_quiet(); assert false; return }
+
+        // Proto 2: pure proto with NO host calls.
+        let pure_proto = jolt.vm.bytecode.FnProto {
+            id: 0
+            name: "pure-fn"
+            ns_name: "user"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 1 }]
+            max_regs: 1
+            code: [jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)]
+            consts: []
+            upvalues: []
+            switches: []
+            handlers: []
+            line_table: []
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: false
+        }
+        let .Ok(_pure_pid) = jolt.vm.eval.register_proto(mut vm, move pure_proto) else { tmp.close_quiet(); assert false; return }
+
+        let cl_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: pid, upvalues: .Three(ha, hb, hc), meta: nil_v })
+        let at_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: hc, meta: ha, validator: hb, watches: nil_v })
+        let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "RecH", true, ["f"], [false])
+        let rec_v = jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance { type_id: tid, fields: [hb], ext_map: nil_v, meta: hc })
+        let pr_id = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "PH", ["m1", "m2", "m3"])
+        let .Ok(_) = jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, pr_id, tid, [ha, hb, hc]) else { tmp.close_quiet(); assert false; return }
+
+        let h_var = jolt.vm.var_ns.intern_var(mut vm.env, "user", "holders")
+        let holders = jolt.vm.ops.vec_from_slice(mut vm.heap, [cl_v, at_v, rec_v])
+        jolt.vm.var_ns.set_var_root(mut vm.env, h_var, holders)
+
+        let .Ok(_) = write_mapped_image_file(path, vm, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Ok(h) = MappedImageHandle.open(path, TEST_FP) else { tmp.close_quiet(); assert false; return }
+
+        // 1) Identity host lookup: host_call_protos == 1, host_rewritten_protos == 0, host_rewritten_sites == 0!
+        let ident_map: Map<str, u32> = Map.new()
+        ident_map.insert("host/a", 0u32)
+        ident_map.insert("host/b", 1u32)
+        ident_map.insert("host/c", 2u32)
+        let r_id = h.thaw(ident_map)
+        let .Ok((_vm_id, st_id)) = move r_id else {
+            let _ = MappedImageHandle.close(move h)
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert st_id.host_call_protos == 1u64
+        assert st_id.host_rewritten_protos == 0u64
+        assert st_id.host_rewritten_sites == 0u64
+
+        // 2) Permuted host lookup: [c=10, a=20, b=30]!
+        let permuted: Map<str, u32> = Map.new()
+        permuted.insert("host/c", 10u32)
+        permuted.insert("host/a", 20u32)
+        permuted.insert("host/b", 30u32)
+        let r_perm = h.thaw(permuted)
+
+        // 3) Missing host fn lookup must reject cleanly!
+        let partial: Map<str, u32> = Map.new()
+        partial.insert("host/a", 20u32)
+        assert h.thaw(partial).is_err()
+
+        assert MappedImageHandle.close(move h).is_ok()
+
+        let .Ok((tv, st_perm)) = move r_perm else { tmp.close_quiet(); assert false; return }
+        assert st_perm.host_call_protos == 1u64
+        assert st_perm.host_rewritten_protos == 1u64
+        assert st_perm.host_rewritten_sites == 3u64
+
+        let na = jolt.vm.value.JVal.host_fn_id(20u32)
+        let nb = jolt.vm.value.JVal.host_fn_id(30u32)
+        let nc = jolt.vm.value.JVal.host_fn_id(10u32)
+
+        assert tv.env.vars[va.to_u64()].root == na
+        assert tv.env.vars[va.to_u64()].meta == nb
+        assert tv.env.vars[va.to_u64()].validator == nc
+
+        let t_vec = tv.env.vars[vec_var.to_u64()].root
+        for i in 0..40 {
+            let want = if i % 3 == 0 { na } else if i % 3 == 1 { nb } else { nc }
+            let .Ok(got) = jolt.vm.ops.vec_nth(tv.heap, t_vec, i.to_u32()) else { tmp.close_quiet(); assert false; return }
+            assert got == want
+        }
+        let t_map = tv.env.vars[map_var.to_u64()].root
+        for i in 0..16 {
+            let want = if i % 3 == 0 { na } else if i % 3 == 1 { nb } else { nc }
+            assert jolt.vm.ops.map_get(tv.heap, t_map, jolt.vm.value.JVal.fixnum(i.to_i64()), nil_v) == want
+        }
+
+        let tp = tv.protos[pid.to_u64()]
+        assert tp.consts[0] == na && tp.consts[1] == nb && tp.consts[2] == nc
+        assert tp.switches[0].keys[0] == na && tp.switches[0].keys[1] == nb && tp.switches[0].keys[2] == nc
+        assert jolt.vm.bytecode.dec_b(tp.code[1]) == 20u8
+        assert jolt.vm.bytecode.dec_b(tp.code[2]) == 10u8
+        assert jolt.vm.bytecode.dec_u16_lo(tp.code[4]) == 30u16
+
+        let t_holders = tv.env.vars[h_var.to_u64()].root
+        let .Ok(t_cl) = jolt.vm.ops.vec_nth(tv.heap, t_holders, 0u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(t_at) = jolt.vm.ops.vec_nth(tv.heap, t_holders, 1u32) else { tmp.close_quiet(); assert false; return }
+        let .Ok(t_rec) = jolt.vm.ops.vec_nth(tv.heap, t_holders, 2u32) else { tmp.close_quiet(); assert false; return }
+        if tv.heap.objs[t_cl.as_obj_id().to_u64()].obj is .Closure { upvalues, .. } {
+            assert upvalues.get(0) == na && upvalues.get(1) == nb && upvalues.get(2) == nc
+        } else { tmp.close_quiet(); assert false; return }
+        if tv.heap.objs[t_at.as_obj_id().to_u64()].obj is .Atom { val, meta, validator, .. } {
+            assert val == nc && meta == na && validator == nb
+        } else { tmp.close_quiet(); assert false; return }
+        if tv.heap.objs[t_rec.as_obj_id().to_u64()].obj is .RecordInstance { fields, meta, .. } {
+            assert fields[0] == nb && meta == nc
+        } else { tmp.close_quiet(); assert false; return }
+        assert jolt.vm.var_ns.lookup_protocol_method(tv.env, tv.heap, pr_id, tid, 0u16) == .Some(na)
+        assert jolt.vm.var_ns.lookup_protocol_method(tv.env, tv.heap, pr_id, tid, 1u16) == .Some(nb)
+        assert jolt.vm.var_ns.lookup_protocol_method(tv.env, tv.heap, pr_id, tid, 2u16) == .Some(nc)
+
+        tmp.close()?
+    }
+}
+
+// ============================================================================
+// 6. Negative corruption tests: header, alignment, overlaps, overflow, checksums
+// ============================================================================
+
+test "jolt_mapped_image_negative_corruptions_container_and_bounds" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_neg_")?
+
+        let vm = jolt.vm.eval.Vm.new()
+        let v = jolt.vm.var_ns.intern_var(mut vm.env, "user", "neg-var")
+        jolt.vm.var_ns.set_var_root(mut vm.env, v, jolt.vm.value.JVal.fixnum(12345))
+        let .Ok(valid) = freeze_mapped_vm(vm, TEST_FP) else { tmp.close_quiet(); assert false; return }
+
+        // 1) Truncated header
+        let p_th = pjoin(tmp.path(), "trunc_hdr.jimg")
+        write_bytes_checked(p_th, valid.slice(0u64, 32u64).view_of())
+        expect_open_err(p_th, TEST_FP, "truncated JIMG v2 header")
+
+        // 2) Truncated body (total_file_size mismatch)
+        let p_tb = pjoin(tmp.path(), "trunc_body.jimg")
+        write_bytes_checked(p_tb, valid.slice(0u64, valid.len() - 7u64).view_of())
+        expect_open_err(p_tb, TEST_FP, "total_file_size mismatch")
+
+        // 3) Bad magic
+        let bad_magic = valid.clone()
+        bad_magic[0] = 'X'
+        let p_mg = pjoin(tmp.path(), "bad_magic.jimg")
+        write_bytes_checked(p_mg, bad_magic.view_of())
+        expect_open_err(p_mg, TEST_FP, "invalid JIMG v2 magic")
+
+        // 4) Wrong format_version (v1 and v99)
+        let bad_v1 = valid.clone()
+        patch_u32_le(mut bad_v1, 4u64, 1u32)
+        let p_v1 = pjoin(tmp.path(), "bad_v1.jimg")
+        write_bytes_checked(p_v1, bad_v1.view_of())
+        expect_open_err(p_v1, TEST_FP, "format_version mismatch")
+
+        // 5) Wrong endianness & wrong arch
+        let bad_end = valid.clone()
+        patch_u32_le(mut bad_end, 8u64, ENDIAN_BIG)
+        let p_end = pjoin(tmp.path(), "bad_end.jimg")
+        write_bytes_checked(p_end, bad_end.view_of())
+        expect_open_err(p_end, TEST_FP, "endianness mismatch")
+
+        let bad_arch = valid.clone()
+        let wrong_arch = if current_host_arch() == ARCH_AARCH64 { ARCH_X86_64 } else { ARCH_AARCH64 }
+        patch_u32_le(mut bad_arch, 12u64, wrong_arch)
+        let p_arch = pjoin(tmp.path(), "bad_arch.jimg")
+        write_bytes_checked(p_arch, bad_arch.view_of())
+        expect_open_err(p_arch, TEST_FP, "arch mismatch")
+
+        // 6) Mismatched version tuple fields (value_layout, opcode, heap_schema, host_abi)
+        let ver_offs: Vec<u64> = [16u64, 20u64, 24u64, 28u64]
+        for off in ver_offs {
+            let bv = valid.clone()
+            patch_u32_le(mut bv, off, 777u32)
+            recompute_header_checksum(mut bv)
+            let pv = pjoin(tmp.path(), "bad_ver_$off.jimg")
+            write_bytes_checked(pv, bv.view_of())
+            expect_open_err(pv, TEST_FP, "_version mismatch")
+        }
+
+        let prior_schema = valid.clone()
+        patch_u32_le(mut prior_schema, 24u64, jolt.vm.image.HEAP_SCHEMA_VERSION - 1u32)
+        recompute_header_checksum(mut prior_schema)
+        let p_prior = pjoin(tmp.path(), "prior_heap_schema.jimg")
+        write_bytes_checked(p_prior, prior_schema.view_of())
+        expect_open_err(p_prior, TEST_FP, "heap_schema_version mismatch: image=11, expected=12")
+
+        // 7) Wrong build fingerprint
+        let p_ok = pjoin(tmp.path(), "valid.jimg")
+        write_bytes_checked(p_ok, valid.view_of())
+        expect_open_err(p_ok, TEST_FP ^ 1u64, "build_fingerprint mismatch")
+
+        // 8) Bad header checksum (corrupt header_checksum directly)
+        let bad_hcsum = valid.clone()
+        bad_hcsum[95] = bad_hcsum[95] ^ 0xffu8
+        let p_hc = pjoin(tmp.path(), "bad_hcsum.jimg")
+        write_bytes_checked(p_hc, bad_hcsum.view_of())
+        expect_open_err(p_hc, TEST_FP, "header checksum mismatch")
+
+        // 9) Bad section checksum (flip byte inside SEC_IMM_BYTECODE)
+        let .Some(bc_desc) = section_desc_offset(valid.view_of(), SEC_IMM_BYTECODE) else { tmp.close_quiet(); assert false; return }
+        let bc_off = le_u64(valid.view_of(), bc_desc + 16u64)
+        let bc_len = le_u64(valid.view_of(), bc_desc + 24u64)
+        assert bc_len >= 4u64
+        let bad_scsum = valid.clone()
+        bad_scsum[bc_off] = bad_scsum[bc_off] ^ 0x01u8
+        let p_sc = pjoin(tmp.path(), "bad_scsum.jimg")
+        write_bytes_checked(p_sc, bad_scsum.view_of())
+        expect_open_err(p_sc, TEST_FP, "checksum mismatch")
+
+        // 10) Bad image checksum (flip byte in page padding between immutable & writable regions!)
+        let imm_end = le_u64(valid.view_of(), 72u64)
+        let bad_icsum = valid.clone()
+        bad_icsum[imm_end - 1u64] = bad_icsum[imm_end - 1u64] ^ 0x55u8
+        let p_ic = pjoin(tmp.path(), "bad_icsum.jimg")
+        write_bytes_checked(p_ic, bad_icsum.view_of())
+        expect_open_err(p_ic, TEST_FP, "image checksum mismatch")
+
+        // 11) Misaligned SEC_IMM_BYTECODE offset (offset + 1) with recomputed checksums
+        let mis_bc = valid.clone()
+        patch_u64_le(mut mis_bc, bc_desc + 16u64, bc_off + 1u64)
+        recompute_image_and_header_checksums(mut mis_bc)
+        let p_mbc = pjoin(tmp.path(), "misaligned_bc.jimg")
+        write_bytes_checked(p_mbc, mis_bc.view_of())
+        expect_open_err(p_mbc, TEST_FP, "misaligned section")
+
+        // 12) Non-multiple-of-4 SEC_IMM_BYTECODE length (length - 2) with recomputed checksums
+        let odd_bc = valid.clone()
+        patch_u64_le(mut odd_bc, bc_desc + 24u64, bc_len - 2u64)
+        recompute_image_and_header_checksums(mut odd_bc)
+        let p_obc = pjoin(tmp.path(), "odd_len_bc.jimg")
+        write_bytes_checked(p_obc, odd_bc.view_of())
+        expect_open_err(p_obc, TEST_FP, "misaligned SEC_IMM_BYTECODE")
+
+        // 13) Overlapping sections (set SEC_IMM_STRING_POOL offset = SEC_IMM_BYTECODE offset)
+        let .Some(str_desc) = section_desc_offset(valid.view_of(), SEC_IMM_STRING_POOL) else { tmp.close_quiet(); assert false; return }
+        let ovl = valid.clone()
+        patch_u64_le(mut ovl, str_desc + 16u64, bc_off)
+        // Ensure alignment of bc_off is valid for align=8 (bc_off is 528, divisible by 8!)
+        assert (bc_off % 8u64) == 0u64
+        recompute_image_and_header_checksums(mut ovl)
+        let p_ovl = pjoin(tmp.path(), "overlap.jimg")
+        write_bytes_checked(p_ovl, ovl.view_of())
+        expect_open_err(p_ovl, TEST_FP, "overlapping JIMG v2 sections")
+
+        // 14) Integer-overflowing section offset + length (`offset = u64::MAX - 7`, aligned to 8!)
+        let ovf = valid.clone()
+        let huge_aligned_off = std.u64.MAX - 7u64
+        assert (huge_aligned_off % 8u64) == 0u64
+        patch_u64_le(mut ovf, str_desc + 16u64, huge_aligned_off)
+        patch_u64_le(mut ovf, str_desc + 24u64, 64u64)
+        recompute_image_and_header_checksums(mut ovf)
+        let p_ovf = pjoin(tmp.path(), "overflow.jimg")
+        write_bytes_checked(p_ovf, ovf.view_of())
+        expect_open_err(p_ovf, TEST_FP, "integer overflow")
+
+        // 15) Writable section crossing back before immutable_region_end
+        let .Some(hfn_desc) = section_desc_offset(valid.view_of(), SEC_WR_HOST_FNS) else { tmp.close_quiet(); assert false; return }
+        let bad_reg = valid.clone()
+        patch_u64_le(mut bad_reg, hfn_desc + 16u64, imm_end - 8u64)
+        patch_u64_le(mut bad_reg, hfn_desc + 24u64, 4u64)
+        recompute_image_and_header_checksums(mut bad_reg)
+        let p_reg = pjoin(tmp.path(), "bad_region.jimg")
+        write_bytes_checked(p_reg, bad_reg.view_of())
+        expect_open_err(p_reg, TEST_FP, "precedes immutable_region_end")
+
+        // 16) Duplicate section id in section table
+        let dup = valid.clone()
+        patch_u32_le(mut dup, str_desc, SEC_IMM_BYTECODE)
+        recompute_image_and_header_checksums(mut dup)
+        let p_dup = pjoin(tmp.path(), "dup_sec.jimg")
+        write_bytes_checked(p_dup, dup.view_of())
+        expect_open_err(p_dup, TEST_FP, "duplicate JIMG v2 section id")
+
+        tmp.close()?
+    }
+}
+
+// ============================================================================
+// 7. Negative graph tests: dangling ObjId/StringId/VarId, invalid JVal,
+//    corrupted trie cycle, and live runtime handle freeze rejections
+// ============================================================================
+
+test "jolt_mapped_image_negative_dangling_refs_and_live_handles" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_ref_")?
+
+        // Build a VM with a known sentinel fixnum in a Var root and a GC-freed dead object slot.
+        let vm = jolt.vm.eval.Vm.new()
+        let dead_id = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Long64(777777))
+        let _gc = jolt.vm.eval.collect_vm_gc(mut vm)
+        assert !vm.heap.objs[dead_id.to_u64()].alive
+
+        let marker = jolt.vm.value.JVal.fixnum(0x1122_3344_5566i64)
+        let v = jolt.vm.var_ns.intern_var(mut vm.env, "user", "sentinel-ref")
+        jolt.vm.var_ns.set_var_root(mut vm.env, v, marker)
+        let .Ok(valid) = freeze_mapped_vm(vm, TEST_FP) else { tmp.close_quiet(); assert false; return }
+
+        let .Some(vns_desc) = section_desc_offset(valid.view_of(), SEC_WR_VARS_NS) else { tmp.close_quiet(); assert false; return }
+        let vns_off = le_u64(valid.view_of(), vns_desc + 16u64)
+        let vns_len = le_u64(valid.view_of(), vns_desc + 24u64)
+        let .Some(marker_pos) = find_u64_le_in_range(valid.view_of(), vns_off, vns_off + vns_len, marker.word) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        // 1) Dangling out-of-bounds ObjId (with recomputed section + image checksums!)
+        let oob_obj = valid.clone()
+        patch_u64_le(mut oob_obj, marker_pos, jolt.vm.value.JVal.obj_id(999_999u32).word)
+        recompute_section_and_container_checksums(mut oob_obj, SEC_WR_VARS_NS)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "oob_obj.jimg"), oob_obj.view_of(), TEST_FP, "ObjId")
+
+        // 2) Dangling dead (GC-freed) ObjId slot!
+        let dead_obj = valid.clone()
+        patch_u64_le(mut dead_obj, marker_pos, jolt.vm.value.JVal.obj_id(dead_id).word)
+        recompute_section_and_container_checksums(mut dead_obj, SEC_WR_VARS_NS)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "dead_obj.jimg"), dead_obj.view_of(), TEST_FP, "ObjId")
+
+        // 3) Dangling out-of-bounds StringId!
+        let oob_str = valid.clone()
+        patch_u64_le(mut oob_str, marker_pos, jolt.vm.value.JVal.string_id(888_888u32).word)
+        recompute_section_and_container_checksums(mut oob_str, SEC_WR_VARS_NS)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "oob_str.jimg"), oob_str.view_of(), TEST_FP, "StringId")
+
+        // 4) Dangling out-of-bounds VarId!
+        let oob_var = valid.clone()
+        patch_u64_le(mut oob_var, marker_pos, jolt.vm.value.JVal.var_id(777_777u32).word)
+        recompute_section_and_container_checksums(mut oob_var, SEC_WR_VARS_NS)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "oob_var.jimg"), oob_var.view_of(), TEST_FP, "VarId")
+
+        // 5) Invalid JVal tag word (`0xfffc_0000_0000_0000`)!
+        let bad_jval = valid.clone()
+        patch_u64_le(mut bad_jval, marker_pos, 0xfffc_0000_0000_0000u64)
+        recompute_section_and_container_checksums(mut bad_jval, SEC_WR_VARS_NS)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_jval.jimg"), bad_jval.view_of(), TEST_FP, "invalid JVal")
+
+        // 6) Corrupted VecNode self-cycle caught by iterative 3-color cycle validator!
+        let vm_trie = jolt.vm.eval.Vm.new()
+        let tv_val = jolt.vm.ops.vec_empty(vm_trie.heap)
+        for i in 0..70 {
+            let .Ok(nv) = jolt.vm.ops.vec_conj(mut vm_trie.heap, tv_val, jolt.vm.value.JVal.fixnum(i.to_i64())) else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            tv_val = nv
+        }
+        // Corrupt an Internal VecNode in memory so its first child points to itself, then freeze & thaw.
+        let corrupted_node = false
+        for ni in 0..vm_trie.heap.vec_nodes.len() {
+            if vm_trie.heap.vec_nodes[ni].alive {
+                if vm_trie.heap.vec_nodes[ni].kind is .Internal { children } {
+                    if !children.is_empty() {
+                        let cyc_children: Vec<u32> = [ni.to_u32()]
+                        vm_trie.heap.vec_nodes[ni].kind = .Internal { children: move cyc_children }
+                        corrupted_node = true
+                        break
+                    }
+                }
+            }
+        }
+        assert corrupted_node
+        let .Ok(cyc_bytes) = freeze_mapped_vm(vm_trie, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "vec_cycle.jimg"), cyc_bytes.view_of(), TEST_FP, "cycle detected in VecNode")
+
+        // 7) Live runtime handle rejections at freeze time!
+        let vm_fh = jolt.vm.eval.Vm.new()
+        let _ = jolt.vm.heap.alloc_obj(mut vm_fh.heap, .FiberHandle { fiber_id: 1u64, slot_idx: 0u32 })
+        assert freeze_mapped_vm(vm_fh, TEST_FP).is_err()
+
+        let vm_ch = jolt.vm.eval.Vm.new()
+        let _ = jolt.vm.heap.alloc_obj(mut vm_ch.heap, .ChannelHandle { chan_id: 0u32 })
+        assert freeze_mapped_vm(vm_ch, TEST_FP).is_err()
+
+        let vm_tv = jolt.vm.eval.Vm.new()
+        let _ = jolt.vm.heap.alloc_obj(mut vm_tv.heap, .TransientVector {
+            tail: []
+            edit_id: 1u64
+            count: 0u32
+            root: jolt.vm.value.NO_ID
+            shift: 5u8
+            persisted: false
+        })
+        assert freeze_mapped_vm(vm_tv, TEST_FP).is_err()
+
+        let vm_fut = jolt.vm.eval.Vm.new()
+        let _ = jolt.vm.heap.alloc_obj(mut vm_fut.heap, .Future(std.Box.new(jolt.vm.heap.FutureData {
+            val: jolt.vm.value.JVal.nil()
+            err: jolt.vm.value.JVal.nil()
+            realized: false
+            cancelled: false
+            fiber_slot: jolt.vm.value.NO_ID
+            fiber_id: 0u64
+            waiters: []
+        })))
+        assert freeze_mapped_vm(vm_fut, TEST_FP).is_err()
+
+        tmp.close()?
+    }
+}
+
+test "jolt_mapped_image_review_regressions_s2_s6" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_rv_")?
+
+        // S2a: Overlapping string pool spans (checksummed).
+        let vm_str = jolt.vm.eval.Vm.new()
+        let s1 = jolt.vm.heap.alloc_string(mut vm_str.heap, "alpha-str")
+        let s2 = jolt.vm.heap.alloc_string(mut vm_str.heap, "beta-str")
+        let vs1 = jolt.vm.var_ns.intern_var(mut vm_str.env, "user", "s1")
+        let vs2 = jolt.vm.var_ns.intern_var(mut vm_str.env, "user", "s2")
+        jolt.vm.var_ns.set_var_root(mut vm_str.env, vs1, s1)
+        jolt.vm.var_ns.set_var_root(mut vm_str.env, vs2, s2)
+        let .Ok(str_bytes) = freeze_mapped_vm(vm_str, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Some(str_desc) = section_desc_offset(str_bytes.view_of(), SEC_IMM_STRING_POOL) else { tmp.close_quiet(); assert false; return }
+        let str_off = le_u64(str_bytes.view_of(), str_desc + 16u64)
+        let ovl_str = str_bytes.clone()
+        let s2_slot_off = str_off + STR_POOL_HDR_SIZE + s2.as_string_id().to_u64() * STR_SLOT_SIZE
+        patch_u64_le(mut ovl_str, s2_slot_off + 8u64, 0u64)
+        recompute_section_and_container_checksums(mut ovl_str, SEC_IMM_STRING_POOL)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "ovl_str.jimg"), ovl_str.view_of(), TEST_FP, "non-contiguous")
+
+        // S4: Multibyte UTF-8 string claiming cp_len == byte_len (checksummed).
+        let vm_mb = jolt.vm.eval.Vm.new()
+        let mb = jolt.vm.heap.alloc_string(mut vm_mb.heap, "éé")
+        let vmb = jolt.vm.var_ns.intern_var(mut vm_mb.env, "user", "mb")
+        jolt.vm.var_ns.set_var_root(mut vm_mb.env, vmb, mb)
+        let .Ok(mb_bytes) = freeze_mapped_vm(vm_mb, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Some(mb_desc) = section_desc_offset(mb_bytes.view_of(), SEC_IMM_STRING_POOL) else { tmp.close_quiet(); assert false; return }
+        let mb_sec_off = le_u64(mb_bytes.view_of(), mb_desc + 16u64)
+        let mb_slot_off = mb_sec_off + STR_POOL_HDR_SIZE + mb.as_string_id().to_u64() * STR_SLOT_SIZE
+        patch_u32_le(mut mb_bytes, mb_slot_off + 20u64, 4u32)
+        recompute_section_and_container_checksums(mut mb_bytes, SEC_IMM_STRING_POOL)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_cp_len.jimg"), mb_bytes.view_of(), TEST_FP, "cp_len mismatch")
+
+        // S2b: Overlapping proto bytecode spans (checksummed).
+        let vm_p = jolt.vm.eval.Vm.new()
+        let base_words: u64 = 0
+        let base_consts: u64 = 0
+        for pi in 0..vm_p.protos.len() {
+            base_words += vm_p.protos[pi].code.len()
+            base_consts += vm_p.protos[pi].consts.len()
+        }
+        let p0 = jolt.vm.bytecode.FnProto {
+            id: 0
+            name: "p0"
+            ns_name: "user"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 4 }]
+            max_regs: 4
+            code: [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ]
+            consts: []
+            upvalues: []
+            switches: []
+            handlers: []
+            line_table: []
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: false
+        }
+        let .Ok(_pid0) = jolt.vm.eval.register_proto(mut vm_p, move p0) else { tmp.close_quiet(); assert false; return }
+        let p1 = jolt.vm.bytecode.FnProto {
+            id: 0
+            name: "p1"
+            ns_name: "user"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 4 }]
+            max_regs: 4
+            code: [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ]
+            consts: []
+            upvalues: []
+            switches: []
+            handlers: []
+            line_table: []
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: false
+        }
+        let .Ok(_pid1) = jolt.vm.eval.register_proto(mut vm_p, move p1) else { tmp.close_quiet(); assert false; return }
+        let .Ok(p_bytes) = freeze_mapped_vm(vm_p, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Some(pm_desc) = section_desc_offset(p_bytes.view_of(), SEC_IMM_PROTO_META) else { tmp.close_quiet(); assert false; return }
+        let pm_off = le_u64(p_bytes.view_of(), pm_desc + 16u64)
+        let pm_len = le_u64(p_bytes.view_of(), pm_desc + 24u64)
+        // Find proto p1's bytecode slice (code_off=base_words+2, code_len=2, const_off=base_consts, const_len=0).
+        let needle_p1: u64 = (base_words + 2u64) | (2u64 << 32u64)
+        let _ = base_consts
+        let .Some(hit_p1) = find_u64_le_in_range(p_bytes.view_of(), pm_off, pm_off + pm_len, needle_p1) else { tmp.close_quiet(); assert false; return }
+        let ovl_p = p_bytes.clone()
+        patch_u32_le(mut ovl_p, hit_p1, base_words.to_u32())
+        recompute_section_and_container_checksums(mut ovl_p, SEC_IMM_PROTO_META)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "ovl_proto.jimg"), ovl_p.view_of(), TEST_FP, "non-contiguous bytecode")
+
+        // S3a: Inconsistent Vector (count > tail_len, root == NO_ID).
+        let vm_v = jolt.vm.eval.Vm.new()
+        let bad_v = jolt.vm.heap.alloc_obj(mut vm_v.heap, .Vector {
+            count: 40u32
+            shift: 5u8
+            root: jolt.vm.value.NO_ID
+            tail_off: 0u32
+            tail_len: 0u8
+            meta: jolt.vm.value.JVal.nil()
+            hash_cache: 0
+            has_hash: false
+        })
+        let vv = jolt.vm.var_ns.intern_var(mut vm_v.env, "user", "badv")
+        jolt.vm.var_ns.set_var_root(mut vm_v.env, vv, bad_v)
+        let .Ok(bad_v_bytes) = freeze_mapped_vm(vm_v, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_vec.jimg"), bad_v_bytes.view_of(), TEST_FP, "inconsistent tree state")
+
+        // S3c: 33-element vector whose count is corrupted to 34 (leaf covers 32 + tail 1 != 34).
+        let vm_v33 = jolt.vm.eval.Vm.new()
+        let v33 = jolt.vm.ops.vec_empty(vm_v33.heap)
+        for vi in 0..33 {
+            let .Ok(nv) = jolt.vm.ops.vec_conj(mut vm_v33.heap, v33, jolt.vm.value.JVal.fixnum(vi.to_i64())) else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            v33 = nv
+        }
+        let v33_oid = v33.as_obj_id().to_u64()
+        if vm_v33.heap.objs[v33_oid].obj is .Vector { meta, root, tail_off, hash_cache, shift, tail_len, has_hash, .. } {
+            vm_v33.heap.objs[v33_oid].obj = .Vector {
+                meta
+                count: 34u32
+                root
+                tail_off
+                hash_cache
+                shift
+                tail_len
+                has_hash
+            }
+        } else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        let vv33 = jolt.vm.var_ns.intern_var(mut vm_v33.env, "user", "v33")
+        jolt.vm.var_ns.set_var_root(mut vm_v33.env, vv33, v33)
+        let .Ok(v33_bytes) = freeze_mapped_vm(vm_v33, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_vec33.jimg"), v33_bytes.view_of(), TEST_FP, "tree coverage")
+
+        // S3d: Classic Internal root with partial 1-element leaf, shift=5, tail_len=32, count=33.
+        let vm_vc = jolt.vm.eval.Vm.new()
+        let vc = jolt.vm.ops.vec_empty(vm_vc.heap)
+        for vi in 0..64 {
+            let .Ok(nv) = jolt.vm.ops.vec_conj(mut vm_vc.heap, vc, jolt.vm.value.JVal.fixnum(vi.to_i64())) else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            vc = nv
+        }
+        let vc_oid = vc.as_obj_id().to_u64()
+        let (vc_meta, vc_root, vc_tail_off, vc_hash_cache, vc_shift, vc_tail_len, vc_has_hash) = match vm_vc.heap.objs[vc_oid].obj {
+            .Vector { meta, root, tail_off, hash_cache, shift, tail_len, has_hash, .. } => (meta, root, tail_off, hash_cache, shift, tail_len, has_hash)
+            _ => { tmp.close_quiet(); assert false; return }
+        }
+        let vc_leaf = match vm_vc.heap.vec_nodes[vc_root.to_u64()].kind {
+            .Internal { children } => children[0]
+            _ => { tmp.close_quiet(); assert false; return }
+        }
+        let vc_leaf_off = match vm_vc.heap.vec_nodes[vc_leaf.to_u64()].kind {
+            .Leaf { off, .. } => off
+            _ => { tmp.close_quiet(); assert false; return }
+        }
+        let bad_leaf = jolt.vm.heap.alloc_vec_node(mut vm_vc.heap, 0u64, .Leaf { off: vc_leaf_off, len: 1u8 })
+        let bad_root = jolt.vm.heap.alloc_vec_node(mut vm_vc.heap, 0u64, .Internal { children: [bad_leaf] })
+        vm_vc.heap.objs[vc_oid].obj = .Vector {
+            meta: vc_meta
+            count: 33u32
+            root: bad_root
+            tail_off: vc_tail_off
+            hash_cache: vc_hash_cache
+            shift: vc_shift
+            tail_len: vc_tail_len
+            has_hash: vc_has_hash
+        }
+        let vvc = jolt.vm.var_ns.intern_var(mut vm_vc.env, "user", "vc")
+        jolt.vm.var_ns.set_var_root(mut vm_vc.env, vvc, vc)
+        let .Ok(vc_bytes) = freeze_mapped_vm(vm_vc, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_vec_classic_partial.jimg"), vc_bytes.view_of(), TEST_FP, "multiple of 32")
+
+        // S3b: Out-of-bounds SubVec (end > Vector count) and inverted SubVec (start > end).
+        let vm_sv = jolt.vm.eval.Vm.new()
+        let backing = jolt.vm.ops.vec_from_slice(mut vm_sv.heap, [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)])
+        let bad_sv = jolt.vm.heap.alloc_obj(mut vm_sv.heap, .SubVec {
+            vec_val: backing
+            start: 0u32
+            end: 5u32
+            meta: jolt.vm.value.JVal.nil()
+        })
+        let vsv = jolt.vm.var_ns.intern_var(mut vm_sv.env, "user", "badsv")
+        jolt.vm.var_ns.set_var_root(mut vm_sv.env, vsv, bad_sv)
+        let .Ok(bad_sv_bytes) = freeze_mapped_vm(vm_sv, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_subvec.jimg"), bad_sv_bytes.view_of(), TEST_FP, "exceeds Vector count")
+
+        let vm_sv2 = jolt.vm.eval.Vm.new()
+        let backing2 = jolt.vm.ops.vec_from_slice(mut vm_sv2.heap, [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)])
+        let bad_sv2 = jolt.vm.heap.alloc_obj(mut vm_sv2.heap, .SubVec {
+            vec_val: backing2
+            start: 2u32
+            end: 1u32
+            meta: jolt.vm.value.JVal.nil()
+        })
+        let vsv2 = jolt.vm.var_ns.intern_var(mut vm_sv2.env, "user", "badsv2")
+        jolt.vm.var_ns.set_var_root(mut vm_sv2.env, vsv2, bad_sv2)
+        let .Ok(bad_sv2_bytes) = freeze_mapped_vm(vm_sv2, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_subvec2.jimg"), bad_sv2_bytes.view_of(), TEST_FP, "start 2 > end 1")
+
+        // S5: Checksummed unrealized Future (flip realized flag 1 -> 0 in SEC_WR_MUTABLE_OBJS).
+        let vm_fr = jolt.vm.eval.Vm.new()
+        let fr_val = jolt.vm.heap.alloc_obj(mut vm_fr.heap, .Future(std.Box.new(jolt.vm.heap.FutureData {
+            val: jolt.vm.value.JVal.fixnum(777)
+            err: jolt.vm.value.JVal.nil()
+            realized: true
+            cancelled: false
+            fiber_slot: jolt.vm.value.NO_ID
+            fiber_id: 0u64
+            waiters: []
+        })))
+        let vfr = jolt.vm.var_ns.intern_var(mut vm_fr.env, "user", "fr")
+        jolt.vm.var_ns.set_var_root(mut vm_fr.env, vfr, fr_val)
+        let .Ok(fr_bytes) = freeze_mapped_vm(vm_fr, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Some(mut_desc) = section_desc_offset(fr_bytes.view_of(), SEC_WR_MUTABLE_OBJS) else { tmp.close_quiet(); assert false; return }
+        let mut_off = le_u64(fr_bytes.view_of(), mut_desc + 16u64)
+        let mut_len = le_u64(fr_bytes.view_of(), mut_desc + 24u64)
+        let .Some(fv_pos) = find_u64_le_in_range(fr_bytes.view_of(), mut_off, mut_off + mut_len, jolt.vm.value.JVal.fixnum(777).word) else { tmp.close_quiet(); assert false; return }
+        fr_bytes[fv_pos + 16u64] = 0u8
+        recompute_section_and_container_checksums(mut fr_bytes, SEC_WR_MUTABLE_OBJS)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "unrealized_fut.jimg"), fr_bytes.view_of(), TEST_FP, "unrealized Future")
+
+        // S6: Dangling OP_MAKE_CLOSURE (child_pu == protos.len()) caught by verify_thawed_proto_in_vm!
+        let vm_mc = jolt.vm.eval.Vm.new()
+        let pmc = jolt.vm.bytecode.FnProto {
+            id: 0
+            name: "mc"
+            ns_name: "user"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 4 }]
+            max_regs: 4
+            code: [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ]
+            consts: []
+            upvalues: []
+            switches: []
+            handlers: []
+            line_table: []
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: false
+        }
+        let .Ok(_mc_pid) = jolt.vm.eval.register_proto(mut vm_mc, move pmc) else { tmp.close_quiet(); assert false; return }
+        let .Ok(mc_bytes) = freeze_mapped_vm(vm_mc, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Some(bc_desc) = section_desc_offset(mc_bytes.view_of(), SEC_IMM_BYTECODE) else { tmp.close_quiet(); assert false; return }
+        let bc_off = le_u64(mc_bytes.view_of(), bc_desc + 16u64)
+        let bc_len = le_u64(mc_bytes.view_of(), bc_desc + 24u64)
+        let bad_mc_insn = jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 0u8, vm_mc.protos.len().to_u16())
+        patch_u32_le(mut mc_bytes, bc_off + bc_len - 8u64, bad_mc_insn)
+        recompute_section_and_container_checksums(mut mc_bytes, SEC_IMM_BYTECODE)
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_mc.jimg"), mc_bytes.view_of(), TEST_FP, "verify_thawed_proto_in_vm")
+
+        tmp.close()?
+    }
+}
+
+// ============================================================================
+// 8. Mapping lifetime across explicit GC cycles, post-close VM survival,
+//    and comprehensive MappedThawStats accounting
+// ============================================================================
+
+test "jolt_mapped_image_lifetime_across_gc_and_stats_accounting" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_gc_")?
+        let path = pjoin(tmp.path(), "gc_life.jimg")
+
+        let vm = jolt.vm.eval.Vm.new()
+        let nil_v = jolt.vm.value.JVal.nil()
+
+        // Populate a realistic core-like mix of strings, vectors, maps, atoms, and protos.
+        let keep_strs: Vec<jolt.vm.value.JVal> = []
+        for i in 0..32 {
+            keep_strs.push(jolt.vm.heap.alloc_string(mut vm.heap, "core-runtime-string-payload-$i"))
+        }
+        let svec = jolt.vm.ops.vec_from_slice(mut vm.heap, keep_strs.view_of())
+        let sv_var = jolt.vm.var_ns.intern_var(mut vm.env, "user", "keep-strs")
+        jolt.vm.var_ns.set_var_root(mut vm.env, sv_var, svec)
+
+        let atom_v = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: svec, meta: nil_v, validator: nil_v, watches: nil_v })
+        let av_var = jolt.vm.var_ns.intern_var(mut vm.env, "user", "keep-atom")
+        jolt.vm.var_ns.set_var_root(mut vm.env, av_var, atom_v)
+
+        // Add an executable proto returning 4242.
+        let p = jolt.vm.bytecode.FnProto {
+            id: 0
+            name: "life-fn"
+            ns_name: "user"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+            max_regs: 2
+            code: [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ]
+            consts: [jolt.vm.value.JVal.fixnum(4242)]
+            upvalues: []
+            switches: []
+            handlers: []
+            line_table: [1u32, 2u32]
+            call_count: 0
+            backedge_count: 0
+            jit_entry: 0
+            jit_disabled: false
+        }
+        let .Ok(pid) = jolt.vm.eval.register_proto(mut vm, move p) else { tmp.close_quiet(); assert false; return }
+
+        let .Ok(written_len) = write_mapped_image_file(path, vm, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Ok(h) = MappedImageHandle.open(path, TEST_FP) else { tmp.close_quiet(); assert false; return }
+
+        let thawed = thaw_mapped_default(h)
+        let .Ok((tv, stats)) = move thawed else {
+            let _ = MappedImageHandle.close(move h)
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        // Verify MappedThawStats formatting & exact invariants.
+        let summary = stats.format_summary()
+        assert summary.contains("mapped_total_bytes=$written_len")
+        assert summary.contains("immutable_section_bytes=")
+        assert summary.contains("copied_code_bytes=")
+        assert summary.contains("copied_string_bytes=")
+        assert summary.contains("copied_object_count=")
+        assert summary.contains("host_rewritten_protos=")
+        assert stats.mapped_total_bytes == written_len
+        assert stats.immutable_section_bytes + stats.writable_section_bytes < stats.mapped_total_bytes
+        assert stats.copied_code_bytes == stats.bytecode_section_bytes
+        assert stats.copied_string_bytes > 500u64
+        assert stats.copied_object_count == stats.copied_immutable_object_count + stats.copied_mutable_object_count
+        assert stats.copied_proto_count == tv.protos.len()
+
+        // Stress explicit GC cycles WHILE MappedImageHandle is open.
+        for round in 0..3 {
+            for g in 0..50 {
+                let _ = jolt.vm.heap.alloc_string(mut tv.heap, "garbage-$round-$g")
+                let _ = jolt.vm.heap.alloc_obj(mut tv.heap, .Long64(g.to_i64() + 1000000))
+            }
+            let _gc = jolt.vm.eval.collect_vm_gc(mut tv)
+            // Mapped handle remains valid for scoped zero-copy inspection across GC!
+            assert h.inspect_string_equals(keep_strs[0].as_string_id(), "core-runtime-string-payload-0")
+            assert h.inspect_string_equals(keep_strs[31].as_string_id(), "core-runtime-string-payload-31")
+        }
+
+        // Explicitly close MappedImageHandle (unmaps ReadMap VMA cleanly!).
+        let close_ok = MappedImageHandle.close(move h)
+        assert close_ok.is_ok()
+
+        // After VMA is unmapped, thawed VM must continue executing & survive further GC!
+        let .Ok(ret) = jolt.vm.eval.exec_proto(mut tv, pid, []) else { tmp.close_quiet(); assert false; return }
+        assert ret == jolt.vm.value.JVal.fixnum(4242)
+        for g in 0..40 {
+            let _ = jolt.vm.heap.alloc_string(mut tv.heap, "post-close-garbage-$g")
+        }
+        let _gc_post = jolt.vm.eval.collect_vm_gc(mut tv)
+        let t_svec = tv.env.vars[sv_var.to_u64()].root
+        let .Ok(s0) = jolt.vm.ops.vec_nth(tv.heap, t_svec, 0u32) else { tmp.close_quiet(); assert false; return }
+        assert jolt.vm.intern.get_str(tv.heap.intern.strings, s0.as_string_id()) == "core-runtime-string-payload-0"
+        let .Ok(s31) = jolt.vm.ops.vec_nth(tv.heap, t_svec, 31u32) else { tmp.close_quiet(); assert false; return }
+        assert jolt.vm.intern.get_str(tv.heap.intern.strings, s31.as_string_id()) == "core-runtime-string-payload-31"
+
+        // Also test direct MappedImageHandle.open_read_map with an in-memory ReadMap.
+        let .Ok(raw) = freeze_mapped_vm(tv, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let mem_map = std.ReadMap.from_vec(raw)
+        let .Ok(h_mem) = MappedImageHandle.open_read_map(move mem_map, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        assert h_mem.mapped_len() == h_mem.header.total_file_size
+        let r_mem = thaw_mapped_default(h_mem)
+        assert MappedImageHandle.close(move h_mem).is_ok()
+        assert r_mem.is_ok()
+
+        tmp.close()?
+    }
+}
+
+// ============================================================================
+// 9. Full Blood Jolt core runtime image round-trip, rehydration & stats probe
+// ============================================================================
+
+test "jolt_mapped_image_full_core_runtime_round_trip_and_rehydrate" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jimg2_core_")?
+        let path = pjoin(tmp.path(), "jolt_core_v2.jimg")
+
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+        jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+
+        let lookup: Map<str, u32> = Map.new()
+        for i in 0..vm.host_fns.len() {
+            let nm = vm.host_fns[i].name
+            if !nm.is_empty() {
+                lookup.insert(nm.clone(), i.to_u32())
+            }
+        }
+
+        let .Ok(file_len) = write_mapped_image_file(path, vm, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let .Ok(h) = MappedImageHandle.open(path, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        let thawed = h.thaw_builtin(lookup)
+        assert MappedImageHandle.close(move h).is_ok()
+
+        let .Ok((tv, stats)) = move thawed else { tmp.close_quiet(); assert false; return }
+        assert stats.mapped_total_bytes == file_len
+        assert stats.copied_code_bytes == stats.bytecode_section_bytes
+        assert stats.copied_code_bytes > 0u64
+        assert stats.copied_string_bytes > 0u64
+        assert stats.copied_object_count > 100u64
+        assert stats.copied_proto_count > 50u64
+        assert stats.host_rewritten_protos == 0u64
+        assert stats.host_call_protos > 0u64
+
+        // Rehydrate RuntimeHost and run real Clojure evaluation on thawed core VM!
+        let rt2 = jolt.rt.core_natives.RuntimeHost.new()
+        assert jolt.rt.core_natives.rehydrate_runtime_host(mut tv, mut rt2).is_ok()
+        let ev = jolt.comp.compiler.eval_source_with(
+            mut tv,
+            "user",
+            "(+ 10 20 12)",
+            "mapped_core_check.clj"
+        ) { mut vm2, hid, args =>
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt2, hid, args)
+        }
+        assert ev == .Ok(jolt.vm.value.JVal.fixnum(42))
+
+        // Verify GC runs cleanly on full thawed core VM after unmapping.
+        let _ = jolt.vm.eval.collect_vm_gc(mut tv)
+        let ev2 = jolt.comp.compiler.eval_source_with(
+            mut tv,
+            "user",
+            "(count (map inc [1 2 3 4]))",
+            "mapped_core_gc_check.clj"
+        ) { mut vm2, hid, args =>
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt2, hid, args)
+        }
+        assert ev2 == .Ok(jolt.vm.value.JVal.fixnum(4))
+
+        tmp.close()?
+    }
+}

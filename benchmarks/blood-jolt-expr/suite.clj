@@ -226,3 +226,67 @@
     (+ (count arrays) (alength (first arrays)) (first (aget (peek arrays) 15)))))
 
 (bench "gc live object arrays 100k" 2 5 collect-live-object-arrays)
+
+;; Each span is consumed in the same iteration. Its endpoints are read,
+;; while its bucket is unused. Over 32 iterations the durations are 1..32.
+(defn sum-span-durations [n]
+  (loop [i 0 total 0]
+    (if (< i n)
+      (let [span {:start/offset i
+                  :end/offset (+ i (inc (bit-and i 31)))
+                  :bucket (bit-and i 255)}]
+        (recur (inc i) (+ total (- (:end/offset span) (:start/offset span)))))
+      total)))
+
+(bench "private map spans 500k" 2 5 #(sum-span-durations 500000))
+
+;; Mixed tagged maps with the same shapes and sharing as the original
+;; visitor fixture. The timed operation only traverses existing data.
+(def tagged-maps
+  (delay
+    (let [f {:op :local :name 'f}
+          x {:op :local :name 'x}]
+      (mapv (fn [i]
+              (case (bit-and i 3)
+                0 {:op :const :val i}
+                1 x
+                2 {:op :invoke :fn f :args [x]}
+                3 {:op :invoke :fn f :args [x {:op :const :val i}]}))
+            (range 100000)))))
+
+(defn invoke-argument-count [nodes]
+  (reduce (fn [total node]
+            (if (= :invoke (:op node))
+              (+ total (count (:args node)))
+              total))
+          0 nodes))
+
+(bench "tagged map reduction 100k" 2 5 #(invoke-argument-count @tagged-maps))
+
+;; One newline per 64 bytes. The fixture is forced on the first warmup.
+(def position-bytes
+  (delay (mapv (fn [i] (if (= 63 (bit-and i 63)) 10 65)) (range 100000))))
+
+(defn end-position [bytes]
+  (loop [i 0, pos {:line 1 :column 1}]
+    (if (< i (count bytes))
+      (recur (inc i)
+             (if (= 10 (nth bytes i))
+               {:line (inc (:line pos)) :column 1}
+               {:line (:line pos) :column (inc (:column pos))}))
+      pos)))
+
+(bench "parser position map 100k" 2 5
+       #(let [pos (end-position @position-bytes)]
+          (+ (* 1000000 (:line pos)) (:column pos))))
+
+(defn sampled-span-total [n]
+  (loop [i 0, total 0, samples []]
+    (if (< i n)
+      (let [span {:id i :duration (inc (bit-and i 31))}]
+        (recur (inc i)
+               (+ total (:duration span))
+               (if (zero? (bit-and i 1023)) (conj samples span) samples)))
+      (reduce (fn [acc span] (+ acc (:id span) (:duration span))) total samples))))
+
+(bench "sampled map spans 500k" 2 5 #(sampled-span-total 500000))

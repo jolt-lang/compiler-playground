@@ -1,0 +1,2021 @@
+namespace jolt.rt.jvm_interop_probe_tests
+
+// Comprehensive tests for JVM overload resolution, compile-time ambiguity
+// errors, *warn-on-reflection* scoping/invariance, warm JBC1 warning replay,
+// resolver_profile_hash invalidation, live-binding fallback, and zero spurious
+// warnings on clojure.data.json.
+
+priv fn boot_vm() -> (jolt.vm.eval.Vm, jolt.rt.core_natives.RuntimeHost) {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    (move vm, move rt)
+}
+
+priv fn make_loader(cache_dir: str, src_root: str) -> jolt.comp.loader.Loader {
+    jolt.comp.loader.Loader.new([src_root.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+}
+
+priv fn pjoin(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn eval_load_string_res(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, str> {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(jolt.vm.eval.throwable_message(vm.heap, e))
+    }
+}
+
+priv fn expect_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
+    jolt.rt.print_read.str_val(heap, v)
+}
+
+// ============================================================================
+// 1. Issue #51 full JVM interop overload & UTF-16 probe matrix
+// ============================================================================
+
+priv fn eval_file_in_loader(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("jolt_probe_eval_") catch {
+        std.sys.IoError { .. } => return .Err("TempDir failed")
+    }
+    let path = std.path.join_in(std.path.host_flavor(), tmp.path(), "probe.clj")
+    std.sys.write_text(path, src) catch {
+        std.sys.IoError { .. } => {
+            let _closed = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+            return .Err("write failed")
+        }
+    }
+    let loader = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
+    let res = jolt.comp.loader.load_file_with_gc(mut loader, mut vm, path) { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        }
+    }
+    let _closed = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+    match move res {
+        .Ok(v) => .Ok(v)
+        .Err(d) => .Err(d.message)
+    }
+}
+
+test "jolt_rt_jvm_probe_issue51_matrix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let probe = """
+(ns probe.issue51)
+(set! *warn-on-reflection* true)
+
+(defn remove-value [^java.util.ArrayList xs x] (.remove xs x))
+(defn remove-index [^java.util.ArrayList xs x] (.remove xs (int x)))
+
+(defn removal [f]
+  (let [xs (java.util.ArrayList.)]
+    (.add xs (int 1))
+    (.add xs (int 8))
+    [(f xs (int 1)) (vec xs)]))
+
+(defn title-size [e]
+  (let [s (:title e)]
+    (when (string? s) (.length (.trim s)))))
+
+(defn hinted-size [e]
+  (let [s (:title e)]
+    (when (string? s) (.length (.trim ^String s)))))
+
+(defn append-object [x] (str (.append (StringBuilder.) x)))
+(defn append-chars [^chars x] (str (.append (StringBuilder.) x)))
+(defn as-string [x] (String/valueOf x))
+(defn as-chars [^chars x] (String/valueOf x))
+(defn encode [^String s enc] (.getBytes s enc))
+(defn encode-name [^String s ^String enc] (.getBytes s enc))
+(defn output-field [] System/out)
+(defn builder [^String s] (StringBuilder. s))
+(defn builder-length [^StringBuilder b] (.length b))
+
+(defn display [^String s]
+  (if (.startsWith s "[C@") :array-identity s))
+
+(let [s "🏕"
+      e {:title (str " " s " ")}
+      cs (char-array "ok")]
+  (pr-str
+    {:remove-value (removal remove-value)
+     :remove-index (removal remove-index)
+     :members [(some? (output-field)) (builder-length (builder "abc"))
+               (try (builder nil) (catch NullPointerException _ :npe))]
+     :lengths [(title-size e) (hinted-size e) (.length s) (count s)
+               (.length (StringBuilder. s))]
+     :append [(display (append-object cs)) (display (append-chars cs))]
+     :value-of [(display (as-string cs)) (display (as-chars cs))]
+     :nil [(as-string nil)
+           (try (as-chars nil) (catch NullPointerException _ :npe))
+           (try (String/valueOf nil) (catch NullPointerException _ :npe))]
+     :bytes [(seq (encode "ok" "UTF-8")) (seq (encode-name "ok" "UTF-8"))]}))
+"""
+    let .Ok(res) = eval_file_in_loader(mut vm, mut rt, probe) else {
+        assert false
+        return
+    }
+    let out = expect_str(vm.heap, res)
+    assert out.contains(":remove-value [true [8]]")
+    assert out.contains(":remove-index [8 [1]]")
+    assert out.contains(":members [true 3 :npe]")
+    for (name, op) in [
+        ("output-field", "direct-jvm: getstatic java.lang.System/out"),
+        ("builder", "direct-jvm: java.lang.StringBuilder.<init>(Ljava/lang/String;)"),
+        ("builder-length", "direct-jvm: java.lang.StringBuilder.length()")
+    ] {
+        let .Some(ops) = vm.load_state.jvm_resolved_ops.get_view(name) else {
+            assert false
+            return
+        }
+        assert ops.contains(op)
+    }
+    assert out.contains(":lengths [2 2 2 2 2]")
+    assert out.contains(":append [:array-identity \"ok\"]")
+    assert out.contains(":value-of [:array-identity \"ok\"]")
+    assert out.contains(":nil [\"null\" :npe :npe]")
+    assert out.contains(":bytes [(111 107) (111 107)]")
+
+    // Exact 3 JVM reflection warnings combined: 2 in title-size (.trim, .length) + 1 in encode (.getBytes).
+    assert vm.load_state.reflection_warnings.len() == 3u64
+    let joined = std.text.join(vm.load_state.reflection_warnings, "\n")
+    assert joined.contains("trim")
+    assert joined.contains("length")
+    assert joined.contains("getBytes")
+    }
+}
+
+// ============================================================================
+// 2. Compile-time ambiguity error & Katamari narrowing note
+// ============================================================================
+
+test "jolt_rt_jvm_probe_append_byte_ambiguity_error" {
+    let (vm, rt) = boot_vm()
+    let res = eval_load_string_res(mut vm, mut rt, "(str (.append (StringBuilder.) (byte 97)))")
+    match res {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("More than one matching method found: append")
+    }
+}
+
+test "jolt_rt_jvm_probe_title_size_narrowing_note" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(ns probe.narrow)
+(set! *warn-on-reflection* true)
+(defn title-size [e]
+  (let [s (:title e)]
+    (when (string? s) (.length (.trim s)))))
+"""
+    assert eval_file_in_loader(mut vm, mut rt, src).is_ok()
+    let saw_note = false
+    for f in vm.load_state.all_reflection_findings {
+        if f.narrowing_note.contains("Katamari can narrow") && f.narrowing_note.contains("string?") {
+            saw_note = true
+        }
+    }
+    assert saw_note
+    }
+}
+
+// ============================================================================
+// 3. Inherited members, field vs method selection, & resolver profile hash
+// ============================================================================
+
+test "jolt_rt_jvm_probe_inherited_members_and_field_vs_method" {
+    let iface: Map<str, jolt.comp.jvm_signatures.UserInterfaceSig> = Map.new()
+    // Inherited CharSequence.length() on StringBuilder resolves without reflection.
+    let sb = jolt.comp.jvm_signatures.JvmType.StdClass(jolt.rt.jvm_classes.CLS_STRING_BUILDER)
+    let r_len = jolt.comp.jvm_signatures.resolve_instance_member(sb, "length", [], false, iface, "sb", [])
+    match r_len {
+        .Resolved { return_type, is_field, .. } => {
+            assert return_type is .PrimInt
+            assert !is_field
+        }
+        _ => assert false
+    }
+    // Inherited List.remove(Object) vs remove(int) on ArrayList.
+    let al = jolt.comp.jvm_signatures.JvmType.StdClass(jolt.rt.jvm_classes.CLS_ARRAY_LIST)
+    let obj = jolt.comp.jvm_signatures.JvmType.StdClass(jolt.rt.jvm_classes.CLS_OBJECT)
+    let r_obj = jolt.comp.jvm_signatures.resolve_instance_member(al, "remove", [obj], false, iface, "xs", [])
+    match r_obj {
+        .Resolved { descriptor, return_type, .. } => {
+            assert descriptor == "(Ljava/lang/Object;)"
+            assert return_type is .PrimBoolean
+        }
+        _ => assert false
+    }
+    let r_idx = jolt.comp.jvm_signatures.resolve_instance_member(al, "remove", [.PrimInt], false, iface, "xs", [])
+    match r_idx {
+        .Resolved { descriptor, .. } => assert descriptor == "(I)"
+        _ => assert false
+    }
+    // Field access on non-public StringBuilder.value must remain .Reflective (`H6`).
+    let r_priv_field = jolt.comp.jvm_signatures.resolve_instance_member(sb, "value", [], true, iface, "sb", [])
+    match r_priv_field {
+        .Reflective { .. } => ()
+        _ => assert false
+    }
+    // Genuine public static field (`System.out`) reports is_field: true.
+    let r_field = jolt.comp.jvm_signatures.resolve_static_member(jolt.rt.jvm_classes.CLS_SYSTEM, "java.lang.System", "out", [], [])
+    match r_field {
+        .Resolved { is_field, .. } => assert is_field
+        _ => assert false
+    }
+    // Profile hash is stable and versioned.
+    assert jolt.comp.jvm_signatures.RESOLVER_PROFILE_VERSION == 7u32
+    assert jolt.comp.jvm_signatures.resolver_profile_hash() != 0u64
+}
+
+// ============================================================================
+// 4. Toggle invariance (*warn-on-reflection* off vs on => identical bytecode)
+// ============================================================================
+
+test "jolt_rt_jvm_probe_warn_toggle_invariance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let src_off = """
+(ns probe.inv)
+(set! *warn-on-reflection* false)
+(defn remove-value [^java.util.ArrayList xs x] (.remove xs x))
+(defn remove-index [^java.util.ArrayList xs x] (.remove xs (int x)))
+(defn append-object [x] (str (.append (StringBuilder.) x)))
+(defn append-chars [^chars x] (str (.append (StringBuilder.) x)))
+"""
+    let src_on = """
+(ns probe.inv)
+(set! *warn-on-reflection* true)
+(defn remove-value [^java.util.ArrayList xs x] (.remove xs x))
+(defn remove-index [^java.util.ArrayList xs x] (.remove xs (int x)))
+(defn append-object [x] (str (.append (StringBuilder.) x)))
+(defn append-chars [^chars x] (str (.append (StringBuilder.) x)))
+"""
+    let (vm1, rt1) = boot_vm()
+    let (vm2, rt2) = boot_vm()
+    assert eval_file_in_loader(mut vm1, mut rt1, src_off).is_ok()
+    assert eval_file_in_loader(mut vm2, mut rt2, src_on).is_ok()
+    assert vm1.load_state.reflection_warnings.is_empty()
+    assert vm2.load_state.reflection_warnings.is_empty()
+
+    let names = ["remove-value", "remove-index", "append-object", "append-chars"]
+    for nm in names {
+        let .Some(v1) = jolt.vm.var_ns.find_var(vm1.env, "probe.inv", nm) else { assert false; return }
+        let .Some(v2) = jolt.vm.var_ns.find_var(vm2.env, "probe.inv", nm) else { assert false; return }
+        let f1 = vm1.env.vars[v1.to_u64()].root
+        let f2 = vm2.env.vars[v2.to_u64()].root
+        let p1 = match vm1.heap.objs[f1.as_obj_id().to_u64()].obj { .Closure { proto_id, .. } => proto_id, _ => 0u32 }
+        let p2 = match vm2.heap.objs[f2.as_obj_id().to_u64()].obj { .Closure { proto_id, .. } => proto_id, _ => 0u32 }
+        assert vm1.protos[p1.to_u64()].code.len() == vm2.protos[p2.to_u64()].code.len()
+        for ci in 0..vm1.protos[p1.to_u64()].code.len() {
+            assert vm1.protos[p1.to_u64()].code[ci] == vm2.protos[p2.to_u64()].code[ci]
+        }
+    }
+    }
+}
+
+// ============================================================================
+// 5. Cold vs warm JBC1 replay, off->on->off scope, isolation & profile invalidation
+// ============================================================================
+
+priv fn run_jbc1_warm_replay_body(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src_dir = pjoin(root, "src")
+    let cache_dir = pjoin(root, "cache")
+    std.sys.Fs.make_dir_all(pjoin(src_dir, "demo")) catch {
+        std.sys.IoError { .. } => return .Err("mkdir demo failed")
+    }
+    std.sys.Fs.make_dir_all(cache_dir) catch {
+        std.sys.IoError { .. } => return .Err("mkdir cache failed")
+    }
+
+    // off -> on -> off within one file: only `mid-fn` should have ForcedOn.
+    let scoped_src = """
+(ns demo.scoped)
+(defn before-fn [x] (.trim x))
+(set! *warn-on-reflection* true)
+(defn mid-fn [x] (.trim x))
+(set! *warn-on-reflection* false)
+(defn after-fn [x] (.trim x))
+"""
+    std.sys.write_text(pjoin(pjoin(src_dir, "demo"), "scoped.clj"), scoped_src) catch {
+        std.sys.IoError { .. } => return .Err("write scoped.clj failed")
+    }
+
+    // Independent file without set! inherits dynamic *warn-on-reflection*.
+    let inh_src = """
+(ns demo.inh)
+(defn inh-fn [x] (.trim x))
+"""
+    std.sys.write_text(pjoin(pjoin(src_dir, "demo"), "inh.clj"), inh_src) catch {
+        std.sys.IoError { .. } => return .Err("write inh.clj failed")
+    }
+
+    // Cold compile demo.scoped and demo.inh with inherited false.
+    let (vm1, rt1) = boot_vm()
+    let loader1 = make_loader(cache_dir, src_dir)
+    let r1 = jolt.comp.loader.load_ns_with_gc(mut loader1, mut vm1, "demo.scoped") { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt1)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt1, hid, hargs)
+        }
+    }
+    if r1.is_err() { return .Err("cold load demo.scoped failed") }
+    if vm1.load_state.reflection_warnings.len() != 1u64 { return .Err("cold demo.scoped expected 1 warning") }
+    let r1b = jolt.comp.loader.load_ns_with_gc(mut loader1, mut vm1, "demo.inh") { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt1)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt1, hid, hargs)
+        }
+    }
+    if r1b.is_err() { return .Err("cold load demo.inh failed") }
+    // Isolated across files: demo.inh saw inherited false (0 warnings).
+    if vm1.load_state.reflection_warnings.len() != 1u64 { return .Err("cold demo.inh leaked warning") }
+
+    // Warm replay under inherited false: must replay ONLY mid-fn (1 warning).
+    let (vm2, rt2) = boot_vm()
+    let loader2 = make_loader(cache_dir, src_dir)
+    let r2 = jolt.comp.loader.load_ns_with_gc(mut loader2, mut vm2, "demo.scoped") { mut vmx, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt2)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vmx, mut rt2, hid, hargs)
+        }
+    }
+    if r2.is_err() { return .Err("warm false demo.scoped failed") }
+    if loader2.stats.cache_hits < 1u64 { return .Err("warm false expected cache hit") }
+    if vm2.load_state.reflection_warnings.len() != 1u64 { return .Err("warm false expected 1 warning") }
+
+    // Warm replay under inherited true: demo.scoped emits before-fn + mid-fn (2 warnings, after-fn is ForcedOff),
+    // and demo.inh replays its Inherited finding (1 warning).
+    let (vm3, rt3) = boot_vm()
+    let .Some(wvid) = jolt.vm.var_ns.find_var(vm3.env, "clojure.core", "*warn-on-reflection*") else {
+        return .Err("missing *warn-on-reflection*")
+    }
+    jolt.vm.var_ns.set_var_root(mut vm3.env, wvid, jolt.vm.value.JVal.true_val())
+    let loader3 = make_loader(cache_dir, src_dir)
+    let r3 = jolt.comp.loader.load_ns_with_gc(mut loader3, mut vm3, "demo.scoped") { mut vmx, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt3)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vmx, mut rt3, hid, hargs)
+        }
+    }
+    if r3.is_err() { return .Err("warm true demo.scoped failed") }
+    if loader3.stats.cache_hits < 1u64 { return .Err("warm true expected cache hit") }
+    if vm3.load_state.reflection_warnings.len() != 2u64 { return .Err("warm true demo.scoped expected 2 warnings") }
+    let r3b = jolt.comp.loader.load_ns_with_gc(mut loader3, mut vm3, "demo.inh") { mut vmx, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt3)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vmx, mut rt3, hid, hargs)
+        }
+    }
+    if r3b.is_err() { return .Err("warm true demo.inh failed") }
+    if vm3.load_state.reflection_warnings.len() != 3u64 { return .Err("warm true demo.inh expected 3 total warnings") }
+
+    // resolver_profile_hash mismatch must reject stale JBC1!
+    let entries = std.sys.Fs.list(cache_dir) catch { std.sys.IoError { .. } => [] }
+    let checked_mismatch = false
+    for e in entries {
+        if e.name.ends_with(".jbc1") {
+            let data = std.sys.Fs.read(pjoin(cache_dir, e.name)) catch { std.sys.IoError { .. } => [] }
+            let bad = jolt.comp.cache.decode_cached_ns_with_profile(data.view_of(), .None, .None, .Some(0xDEAD_BEEFu64))
+            if bad.is_ok() { return .Err("expected profile hash mismatch error") }
+            let good = jolt.comp.cache.decode_cached_ns_with_profile(
+                data.view_of(), .None, .None, .Some(jolt.comp.jvm_signatures.resolver_profile_hash())
+            )
+            if good.is_err() { return .Err("expected valid profile hash decode") }
+            checked_mismatch = true
+            break
+        }
+    }
+    if !checked_mismatch { return .Err("no .jbc1 file found to check profile hash") }
+    .Ok(())
+}
+
+test "jolt_rt_jvm_probe_jbc1_warm_replay_and_scope_isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_refl_cache_")?
+        let r = run_jbc1_warm_replay_body(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Live-binding `string?` redef fallback
+// ============================================================================
+
+test "jolt_rt_jvm_probe_live_string_pred_redef" {
+    let (vm, rt) = boot_vm()
+    let src = """
+(ns probe.redef)
+(defn title-size [e]
+  (let [s (:title e)]
+    (when (string? s) (.length (.trim s)))))
+(with-redefs [string? (fn [_] false)]
+  (title-size {:title " hi "}))
+"""
+    let .Ok(res) = eval_load_string_res(mut vm, mut rt, src) else {
+        assert false
+        return
+    }
+    assert res.is_nil()
+}
+
+// ============================================================================
+// 7. clojure.data.json loads with ZERO spurious reflection warnings
+// ============================================================================
+
+test "jolt_rt_jvm_probe_clojure_data_json_zero_warnings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let loader = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
+    let r = jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "clojure.data.json") { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        }
+    }
+    assert r.is_ok()
+    assert vm.load_state.reflection_warnings.is_empty()
+    }
+}
+
+// ============================================================================
+// 8. Stage E regressions: C12, C13, H6 (4 negative warnings), H7 (load-string & cache bypass)
+// ============================================================================
+
+test "jolt_rt_jvm_probe_stage_e_C12_C13_H6_H7" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // C12: operand JVM types must not leak into overload selection
+    let (vm12, rt12) = boot_vm()
+    let r12a = eval_load_string_res(mut vm12, mut rt12, """
+(let [a (java.util.ArrayList.)]
+  (.add a (int 1))
+  (.add a (int 8))
+  (pr-str [(.remove a (nth [(int 1)] 0)) (vec a)]))
+""")
+    let .Ok(v12a) = r12a else { assert false; return }
+    assert expect_str(vm12.heap, v12a) == "[true [8]]"
+
+    let r12b = eval_load_string_res(mut vm12, mut rt12, "(str (.append (StringBuilder.) 'foo))")
+    let .Ok(v12b) = r12b else { assert false; return }
+    assert expect_str(vm12.heap, v12b) == "foo"
+
+    let r12c = eval_load_string_res(mut vm12, mut rt12, """
+(let [s (String/valueOf (nth [(char-array "ok")] 0))]
+  (.startsWith s "[C@"))
+""")
+    let .Ok(v12c) = r12c else { assert false; return }
+    assert expect_str(vm12.heap, v12c) == "true"
+
+    // C13: resolved JVM descriptor enforces ^String cast on second overload
+    let r13_v = jolt.vm.heap.alloc_string(mut vm12.heap, """
+(defn enc [^String s ^String cs]
+  (vec (.getBytes s cs)))
+(enc "ok" java.nio.charset.StandardCharsets/UTF_8)
+""")
+    match jolt.rt.core_natives.eval_var_call(mut vm12, mut rt12, "clojure.core", "load-string", [r13_v]) {
+        .Ok(_) => assert false
+        .Err(exc) => {
+            assert jolt.vm.eval.throwable_class_id(vm12.heap, exc) == jolt.vm.var_ns.CLASS_CLASS_CAST
+        }
+    }
+
+    // H6: all 4 Astra negative reflection forms must emit 4 reflection warnings
+    let (vm6, rt6) = boot_vm()
+    let h6_src = """
+(ns probe.h6)
+(set! *warn-on-reflection* true)
+(defn a [^Object x] (.trim x))
+(defn b [^java.io.Reader r x] (.read r x))
+(defn c [^java.io.Writer w x] (.write w x))
+(defn d [^String s] (.noSuchThing s))
+"""
+    assert eval_file_in_loader(mut vm6, mut rt6, h6_src).is_ok()
+    assert vm6.load_state.reflection_warnings.len() == 4u64
+
+    // H7a: load-string isolates (set! *warn-on-reflection* false) and restores true
+    let (vm7, rt7) = boot_vm()
+    let r7a = eval_load_string_res(mut vm7, mut rt7, """
+(set! *warn-on-reflection* true)
+(load-string "(set! *warn-on-reflection* false)")
+(pr-str *warn-on-reflection*)
+""")
+    let .Ok(v7a) = r7a else { assert false; return }
+    assert expect_str(vm7.heap, v7a) == "true"
+
+    // H7b: non-literal (set! *warn-on-reflection* (not *warn-on-reflection*)) bypasses JBC1 cache
+    let tmp = std.r#test.TempDir.with_prefix("jolt_h7_cache_")?
+    let src_dir = pjoin(tmp.path(), "src")
+    let cache_dir = pjoin(tmp.path(), "cache")
+    let h7_res = try {
+        std.sys.Fs.make_dir_all(pjoin(src_dir, "demo"))?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        let dyn_src = """
+(ns demo.dynwarn)
+(set! *warn-on-reflection* (not *warn-on-reflection*))
+(defn f [x] (.trim x))
+"""
+        std.sys.write_text(pjoin(pjoin(src_dir, "demo"), "dynwarn.clj"), dyn_src)?
+        let loader7 = make_loader(cache_dir, src_dir)
+        let r7b = jolt.comp.loader.load_ns_with_gc(mut loader7, mut vm7, "demo.dynwarn") { mut vmx, is_gc, hid, hargs =>
+            if is_gc {
+                let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt7)
+                .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                jolt.rt.core_natives.dispatch_host(mut vmx, mut rt7, hid, hargs)
+            }
+        }
+        let entries7 = std.sys.Fs.list(cache_dir) catch { std.sys.IoError { .. } => [] }
+        let saw_jbc1 = false
+        for e in entries7 {
+            if e.name.ends_with(".jbc1") { saw_jbc1 = true }
+        }
+        r7b.is_ok() && !saw_jbc1
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    tmp.close()?
+    assert h7_res
+    }
+}
+
+// ============================================================================
+// 9. Round 2 regressions: C12 (case* JVM type), C13 (StringWriter.write),
+//    H6 (constructor warning vs isBlank/clear), H7 (nested load-string binding)
+// ============================================================================
+
+test "jolt_rt_jvm_probe_round_2_C12_C13_H6_H7" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm12, rt12) = boot_vm()
+    // C12: case* must preserve joined JVM type `int` for ArrayList.remove(int)
+    let r12 = eval_load_string_res(mut vm12, mut rt12, """
+(defn f [x]
+  (let [a (java.util.ArrayList.)]
+    (.add a (int 1))
+    (.add a (int 8))
+    [(.remove a (case x 1 (int 1) (int 1))) (vec a)]))
+(pr-str (f 1))
+""")
+    let .Ok(v12) = r12 else { assert false; return }
+    assert expect_str(vm12.heap, v12) == "[8 [1]]"
+
+    // C13: StringWriter.write with ^chars hint rejects String with ClassCastException
+    let r13 = eval_load_string_res(mut vm12, mut rt12, """
+(defn w [^chars x]
+  (let [s (java.io.StringWriter.)]
+    (try (.write s x)
+         (str s)
+         (catch ClassCastException _ :cast))))
+(pr-str (w "oops"))
+""")
+    let .Ok(v13) = r13 else { assert false; return }
+    assert expect_str(vm12.heap, v13) == ":cast"
+
+    // H6: (String. x) warns on constructor only; String.isBlank and ArrayList.clear do not warn
+    let (vm6, rt6) = boot_vm()
+    let h6_src = """
+(ns probe.r2h6)
+(set! *warn-on-reflection* true)
+(defn g [x] (String. x))
+(defn h [^String s] (.isBlank s))
+(defn j [^java.util.ArrayList l] (.clear l))
+"""
+    assert eval_file_in_loader(mut vm6, mut rt6, h6_src).is_ok()
+    assert vm6.load_state.reflection_warnings.len() == 1u64
+    let w0 = vm6.load_state.reflection_warnings[0]
+    assert w0.contains("String") && !w0.contains("isBlank") && !w0.contains("clear")
+
+    // H7: nested load-string setting *warn-on-reflection* false keeps outer binding true
+    let (vm7, rt7) = boot_vm()
+    let r7 = eval_load_string_res(mut vm7, mut rt7, """
+(set! *warn-on-reflection* true)
+(load-string "(set! *warn-on-reflection* false)")
+(pr-str *warn-on-reflection*)
+""")
+    let .Ok(v7) = r7 else { assert false; return }
+    assert expect_str(vm7.heap, v7) == "true"
+    }
+}
+
+// ============================================================================
+// 10. Round 3 regressions: C12 (bit-and / bit-shift-left), C13 (ctor cast,
+//     StringWriter long overflow & 3-arg nil, substring float), H6 (ctors)
+// ============================================================================
+
+test "jolt_rt_jvm_probe_round_3_C12_C13_H6" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let r12a = eval_load_string_res(mut vm, mut rt, """
+(defn f [x]
+  (let [a (java.util.ArrayList.)]
+    (.add a (int 1))
+    (.add a (int 8))
+    [(.remove a (bit-and 1 x)) (vec a)]))
+(pr-str (f 1))
+""")
+    let .Ok(v12a) = r12a else { assert false; return }
+    assert expect_str(vm.heap, v12a) == "[8 [1]]"
+
+    let r12b = eval_load_string_res(mut vm, mut rt, """
+(defn f [x]
+  (let [a (java.util.ArrayList.)]
+    (.add a (int 1))
+    (.add a (int 8))
+    [(.remove a (bit-shift-left x 0)) (vec a)]))
+(pr-str (f 1))
+""")
+    let .Ok(v12b) = r12b else { assert false; return }
+    assert expect_str(vm.heap, v12b) == "[8 [1]]"
+
+    let r13a = eval_load_string_res(mut vm, mut rt, """
+(defn g [^chars x] (try (String. x) (catch ClassCastException _ :cast)))
+(pr-str (g "oops"))
+""")
+    let .Ok(v13a) = r13a else { assert false; return }
+    assert expect_str(vm.heap, v13a) == ":cast"
+
+    let r13b = eval_load_string_res(mut vm, mut rt, """
+(let [s (java.io.StringWriter.)]
+  (try (.write s (long 4294967361)) (str s) (catch ArithmeticException _ :arith)))
+""")
+    let .Ok(v13b) = r13b else { assert false; return }
+    assert expect_str(vm.heap, v13b) == ":arith"
+
+    let r13c = eval_load_string_res(mut vm, mut rt, """
+(defn w [^chars x]
+  (let [s (java.io.StringWriter.)]
+    (try (.write s x 0 1) (str s) (catch NullPointerException _ :npe))))
+(pr-str (w nil))
+""")
+    let .Ok(v13c) = r13c else { assert false; return }
+    assert expect_str(vm.heap, v13c) == ":npe"
+
+    let r13d = eval_load_string_res(mut vm, mut rt, """
+(defn g [x] (.substring "abcd" x))
+(g 1.5)
+""")
+    let .Ok(v13d) = r13d else { assert false; return }
+    assert expect_str(vm.heap, v13d) == "bcd"
+
+    let (vm6, rt6) = boot_vm()
+    let h6_src = """
+(ns probe.r3h6)
+(set! *warn-on-reflection* true)
+(defn a [x] (java.util.Date. x))
+(defn b [x] (java.io.File. x))
+(defn c [x] (java.math.BigDecimal. x))
+(defn d [] (java.io.PrintWriter. (java.io.StringWriter.)))
+"""
+    assert eval_file_in_loader(mut vm6, mut rt6, h6_src).is_ok()
+    assert vm6.load_state.reflection_warnings.len() == 3u64
+    let joined6 = std.text.join(vm6.load_state.reflection_warnings, "\n")
+    assert joined6.contains("Date") && joined6.contains("File") && joined6.contains("BigDecimal") && !joined6.contains("PrintWriter")
+    }
+}
+
+// ============================================================================
+// 11. Round 4 regressions: B1 (bit-set/clear/flip), B12 (float overflow,
+//     ArrayList.get float, IndexOutOfBoundsException long, BigDecimal chars, Date str)
+// ============================================================================
+
+test "jolt_rt_jvm_probe_round_4_B1_B12" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let b1_src = """
+(pr-str
+  [(let [a (java.util.ArrayList. [1 8])] [(.remove a (bit-set 0 0)) (vec a)])
+   (let [a (java.util.ArrayList. [1 8])] [(.remove a (bit-clear 3 1)) (vec a)])
+   (let [a (java.util.ArrayList. [1 8])] [(.remove a (bit-flip 3 1)) (vec a)])])
+"""
+    let .Ok(vb1) = eval_load_string_res(mut vm, mut rt, b1_src) else { assert false; return }
+    assert expect_str(vm.heap, vb1) == "[[true [8]] [true [8]] [true [8]]]"
+
+    let b12_src = """
+(pr-str
+  [(try (.substring "abcd" (identity 2147483648.5)) (catch ArithmeticException _ :arith))
+   (.get (java.util.ArrayList. [1 2]) 1.5)
+   (.getMessage (IndexOutOfBoundsException. (long 4294967296)))
+   (str (java.math.BigDecimal. (char-array "12")))
+   (.getTime (java.util.Date. "Thu, 01 Jan 1970 00:00:00 GMT"))])
+"""
+    let .Ok(vb12) = eval_load_string_res(mut vm, mut rt, b12_src) else { assert false; return }
+    assert expect_str(vm.heap, vb12) == "[:arith 2 \"Index out of range: 4294967296\" \"12\" 0]"
+
+    // Round 5 B12: NaN -> 0, Inf / 1e30 -> IllegalArgumentException, Date trailing junk -> IllegalArgumentException
+    let b12_r5_src = """
+(pr-str
+  [(.get (java.util.ArrayList. [1 2]) ##NaN)
+   (try (.get (java.util.ArrayList. [1 2]) ##Inf) (catch IllegalArgumentException _ :iae))
+   (try (.get (java.util.ArrayList. [1 2]) 1e30) (catch IllegalArgumentException _ :iae))
+   (try (.getTime (java.util.Date. "Thu, 01 Jan 1970 00:00:00 GMT junk")) (catch IllegalArgumentException _ :iae))])
+"""
+    let .Ok(vb12_r5) = eval_load_string_res(mut vm, mut rt, b12_r5_src) else { assert false; return }
+    assert expect_str(vm.heap, vb12_r5) == "[1 :iae :iae :iae]"
+
+    // Round 6 parity: 9.223372036854776E18 -> ArithmeticException, 9.223372036854778E18 -> IAE,
+    // Date comments and 2-digit year sliding window match JVM Clojure 1.12.7
+    let r6_parity_src = """
+(pr-str
+  [(try (.get (java.util.ArrayList. [1 2]) 9.223372036854776E18) (catch ArithmeticException _ :arith))
+   (try (.get (java.util.ArrayList. [1 2]) 9.223372036854778E18) (catch IllegalArgumentException _ :iae))
+   (.getTime (java.util.Date. "Thu, 01 Jan 1970 00:00:00 GMT (UTC)"))
+   (.getTime (java.util.Date. "Thu, 1 Jan 70 00:00:00 GMT"))
+   (.getTime (java.util.Date. "Thu, 1 Jan 00 00:00:00 GMT"))
+   (.getTime (java.util.Date. "Thu, 1 Jan 100 00:00:00 GMT"))])
+"""
+    let .Ok(vb_r6) = eval_load_string_res(mut vm, mut rt, r6_parity_src) else { assert false; return }
+    assert expect_str(vm.heap, vb_r6) == "[:arith :iae 0 0 946684800000 -59011632000000]"
+
+    // Round 7 Blocking 8: receiver cast before arg eval, nil allows arg eval before NPE,
+    // CharSequence reify passes, eager arg conversion for instance/static/ctor calls
+    let r7_interop_src = """
+(pr-str
+  [(let [a (atom 0)
+         f (fn [^String x] (.substring x (do (swap! a inc) 0)))]
+     [(try (f (reify CharSequence (length [_] 5)))
+           (catch ClassCastException _ :cast))
+      @a])
+   (let [a (atom 0)
+         f (fn [^CharSequence x] (.length x))]
+     [(f (reify CharSequence (length [_] (swap! a inc) 5))) @a])
+   (let [a (atom 0)
+         f (fn [^String x] (.substring x (do (swap! a inc) 0)))]
+     [(try (f nil) (catch NullPointerException _ :npe)) @a])
+   (let [a (atom 0)]
+     [(try (.substring "abc" (identity nil) (swap! a inc))
+           (catch NullPointerException _ :npe))
+      @a])
+   (let [a (atom 0)]
+     [(try (Integer/parseInt (identity (Object.)) (swap! a inc))
+           (catch ClassCastException _ :cce))
+      @a])
+   (let [a (atom 0)]
+     [(try (java.io.ByteArrayInputStream. (byte-array [1 2]) (identity nil) (swap! a inc))
+           (catch NullPointerException _ :npe))
+      @a])])
+"""
+    let .Ok(vb_r7i) = eval_load_string_res(mut vm, mut rt, r7_interop_src) else { assert false; return }
+    assert expect_str(vm.heap, vb_r7i) == "[[:cast 0] [5 1] [:npe 1] [:npe 0] [:cce 0] [:npe 0]]"
+
+    // Round 7 Additional 1: lowercase "pst" accepted; "z"/"ast"/"cet"/"cest" rejected; Date string ctor uses clock
+    let r7_date_src = """
+(pr-str
+  [(.getTime (java.util.Date. "1 Jan 1970 00:00:00 pst"))
+   (try (.getTime (java.util.Date. "1 Jan 1970 00:00:00 z")) (catch IllegalArgumentException _ :iae))
+   (try (.getTime (java.util.Date. "1 Jan 1970 00:00:00 ast")) (catch IllegalArgumentException _ :iae))
+   (try (.getTime (java.util.Date. "1 Jan 1970 00:00:00 cet")) (catch IllegalArgumentException _ :iae))
+   (try (.getTime (java.util.Date. "1 Jan 1970 00:00:00 cest")) (catch IllegalArgumentException _ :iae))])
+"""
+    let .Ok(vb_r7d) = eval_load_string_res(mut vm, mut rt, r7_date_src) else { assert false; return }
+    assert expect_str(vm.heap, vb_r7d) == "[28800000 :iae :iae :iae :iae]"
+
+    // Round 8 Blocking 10, 11, 12 & Date offset parity vs JVM Clojure 1.12.7
+    let r8_interop_src = """
+(pr-str
+  [(let [a (atom 0)]
+     [(try (.substring "abc" nil (swap! a inc))
+           (catch NullPointerException _ :npe))
+      @a])
+   (let [a (atom 0)]
+     [(try (.substring "abc" "bad" (swap! a inc))
+           (catch ClassCastException _ :cast))
+      @a])
+   (let [a (atom 0)]
+     [(try (Integer/parseInt (Object.) (swap! a inc))
+           (catch ClassCastException _ :cast))
+      @a])
+   (let [f (fn [^String s i] (.substring s i))]
+     (try (f nil "bad")
+          (catch ClassCastException _ :cast)
+          (catch NullPointerException _ :npe)))
+   (let [f (fn [^CharSequence s i] (.charAt s i))]
+     (try (f (reify CharSequence (charAt [_ _] \\a)) "bad")
+          (catch ClassCastException _ :cast)))
+   (let [x (reify CharSequence
+             (length [_] 1)
+             (charAt [_ i] \\a)
+             (subSequence [_ a b] "a")
+             Object (toString [_] "a"))]
+     (try (.contains "abc" x)
+          (catch ClassCastException _ :cast)))
+   (let [xs (java.util.ArrayList. [1 8])] [(.remove xs (min 1 2)) (vec xs)])
+   (let [xs (java.util.ArrayList. [1 8])] [(.remove xs (max 0 1)) (vec xs)])
+   (let [xs (java.util.ArrayList. [1 8])] [(.remove xs (abs -1)) (vec xs)])
+   (let [xs (java.util.ArrayList. [1 8])] [(.remove xs (min 1 2.0)) (vec xs)])
+   (let [xs (java.util.ArrayList. [1 8])] [(.remove xs (abs -1.5)) (vec xs)])])
+"""
+    let .Ok(vb_r8i) = eval_load_string_res(mut vm, mut rt, r8_interop_src) else { assert false; return }
+    assert expect_str(vm.heap, vb_r8i) == "[[:npe 0] [:cast 0] [:cast 0] :cast :cast true [8 [1]] [8 [1]] [8 [1]] [true [8]] [false [1 8]]]"
+
+    let r8_date_src = """
+(pr-str
+  [(try (.getTime (java.util.Date. "1 Jan 1970 00:00:00 +01:00")) (catch IllegalArgumentException _ :iae))
+   (try (.getTime (java.util.Date. "1 Jan 1970 00:00:00 GMT+01:00")) (catch IllegalArgumentException _ :iae))
+   (.getTime (java.util.Date. "1 Jan 1970 00:00:00 +01"))
+   (.getTime (java.util.Date. "1 Jan 1970 00:00:00 +0100"))
+   (.getTime (java.util.Date. "1 Jan 1970 00:00:00 GMT+0100"))
+   (.getTime (java.util.Date. "1 Jan 1970 00:00:00 GMT+01"))
+   (.getTime (java.util.Date. "1 Jan 1970 00:00:00 UTC-05"))
+   (.getTime (java.util.Date. "1 Jan 1970 00:00:00 UT-0530"))
+   (.getTime (java.util.Date. "1 Jan 1970 00:00:00 GMT-0530"))])
+"""
+    let .Ok(vb_r8d) = eval_load_string_res(mut vm, mut rt, r8_date_src) else { assert false; return }
+    assert expect_str(vm.heap, vb_r8d) == "[:iae :iae -3600000 -3600000 -3600000 -3600000 18000000 19800000 19800000]"
+
+    // Round 9 Blocking 10 & 11 parity vs JVM Clojure 1.12.7
+    let r9_interop_src = """
+(pr-str
+  [(let [xs (java.util.ArrayList. [1 8])] [(.remove xs (min 1)) (vec xs)])
+   (let [xs (java.util.ArrayList. [1 8])] [(.remove xs (max 1)) (vec xs)])
+   (let [a (atom 0)
+         f (fn [^String s i] (.indexOf s i (swap! a inc)))]
+     [(try (f (StringBuilder. "abc") "b")
+           (catch ClassCastException _ :cast)) @a])
+   (let [a (atom 0)
+         f (fn [^String s] (.indexOf s "b" (int (swap! a inc))))]
+     [(try (f (StringBuilder. "abc"))
+           (catch ClassCastException _ :cast)) @a])
+   (let [a (atom nil)
+         x (reify CharSequence (charAt [_ i] (reset! a i) \\a))
+         f (fn [^CharSequence s i] (.charAt s i))]
+     [(f x 1.7) @a])
+   (let [a (atom nil)
+         x (reify CharSequence (charAt [_ i] (reset! a i) \\a))
+         f (fn [^CharSequence s i] (.charAt s i))]
+     [(f x -1.7) @a])
+   (let [a (atom nil)
+         x (reify CharSequence (charAt [_ i] (reset! a i) \\a))
+         f (fn [^CharSequence s i] (.charAt s i))]
+     [(f x ##NaN) @a])
+   (let [x (reify CharSequence (charAt [_ i] \\a))
+         f (fn [^CharSequence s i] (.charAt s i))]
+     (try (f x 1e30) (catch IllegalArgumentException _ :iae)))
+   (let [x (reify CharSequence (charAt [_ i] \\a))
+         f (fn [^CharSequence s i] (.charAt s i))]
+     (try (f x 3000000000) (catch ArithmeticException _ :ae)))
+   (let [x (reify CharSequence
+             (length [_] 1)
+             (charAt [_ i] \\a)
+             (subSequence [_ a b] "a")
+             Object (toString [_] "b"))]
+     [(.contentEquals "a" x)
+      (.contentEquals "b" x)
+      (.contains "a" x)
+      (.contains "b" x)
+      (.replace "ab" x "Z")
+      (str (.append (StringBuilder.) ^CharSequence x))
+      (str (.append (StringBuilder.) ^Object x))
+      (str (.insert (StringBuilder. "xy") 1 ^Object x))
+      (str (.insert (StringBuilder. "xy") 1 ^CharSequence x))
+      (str (StringBuilder. ^CharSequence x))])
+   (let [d (java.util.Date. 0)] (.setTime d 9.223372036854776E18) (.getTime d))])
+"""
+    let .Ok(vb_r9i) = eval_load_string_res(mut vm, mut rt, r9_interop_src) else { assert false; return }
+    assert expect_str(vm.heap, vb_r9i) == "[[true [8]] [true [8]] [1 1] [:cast 0] [\\a 1] [\\a -1] [\\a 0] :iae :ae [true false false true \"aZ\" \"a\" \"b\" \"xby\" \"xay\" \"a\"] 9223372036854775807]"
+
+    // Round 10 Findings 10, 11, 12 parity vs JVM Clojure 1.12.7
+    let r10_interop_src = """
+(pr-str
+  [(let [a (atom 0)
+         f (fn [^String s] (.indexOf s (.trim "b") (int (swap! a inc))))]
+     [(try (f (StringBuilder. "abc")) (catch ClassCastException _ :cast)) @a])
+   (let [x (reify CharSequence (length [_] 1) (charAt [_ _] \\a) Object (toString [_] "b"))]
+     [(str (.append (StringBuilder.) x)) (str (.insert (StringBuilder.) 0 x))])
+   (let [x (identity (reify CharSequence (length [_] 1) (charAt [_ _] \\a) Object (toString [_] "b")))]
+     [(str (.append (StringBuilder.) x)) (str (.insert (StringBuilder.) 0 x))])
+   (let [x (reify java.io.Serializable CharSequence (length [_] 1) (charAt [_ _] \\a) Object (toString [_] "b"))]
+     [(str (.append (StringBuilder.) x)) (str (.insert (StringBuilder.) 0 x))])
+   (let [c (reify CharSequence (length [_] 2) (charAt [_ i] (if (= i 0) (throw (Exception. "unused")) \\x)))]
+     [(str (.append (StringBuilder.) ^CharSequence c 1 2))
+      (str (.insert (StringBuilder.) 0 ^CharSequence c 1 2))
+      (try (.insert (StringBuilder.) 5 ^CharSequence c 1 2) (catch StringIndexOutOfBoundsException _ :sioobe))])
+   (let [n (atom 0)
+         c (reify CharSequence (length [_] 3) (charAt [_ i] (swap! n inc) (nth "axz" i)))]
+     [(.contentEquals "ab" c) @n
+      (do (reset! n 0) (.contentEquals "abz" c)) @n])
+   (let [c (char-array "ok")]
+     [(.startsWith (str (.insert (StringBuilder.) 0 ^Object c)) "[C@")
+      (str (.insert (StringBuilder.) 0 c))])
+   (let [^chars cn nil
+         ^CharSequence csn nil]
+     [(try (.insert (StringBuilder.) 0 cn) (catch NullPointerException _ :npe))
+      (try (.insert (StringBuilder.) 0 cn 0 1) (catch NullPointerException _ :npe))
+      (str (.insert (StringBuilder. "XY") 1 (char-array "abcd") 1 2))
+      (let [^CharSequence s "abcd"] (str (.insert (StringBuilder. "XY") 1 s 1 2)))
+      (str (.insert (StringBuilder. "XY") 1 csn 1 3))])
+   (let [x (reify Object (toString [_] "hello"))]
+     [(str (.append (StringBuilder.) x))
+      (str (.insert (StringBuilder. "ab") 1 x))])
+   (let [a (atom 0)
+         f (fn [^String s] (.indexOf s (let [t "b"] t) (int (swap! a inc))))]
+     [(try (f (StringBuilder. "abc")) (catch ClassCastException _ :cast)) @a])])
+"""
+    let .Ok(vb_r10i) = eval_load_string_res(mut vm, mut rt, r10_interop_src) else { assert false; return }
+    assert expect_str(vm.heap, vb_r10i) == "[[:cast 0] [\"a\" \"a\"] [\"b\" \"b\"] [\"a\" \"a\"] [\"x\" \"x\" :sioobe] [false 0 false 2] [true \"ok\"] [:npe :npe \"XbcY\" \"XbY\" \"XulY\"] [\"hello\" \"ahellob\"] [:cast 0]]"
+    }
+}
+
+test "round_11_interop_regressions" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(let [n (atom 0)
+       f (fn [^String s]
+           (.indexOf s (let [^String t (identity "b")] t) (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s c]
+           (.indexOf s (if c "b" nil) (int (swap! n inc))))]
+   [(try (f (StringBuilder.) true) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s]
+           (.indexOf s (clojure.core/str "b") (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [c (reify Runnable (run [_])
+                CharSequence
+                (length [_] 1)
+                (charAt [_ _] \\a)
+                Object (toString [_] "b"))]
+   [(str (.insert (StringBuilder.) 0 c))
+    (str (.append (StringBuilder.) c))])
+ (let [s "🏕"
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (.charAt s i)))]
+   [(= s (str (.append (StringBuilder.) c)))
+    (= s (str (.append (StringBuilder.) c 0 2)))
+    (= s (str (.insert (StringBuilder.) 0 c)))
+    (= s (str (.insert (StringBuilder.) 0 c 0 2)))])
+ (let [c (reify CharSequence
+           (length [_] 1)
+           (charAt [_ _] (throw (Exception. "unused"))))]
+   (try (.insert (StringBuilder.) 1 c)
+        (catch StringIndexOutOfBoundsException _ :bad-index)
+        (catch Exception _ :read)))
+ (let [c (reify CharSequence
+           (length [_] (throw (Exception. "len-err")))
+           (charAt [_ _] \\a))]
+   (try (.insert (StringBuilder.) 1 c)
+        (catch StringIndexOutOfBoundsException _ :bad-index)
+        (catch Exception _ :len)))]
+"""
+    let .Ok(vb) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vb) == "[[:cast 0] [:cast 0] [:cast 0] [\"a\" \"a\"] [true true true true] :bad-index :len]"
+    }
+}
+
+test "round_12_interop_regressions" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(let [c (reify Runnable (run [_])
+                CharSequence (charAt [_ i] \\x))]
+   (try (.charAt c "bad") (catch ClassCastException _ :cast)))
+ (let [n (atom 0)
+       f (fn [^String s]
+           (.indexOf s (loop [^String t (identity "b")] t)
+                     (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s]
+           (.indexOf s (clojure.core/let [^String t (identity "b")] t)
+                     (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s]
+           (.indexOf s (clojure.core/when true "b")
+                     (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s]
+           (.indexOf s (clojure.core/when-not false "b")
+                     (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s]
+           (.indexOf s (clojure.core/if-not false "b" "c")
+                     (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       c (reify CharSequence
+           (length [_] (if (= 1 (swap! n inc)) 1 0))
+           (charAt [_ _] \\x))]
+   (try (str (.insert (StringBuilder.) 0 c))
+        (catch IndexOutOfBoundsException _ :bounds)))
+ (let [n (atom 0)
+       c (reify CharSequence
+           (length [_] (if (= 1 (swap! n inc)) 1 0))
+           (charAt [_ _] \\x))]
+   (try (str (.insert (StringBuffer.) 0 c))
+        (catch IndexOutOfBoundsException _ :bounds)))
+ (let [sb (StringBuilder. "a")
+       n (atom 0)
+       c (reify CharSequence
+           (length [_]
+             (when (= 1 (swap! n inc)) (.append sb "b"))
+             1)
+           (charAt [_ _] \\x))]
+   (str (.insert sb 2 c)))]
+"""
+    let .Ok(vb) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vb) == "[:cast [-1 1] [:cast 0] [:cast 0] [:cast 0] [:cast 0] :bounds :bounds \"abx\"]"
+    }
+}
+
+test "round_13_interop_regressions" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(let [c (reify Runnable Comparable Iterable
+                java.lang.AutoCloseable CharSequence
+           (charAt [_ i] \\x))]
+   (try (.charAt c "bad")
+        (catch ClassCastException _ :cast)))
+ (let [n (atom 0)
+       f (fn [^String s] (.indexOf s (when-let [x true] "b") (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s] (.indexOf s (if-let [x true] "b" "c") (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s] (.indexOf s (when-some [x true] "b") (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s] (.indexOf s (if-some [x true] "b" "c") (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s] (.indexOf s (cond true "b" :else "c") (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s] (.indexOf s (doto "b" identity) (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s] (.indexOf s (let [^String t (identity "b") [t] [(identity "c")]] t) (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s] (.indexOf s (let [^String t (identity "b") {:keys [t]} {:t "c"}] t) (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [n (atom 0)
+       f (fn [^String s] (.indexOf s (let [[^String t] [(identity "c")]] t) (int (swap! n inc))))]
+   [(try (f (StringBuilder.)) (catch ClassCastException _ :cast)) @n])
+ (let [b (StringBuilder. "ab")] (str (.insert b 1 b)))
+ (let [b (StringBuffer. "ab")] (str (.insert b 1 b)))
+ (let [b (StringBuilder. "ab")] (str (.insert b 1 ^Object b)))
+ (let [b (StringBuilder. "abcd")] (str (.insert b 1 b 0 2)))
+ (let [b (StringBuilder. "abcd")] (str (.insert b 1 b 1 3)))
+ (let [b (StringBuilder. "abcd")] (str (.insert b 2 b 1 3)))
+ (let [b (StringBuilder. "abcd")] (str (.insert b 0 b 2 4)))
+ (let [b (StringBuilder. "abcd")] (str (.insert b 2 b 3 4)))
+ (let [c (reify CharSequence (length [_] 1) (charAt [_ _] (identity "bad")))]
+   (try (str (.insert (StringBuilder.) 0 c)) (catch ClassCastException _ :cast)))
+ (let [c (reify CharSequence (length [_] 1) (charAt [_ _] (identity nil)))]
+   (try (str (.insert (StringBuilder.) 0 c)) (catch NullPointerException _ :npe)))
+ (let [c (reify CharSequence (length [_] 1) (charAt [_ _] (identity 65)))]
+   (try (str (.insert (StringBuilder.) 0 c)) (catch ClassCastException _ :cast)))
+ (let [c (reify CharSequence (length [_] (identity "bad")) (charAt [_ _] \\x))]
+   (try (str (.insert (StringBuilder.) 0 c)) (catch ClassCastException _ :cast)))
+ (let [c (reify CharSequence (length [_] (identity nil)) (charAt [_ _] \\x))]
+   (try (str (.insert (StringBuilder.) 0 c)) (catch NullPointerException _ :npe)))
+ (let [c (reify CharSequence (length [_] (identity 1.5)) (charAt [_ _] \\x))]
+   (str (.insert (StringBuilder. "ab") 1 c)))
+ (let [c (reify CharSequence (length [_] (identity "bad")) (charAt [_ _] \\x))]
+   (try (str (.append (StringBuilder.) c)) (catch ClassCastException _ :cast)))
+ (let [c (reify CharSequence (length [_] 1) (charAt [_ _] (identity "bad")))]
+   (try (str (.append (StringBuilder.) c)) (catch ClassCastException _ :cast)))
+ (let [c (reify CharSequence (length [_] (identity "bad")) (charAt [_ _] \\x))]
+   (try (str (StringBuilder. c)) (catch ClassCastException _ :cast)))
+ (let [c (reify CharSequence (length [_] 2) (charAt [_ _] (identity "bad")))]
+   (try (str (.insert (StringBuilder. "ab") 1 c 0 1)) (catch ClassCastException _ :cast)))]
+"""
+    let .Ok(vb) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vb) == "[:cast [:cast 0] [:cast 0] [:cast 0] [:cast 0] [:cast 0] [:cast 0] [-1 1] [-1 1] [:cast 0] \"aaab\" \"aaab\" \"aabb\" \"aaabcd\" \"abcbcd\" \"abbbcd\" \"ababcd\" \"abccd\" :cast :npe :cast :cast :npe \"axb\" :cast :cast :cast :cast]"
+    }
+}
+
+test "round_14_interop_regressions" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(do
+  (defprotocol R14Proto
+    (toString [this]))
+  [(let [n (atom 0)
+         f (fn [^String x] (.indexOf "x" x (-> n (swap! inc) int)))]
+     [(try (f (Object.)) (catch ClassCastException _ :cast)) @n])
+   (let [s "abc"]
+     (.indexOf s (let [{:keys [:x]} {:x "b"}] x) 0))
+   (let [b (StringBuilder. "ab")
+         c (reify CharSequence
+             (length [_] 2)
+             (charAt [_ i] (.charAt b i)))]
+     (str (.insert b 1 c)))
+   (let [b (StringBuilder. "ab")
+         n (atom 0)
+         c (reify CharSequence
+             (length [_] (if (= 1 (swap! n inc)) 1 0))
+             (charAt [_ _] \\x))]
+     (try (str (.append b c))
+          (catch IndexOutOfBoundsException _ :oob)))
+   (let [c (reify CharSequence
+             (length [_] (identity "bad"))
+             (charAt [_ _] (identity 65)))]
+     [(try (.length c) (catch ClassCastException _ :bad))
+      (try (.charAt c 0) (catch ClassCastException _ :bad))])
+   (.run (reify Runnable (run [_] 42)))
+   (.length (reify CharSequence (length [_] (identity 1.5))))
+   (toString (reify R14Proto (toString [_] 42)))])
+"""
+    let .Ok(vb) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vb) == "[[:cast 0] 1 \"aaab\" :oob [:bad :bad] nil 1 42]"
+    }
+}
+
+test "round_15_interop_regressions" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(let [n (atom 0)
+       f (fn [^String s k]
+           (.indexOf s (case k :a "a" "b") (int (swap! n inc))))]
+   [(try (f (Object.) :a) (catch ClassCastException _ :cast)) @n])
+ (let [b (StringBuilder. "x")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.append b "z")) \\a))]
+   (.append b c)
+   [(.charAt b 1) (str b) (.length b)])
+ (let [b (StringBuilder. "x")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.append b "zzzzz")) \\a))]
+   (.append b c)
+   [(str b) (.length b)])
+ (let [b (StringBuilder. "x")
+       c (reify CharSequence
+           (length [_] 3)
+           (charAt [_ i] (when (= i 1) (.append b "zzzzz")) \\a))]
+   (.append b c 1 3)
+   [(str b) (.length b)])
+ (.length ^CharSequence (reify CharSequence (length [_] 18446744073709551617N)))
+ (.length ^CharSequence (reify CharSequence (length [_] -18446744073709551617N)))]
+"""
+    let .Ok(vb) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vb) == "[[:cast 0] [\\a \"xaa\" 3] [\"xaa\" 3] [\"xaa\" 3] 1 -1]"
+    }
+}
+
+test "round_16_interop_regressions" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(let [f (fn [k] (String/valueOf (case k :a (char-array "hi") nil)))
+       g (fn [k] (String/valueOf (case k :a (char-array "hi") (throw (Exception.)))))
+       h (fn [k] (String/valueOf (if k (char-array "hi") nil)))]
+   [(.startsWith (f :a) "[C@") (f :b) (g :a) (h true)
+    (try (h false) (catch NullPointerException _ :npe))])
+ (do
+   (def ^String r16-needle "a")
+   (let [n (atom 0)
+         f (fn [^String s] (.indexOf s r16-needle (int (swap! n inc))))]
+     (try (f (Object.)) (catch ClassCastException _ nil))
+     @n))
+ (let [b (StringBuilder. "x")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (if (zero? i) \\a (throw (Exception.)))))]
+   (try (.append b c) (catch Exception _ nil))
+   (str b))
+ (let [b (StringBuilder. "x")
+       c (reify CharSequence
+           (length [_] 3)
+           (charAt [_ i] (if (= i 1) \\a (throw (Exception.)))))]
+   (try (.append b c 1 3) (catch Exception _ nil))
+   (str b))
+ (let [b (StringBuilder. "x")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (if (zero? i) (do (.append b "z") \\a) (throw (Exception.)))))]
+   (try (.append b c) (catch Exception _ nil))
+   (str b))
+ (let [b (StringBuilder. "x")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (if (zero? i) (do (.append b "z") \\a) \\b)))]
+   (.append b c)
+   (str b))
+ (let [n (atom 0)
+       c (reify Object (toString [_] (swap! n inc) "hi"))]
+   [(String/valueOf c) @n])
+ (let [c (reify Object (toString [_] nil))]
+   (String/valueOf c))
+ (let [n (atom 0)
+       c (reify CharSequence
+           (length [_] (swap! n inc) 1)
+           (charAt [_ _] \\x))]
+   [(str (StringBuilder. c)) @n (.contains "x" c) (.replace "x" c "y") @n])
+ (let [c (reify CharSequence (length [_] 1) (charAt [_ _] \\x) (toString [_] "x"))]
+   [(.contains "x" c) (.replace "x" c "y")])
+ [(.length ^CharSequence (reify CharSequence (length [_] 4294967297.9M)))
+  (.length ^CharSequence (reify CharSequence (length [_] -4294967297.9M)))
+  (.length ^CharSequence (reify CharSequence (length [_] 1e30M)))]]
+"""
+    let .Ok(vb) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vb) == "[[true \"null\" \"hi\" \"hi\" :npe] 0 \"x\" \"x\" \"xa\" \"xab\" [\"hi\" 1] nil [\"x\" 3 false \"x\" 3] [true \"y\"] [1 -1 1073741824]]"
+    }
+}
+
+test "jolt_rt_jvm_probe_round_17_interop_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(let [xs (java.util.ArrayList. [:a :b])
+       f (fn [^java.util.ArrayList v k b]
+           (.remove v (case k :a (int 1) (if b :a (throw (Exception.))))))]
+   [(f xs :a true) (vec xs)])
+ (let [b (StringBuilder. "x")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (if (zero? i) \\a (do (.append b "z") \\b))))]
+   (.append b c)
+   (str b))
+ (let [b (StringBuilder. (int 0))
+       c (reify CharSequence (length [_] 3) (charAt [_ _] \\q))]
+   (.append b c)
+   [(str b) (.capacity b)])
+ (try
+   (let [c (reify CharSequence (length [_] 1))]
+     (str (StringBuilder. c)))
+   (catch AbstractMethodError _ :ame))
+ (str (StringBuilder. (reify CharSequence (length [_] 0))))
+ (let [v (reify Object (toString [_] nil))]
+   [(String/valueOf v)
+    (str (.append (StringBuilder.) v))
+    (str (.insert (StringBuilder.) 0 v))])
+ (let [n (atom 0)
+       a (reify CharSequence (toString [_] nil))
+       b (reify CharSequence (toString [_] (swap! n inc) "z"))]
+   [(try (.replace "ab" a b) (catch Exception _ :err)) @n])
+ [(.length ^CharSequence (reify CharSequence (length [_] 8589934593/2)))
+  (.length ^CharSequence (reify CharSequence (length [_] -8589934593/2)))]]
+"""
+    let .Ok(vb) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vb) == "[[false [:a :b]] \"xzb\" [\"qqq\" 3] :ame \"\" [nil \"null\" \"null\"] [:err 1] [2147483647 -2147483648]]"
+
+    // F21: StringBuilder.ensureCapacity / substring / capacity emit zero reflection warnings,
+    // and jvm_interop_probe.clj preserves coordinates + chained_exprs.
+    let (vmw, rtw) = boot_vm()
+    let sb_src = """
+(ns probe.r17sb)
+(set! *warn-on-reflection* true)
+(defn f [^StringBuilder b]
+  (.ensureCapacity b 0)
+  (.substring b 0)
+  (.capacity b))
+"""
+    assert eval_file_in_loader(mut vmw, mut rtw, sb_src).is_ok()
+    assert vmw.load_state.reflection_warnings.is_empty()
+
+    let (vmp, rtp) = boot_vm()
+    let probe_src = std.sys.Fs.read_text("benchmarks/katamari-types/jvm_interop_probe.clj") catch {
+        std.sys.IoError { .. } => { assert false; return }
+        std.Malformed { .. } => { assert false; return }
+    }
+    assert eval_file_in_loader(mut vmp, mut rtp, probe_src).is_ok()
+    assert vmp.load_state.reflection_warnings.len() == 3u64
+    assert !vmp.load_state.interop_chains.is_empty()
+    assert !vmp.load_state.interop_chains[0].chained_exprs.is_empty()
+    }
+}
+
+test "jolt_rt_jvm_probe_round_18_interop_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(let [v (java.util.ArrayList. [:a :b])
+       f (fn [^java.util.ArrayList xs b]
+           (.remove xs (if b (int 1) (throw (Exception.)))))]
+   [(f v true) (vec v)])
+ (let [b (StringBuilder. (int 2))
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (if (zero? i) \\a (do (.append b "xyz") \\b))))]
+   (.append b c)
+   [(str b) (.capacity b)])
+ (let [b (StringBuilder. (int 2))
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (if (zero? i) (do (.append b "xyz") \\a) (throw (Exception.)))))]
+   (try (.append b c) (catch Exception _ nil))
+   [(str b) (.capacity b)])
+ (let [b (StringBuilder. "abc")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (if (zero? i) \\X (throw (Exception.)))))]
+   (try (.insert b (int 1) c) (catch Exception _ nil))
+   [(str b) (.length b)])
+ (try (.length ^CharSequence (reify CharSequence))
+   (catch AbstractMethodError _ :ame)
+   (catch IllegalArgumentException _ :iae))
+ (.isEmpty ^CharSequence (reify CharSequence (length [_] 0)))
+ (.isEmpty ^CharSequence (reify CharSequence (length [_] 2)))
+ (try (.isEmpty ^CharSequence (reify CharSequence))
+   (catch AbstractMethodError _ :ame)
+   (catch IllegalArgumentException _ :iae))
+ (try (.charAt ^CharSequence (reify CharSequence) 0)
+   (catch AbstractMethodError _ :ame)
+   (catch IllegalArgumentException _ :iae))
+ (try (.subSequence ^CharSequence (reify CharSequence) 0 0)
+   (catch AbstractMethodError _ :ame)
+   (catch IllegalArgumentException _ :iae))
+ (str (.repeat (StringBuilder.) "ok" (int 2)))
+ (str (.repeat (StringBuilder. "x") (int 65) (int 3)))
+ (str (.repeat (StringBuilder.) nil (int 2)))]
+"""
+    let .Ok(vb) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vb) == "[[false [:a :b]] [\"ab\" 2] [\"xyz\" 6] [\"aXc\" 3] :ame true false :ame :ame :ame \"okok\" \"xAAA\" \"nullnull\"]"
+
+    let (vmw, rtw) = boot_vm()
+    let w_src = """
+(ns probe.r18warn)
+(set! *warn-on-reflection* true)
+(defn f [^StringBuilder b ^CharSequence c]
+  (.chars b)
+  (.codePoints b)
+  (.isEmpty c))
+"""
+    assert eval_file_in_loader(mut vmw, mut rtw, w_src).is_ok()
+    assert vmw.load_state.reflection_warnings.is_empty()
+    }
+}
+
+// ============================================================================
+// 19. Round 19 regressions: F9-F13 StringBuilder repeat/reentrancy & statics
+// ============================================================================
+
+test "jolt_rt_jvm_probe_round_19_F9_to_F13" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(pr-str
+  [(let [a (atom 0)
+         c (reify CharSequence
+             (length [_] (swap! a inc) 1)
+             (charAt [_ _] \\x))]
+     (.repeat (StringBuilder.) c (int 0))
+     @a)
+   (let [a (atom 0)
+         c (reify CharSequence
+             (length [_] (swap! a inc) 1)
+             (charAt [_ _] \\x))]
+     [(try (.repeat (StringBuilder.) c (int -1)) (catch IllegalArgumentException _ :iae)) @a])
+   (str (.repeat (StringBuilder.) (int -1) (int 0)))
+   (let [b (StringBuilder. "abcd")
+         c (reify CharSequence
+             (length [_] 2)
+             (charAt [_ i]
+               (when (zero? i)
+                 (.setCharAt b 0 \\Y)
+                 (.ensureCapacity b 99))
+               \\Z))]
+     (str (.append b c)))
+   (let [b (StringBuilder. "abcd")
+         c (reify CharSequence
+             (length [_] 2)
+             (charAt [_ i] (when (zero? i) (.append b "X")) \\Z))]
+     (str (.insert b 1 c)))
+   (let [b (StringBuilder. "abcd")
+         c (reify CharSequence
+             (length [_] 2)
+             (charAt [_ i]
+               (when (zero? i)
+                 (.setCharAt b 0 \\Y)
+                 (.ensureCapacity b 99))
+               \\Z))]
+     (str (.insert b 1 c)))
+   (let [r (fn [x] (str (.repeat (StringBuilder.) x (int 2))))]
+     (try (r \\A) (catch IllegalArgumentException _ :iae)))
+   (try (str (.repeat (StringBuilder.) \\A (int 2)))
+     (catch IllegalArgumentException _ :iae))
+   (String/format "%s" (object-array ["a"]))
+   (CharSequence/compare "a" "b")
+   (CharSequence/compare (StringBuilder. "ab") "a")
+   (try (CharSequence/compare nil nil) (catch NullPointerException _ :npe))
+   (string? (System/lineSeparator))])
+"""
+    let .Ok(vb) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vb) == "[0 [:iae 0] \"\" \"YbcdZZ\" \"aZZbXd\" \"YZZbcd\" :iae :iae \"a\" -1 1 :npe true]"
+
+    let (vmw, rtw) = boot_vm()
+    let w_src = """
+(ns probe.r19warn)
+(set! *warn-on-reflection* true)
+(defn f [] (String/format "%s" (object-array ["a"])))
+(defn g [] (CharSequence/compare "a" "b"))
+(defn h [] (System/lineSeparator))
+"""
+    assert eval_file_in_loader(mut vmw, mut rtw, w_src).is_ok()
+    assert vmw.load_state.reflection_warnings.is_empty()
+    }
+}
+
+test "jolt_rt_jvm_probe_round_20_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(ns probe.r20)
+[(let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (= 1 i) (.setCharAt b 1 \\Q)) \\Z))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.append b "X") (.ensureCapacity b 99)) \\Z))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.setLength b 2) (.ensureCapacity b 99)) \\Z))]
+   (str (.append b c)))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.ensureCapacity b 99) (.setCharAt b 0 \\Y)) \\Z))]
+   (str (.append b c)))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.ensureCapacity b 99) (.setCharAt b 0 \\Y)) \\Z))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "abc")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.append b "X")) \\Z))]
+   (str (.repeat b c (int 2))))
+ (let [b (StringBuilder. "abc")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.append b "X") (.ensureCapacity b 99)) \\Z))]
+   (str (.repeat b c (int 2))))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.ensureCapacity b 99) (.setCharAt b 0 \\Y)) \\Z))]
+   (str (.repeat b c (int 2))))
+ (let [b (StringBuilder. "abc")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i]
+             (when (zero? i) (.append b "X"))
+             (when (= 1 i) (.setCharAt b 0 \\Y))
+             \\Z))]
+   (str (.repeat b c (int 2))))
+ (let [b (StringBuilder. "abc")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.append b "X")) \\Z))]
+   (str (.repeat b c (int 1))))
+ (String/join ":" (into-array String ["a" nil "b"]))
+ (String/join ":" (into-array CharSequence ["a" (StringBuilder. "b") nil]))
+ (try (String/join ":" (object-array ["a" "b"])) (catch IllegalArgumentException _ :iae))
+ (try (String/join ":" ["a" 2]) (catch ClassCastException _ :cce))
+ (let [e (reify CharSequence (length [_] 2) (charAt [_ i] (if (zero? i) \\x \\y)) (toString [_] "TOSTR"))]
+   (String/join ":" ["a" e]))
+ (let [c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (if (zero? i) \\a (throw (IllegalStateException.)))))]
+   (CharSequence/compare c "b"))
+ (let [c (reify CharSequence (length [_] (throw (IllegalStateException.)))
+           (charAt [_ _] (throw (IllegalStateException.))))]
+   (CharSequence/compare c c))
+ (try (.appendCodePoint (StringBuilder.) \\A) (catch IllegalArgumentException _ :iae))
+ (try (.deleteCharAt (StringBuilder. "ab") \\A) (catch IllegalArgumentException _ :iae))
+ (try (.charAt "abc" \\A) (catch ClassCastException _ :cce))]
+"""
+    let .Ok(vr) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vr) == "[\"aQZbcd\" \"aZZbXd\" \"abcdZZ\" \"abcdZZ\" \"aZZbcd\" \"abcZZZZ\" \"abcZZZZ\" \"abcdZZZZ\" \"YbcZZZZ\" \"abcZZ\" \"a:null:b\" \"a:b:null\" :iae :cce \"a:TOSTR\" -1 0 :iae :iae :cce]"
+
+    let (vmw, rtw) = boot_vm()
+    let w_src = """
+(ns probe.r20warn)
+(set! *warn-on-reflection* true)
+(defn j [] (String/join ":" (object-array ["a" "b"])))
+(defn a [] (.appendCodePoint (StringBuilder.) \\A))
+(defn d [] (.deleteCharAt (StringBuilder. "ab") \\A))
+(defn c [] (.charAt "abc" \\A))
+"""
+    assert eval_file_in_loader(mut vmw, mut rtw, w_src).is_ok()
+    assert vmw.load_state.reflection_warnings.len() == 3
+    }
+}
+
+test "jvm_interop_round_21_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(ns probe.r21)
+[(String/join ":" (map str [1 2]))
+ (String/join ":" (into-array StringBuilder [(StringBuilder. "a")]))
+ (String/join ":" (reify Iterable (iterator [_] (.iterator ["a" "b"]))))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.trimToSize b)) \\Z))]
+   (mapv int (str (.insert b 1 c))))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.appendCodePoint b (int 88))) \\Z))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "abcd")
+       c2 (reify CharSequence (length [_] 1) (charAt [_ _] \\Q))
+       c1 (reify CharSequence (length [_] 2)
+            (charAt [_ i] (when (zero? i) (.append b c2)) \\Z))]
+   (str (.insert b 1 c1)))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 1)
+           (charAt [_ _] (.append b "X") \\Z))]
+   (str (.repeat b c (int 2))))
+ (let [b (StringBuilder. "x")
+       c (reify CharSequence (length [_] 1)
+           (charAt [_ _] (.setLength b 0) \\a))]
+   (try (CharSequence/compare c b) (catch StringIndexOutOfBoundsException _ :sioobe)))
+ (let [cs (fn [x] (reify CharSequence (length [_] 1) (charAt [_ _] x) Comparable (compareTo [_ _] 99)))]
+   (CharSequence/compare (cs \\a) (cs \\b)))
+ (try (.deleteCharAt (StringBuilder. "abc") (identity "x")) (catch IllegalArgumentException _ :iae))
+ (try (.delete (StringBuilder. "abc") \\a 2) (catch IllegalArgumentException _ :iae))
+ (try (.replace (StringBuilder. "abc") \\a 2 "e") (catch IllegalArgumentException _ :iae))]
+"""
+    let .Ok(vr) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vr) == "[\"1:2\" \"a\" \"a:b\" [97 90 90 98 99 100] \"aZZbXd\" \"aZZbQd\" \"abcdXZZ\" :sioobe 99 :iae :iae :iae]"
+
+    let (vmc, rtc) = boot_vm()
+    assert eval_file_in_loader(mut vmc, mut rtc, "(ns probe.r21j) (String/join \":\" \"a\" \"b\")").is_err()
+    }
+}
+
+test "jvm_interop_round_22_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(ns probe.r22)
+[(String/join "," [(java.nio.CharBuffer/wrap "a")])
+ (String/join (java.nio.CharBuffer/wrap ",") ["a" "b"])
+ (let [b (StringBuilder.)]
+   (String/join "," (map (fn [x] (.append b (str x))) (list 1 2))))
+ (let [calls (atom 0)
+       it (reify java.util.Iterator
+            (hasNext [_] (< @calls 3))
+            (next [_] (swap! calls inc)))
+       ib (reify Iterable (iterator [_] it))]
+   [(try (String/join "," ib) (catch ClassCastException _ :cce)) @calls])
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.insert b 0 "X")) \\Z))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.replace b 0 1 "XY")) \\Z))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.append b "XY" 0 1)) \\Z))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence (length [_] 2)
+           (charAt [_ i] (when (zero? i) (.insert b 0 "abcdefghijklmnopqrst")) \\Z))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "abcd")
+       c2 (reify CharSequence (length [_] 1)
+            (charAt [_ _] (.trimToSize b) \\Q))
+       c1 (reify CharSequence (length [_] 2)
+            (charAt [_ i] (when (zero? i) (.append b c2)) \\Z))]
+   (str (.insert b 1 c1)))
+ (str (.deleteCharAt (StringBuilder. "ab") (identity 4294967296)))
+ (str (.appendCodePoint (StringBuilder.) (identity 4294967361)))
+ (try (str (.replace (StringBuilder. "abc") 0 1 nil)) (catch NullPointerException _ :npe))
+ (CharSequence/compare (java.nio.CharBuffer/wrap "a") "a")
+ (let [mk (fn [] (reify CharSequence (length [_] 1) (charAt [_ _] \\a) Comparable))]
+   (try (CharSequence/compare (mk) (mk)) (catch AbstractMethodError _ :ame)))]
+"""
+    let .Ok(vr) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vr) == "[\"a\" \"a,b\" \"1,12\" [:cce 1] \"XZZcbd\" \"XZZcbd\" \"aZZbXd\" \"aZZbcd\" \"aZZbQd\" \"b\" \"A\" :npe 0 :ame]"
+    }
+}
+
+test "jolt_rt_round_23_sb_cb_join_compare_regressions" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(str (.repeat (StringBuilder.) "ab" (identity -4294967295)))
+ (let [b (identity (StringBuilder. "abc"))]
+   (.setLength b (identity 4294967298))
+   (count (str b)))
+ (try (.setLength (StringBuilder. "abc") (identity 4294967298)) (catch ArithmeticException _ :overflow))
+ (try (.repeat (StringBuilder.) "ab" (identity 2147483647)) (catch OutOfMemoryError _ :oom))
+ (try (.setLength (StringBuilder.) (identity 2147483647)) :ok (catch OutOfMemoryError _ :oom))
+ (let [xs (java.util.ArrayList.)
+       x (reify CharSequence
+           Object
+           (toString [_] (.set xs 1 "new") "a"))]
+   (.add xs x)
+   (.add xs "old")
+   (String/join "," xs))
+ (let [arr (into-array CharSequence ["x" "old"])]
+   (aset arr 0 (reify CharSequence
+                 Object
+                 (toString [_] (aset arr 1 "new") "a")))
+   (String/join "," arr))
+ (CharSequence/compare (java.nio.CharBuffer/wrap "🏕") "🏕")
+ (String/join "," [(java.nio.CharBuffer/wrap "a🏕b" 0 3) "q"])
+ (let [a (atom 0)
+       c (reify CharSequence
+           (length [_] (swap! a inc))
+           (charAt [_ _] \\b))]
+   [(CharSequence/compare c "b") @a])
+ (let [cb (java.nio.CharBuffer/wrap "ab")
+       c (reify CharSequence
+           (length [_] (.position cb 1) 1)
+           (charAt [_ _] \\b))]
+   (CharSequence/compare cb c))
+ (let [c (reify CharSequence
+           (length [_] 1)
+           (charAt [_ _] \\Z))]
+   (str (.insert (StringBuilder.) (identity 4294967296) c)))
+ (let [c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (if (zero? i) \\X \\Y)))]
+   [(str (.append (StringBuilder.) c (identity 4294967296) (identity 4294967298)))
+    (str (.insert (StringBuilder. "ab") (identity 4294967297) c (identity 4294967296) (identity 4294967298)))
+    (str (.repeat (StringBuilder.) c (identity 4294967298)))])
+ (str (.repeat (StringBuilder.) (java.nio.CharBuffer/wrap "ab") 2))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (when (= i 1) (.setCharAt b 0 \\Q)) \\λ))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "abcd")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (when (= i 0) (.setCharAt b 0 \\Q)) \\λ))]
+   (str (.insert b 1 c)))
+ (let [b (StringBuilder. "αbcd")
+       c (reify CharSequence
+           (length [_] 2)
+           (charAt [_ i] (when (= i 1) (.setCharAt b 0 \\Q)) \\λ))]
+   (str (.insert b 1 c)))]
+"""
+    let .Ok(vr) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vr) == "[\"ab\" 2 :overflow :oom :oom \"a,new\" \"a,new\" 0 \"a🏕,q\" [1 2] 0 \"Z\" [\"XY\" \"aXYb\" \"XYXY\"] \"abab\" \"aλλbcd\" \"Qλλbcd\" \"Qλλbcd\"]"
+
+    // Gap A: invalid static arity on non-String class rejected at compile time.
+    let (vm2, rt2) = boot_vm()
+    assert eval_load_string_res(mut vm2, mut rt2, "(defn f [] (CharSequence/compare \"a\"))").is_err()
+    }
+}
+
+test "jolt_rt_round_24_parse_radix_range_regressions" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(let [calls (atom [])
+      cs (reify CharSequence
+           (length [_] (swap! calls conj :len) 4)
+           (charAt [_ i] (swap! calls conj [:at i]) (.charAt "x42y" i))
+           (subSequence [_ s e] (swap! calls conj [:sub s e]) (.subSequence "x42y" s e))
+           Object
+           (toString [_] (swap! calls conj :str) "WRONG"))
+      ^CharSequence nil-cs nil
+      cb (java.nio.CharBuffer/wrap "xx42yy")]
+  (.position cb 1)
+  [(Integer/parseInt "x42y" 1 3 10)
+   (Integer/parseInt (StringBuilder. "x42y") 1 3 10)
+   (Integer/parseInt (java.nio.CharBuffer/wrap "x42y") 1 3 10)
+   (Integer/parseInt cs 1 3 10)
+   @calls
+   (Integer/parseInt "é42" 1 3 10)
+   (Integer/parseInt "😀42" 2 4 10)
+   (try (Integer/parseInt "😀42" 1 4 10) (catch Throwable e (.getName (class e))))
+   (try (Integer/parseInt "😀42" 0 5 10) (catch Throwable e (.getName (class e))))
+   (try (Integer/parseInt "é") (catch Throwable e (.getName (class e))))
+   (Integer/parseUnsignedInt "xffy" 1 3 16)
+   (Integer/parseUnsignedInt cs 1 3 10)
+   (Integer/parseUnsignedInt "😀42" 2 4 10)
+   (Long/parseLong "x42y" 1 3 10)
+   (Long/parseLong cs 1 3 10)
+   (Long/parseLong "😀42" 2 4 10)
+   (Long/parseUnsignedLong "xffy" 1 3 16)
+   (Long/parseUnsignedLong cs 1 3 10)
+   (Long/parseUnsignedLong "😀42" 2 4 10)
+   (try (Integer/parseInt "x42y" 2147483648 3 10) (catch Throwable e (.getName (class e))))
+   (try (Integer/parseInt "x42y" -1 99 99) (catch Throwable e (.getName (class e))))
+   (try (Integer/parseUnsignedInt "x42y" -1 99 99) (catch Throwable e (.getName (class e))))
+   (try (Long/parseLong "x42y" -1 99 99) (catch Throwable e (.getName (class e))))
+   (try (Long/parseUnsignedLong "x42y" -1 99 99) (catch Throwable e (.getName (class e))))
+   (try (Integer/parseInt nil-cs 0 0 99) (catch Throwable e (.getName (class e))))
+   (Integer/parseInt cb 1 3 10)])
+"""
+    let .Ok(vr) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vr) == "[42 42 42 42 [:len [:at 1] [:at 2]] 42 42 \"java.lang.NumberFormatException\" \"java.lang.IndexOutOfBoundsException\" \"java.lang.NumberFormatException\" 255 42 42 42 42 42 255 42 42 \"java.lang.ArithmeticException\" \"java.lang.IndexOutOfBoundsException\" \"java.lang.IndexOutOfBoundsException\" \"java.lang.IndexOutOfBoundsException\" \"java.lang.IndexOutOfBoundsException\" \"java.lang.NullPointerException\" 42]"
+
+    // Wrong arity (5 args) is still rejected at compile time.
+    let (vm2, rt2) = boot_vm()
+    assert eval_load_string_res(mut vm2, mut rt2, "(defn f [] (Integer/parseInt \"x42y\" 1 2 3 4))").is_err()
+    }
+}
+
+test "jvm_round_24_v2_unicode_stream_charbuf_and_cme" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(Integer/parseInt "x４２" 1 3 10)
+ (Integer/parseUnsignedInt "ＦＦ" 0 2 16)
+ (Long/parseLong "١٢" 0 2 10)
+ (Long/parseUnsignedLong "١٢" 0 2 10)
+ (Long/parseLong "４２")
+ (Integer/parseInt "４２")
+ (Integer/parseUnsignedInt "١٢")
+ (Long/parseUnsignedLong "ＦＦ" 16)
+ (Character/digit \\４ 10)
+ (Character/isDigit \\١)
+ (let [cs (reify CharSequence
+            (length [_] 2)
+            (charAt [_ i]
+              (if (zero? i) \\x (throw (IllegalStateException.))))
+            (subSequence [_ _ _] "x2"))]
+   (try (Integer/parseInt cs 0 2 10)
+        (catch NumberFormatException _ :invalid)
+        (catch IllegalStateException _ :extra-read)))
+ (let [cs (reify CharSequence
+            (length [_] 2)
+            (charAt [_ i]
+              (if (zero? i) \\- (throw (IllegalStateException.)))))]
+   (try (Long/parseUnsignedLong cs 0 2 10)
+        (catch NumberFormatException _ :unsigned-minus)
+        (catch IllegalStateException _ :extra-read)))
+ (let [cs (reify CharSequence (length [_] 0))]
+   (try (Long/parseLong cs 0 1 10)
+        (catch IndexOutOfBoundsException _ :bounds)
+        (catch AbstractMethodError _ :missing)))
+ (let [cs (reify CharSequence (length [_] 2))]
+   (try (Integer/parseInt cs 0 2 99)
+        (catch NumberFormatException _ :radix)
+        (catch AbstractMethodError _ :missing)))
+ (let [cs (reify CharSequence (length [_] 2))]
+   (try (Integer/parseInt cs 1 1 10)
+        (catch NumberFormatException _ :empty)
+        (catch AbstractMethodError _ :missing)))
+ (let [b (StringBuilder. "0123")
+       c (java.nio.CharBuffer/wrap b 1 3)
+       d (.slice c)
+       e (java.nio.CharBuffer/wrap c)
+       f (.duplicate c)]
+   (.setCharAt b 1 \\9)
+   (.setCharAt b 2 \\8)
+   (let [vals [(str c) (str d) (str e) (str f)
+               (Integer/parseInt c 0 2 10)
+               (.charAt c 0)
+               (.length c)]]
+     (.setLength b 1)
+     (conj vals
+           (.length c)
+           (try (.charAt c 0) (catch StringIndexOutOfBoundsException _ :soob))
+           (try (str c) (catch StringIndexOutOfBoundsException _ :soob))
+           (try (Integer/parseInt c 0 2 10) (catch StringIndexOutOfBoundsException _ :soob)))))
+ (let [xs (java.util.ArrayList.)
+       x (reify CharSequence
+           Object
+           (toString [_]
+             (.remove xs (int 1))
+             (.add xs "new")
+             "a"))]
+   (.add xs x)
+   (.add xs "old")
+   (try (String/join "," xs)
+        (catch java.util.ConcurrentModificationException _ :modified)))
+ (let [xs (java.util.LinkedList.)
+       x (reify CharSequence
+           Object
+           (toString [_]
+             (.remove xs (int 1))
+             (.add xs "new")
+             "a"))]
+   (.add xs x)
+   (.add xs "old")
+   (try (String/join "," xs)
+        (catch java.util.ConcurrentModificationException _ :modified)))
+ (let [xs (java.util.ArrayList.)
+       x (reify CharSequence
+           Object
+           (toString [_]
+             (.set xs 1 "new")
+             "a"))]
+   (.add xs x)
+   (.add xs "old")
+   (String/join "," xs))
+ (let [xs (java.util.LinkedList.)
+       x (reify CharSequence
+           Object
+           (toString [_]
+             (.set xs 1 "new")
+             "a"))]
+   (.add xs x)
+   (.add xs "old")
+   (String/join "," xs))
+ (let [xs (java.util.ArrayList.)
+       x (reify CharSequence
+           Object
+           (toString [_]
+             (.remove xs (int 1))
+             (.add xs "new")
+             "b"))]
+   (.add xs "a")
+   (.add xs x)
+   (String/join "," xs))]
+"""
+    let .Ok(vr) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vr) == "[42 255 12 12 42 42 12 255 4 true :invalid :unsigned-minus :bounds :radix :empty [\"98\" \"98\" \"98\" \"98\" 98 \\9 2 2 :soob :soob :soob] :modified :modified \"a,new\" \"a,new\" \"a,b\"]"
+    }
+}
+
+test "jvm_round_25_charbuf_parse_null_cme_and_digit" {
+    provide { std.sys.Host } {
+    let (vm, rt) = boot_vm()
+    let src = """
+[(let [b (StringBuilder. "0123")
+       c (java.nio.CharBuffer/wrap b 1 3)
+       c2 (java.nio.CharBuffer/wrap "12")]
+   (.setLength b 1)
+   [(try (.hashCode c) (catch StringIndexOutOfBoundsException _ :soob))
+    (try (.equals c c2) (catch StringIndexOutOfBoundsException _ :soob))
+    (.equals c c)
+    (try (.compareTo c c2) (catch StringIndexOutOfBoundsException _ :soob))
+    (try (.compareTo c c) (catch StringIndexOutOfBoundsException _ :soob))
+    (try (String/join c ["a" "b"]) (catch StringIndexOutOfBoundsException _ :soob))
+    (try (String/valueOf c) (catch StringIndexOutOfBoundsException _ :soob))
+    (try (.get c) (catch StringIndexOutOfBoundsException _ :soob))
+    (.position c)])
+ (let [b (StringBuilder. "012345")
+       c (java.nio.CharBuffer/wrap b 1 5)
+       d (.subSequence c 1 3)
+       ca (char-array [\\0 \\1 \\2 \\3 \\4 \\5])
+       cc (java.nio.CharBuffer/wrap ca 1 5)
+       cd (.subSequence cc 1 3)]
+   [[(.position d) (.limit d) (.capacity d) (.get d 0) (.charAt d 0) (str d)]
+    [(.position cd) (.limit cd) (.capacity cd) (.get cd 0) (.charAt cd 0) (str cd)]])
+ (let [a (atom "78")
+       cs (reify CharSequence
+            (length [_] (count @a))
+            (charAt [_ i] (nth @a i))
+            (subSequence [_ s e] (subs @a s e))
+            Object
+            (toString [_] @a))
+       c (java.nio.CharBuffer/wrap cs)
+       sl (.slice c)
+       sub (.subSequence c 0 2)]
+   (reset! a "95")
+   [(.length c) (.charAt c 0) (str c) (.get c) (str c) (str sl) (str sub)
+    (Integer/parseInt sl 0 2 10)])
+ (let [mk (fn [s]
+            (let [log (atom [])]
+              [log
+               (reify CharSequence
+                 (length [_] (count s))
+                 (charAt [_ i] (nth s i))
+                 (subSequence [_ a b] (swap! log conj [:sub a b]) (subs s a b))
+                 Object
+                 (toString [_] (swap! log conj :str) s))]))
+       [l1 c1] (mk "x2")
+       [l2 c2] (mk "+")
+       [l3 c3] (mk "999999999999")
+       [l4 c4] (mk "-")
+       [l5 c5] (mk "99999999999999999999999")
+       [l6 c6] (mk "")
+       [l7 c7] (mk "12")]
+   [(try (Integer/parseInt c1 0 2 10) (catch NumberFormatException _ @l1))
+    (try (Long/parseLong c2 0 1 10) (catch NumberFormatException _ @l2))
+    (try (Integer/parseInt c3 0 12 10) (catch NumberFormatException _ @l3))
+    (try (Integer/parseUnsignedInt c2 0 1 10) (catch NumberFormatException _ @l2))
+    (try (Integer/parseUnsignedInt c4 0 1 10) (catch NumberFormatException _ @l4))
+    (try (Long/parseUnsignedLong c5 0 23 10) (catch NumberFormatException _ @l5))
+    (try (Integer/parseInt c6 0 0 10) (catch NumberFormatException _ @l6))
+    (try (Integer/parseInt c7 0 2 99) (catch NumberFormatException _ @l7))])
+ [(try (Integer/parseInt nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Integer/parseInt nil 99) (catch Throwable e (.getSimpleName (class e))))
+  (try (Integer/valueOf nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Integer/valueOf nil 10) (catch Throwable e (.getSimpleName (class e))))
+  (try (Integer/parseUnsignedInt nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Long/parseLong nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Long/parseLong nil 99) (catch Throwable e (.getSimpleName (class e))))
+  (try (Long/valueOf nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Long/parseUnsignedLong nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Short/parseShort nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Short/valueOf nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Byte/parseByte nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Byte/valueOf nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Integer/decode nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Long/decode nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Short/decode nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Byte/decode nil) (catch Throwable e (.getSimpleName (class e))))
+  (try (Integer/parseInt nil 0 0 10) (catch Throwable e (.getSimpleName (class e))))
+  (try (Long/parseLong nil 0 0 10) (catch Throwable e (.getSimpleName (class e))))
+  (try (Integer/parseUnsignedInt nil 0 0 10) (catch Throwable e (.getSimpleName (class e))))
+  (try (Long/parseUnsignedLong nil 0 0 10) (catch Throwable e (.getSimpleName (class e))))]
+ (let [xs (java.util.ArrayList.)
+       x (reify CharSequence Object (toString [_] (.addAll xs []) "a"))]
+   (.add xs x)
+   (.add xs "b")
+   (try (String/join "," xs) (catch java.util.ConcurrentModificationException _ :cme)))
+ (let [xs (java.util.ArrayList.)
+       x (reify CharSequence Object (toString [_] (.addAll xs 0 []) "a"))]
+   (.add xs x)
+   (.add xs "b")
+   (try (String/join "," xs) (catch java.util.ConcurrentModificationException _ :cme)))
+ (let [xs (java.util.LinkedList.)
+       x (reify CharSequence Object (toString [_] (.addAll xs []) "a"))]
+   (.add xs x)
+   (.add xs "b")
+   (String/join "," xs))
+ [(Character/isDigit (int 120782))
+  (Character/digit (int 120782) 10)
+  (Character/isDigit -1)
+  (Character/digit -1 10)]
+ (let [b (StringBuilder. "012345")
+       c (java.nio.CharBuffer/wrap b 1 5)
+       sl (.slice c)
+       d (.subSequence sl 1 3)]
+   [(.position d) (.limit d) (.capacity d) (.get d 0) (.charAt d 0) (str d)])
+ (let [a (atom "78")
+       cs (reify CharSequence
+            (length [_] (count @a))
+            (charAt [_ i] (nth @a i))
+            (subSequence [_ s e] (subs @a s e))
+            Object
+            (toString [_] @a))
+       c (java.nio.CharBuffer/wrap cs)]
+   (reset! a "95")
+   (str (.append (StringBuilder.) c)))
+ (let [cs (reify CharSequence
+            (length [_] 2)
+            (charAt [_ i] (if (zero? i) \\x (throw (IllegalStateException.))))
+            (subSequence [_ _ _] "x2"))
+       c (java.nio.CharBuffer/wrap cs)]
+   (try (Integer/parseInt c 0 2 10)
+        (catch Throwable e (.getSimpleName (class e)))))]
+"""
+    let .Ok(vr) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+    assert expect_str(vm.heap, vr) == "[[:soob :soob true :soob :soob :soob :soob :soob 2] [[2 4 6 \\0 \\2 \"23\"] [2 4 6 \\0 \\2 \"23\"]] [2 \\9 \"95\" \\9 \"5\" \"95\" \"95\" 95] [[[:sub 0 2]] [[:sub 0 1]] [[:sub 0 12]] [[:sub 0 1] [:sub 0 1]] [:str] [:str] [] []] [\"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NumberFormatException\" \"NullPointerException\" \"NullPointerException\" \"NullPointerException\" \"NullPointerException\" \"NullPointerException\" \"NullPointerException\" \"NullPointerException\" \"NullPointerException\"] :cme :cme \"a,b\" [true 0 false -1] [1 3 4 \\1 \\2 \"23\"] \"95\" \"NumberFormatException\"]"
+    }
+}
+
+test "CharBuffer keeps indexed reads separate from formatting and parse error callbacks" {
+    provide { std.sys.Host } {
+        let (vm, rt) = boot_vm()
+        let src = """
+(let [log (atom [])
+      cs (reify CharSequence
+           (length [_] (swap! log conj :len) 3)
+           (charAt [_ i] (swap! log conj [:at i]) (nth "x02" i))
+           (subSequence [_ a b] (swap! log conj [:sub a b]) (subs "x02" a b))
+           Object
+           (toString [_] (swap! log conj :str) "x02"))
+      b (java.nio.CharBuffer/wrap cs)
+      z (java.nio.CharBuffer/wrap "zzz")
+      take-log (fn [] (let [v @log] (reset! log []) v))]
+  [(take-log)
+   (str b) (take-log)
+   (try (Integer/parseInt b 0 3 10) (catch NumberFormatException _ :nfe)) (take-log)
+   (Integer/parseInt b 1 3 10) (take-log)
+   (.compareTo (java.nio.CharBuffer/wrap "a") z)
+   (.compareTo b z) (.compareTo b (java.nio.CharBuffer/wrap "x")) (take-log)
+   (.hashCode b) (take-log)
+   (str (.append (StringBuilder.) b 1 3)) (take-log)
+   (str (.subSequence (java.nio.CharBuffer/wrap b) 1 3)) (take-log)
+   (let [dst (java.nio.CharBuffer/allocate 3)]
+     (.put dst b)
+     (.flip dst)
+     [(str dst) (.position b) (take-log)])])
+"""
+        let .Ok(value) = eval_load_string_res(mut vm, mut rt, src) else { assert false; return }
+        assert expect_str(vm.heap, value) == "[[:len :len :len] \"x02\" [[:sub 0 3]] :nfe [[:at 0] [:sub 0 3]] 2 [[:at 1] [:at 2]] -25 -2 2 [[:at 0] [:at 0] [:at 0]] 79449 [[:at 2] [:at 1] [:at 0]] \"02\" [[:at 1] [:at 2]] \"02\" [[:sub 1 3]] [\"x02\" 3 [[:at 0] [:at 1] [:at 2]]]]"
+    }
+}

@@ -206,6 +206,13 @@
   (.append sb "    b.to_str() ?? \"\"\n")
   (.append sb "}\n\n")
 
+  (.append sb "pub fn embedded_resource_paths() -> Vec<str> {\n")
+  (.append sb "    [\n")
+  (doseq [{:keys [rel]} entries]
+    (.append sb (str "        \"" rel "\",\n")))
+  (.append sb "    ]\n")
+  (.append sb "}\n\n")
+
   (.append sb "pub fn find_embedded_ns_path(ns_name: str) -> Option<str> {\n")
   (.append sb "    let base = ns_to_base_path(ns_name)\n")
   (.append sb "    let clj = \"$base.clj\"\n")

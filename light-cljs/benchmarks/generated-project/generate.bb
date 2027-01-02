@@ -5,6 +5,12 @@
             [clojure.string :as str]))
 
 (def kit (fs/parent (fs/absolutize *file*)))
+;; The standalone light-cljs tree has its own copy of katamari/.
+(def annotations-file
+  (let [local (fs/file kit "../../katamari/benchmarks/annotations.bb")]
+    (if (fs/exists? local) local (fs/file kit "../../../katamari/benchmarks/annotations.bb"))))
+(load-file (str annotations-file))
+(alias 'ann 'generated-project.annotations)
 (load-file (str (fs/path kit "profiles.bb")))
 (load-file (str (fs/path kit "watch-stream.bb")))
 (alias 'prof 'generated-project.profiles)
@@ -18,14 +24,16 @@
   --seed N             Signed 64-bit seed (default 1)
   --lines N            Approximate nonblank source lines, e.g. 5k, 200k, 800k (default 5k)
   --namespace-lines N  Approximate lines per worker namespace (default 400; minimum 200)
-  --code CODE          Colorado-style 7-segment hunt code, e.g. M2D2B2P2U3G2R3 or M0D3
+  --code CODE          Colorado-style hunt code, e.g. M2D2B2P2U3G2R3 or M0D3
                        (axes: M=macros, D=data, B=behavior, P=protocols, U=multimethods,
-                        G=graph, R=reload; partial codes override baseline M1D1B1P1U1G1R1)
+                        G=graph, R=reload, A=annotations; partial codes override baseline M1D1B1P1U1G1R1)
   --preset NAME        Named calibrated preset (e.g. calibrated, spa-penpot, spa-reframe,
                        dsl-malli, engine-datascript, compute-maxxer, biz-maxxer,
                        macro-hater, macro-maxxer, data-vegan, data-maxxer, proto-maxxer,
                        defmethod-maxxer, reload-storm, watch-chaos); --code overlays on top
   --list-codes         Show full hunt-code axis table and named presets
+  --annotation-mode MODE  checked (default) or probe all fixed arities, including unsupported bodies
+  --annotation-return T   infer (default) or int (stricter return proof, may be rejected)
   --watch-steps N      Generate watch-stream.edn with N seeded semantic mutations & exact
                        oracle answers (plus watch-bench.bb harness); default 25 for watch-chaos
   --watch-seed N       Seed for watch-stream.edn mutations (default: same as --seed)
@@ -69,7 +77,7 @@ reference interpreter, both compiler configurations, and a waste checker.")
                 options (if (and p (nil? (:watch-errors options)) (:default-watch-errors p))
                           (assoc options :watch-errors true)
                           options)]
-            options))
+            (ann/validate-options options)))
       (= arg "--help") {:help true}
       (= arg "--list-codes") {:list-codes true}
       (= arg "--watch-errors") (recur more (assoc options :watch-errors true))
@@ -81,6 +89,10 @@ reference interpreter, both compiler configurations, and a waste checker.")
       (let [v (parse-long (or (first more) ""))]
         (when-not v (throw (ex-info "Invalid or missing value for --watch-seed" {})))
         (recur (rest more) (assoc options :watch-seed v)))
+      (#{"--annotation-mode" "--annotation-return"} arg)
+      (if-let [v (first more)]
+        (recur (rest more) (assoc options (keyword (subs arg 2)) v))
+        (throw (ex-info (str "Missing value for " arg) {})))
       (= arg "--code")
       (if-let [v (first more)]
         (recur (rest more) (assoc options :code v))
@@ -856,7 +868,9 @@ object number string run main tag" #"\s+"))))
       :local (y (:name n))
       :dyn (gref rc (:var n))
       :add (let [xs (mapv r (:xs n))]
-             (case (s 3)
+             ;; A watch edit may wrap a result whose type is still unknown.
+             ;; Use the existing modular add function for that delta.
+             (case (if (:via-add? n) 1 (s 3))
                0 (norm-of rc (apply list '+ xs))
                1 (if (= 2 (count xs)) (apply list add xs) (L 'reduce add xs))
                2 (L '-> (first xs) (apply list '+ (rest xs)) (C rc "norm"))))
@@ -2037,7 +2051,7 @@ object number string run main tag" #"\s+"))))
 
 (declare live-trees)
 
-(defn project [{:keys [seed lines namespace-lines profile watch-steps watch-seed watch-errors]}]
+(defn project [{:keys [seed lines namespace-lines profile watch-steps watch-seed watch-errors] :as options}]
   (let [S (cond-> {:rng (java.util.Random. seed) :W (atom (new-world)) :global (atom #{"g" "main" "common" "boot" "pipelines"})
                    :infos (atom []) :markers (atom []) :marker-id (atom 0) :waste-trees (atom [])}
             profile (assoc :profile profile :tables (profile-tables profile))
@@ -2082,10 +2096,11 @@ object number string run main tag" #"\s+"))))
                                    :fn-form fn-form :defmethod-form defmethod-form
                                    :protocol-form protocol-form :render-macro-src render-macro-source
                                    :render-pipelines-src render-pipelines-source})))]
-            (cond-> {:model model
-                     :files files :markers @(:markers S) :waste-trees @(:waste-trees S)}
-              reload-plan (assoc :reload-plan reload-plan)
-              watch-stream (assoc :watch-stream watch-stream)))
+            (ann/decorate
+             (cond-> {:model model :files files :markers @(:markers S) :waste-trees @(:waste-trees S)}
+               reload-plan (assoc :reload-plan reload-plan)
+               watch-stream (assoc :watch-stream watch-stream))
+             options @(:infos S) node-seq))
           (let [new-macro (when (and macro-enabled? (zero? (mod n macro-every))) (macro-ns! S))
                 macro (when macro-enabled? (or new-macro macro))
                 deps (pick-worker-deps rng n profile)
@@ -2456,6 +2471,7 @@ object number string run main tag" #"\s+"))))
 (defn generated-readme [{:keys [seed lines namespace-lines profile]} manifest]
   (str "# Generated compiler workload\n\n"
        (when profile (str "Profile: `" (:code profile) "` (" (prof/describe-profile profile) ")\n\n"))
+       (when-let [a (:annotations manifest)] (str (ann/describe a) "\n\n"))
        "Seed " seed ", requested " lines " nonblank lines, " namespace-lines " lines per worker.\n"
        "Actual: " (:code-lines manifest) " nonblank lines, " (:bytes manifest) " bytes, "
        (:top-level-forms manifest) " top-level forms; " (:worker-namespaces manifest) " worker namespaces.\n"
@@ -2544,15 +2560,18 @@ object number string run main tag" #"\s+"))))
                (or (not (fs/directory? root)) (seq (fs/list-dir root))))
       (throw (ex-info "Output directory must be absent or empty; nothing was overwritten" {:output output})))
     (let [libraries (when re-frame? (rf-libraries (:libs options)))
-          {:keys [files model markers waste-trees reload-plan watch-stream]} (if re-frame? (re-frame-project options) (project options))
+          {:keys [files model markers waste-trees reload-plan watch-stream annotations]} (if re-frame? (re-frame-project options) (project options))
           profile (:profile options)
+          signed? (pos? (:signed annotations 0))
           has-macros? (boolean (some #(= :macro (:role %)) files))
           sources (map :source (remove #(= :shim (:role %)) files))
           metrics (source-metrics sources)
           manifest (merge
                     {:format 2 :generator-options (cond-> (dissoc options :output :libs :profile)
                                                     profile (assoc :code (:code profile)))
-                     :generator-sha256 (into (sorted-map)
+                     :generator-sha256 (into (cond-> (sorted-map)
+                                               annotations (assoc "katamari/benchmarks/annotations.bb"
+                                                                  (sha256 (slurp annotations-file))))
                                              (for [file (cond-> ["generate.bb" "oracle.bb" "check-waste.bb" "profiles.bb" "watch-stream.bb"]
                                                           re-frame? (conj "re-frame-oracle.bb")
                                                           reload-plan (conj "reload-bench.bb")
@@ -2571,6 +2590,7 @@ object number string run main tag" #"\s+"))))
                     (when profile
                       {:hunt-code (:code profile)
                        :profile (select-keys profile [:code :preset :segments])})
+                    (when annotations {:annotations annotations})
                     (when reload-plan
                       {:reload-plan-steps (count (:steps reload-plan))})
                     (when watch-stream
@@ -2606,9 +2626,12 @@ object number string run main tag" #"\s+"))))
                                                                    {:macro-memory-limit 4000000000}
                                                                    {:macro-memory-limit 2147483648})
                                                :build-options {:cache-level :off}}}}))
+      (when signed?
+        (write-file! root "shadow-support/katamari/types.cljs" "(ns katamari.types)\n"))
       (write-file! root "deps.edn"
                    (edn-text {:paths (cond-> ["src"]
-                                       has-macros? (into ["macros" "shadow-support"])
+                                       has-macros? (conj "macros")
+                                       (or has-macros? signed?) (conj "shadow-support")
                                        re-frame? (conj "lib/shadow/re-frame"))
                               :deps (into {'thheller/shadow-cljs {:mvn/version "3.5.3"}}
                                           (when re-frame? (map (fn [[lib v]] [lib {:mvn/version v}]) rf-maven)))
@@ -2646,6 +2669,7 @@ object number string run main tag" #"\s+"))))
         (let [manifest (generate! options)]
           (when-let [p (:profile options)]
             (println (str "Profile: " (prof/describe-profile p))))
+          (when-let [a (:annotations manifest)] (println (ann/describe a)))
           (println (format "Generated %d nonblank lines (%d physical, %d bytes, %d top-level forms), %d worker namespaces in %s"
                            (:code-lines manifest) (:physical-lines manifest) (:bytes manifest)
                            (:top-level-forms manifest) (:worker-namespaces manifest) (:output options)))

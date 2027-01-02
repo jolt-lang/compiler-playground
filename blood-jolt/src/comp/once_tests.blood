@@ -1,0 +1,924 @@
+namespace jolt.comp.once_tests
+
+// Comprehensive tests for ^:once capture clearing and dead-register clearing
+// in lazy-seq thunks and explicit (^:once fn* ...) / (^:once fn ...) forms.
+
+priv fn eval_rt_pr(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, src: str) -> str {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => jolt.rt.print_read.pr_str(vm.heap, v)
+        .Err(e) => {
+            let msg = jolt.vm.eval.throwable_message(vm.heap, e)
+            "ERR:$msg"
+        }
+    }
+}
+
+priv fn eval_thunk_sparkplug(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    thunk_src: str
+) -> str needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let s = jolt.vm.heap.alloc_string(mut vm.heap, thunk_src)
+    let thunk = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [s]) {
+        .Ok(v) => v
+        .Err(ev) => return "ERR_LOAD:${jolt.rt.print_read.str_val(vm.heap, ev)}"
+    }
+    let handle_val = match jolt.vm.fiber.spawn_fiber(mut vm, thunk, 0u32) {
+        .Ok(hv) => hv
+        .Err(msg) => return "ERR_SPAWN:$msg"
+    }
+    let slot_idx: u32 = match vm.heap.objs[handle_val.as_obj_id().to_u64()].obj {
+        .FiberHandle { slot_idx, .. } => slot_idx
+        _ => 0u32
+    }
+    let engine = jolt.jit.runtime.JitEngine.new()
+    engine.sparkplug_enabled = true
+    engine.hot_threshold = 1u64
+    defer { engine.destroy() }
+
+    jolt.jit.runtime.jit_run_scheduler_resumable(mut engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    let su = slot_idx.to_u64()
+    match vm.fibers[su].state {
+        .Done => jolt.rt.print_read.pr_str(vm.heap, vm.fibers[su].result)
+        .Dead => "ERR_SP:${jolt.rt.print_read.str_val(vm.heap, vm.fibers[su].error)}"
+        _ => "ERR_STATE"
+    }
+}
+
+priv fn assert_both_modes(expr: str, expected: str) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    // 1. Interpreter mode
+    let vm1 = jolt.vm.eval.Vm.new()
+    let rt1 = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm1, mut rt1)
+    let got1 = eval_rt_pr(mut vm1, mut rt1, expr)
+    assert got1 == expected
+
+    // 2. Sparkplug mode (hot_threshold = 1, run inside a thunk)
+    if jolt.jit.host.detect_target().is_supported() {
+        let vm2 = jolt.vm.eval.Vm.new()
+        let rt2 = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm2, mut rt2)
+        let rm2 = jolt.rt.core_natives.push_runtime_roots(mut vm2, rt2)
+        let got2 = eval_thunk_sparkplug(mut vm2, mut rt2, "(fn [] $expr)")
+        jolt.vm.heap.pop_roots(mut vm2.heap, rm2)
+        assert got2 == expected
+    }
+}
+
+priv fn proto_has_set_upval(proto: jolt.vm.bytecode.FnProto) -> bool {
+    let pc: u64 = 0u64
+    while pc < proto.code.len() {
+        let w = proto.code[pc]
+        let op = jolt.vm.bytecode.dec_op(w)
+        if op == jolt.vm.bytecode.OP_SET_UPVAL {
+            return true
+        }
+        if op == jolt.vm.bytecode.OP_WIDE_REG {
+            if jolt.vm.bytecode.dec_a(w) == jolt.vm.bytecode.OP_SET_UPVAL {
+                return true
+            }
+            pc += 3u64
+        } else if op == jolt.vm.bytecode.OP_WIDE_CONST
+            || op == jolt.vm.bytecode.OP_WIDE_JUMP
+            || op == jolt.vm.bytecode.OP_WIDE_ARG
+        {
+            pc += 2u64
+        } else {
+            pc += 1u64
+        }
+    }
+    false
+}
+
+priv fn make_empty_ns_spec(name: str) -> jolt.comp.cache.CachedNsSpec {
+    jolt.comp.cache.CachedNsSpec {
+        name: name.clone()
+        doc: .None
+        r#requires: []
+        refer_clojure_excludes: []
+        refer_clojure_renames: Map.new()
+        imports: []
+        has_defmacro: false
+        has_top_level_require: false
+        form_count: 1
+    }
+}
+
+// ============================================================================
+// 1. All 8 JVM-certified lazy-seq / failure corpus cases + explicit ^:once
+// ============================================================================
+
+test "jolt_once_lazy_seq_failure_corpus_all_8_and_explicit" {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+    // 1. A failed body runs again on the next force
+    assert_both_modes(
+        """
+        (let [s (lazy-seq (throw (ex-info "boom" {})))]
+          [(try (seq s) (catch Exception e (ex-message e)))
+           (try (seq s) (catch Exception e (ex-message e)))
+           (realized? s)])
+        """,
+        "[\"boom\" \"boom\" false]"
+    )
+
+    // 2. And again on every force after that
+    assert_both_modes(
+        """
+        (let [s (lazy-seq (throw (ex-info "boom" {})))]
+          (mapv (fn [_] (try (seq s) :no-throw (catch Exception e (ex-message e)))) (range 4)))
+        """,
+        "[\"boom\" \"boom\" \"boom\" \"boom\"]"
+    )
+
+    // 3. Previously consumed capture is cleared on retry
+    assert_both_modes(
+        """
+        (let [s (let [v [1 2 3]]
+                  (lazy-seq (if (nil? v) (list :locals-cleared) (throw (ex-info "boom2" {})))))]
+          [(try (seq s) (catch Exception e (ex-message e)))
+           (try (seq s) (catch Exception e (ex-message e)))
+           (realized? s)])
+        """,
+        "[\"boom2\" (:locals-cleared) true]"
+    )
+
+    // 4. A capture read after the throw is still there for the rerun
+    assert_both_modes(
+        """
+        (do (def lzrerun-c1 (atom 0))
+            (let [s (let [v (list 1 2)]
+                      (lazy-seq (when (= 1 (swap! lzrerun-c1 inc)) (throw (ex-info "x" {}))) v))]
+              [(try (seq s) (catch Exception e :caught)) (seq s)]))
+        """,
+        "[:caught (1 2)]"
+    )
+
+    // 5. A capture read in a loop is kept until the loop is done
+    assert_both_modes(
+        """
+        (do (def lzrerun-c2 (atom 0))
+            (let [s (let [v [1 2 3]]
+                      (lazy-seq (loop [i 0 acc []]
+                                  (if (< i 3)
+                                    (do (when (and (= i 1) (= 1 (swap! lzrerun-c2 inc)))
+                                          (throw (ex-info "y" {})))
+                                        (recur (inc i) (conj acc (nth v i))))
+                                    (seq acc)))))]
+              [(try (doall s) (catch Exception e :caught)) (doall s)]))
+        """,
+        "[:caught (1 2 3)]"
+    )
+
+    // 6. A capture only the other branch reads is kept
+    assert_both_modes(
+        """
+        (do (def lzrerun-c3 (atom 0))
+            (let [s (let [v (list 1 2)]
+                      (lazy-seq (if (= 1 (swap! lzrerun-c3 inc)) (throw (ex-info "z" {})) v)))]
+              [(try (seq s) (catch Exception e :caught)) (seq s)]))
+        """,
+        "[:caught (1 2)]"
+    )
+
+    // 7. Each capture goes at its own last use
+    assert_both_modes(
+        """
+        (do (def lzrerun-c4 (atom 0))
+            (let [s (let [a [:a] b (list :b)]
+                      (lazy-seq (let [x (first a)]
+                                  (when (= 1 (swap! lzrerun-c4 inc)) (throw (ex-info "w" {})))
+                                  (cons x b))))]
+              [(try (seq s) (catch Exception e :caught)) (seq s)]))
+        """,
+        "[:caught (nil :b)]"
+    )
+
+    // 8. A capture a nested fn closes over goes at its last use too
+    assert_both_modes(
+        """
+        (do (def lzrerun-c5 (atom 0))
+            (let [s (let [v (str "x")]
+                      (lazy-seq (let [f (fn [] v) w v]
+                                  (when (= 1 (swap! lzrerun-c5 inc)) (throw (ex-info "q" {})))
+                                  (list (f) w))))]
+              [(try (seq s) (catch Exception e :caught)) (seq s)]))
+        """,
+        "[:caught (nil nil)]"
+    )
+
+    // Explicit (^:once fn* ...), (^:once fn ...), ^:once (fn* ...), named (^:once fn* f ...)
+    assert_both_modes(
+        """
+        (do (def once-c1 (atom 0))
+            (let [f (let [v [1]]
+                      (^:once fn* []
+                        (let [x v]
+                          (when (= 1 (swap! once-c1 inc)) (throw (ex-info "boom" {})))
+                          (if (nil? x) :missing x))))]
+              [(try (f) (catch Exception _ :threw)) (f)]))
+        """,
+        "[:threw :missing]"
+    )
+
+    assert_both_modes(
+        """
+        (do (def once-c2 (atom 0))
+            (let [f (let [v [1]]
+                      (^:once fn []
+                        (let [x v]
+                          (when (= 1 (swap! once-c2 inc)) (throw (ex-info "boom" {})))
+                          (if (nil? x) :missing x))))]
+              [(try (f) (catch Exception _ :threw)) (f)]))
+        """,
+        "[:threw :missing]"
+    )
+
+    assert_both_modes(
+        """
+        (do (def once-c3 (atom 0))
+            (let [f (let [v [1]]
+                      ^:once (fn* []
+                        (let [x v]
+                          (when (= 1 (swap! once-c3 inc)) (throw (ex-info "boom" {})))
+                          (if (nil? x) :missing x))))]
+              [(try (f) (catch Exception _ :threw)) (f)]))
+        """,
+        "[:threw :missing]"
+    )
+
+    assert_both_modes(
+        """
+        (do (def once-c4 (atom 0))
+            (let [f (let [v [1]]
+                      (^:once fn* named-once []
+                        (let [x v]
+                          (when (= 1 (swap! once-c4 inc)) (throw (ex-info "boom" {})))
+                          (if (nil? x) :missing x))))]
+              [(try (f) (catch Exception _ :threw)) (f)]))
+        """,
+        "[:threw :missing]"
+    )
+
+    // Named ^:once fn* / fn self-recursion must keep its self MutCell capture live
+    // while still clearing other external captures at their last use.
+    assert_both_modes(
+        "((^:once fn* f [n] (if (pos? n) (f (dec n)) :done)) 3)",
+        ":done"
+    )
+    assert_both_modes(
+        "((^:once fn f [n] (if (pos? n) (f (dec n)) :done)) 3)",
+        ":done"
+    )
+    assert_both_modes(
+        """
+        (do (def once-self-c (atom 0))
+            (let [v [:gone]
+                  f (^:once fn* go [n]
+                      (if (pos? n)
+                        (go (dec n))
+                        (let [x (first v)]
+                          (when (= 1 (swap! once-self-c inc)) (throw (ex-info "self" {})))
+                          (if (nil? x) :cleared x))))]
+              [(try (f 2) (catch Exception _ :threw)) (f 0)]))
+        """,
+        "[:threw :cleared]"
+    )
+
+    // Continuation replay inside lazy-seq when last use of capture is inside nested closure
+    assert_both_modes(
+        """
+        (let [cc (jolt.scheme/proc "call/cc")
+              saved (atom nil)
+              passes (atom 0)
+              log (atom [])
+              mk (fn [f xs] (lazy-seq (let [y (f (first xs)) g (fn [] (count xs))] (swap! log conj [y (g)]) (list y))))
+              s (mk (fn [x] (if (= x 1) (cc (fn [k] (reset! saved k) x)) x)) [1 2 3])
+              _ (vec s)
+              _ (when (< @passes 1) (swap! passes inc) (@saved 100))]
+          @log)
+        """,
+        "[[1 3] [100 3]]"
+    )
+
+    // Delay stays excluded: caches thrown exception and re-throws without rerunning.
+    assert_both_modes(
+        """
+        (let [n (atom 0)
+              v [1 2]
+              d (delay (swap! n inc) (if (nil? v) :cleared (throw (ex-info "delay-boom" {}))))]
+          [(try @d (catch Exception e (ex-message e)))
+           (try @d (catch Exception e (ex-message e)))
+           @n
+           (realized? d)])
+        """,
+        "[\"delay-boom\" \"delay-boom\" 1 true]"
+    )
+    }
+    }
+}
+
+// ============================================================================
+// 2. Control flow, nested closures, shadowing, self-recur, try/catch/finally,
+//    primitive captures, multi-arity, and ordinary non-^:once closures
+// ============================================================================
+
+test "jolt_once_control_flow_primitives_multiarity_and_ordinary_closures" {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+    // Nested fn* IS the last use (no later direct read of v)
+    assert_both_modes(
+        """
+        (do (def nested-c1 (atom 0))
+            (let [s (let [v (str "hi")]
+                      (lazy-seq
+                        (let [f (fn [] v)]
+                          (when (= 1 (swap! nested-c1 inc)) (throw (ex-info "n" {})))
+                          (list (f)))))]
+              [(try (seq s) (catch Exception _ :caught)) (seq s)]))
+        """,
+        "[:caught (nil)]"
+    )
+
+    // Two-level nested closure as last use
+    assert_both_modes(
+        """
+        (do (def nested-c2 (atom 0))
+            (let [s (let [v (str "deep")]
+                      (lazy-seq
+                        (let [f (fn [] (fn [] v))]
+                          (when (= 1 (swap! nested-c2 inc)) (throw (ex-info "n2" {})))
+                          (list ((f))))))]
+              [(try (seq s) (catch Exception _ :caught)) (seq s)]))
+        """,
+        "[:caught (nil)]"
+    )
+
+    // Shadowing: inner let binding hides outer capture; outer capture after throw stays intact
+    assert_both_modes(
+        """
+        (do (def sh-c1 (atom 0))
+            (let [s (let [v [:outer]]
+                      (lazy-seq
+                        (let [a (let [v :inner] v)]
+                          (when (= 1 (swap! sh-c1 inc)) (throw (ex-info "s1" {})))
+                          (list a (first v)))))]
+              [(try (seq s) (catch Exception _ :caught)) (seq s)]))
+        """,
+        "[:caught (:inner :outer)]"
+    )
+
+    // Shadowing: initializer reads outer capture for the last time before shadowing it
+    assert_both_modes(
+        """
+        (do (def sh-c2 (atom 0))
+            (let [s (let [v [:outer]]
+                      (lazy-seq
+                        (let [v (first v)]
+                          (when (= 1 (swap! sh-c2 inc)) (throw (ex-info "s2" {})))
+                          (list v))))]
+              [(try (seq s) (catch Exception _ :caught)) (seq s)]))
+        """,
+        "[:caught (nil)]"
+    )
+
+    // Self-recur in ^:once fn preserves capture across iterations
+    assert_both_modes(
+        """
+        (let [v [10 20 30]
+              f (^:once fn* [i acc]
+                  (if (< i 3)
+                    (recur (inc i) (+ acc (nth v i)))
+                    acc))]
+          (f 0 0))
+        """,
+        "60"
+    )
+
+    // Self-recur with throw mid-iteration keeps capture intact for retry
+    assert_both_modes(
+        """
+        (do (def sr-c1 (atom 0))
+            (let [v [10 20 30]
+                  f (^:once fn* [i acc]
+                      (if (< i 3)
+                        (do (when (and (= i 1) (= 1 (swap! sr-c1 inc)))
+                              (throw (ex-info "sr" {})))
+                            (recur (inc i) (+ acc (nth v i))))
+                        acc))]
+              [(try (f 0 0) (catch Exception _ :caught)) (f 0 0)]))
+        """,
+        "[:caught 60]"
+    )
+
+    // try / catch reading capture keeps capture alive across try body
+    assert_both_modes(
+        """
+        (let [v [10 20]
+              s (lazy-seq
+                  (try
+                    (let [_ (first v)]
+                      (throw (ex-info "err" {})))
+                    (catch Exception _
+                      v)))]
+          (seq s))
+        """,
+        "(10 20)"
+    )
+
+    // try / finally reading capture keeps capture alive for finally on throw, then clears in finally
+    assert_both_modes(
+        """
+        (do (def fin-c1 (atom 0))
+            (def fin-sum (atom 0))
+            (let [v [10 20]
+                  s (lazy-seq
+                      (try
+                        (let [x (first v)]
+                          (when (= 1 (swap! fin-c1 inc))
+                            (throw (ex-info "err" {})))
+                          (list x))
+                        (finally
+                          (swap! fin-sum + (count v)))))]
+              [(try (seq s) (catch Exception _ :caught)) (seq s) @fin-sum]))
+        """,
+        "[:caught (nil) 2]"
+    )
+
+    // try / catch NOT reading capture clears capture before throw
+    assert_both_modes(
+        """
+        (do (def tc-c1 (atom 0))
+            (let [v [:gone]
+                  s (lazy-seq
+                      (try
+                        (let [x (first v)]
+                          (when (= 1 (swap! tc-c1 inc))
+                            (throw (ex-info "rethrow" {})))
+                          (list x))
+                        (catch IllegalArgumentException _
+                          (list :wrong))))]
+              [(try (seq s) (catch Exception _ :caught)) (seq s)]))
+        """,
+        "[:caught (nil)]"
+    )
+
+    // Primitive captures (^long, ^double fn params, literal long in let) stay preserved on retry
+    // while reference captures and unhinted boxed params are cleared (JVM semantics).
+    assert_both_modes(
+        """
+        (do (def prim-c1 (atom 0))
+            (let [s ((fn [^long n ^double d]
+                       (let [m 100
+                             v [:ref]]
+                         (lazy-seq
+                           (let [sum (+ n d m (count v))
+                                 v-nil (nil? v)]
+                             (when (= 1 (swap! prim-c1 inc))
+                               (throw (ex-info "p" {})))
+                             (list sum v-nil)))))
+                     40 2.5)]
+              [(try (seq s) (catch Exception _ :caught)) (seq s)]))
+        """,
+        "[:caught (142.5 true)]"
+    )
+
+    // Unhinted fn parameter holding a number is boxed Object (not primitive) -> cleared
+    assert_both_modes(
+        """
+        (do (def box-c1 (atom 0))
+            (let [mk (fn [x]
+                       (lazy-seq
+                         (let [y x]
+                           (when (= 1 (swap! box-c1 inc)) (throw (ex-info "b" {})))
+                           (list y))))
+                  s (mk 42)]
+              [(try (seq s) (catch Exception _ :caught)) (seq s)]))
+        """,
+        "[:caught (nil)]"
+    )
+
+    // Multi-arity ^:once fn: each arity clears at its own last use
+    assert_both_modes(
+        """
+        (do (def ma-c1 (atom 0))
+            (let [v [:only-once]
+                  f (^:once fn*
+                      ([]
+                       (let [x (first v)]
+                         (when (= 1 (swap! ma-c1 inc)) (throw (ex-info "m0" {})))
+                         [:a0 x]))
+                      ([tag]
+                       [tag (first v)]))]
+              [(try (f) (catch Exception _ :threw)) (f :a1)]))
+        """,
+        "[:threw [:a1 nil]]"
+    )
+
+    // Multi-arity ^:once fn: throwing before reading capture leaves capture intact for other arity
+    assert_both_modes(
+        """
+        (do (def ma-c2 (atom 0))
+            (let [v [:kept]
+                  f (^:once fn*
+                      ([]
+                       (when (= 1 (swap! ma-c2 inc)) (throw (ex-info "m0" {})))
+                       [:a0 (first v)])
+                      ([tag]
+                       [tag (first v)]))]
+              [(try (f) (catch Exception _ :threw)) (f :a1)]))
+        """,
+        "[:threw [:a1 :kept]]"
+    )
+
+    // Ordinary non-^:once closures remain reusable and emit zero OP_SET_UPVAL
+    assert_both_modes(
+        """
+        (do (def ord-c1 (atom 0))
+            (let [v [:reusable]
+                  f (fn []
+                      (let [x (first v)]
+                        (when (= 1 (swap! ord-c1 inc)) (throw (ex-info "o" {})))
+                        x))]
+              [(try (f) (catch Exception _ :threw)) (f) (f)]))
+        """,
+        "[:threw :reusable :reusable]"
+    )
+
+    // Verify ordinary fn* emits no OP_SET_UPVAL while ^:once fn* does
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let before_ord = vm.protos.len()
+    let _ = eval_rt_pr(mut vm, mut rt, "(let [v [1]] (fn* [] (first v)))")
+    let ord_has_set = for pi in before_ord..vm.protos.len() {
+        if proto_has_set_upval(vm.protos[pi]) { break true }
+    } else { false }
+    assert !ord_has_set
+
+    let before_once = vm.protos.len()
+    let _ = eval_rt_pr(mut vm, mut rt, "(let [v [1]] (^:once fn* [] (first v)))")
+    let once_has_set = false
+    for pi in before_once..vm.protos.len() {
+        assert jolt.vm.bytecode.verify_proto(vm.protos[pi]).is_ok()
+        if proto_has_set_upval(vm.protos[pi]) {
+            once_has_set = true
+        }
+    }
+    assert once_has_set
+    }
+    }
+}
+
+// ============================================================================
+// 3. GC collects consumed source head WHILE the lazy-seq thunk is executing
+// ============================================================================
+
+priv fn run_gc_head_case(src: str, use_sparkplug: bool) -> str needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let sp = use_sparkplug && jolt.jit.host.detect_target().is_supported()
+    run_gc_head_case_inner(src, sp)
+}
+
+priv fn run_gc_head_case_inner(src: str, use_sparkplug: bool) -> str needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    let hid_track = jolt.vm.eval.register_host_fn(mut vm, "test.once/track-head")
+    let hid_gc = jolt.vm.eval.register_host_fn(mut vm, "test.once/gc-check")
+    let v_track = jolt.vm.var_ns.intern_var(mut vm.env, "user", "track-head!")
+    let v_gc = jolt.vm.var_ns.intern_var(mut vm.env, "user", "gc-and-alive?")
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_track, jolt.vm.value.JVal.host_fn_id(hid_track))
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_gc, jolt.vm.value.JVal.host_fn_id(hid_gc))
+
+    let tracked_oid: u64 = jolt.vm.value.NO_ID.to_u64()
+    let thunk_src = "(fn [] $src)"
+    let s = jolt.vm.heap.alloc_string(mut vm.heap, thunk_src)
+    let thunk = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [s]) {
+        .Ok(v) => v
+        .Err(ev) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, rm)
+            return "ERR_LOAD:${jolt.rt.print_read.str_val(vm.heap, ev)}"
+        }
+    }
+    let handle_val = match jolt.vm.fiber.spawn_fiber(mut vm, thunk, 0u32) {
+        .Ok(hv) => hv
+        .Err(msg) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, rm)
+            return "ERR_SPAWN:$msg"
+        }
+    }
+    let slot_idx: u32 = match vm.heap.objs[handle_val.as_obj_id().to_u64()].obj {
+        .FiberHandle { slot_idx, .. } => slot_idx
+        _ => 0u32
+    }
+
+    let engine = if use_sparkplug {
+        let e = jolt.jit.runtime.JitEngine.new()
+        e.sparkplug_enabled = true
+        e.hot_threshold = 1u64
+        move e
+    } else {
+        jolt.jit.runtime.JitEngine.disabled()
+    }
+    defer { engine.destroy() }
+
+    jolt.jit.runtime.jit_run_scheduler_resumable(mut engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            if hid == hid_track {
+                if !hargs.is_empty() && hargs[0].is_obj() {
+                    tracked_oid = hargs[0].as_obj_id().to_u64()
+                }
+                .Return(if hargs.is_empty() { jolt.vm.value.JVal.nil() } else { hargs[0] })
+            } else if hid == hid_gc {
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                let alive = tracked_oid < vm2.heap.objs.len() && vm2.heap.objs[tracked_oid].alive
+                .Return(jolt.vm.value.JVal.bool_val(alive))
+            } else {
+                jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+            }
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+
+    let su = slot_idx.to_u64()
+    let out = match vm.fibers[su].state {
+        .Done => jolt.rt.print_read.pr_str(vm.heap, vm.fibers[su].result)
+        .Dead => "ERR_RUN:${jolt.rt.print_read.str_val(vm.heap, vm.fibers[su].error)}"
+        _ => "ERR_STATE"
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    out
+}
+
+test "jolt_once_gc_collects_consumed_head_while_thunk_executes" {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+    // 1. Resumable lazy-seq path (seq / lazy-extract / lazy-commit):
+    //    `head` is consumed by `(first head)`, leaving neither Closure.upvalues
+    //    nor any stale fiber register pointing to `head` during `(gc-and-alive?)`.
+    let case_direct = """
+        (let [mk (fn []
+                   (let [head (track-head! (vec (range 64)))]
+                     (lazy-seq
+                       (let [x (first head)
+                             still-alive (gc-and-alive?)]
+                         (list x still-alive)))))
+              s (mk)]
+          (vec (seq s)))
+    """
+    assert run_gc_head_case(case_direct, false) == "[0 false]"
+    assert run_gc_head_case(case_direct, true) == "[0 false]"
+
+    // 2. Classic when-let [s (seq head)] idiom: dead let* local registers (`temp` & `s`)
+    //    must also be cleared before `(gc-and-alive?)` runs inside the body.
+    let case_when_let = """
+        (let [mk (fn []
+                   (let [head (track-head! (cons :h (list :t)))]
+                     (lazy-seq
+                       (when-let [s (seq head)]
+                         (let [x (first s)
+                               more (rest s)
+                               still-alive (gc-and-alive?)]
+                           (cons [x still-alive] more))))))
+              s (mk)]
+          (vec (seq s)))
+    """
+    assert run_gc_head_case(case_when_let, false) == "[[:h false] :t]"
+    assert run_gc_head_case(case_when_let, true) == "[[:h false] :t]"
+
+    // 3. Discarded `do` intermediate expression holding `head` must not pin `head`.
+    let case_do_discard = """
+        (let [mk (fn []
+                   (let [head (track-head! (vec (range 32)))]
+                     (lazy-seq
+                       (do (identity head)
+                           (list (gc-and-alive?))))))
+              s (mk)]
+          (vec (seq s)))
+    """
+    assert run_gc_head_case(case_do_discard, false) == "[false]"
+    assert run_gc_head_case(case_do_discard, true) == "[false]"
+
+    // 4. Negative control: when `head` IS still needed AFTER `(gc-and-alive?)`,
+    //    GC must keep `head` alive!
+    let case_still_live = """
+        (let [mk (fn []
+                   (let [head (track-head! (vec (range 16)))]
+                     (lazy-seq
+                       (let [x (first head)
+                             still-alive (gc-and-alive?)]
+                         (list x still-alive (count head))))))
+              s (mk)]
+          (vec (seq s)))
+    """
+    assert run_gc_head_case(case_still_live, false) == "[0 true 16]"
+    assert run_gc_head_case(case_still_live, true) == "[0 true 16]"
+
+    // 5. Synchronous forcing path (`force_lazy_step_host`):
+    //    verify consumed capture is cleared on throw + retry via host force.
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let pair_src = jolt.vm.heap.alloc_string(mut vm.heap, """
+        (do
+          (def sync-c (atom 0))
+          (let [v [10 20 30]]
+            (lazy-seq
+              (let [x (first v)]
+                (when (= 1 (swap! sync-c inc)) (throw (ex-info "sync-boom" {})))
+                (list x)))))
+    """)
+    let .Ok(lz_val) = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [pair_src]) else {
+        assert false; return
+    }
+    assert jolt.rt.core_natives.force_lazy_step_host(mut vm, mut rt, lz_val).is_err()
+    let .Ok(res2) = jolt.rt.core_natives.force_lazy_step_host(mut vm, mut rt, lz_val) else {
+        assert false; return
+    }
+    assert jolt.rt.print_read.pr_str(vm.heap, res2) == "(nil)"
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    }
+    }
+}
+
+// ============================================================================
+// 4. Continuations & resumable lazy realization
+// ============================================================================
+
+test "jolt_once_continuations_and_resumable_lazy" {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+    // Suspending a continuation BEFORE capture last use preserves capture on resume.
+    assert_both_modes(
+        """
+        (let [v [10 20 30]
+              s (lazy-seq
+                  (let [a (jolt.continuations/call-cc (fn [k] (k 5)))]
+                    (cons (+ a (first v)) (rest v))))]
+          (vec (seq s)))
+        """,
+        "[15 20 30]"
+    )
+
+    // Continuation captured inside a lazy-seq thunk after last use
+    assert_both_modes(
+        """
+        (let [v [7]
+              s (lazy-seq
+                  (let [x (first v)
+                        y (jolt.continuations/call-cc (fn [k] (k 3)))]
+                    (list (+ x y))))]
+          (vec (seq s)))
+        """,
+        "[10]"
+    )
+    }
+    }
+}
+
+// ============================================================================
+// 5. opt/ bailout and never treating ^:once captures as immutable
+// ============================================================================
+
+test "jolt_once_opt_bailout_and_no_immutable_capture" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+    let before_pids = vm.protos.len()
+    let src = """
+        (do
+          (defn call-twice-once [n]
+            (let [v [n]
+                  f (^:once fn* [x] (+ x (or (first v) 0)))]
+              (+ (f 10) (f 10))))
+          (defn make-once-lazy [n]
+            (let [v [n]]
+              (lazy-seq (cons (first v) nil))))
+          [(call-twice-once 5) (vec (make-once-lazy 9))])
+    """
+    assert eval_rt_pr(mut vm, mut rt, src) == "[25 [9]]"
+
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let found_once_proto = false
+    for pi in before_pids..vm.protos.len() {
+        let proto = vm.protos[pi]
+        assert jolt.vm.bytecode.verify_proto(proto).is_ok()
+        if proto_has_set_upval(proto) {
+            found_once_proto = true
+            // opt/ MUST classify any ^:once proto with OP_SET_UPVAL as having mutable upvals
+            assert jolt.opt.decode.proto_has_mutable_upval_ops(proto, vm.protos.view_of())
+            // opt/ prescreen MUST reject the ^:once proto
+            assert !jolt.opt.decode.prescreen_arity_reachable(proto, 0u16, m, vm, false)
+            assert !jolt.opt.decode.prescreen_arity_reachable(proto, 0u16, m, vm, true)
+        }
+    }
+    assert found_once_proto
+
+    // Also verify `call-twice-once` itself cannot virtualize or inline `f` as immutable:
+    // its proto contains OP_MAKE_CLOSURE of a mutable-upval child, so proto_has_mutable_upval_ops is true!
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "user", "call-twice-once") else {
+        assert false; return
+    }
+    let root = vm.env.vars[vid.to_u64()].root
+    let .Closure { proto_id: outer_pid, .. } = vm.heap.objs[root.as_obj_id().to_u64()].obj else {
+        assert false; return
+    }
+    assert jolt.opt.decode.proto_has_mutable_upval_ops(vm.protos[outer_pid.to_u64()], vm.protos.view_of())
+
+    // Run `call-twice-once` again and verify it returns 25 (never 30).
+    let .Ok(v_res) = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "call-twice-once", [jolt.vm.value.JVal.fixnum(5)]) else {
+        assert false; return
+    }
+    assert jolt.rt.print_read.pr_str(vm.heap, v_res) == "25"
+}
+
+// ============================================================================
+// 6. JBC1 cold/warm cache round-trip and version invalidation
+// ============================================================================
+
+test "jolt_once_jbc1_cache_cold_and_warm" {
+    let src_code = """
+        (do
+          (def cache-c (atom 0))
+          (let [s1 (let [v [1 2 3]]
+                     (lazy-seq (if (nil? v) (list :locals-cleared) (throw (ex-info "boom2" {})))))
+                s2 (let [a [:a] b (list :b)]
+                     (lazy-seq (let [x (first a)]
+                                 (when (= 1 (swap! cache-c inc)) (throw (ex-info "w" {})))
+                                 (cons x b))))]
+            [[(try (seq s1) (catch Exception e (ex-message e)))
+              (try (seq s1) (catch Exception e (ex-message e)))
+              (realized? s1)]
+             [(try (seq s2) (catch Exception _ :caught))
+              (seq s2)]]))
+    """
+    let expected = "[[\"boom2\" (:locals-cleared) true] [:caught (nil :b)]]"
+
+    // Cold compile + encode to JBC1
+    let src_vm = jolt.vm.eval.Vm.new()
+    let src_rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut src_vm, mut src_rt)
+    let rctx = jolt.comp.form.ReadContext.with_ns("user")
+    let .Ok(.Some(form)) = jolt.comp.form.read_one_form(mut src_vm.heap, mut rctx, src_code) else {
+        assert false; return
+    }
+    let .Ok(pid) = jolt.comp.compiler.compile_form_to_proto(mut src_vm, "user", form, "once_cache.clj") else {
+        assert false; return
+    }
+    let cold_res = match jolt.rt.core_natives.exec_proto_with_host(mut src_vm, mut src_rt, pid, []) {
+        .Ok(v) => jolt.rt.print_read.pr_str(src_vm.heap, v)
+        .Err(e) => "ERR:${jolt.vm.eval.throwable_message(src_vm.heap, e)}"
+    }
+    assert cold_res == expected
+
+    let spec = make_empty_ns_spec("user")
+    let def_vars: Vec<u32> = []
+    if jolt.vm.var_ns.find_var(src_vm.env, "user", "cache-c") is .Some(cvid) {
+        def_vars.push(cvid)
+    }
+    let .Ok(bytes) = jolt.comp.cache.encode_cached_ns(src_vm, spec, [pid], def_vars, 777u64, 0u64) else {
+        assert false; return
+    }
+
+    // Warm decode + install into a fresh VM + execute
+    let .Ok(entry) = jolt.comp.cache.decode_cached_ns(bytes, .Some(777u64), .Some(0u64)) else {
+        assert false; return
+    }
+    let dst_vm = jolt.vm.eval.Vm.new()
+    let dst_rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut dst_vm, mut dst_rt)
+    let .Ok(inst) = jolt.comp.cache.install_cached_ns(mut dst_vm, entry) else {
+        assert false; return
+    }
+    let warm_res = match jolt.rt.core_natives.exec_proto_with_host(mut dst_vm, mut dst_rt, inst.entry_proto_ids[0], []) {
+        .Ok(v) => jolt.rt.print_read.pr_str(dst_vm.heap, v)
+        .Err(e) => "ERR:${jolt.vm.eval.throwable_message(dst_vm.heap, e)}"
+    }
+    assert warm_res == expected
+}

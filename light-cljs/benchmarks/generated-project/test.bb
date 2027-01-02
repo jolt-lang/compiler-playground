@@ -20,6 +20,8 @@
 (alias 'gen 'generated-project.generate)
 (alias 'prof 'generated-project.profiles)
 (alias 'oracle 'generated-project.oracle)
+(load-file (str (fs/file (fs/parent gen/annotations-file) "annotations_test.bb")))
+(alias 'annotation-tests 'generated-project.annotations-test)
 (alias 'waste 'generated-project.check-waste)
 (alias 'compare 'generated-project.compare)
 (alias 'growth 'generated-project.growth)
@@ -792,8 +794,8 @@
     (is (= "M0D1B1P3U0G1R1"
            (prof/format-code (prof/parse-code "M0P3U0"))))
     (is (nil? (prof/resolve-profile {}))))
-  (testing "all 15 named presets resolve cleanly and support --code overlays"
-    (is (= 15 (count prof/presets)))
+  (testing "all 19 named presets resolve cleanly and support --code overlays"
+    (is (= 19 (count prof/presets)))
     (doseq [[nm {:keys [code]}] prof/presets]
       (let [p (prof/resolve-profile {:preset nm})]
         (is (= code (:code p)) nm)
@@ -811,6 +813,18 @@
     (doseq [args [["out" "--code"] ["out" "--preset"] ["out" "--preset" "does-not-exist"]
                   ["out" "--code" "Z9"] ["out" "--shape" "re-frame" "--code" "M0"]]]
       (is (thrown? Exception (gen/parse-options args)) (pr-str args)))))
+
+(deftest type-annotation-levels
+  (is (annotation-tests/check-levels 6))
+  (with-project
+    (gen/parse-options ["unused" "--code" "A3M0" "--lines" "3k" "--seed" "42"])
+    (fn [dir manifest]
+      (is (pos? (get-in manifest [:annotations :signed])))
+      (is (= ["src" "shadow-support"] (:paths (edn/read-string (slurp (fs/file dir "deps.edn"))))))
+      (is (= ["src"] (:source-paths (edn/read-string (slurp (fs/file dir "light-cljs.edn"))))))
+      (when-let [binary (:light options)]
+        (command dir binary "release" "bench" "--no-cache" "--jobs" "1")
+        (check-results dir (edn/read-string (slurp (fs/file dir "model.edn"))) "run-light.mjs")))))
 
 (deftest profile-axis-invariants
   (let [gen-p (fn [extra]
@@ -979,6 +993,40 @@
               :replace (let [cur (get @files path)]
                          (is (str/includes? cur find) (str "step " step " :find missing in " path))
                          (swap! files assoc path (str/replace-first cur find replace))))))))))
+
+(deftest watch-handles-split-bursts
+  (let [compile-event (fn [ns ms] {:type :recompiled :names ns :ns-count 1 :compiler-ms ms})
+        live-event (fn [seq-no] {:type "load" :reloadSeq seq-no :bootCount 1 :results {"42,1" "9"}})
+        queue (fn [& xs] (java.util.concurrent.LinkedBlockingQueue. (vec xs)))
+        opts {:stream {:has-lifecycle-hooks? true} :boot? true
+              :expected {"42,1" 9} :distinct-paths 2 :burst-names ["a" "b"]
+              :remaining-ms (constantly 50) :idx 1}
+        first-ev (compile-event "a" 23)]
+    (testing "a checksum can match before the final file reloads"
+      (let [counter (atom 0)
+            client {:q (queue (live-event 2) (live-event 4))}
+            [ev live] (watch-bench/collect-reloads! (queue (compile-event "b" 31)) first-ev
+                        (assoc opts :client client :expected-seq counter))]
+        (is (nil? (:reason ev)))
+        (is (nil? (:error live)))
+        (is (= 4 (:reloadSeq live) @counter))
+        (is (= ["a, b" 2 54] ((juxt :names :ns-count :compiler-ms) ev)))))
+    (testing "a hot reload timeout has no delivery latency"
+      (let [[_ live] (watch-bench/collect-reloads! (queue) first-ev
+                       (assoc opts :client {:q (queue {:type :eof})} :expected-seq (atom 0)))]
+        (is (= "Hot reload timeout" (:error live)))
+        (is (nil? (watch-bench/elapsed-ms 0 live)))))
+    (testing "disk-only recovery also waits for the second file"
+      (let [q (queue (compile-event "b" 20))
+            [ev] (watch-bench/collect-reloads! q first-ev (assoc opts :expected-seq (atom 0)))]
+        (is (nil? (:reason ev)))
+        (is (= 2 (:ns-count ev)))
+        (is (.isEmpty q))))
+    (testing "an intermediate error or an incomplete burst is a failure even without a live client"
+      (doseq [q [(queue {:type :error :line "bad edit"} (compile-event "b" 31))
+                 (queue (compile-event "a" 10)) (queue {:type :eof})]]
+        (let [[ev] (watch-bench/collect-reloads! q first-ev (assoc opts :expected-seq (atom 0)))]
+          (is (some? (:reason ev))))))))
 
 (deftest watch-reader-error-and-reload-cache-stats
   (testing "expected-reader-error? accepts real reader/EOF errors from a live watcher"

@@ -1,0 +1,1067 @@
+namespace jolt.comp.bundle
+
+// Indexed "JBL1" v1 container for on-demand loading of compiled JBC1 chunks.
+//
+// Keeps the existing JBC1 v12 56-byte per-namespace artifact format completely
+// unchanged. Each JBL1 bundle packs an indexed manifest followed by
+// independently checksummed JBC1 chunks, optional reserved summary slices (#15),
+// and optional UTF-8 fallback source slices at the tail of the file.
+//
+// Header layout (80 bytes, little-endian):
+//   [0..4]   magic                 : "JBL1" (4 bytes)
+//   [4..8]   bundle_format_version : u32 = BUNDLE_FORMAT_VERSION (1)
+//   [8..12]  cache_format_version  : u32 = jolt.comp.cache.CACHE_FORMAT_VERSION
+//   [12..16] opcode_version        : u32 = jolt.vm.image.OPCODE_VERSION (1)
+//   [16..20] value_layout_version  : u32 = jolt.vm.image.VALUE_LAYOUT_VERSION (1)
+//   [20..24] heap_schema_version   : u32 = jolt.vm.image.HEAP_SCHEMA_VERSION
+//   [24..28] host_abi_version      : u32 = jolt.vm.image.HOST_ABI_VERSION (3)
+//   [28..32] flags                 : u32 (BUNDLE_FLAG_* mask)
+//   [32..40] total_file_len        : u64 (must match actual file size)
+//   [40..48] index_offset          : u64
+//   [48..56] index_len             : u64
+//   [56..64] index_checksum        : u64 (FNV-1a 64-bit over index bytes)
+//   [64..72] entry_count           : u64
+//   [72..80] header_checksum       : u64 (FNV-1a 64-bit over header[0..72])
+
+pub const BUNDLE_FORMAT_VERSION: u32 = 1
+pub const BUNDLE_HEADER_SIZE: u64 = 80
+
+pub const BUNDLE_FLAG_STDLIB: u32 = 1
+pub const BUNDLE_FLAG_APP: u32 = 2
+pub const BUNDLE_FLAG_SEALED: u32 = 4
+const BUNDLE_FLAGS_KNOWN_MASK: u32 = 7
+
+pub const ENTRY_FLAG_SEALED: u32 = 1
+pub const ENTRY_FLAG_HAS_DEFMACRO: u32 = 2
+pub const ENTRY_FLAG_UNCACHEABLE: u32 = 4
+const ENTRY_FLAGS_KNOWN_MASK: u32 = 7
+
+const ORIGIN_STDLIB: u8 = 0
+const ORIGIN_APP: u8 = 1
+const ORIGIN_EXTERNAL: u8 = 2
+
+// Fixed byte size of the non-string portion of each BundleEntry record:
+//   origin (1) + entry_flags (4) + 12 * u64 (96) + 2 * str_len u32 (8) = 109 bytes.
+const ENTRY_MIN_ENCODED_BYTES: u64 = 109
+
+@derive(Copy, Eq, Show)
+pub enum BundleOrigin {
+    Stdlib
+    App
+    External
+}
+
+priv fn origin_to_u8(origin: BundleOrigin) -> u8 {
+    match origin {
+        .Stdlib => ORIGIN_STDLIB
+        .App => ORIGIN_APP
+        .External => ORIGIN_EXTERNAL
+    }
+}
+
+priv fn origin_from_u8(tag: u8) -> Result<BundleOrigin, str> {
+    match tag {
+        ORIGIN_STDLIB => .Ok(.Stdlib)
+        ORIGIN_APP => .Ok(.App)
+        ORIGIN_EXTERNAL => .Ok(.External)
+        _ => .Err("invalid JBL1 BundleOrigin tag $tag")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FileGeneration {
+    pub file_size: u64
+    pub dev: u64
+    pub inode: u64
+    pub inode_hi: u64
+    pub modified_ns: i64
+    pub changed_ns: i64
+}
+
+@derive(Eq, Show)
+pub struct BundleEntry {
+    pub ns_name: str
+    pub origin: BundleOrigin
+    pub origin_path: str
+    pub entry_flags: u32
+    pub source_hash: u64
+    pub source_fingerprint: u64
+    pub dep_macro_hash: u64
+    pub artifact_offset: u64
+    pub artifact_len: u64
+    pub artifact_checksum: u64
+    pub summary_offset: u64
+    pub summary_len: u64
+    pub summary_checksum: u64
+    pub fallback_offset: u64
+    pub fallback_len: u64
+    pub fallback_checksum: u64
+}
+
+pub fn BundleEntry.clone_entry(e: BundleEntry) -> BundleEntry {
+    BundleEntry {
+        ns_name: e.ns_name.clone()
+        origin: e.origin
+        origin_path: e.origin_path.clone()
+        entry_flags: e.entry_flags
+        source_hash: e.source_hash
+        source_fingerprint: e.source_fingerprint
+        dep_macro_hash: e.dep_macro_hash
+        artifact_offset: e.artifact_offset
+        artifact_len: e.artifact_len
+        artifact_checksum: e.artifact_checksum
+        summary_offset: e.summary_offset
+        summary_len: e.summary_len
+        summary_checksum: e.summary_checksum
+        fallback_offset: e.fallback_offset
+        fallback_len: e.fallback_len
+        fallback_checksum: e.fallback_checksum
+    }
+}
+
+pub fn BundleEntry.has_artifact(e: BundleEntry) -> bool {
+    e.artifact_len > 0
+}
+
+pub fn BundleEntry.has_sealed_artifact(e: BundleEntry) -> bool {
+    e.artifact_len > 0
+        && (e.entry_flags & ENTRY_FLAG_SEALED) != 0
+        && (e.entry_flags & ENTRY_FLAG_UNCACHEABLE) == 0
+}
+
+pub fn BundleEntry.has_fallback(e: BundleEntry) -> bool {
+    e.fallback_len > 0
+}
+
+pub fn BundleEntry.has_summary(e: BundleEntry) -> bool {
+    e.summary_len > 0
+}
+
+@derive(Eq, Show)
+pub struct BundleReadStats {
+    pub index_bytes_read: u64
+    pub chunks_read: u64
+    pub chunk_bytes_read: u64
+    pub summary_reads: u64 = 0
+    pub summary_bytes_read: u64 = 0
+    pub fallback_reads: u64
+    pub fallback_bytes_read: u64
+    pub bytes_read: u64
+    pub source_reads_avoided: u64
+    pub chunk_checksum_failures: u64
+    pub bundle_hits: u64
+    pub bundle_fallbacks: u64
+}
+
+pub fn BundleReadStats.clone_stats(s: BundleReadStats) -> BundleReadStats {
+    BundleReadStats {
+        index_bytes_read: s.index_bytes_read
+        chunks_read: s.chunks_read
+        chunk_bytes_read: s.chunk_bytes_read
+        summary_reads: s.summary_reads
+        summary_bytes_read: s.summary_bytes_read
+        fallback_reads: s.fallback_reads
+        fallback_bytes_read: s.fallback_bytes_read
+        bytes_read: s.bytes_read
+        source_reads_avoided: s.source_reads_avoided
+        chunk_checksum_failures: s.chunk_checksum_failures
+        bundle_hits: s.bundle_hits
+        bundle_fallbacks: s.bundle_fallbacks
+    }
+}
+
+pub fn BundleReadStats.zero() -> BundleReadStats {
+    BundleReadStats {
+        index_bytes_read: 0
+        chunks_read: 0
+        chunk_bytes_read: 0
+        summary_reads: 0
+        summary_bytes_read: 0
+        fallback_reads: 0
+        fallback_bytes_read: 0
+        bytes_read: 0
+        source_reads_avoided: 0
+        chunk_checksum_failures: 0
+        bundle_hits: 0
+        bundle_fallbacks: 0
+    }
+}
+
+pub struct BundleBuildItem {
+    pub ns_name: str
+    pub origin: BundleOrigin
+    pub origin_path: str
+    pub entry_flags: u32
+    pub source_hash: u64
+    pub source_fingerprint: u64
+    pub dep_macro_hash: u64
+    pub artifact_bytes: Vec<u8>
+    pub summary_bytes: Vec<u8>
+    pub fallback_source: Option<str>
+}
+
+pub struct BundleIndex {
+    pub path: str
+    pub flags: u32
+    pub generation: FileGeneration
+    pub entries: Vec<BundleEntry>
+    pub by_ns: Map<str, u64>
+    pub stats: BundleReadStats
+}
+
+pub linear struct BundleHandle {
+    priv fd: std.os.Fd
+    pub index: BundleIndex
+}
+
+// ============================================================================
+// Binary LE encoding & decoding helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn le_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8u32)
+        | (data[at + 2].to_u32() << 16u32)
+        | (data[at + 3].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn le_u64(data: [u8], at: u64) -> u64 {
+    let lo = le_u32(data, at).to_u64()
+    let hi = le_u32(data, at + 4).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn push_str_le(mut out: std.bytes.Bytes, s: str) -> Result<(), str> {
+    if s.len() > std.u32.MAX.to_u64() {
+        return .Err("JBL1 string exceeds u32 length")
+    }
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    .Ok(())
+}
+
+priv fn read_u8(data: [u8], mut at: u64, ctx: str) -> Result<u8, str> {
+    if at >= data.len() {
+        return .Err("truncated JBL1 u8 in $ctx")
+    }
+    let b = data[at]
+    at += 1
+    .Ok(b)
+}
+
+priv fn read_u32(data: [u8], mut at: u64, ctx: str) -> Result<u32, str> {
+    if at > data.len() || data.len() - at < 4 {
+        return .Err("truncated JBL1 u32 in $ctx")
+    }
+    let v = le_u32(data, at)
+    at += 4
+    .Ok(v)
+}
+
+priv fn read_u64(data: [u8], mut at: u64, ctx: str) -> Result<u64, str> {
+    if at > data.len() || data.len() - at < 8 {
+        return .Err("truncated JBL1 u64 in $ctx")
+    }
+    let v = le_u64(data, at)
+    at += 8
+    .Ok(v)
+}
+
+priv fn read_str(data: [u8], mut at: u64, ctx: str) -> Result<str, str> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > data.len() - at {
+        return .Err("truncated JBL1 string ($n bytes) in $ctx")
+    }
+    let s = std.text.from_utf8_slice(data[at..(at + n)]) catch {
+        std.Malformed { .. } => return .Err("invalid UTF-8 in JBL1 $ctx")
+    }
+    at += n
+    .Ok(move s)
+}
+
+// ============================================================================
+// Bounded positional read & file generation helpers
+// ============================================================================
+
+priv fn checked_range_end(offset: u64, len: u64, file_size: u64, label: str) -> Result<u64, str> {
+    if len > file_size || offset > file_size - len {
+        return .Err("JBL1 $label range out of bounds or overflow (offset=$offset, len=$len, file_size=$file_size)")
+    }
+    .Ok(offset + len)
+}
+
+pub fn file_generation_of(fd: std.os.Fd) -> Result<FileGeneration, str> needs { std.sys.Fs } {
+    let sz = std.sys.Fs.size(fd) catch {
+        err => return .Err("failed to determine JBL1 bundle size: ${err.path}")
+    }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        err => return .Err("failed to stat JBL1 bundle fd: ${err.path}")
+    }
+    if !(st.kind is .File) {
+        return .Err("JBL1 bundle is not a regular file")
+    }
+    .Ok(FileGeneration {
+        file_size: sz
+        dev: st.dev
+        inode: st.inode
+        inode_hi: st.inode_hi
+        modified_ns: st.modified.ns
+        changed_ns: st.changed.ns
+    })
+}
+
+/// Bounded positional read reusing `std.sys.Fs.read_at` against a validated
+/// `file_size`, refusing overflow, out-of-bounds ranges, and short reads.
+pub fn read_bounded_at(
+    fd: std.os.Fd,
+    offset: u64,
+    len: u64,
+    file_size: u64
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let _end = checked_range_end(offset, len, file_size, "read")?
+    if len == 0 {
+        return .Ok([])
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let got: u64 = 0
+    while got < len {
+        let want = len - got
+        let n = std.sys.Fs.read_at(fd, offset + got, want, mut out) catch {
+            err => return .Err("JBL1 positional read failed at offset ${offset + got}: ${err.path}")
+        }
+        if n == 0 {
+            return .Err("JBL1 unexpected EOF during bounded read at offset ${offset + got}")
+        }
+        if n > want {
+            return .Err("JBL1 positional read returned $n bytes exceeding requested $want")
+        }
+        got += n
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn validate_header_and_layout(
+    header: [u8],
+    actual_file_size: u64
+) -> Result<(u32, u64, u64, u64, u64), str> {
+    if header.len() != BUNDLE_HEADER_SIZE {
+        return .Err("JBL1 header length mismatch")
+    }
+    if header[0] != 'J' || header[1] != 'B' || header[2] != 'L' || header[3] != '1' {
+        return .Err("invalid JBL1 magic bytes")
+    }
+    let stored_hdr_chk = le_u64(header, 72)
+    let actual_hdr_chk = jolt.vm.image.fnv1a_64(header[0..72])
+    if stored_hdr_chk != actual_hdr_chk {
+        return .Err("JBL1 header checksum mismatch")
+    }
+    let fmt_ver = le_u32(header, 4)
+    let cache_ver = le_u32(header, 8)
+    let op_ver = le_u32(header, 12)
+    let val_ver = le_u32(header, 16)
+    let heap_ver = le_u32(header, 20)
+    let abi_ver = le_u32(header, 24)
+    if fmt_ver != BUNDLE_FORMAT_VERSION
+        || cache_ver != jolt.comp.cache.CACHE_FORMAT_VERSION
+        || op_ver != jolt.vm.image.OPCODE_VERSION
+        || val_ver != jolt.vm.image.VALUE_LAYOUT_VERSION
+        || heap_ver != jolt.vm.image.HEAP_SCHEMA_VERSION
+        || abi_ver != jolt.vm.image.HOST_ABI_VERSION
+    {
+        return .Err("JBL1 version tuple mismatch (fmt=$fmt_ver cache=$cache_ver op=$op_ver val=$val_ver heap=$heap_ver abi=$abi_ver)")
+    }
+    let flags = le_u32(header, 28)
+    if (flags & ~BUNDLE_FLAGS_KNOWN_MASK) != 0 {
+        return .Err("JBL1 unknown header flags $flags")
+    }
+    let total_file_len = le_u64(header, 32)
+    if total_file_len != actual_file_size {
+        return .Err("JBL1 file size mismatch (header=$total_file_len actual=$actual_file_size)")
+    }
+    let index_offset = le_u64(header, 40)
+    let index_len = le_u64(header, 48)
+    let index_checksum = le_u64(header, 56)
+    let entry_count = le_u64(header, 64)
+    if index_len == 0 {
+        if entry_count != 0 {
+            return .Err("JBL1 empty index section with non-zero entry_count $entry_count")
+        }
+        if index_offset != 0 && index_offset != BUNDLE_HEADER_SIZE {
+            return .Err("JBL1 invalid empty index offset $index_offset")
+        }
+    } else {
+        if index_offset < BUNDLE_HEADER_SIZE {
+            return .Err("JBL1 index section overlaps header (index_offset=$index_offset)")
+        }
+        let _idx_end = checked_range_end(index_offset, index_len, actual_file_size, "index")?
+    }
+    .Ok((flags, index_offset, index_len, index_checksum, entry_count))
+}
+
+priv fn validate_optional_range(
+    offset: u64,
+    len: u64,
+    checksum: u64,
+    file_size: u64,
+    label: str,
+    mut intervals: Vec<(u64, u64)>
+) -> Result<(), str> {
+    if len == 0 {
+        if offset != 0 || checksum != 0 {
+            return .Err("JBL1 empty $label range must have zero offset and checksum")
+        }
+        return .Ok(())
+    }
+    let end = checked_range_end(offset, len, file_size, label)?
+    intervals.push((offset, end))
+    .Ok(())
+}
+
+priv fn decode_and_validate_index(
+    index_bytes: [u8],
+    index_offset: u64,
+    index_len: u64,
+    expected_checksum: u64,
+    entry_count: u64,
+    file_size: u64
+) -> Result<(Vec<BundleEntry>, Map<str, u64>), str> {
+    let actual_chk = if index_bytes.is_empty() { 0u64 } else { jolt.vm.image.fnv1a_64(index_bytes) }
+    if actual_chk != expected_checksum {
+        return .Err("JBL1 index checksum mismatch")
+    }
+    if entry_count > index_bytes.len() / ENTRY_MIN_ENCODED_BYTES {
+        return .Err("JBL1 entry_count $entry_count exceeds index byte capacity ${index_bytes.len()}")
+    }
+    let entries: Vec<BundleEntry> = Vec.with_capacity(entry_count)
+    let by_ns: Map<str, u64> = Map.with_capacity(entry_count)
+    let intervals: Vec<(u64, u64)> = Vec.with_capacity(entry_count * 2 + 2)
+    intervals.push((0u64, BUNDLE_HEADER_SIZE))
+    if index_len > 0 {
+        intervals.push((index_offset, index_offset + index_len))
+    }
+
+    let at: u64 = 0
+    for i in 0..entry_count {
+        let ns_name = read_str(index_bytes, mut at, "entry.ns_name")?
+        if ns_name.is_empty() {
+            return .Err("JBL1 entry $i has empty namespace name")
+        }
+        if by_ns.contains(ns_name) {
+            return .Err("JBL1 duplicate namespace entry: $ns_name")
+        }
+        let origin_tag = read_u8(index_bytes, mut at, "entry.origin")?
+        let origin = origin_from_u8(origin_tag)?
+        let origin_path = read_str(index_bytes, mut at, "entry.origin_path")?
+        let entry_flags = read_u32(index_bytes, mut at, "entry.entry_flags")?
+        if (entry_flags & ~ENTRY_FLAGS_KNOWN_MASK) != 0 {
+            return .Err("JBL1 entry $ns_name has unknown flags $entry_flags")
+        }
+        let source_hash = read_u64(index_bytes, mut at, "entry.source_hash")?
+        let source_fingerprint = read_u64(index_bytes, mut at, "entry.source_fingerprint")?
+        let dep_macro_hash = read_u64(index_bytes, mut at, "entry.dep_macro_hash")?
+        let artifact_offset = read_u64(index_bytes, mut at, "entry.artifact_offset")?
+        let artifact_len = read_u64(index_bytes, mut at, "entry.artifact_len")?
+        let artifact_checksum = read_u64(index_bytes, mut at, "entry.artifact_checksum")?
+        let summary_offset = read_u64(index_bytes, mut at, "entry.summary_offset")?
+        let summary_len = read_u64(index_bytes, mut at, "entry.summary_len")?
+        let summary_checksum = read_u64(index_bytes, mut at, "entry.summary_checksum")?
+        let fallback_offset = read_u64(index_bytes, mut at, "entry.fallback_offset")?
+        let fallback_len = read_u64(index_bytes, mut at, "entry.fallback_len")?
+        let fallback_checksum = read_u64(index_bytes, mut at, "entry.fallback_checksum")?
+
+        validate_optional_range(artifact_offset, artifact_len, artifact_checksum, file_size, "artifact($ns_name)", mut intervals)?
+        validate_optional_range(summary_offset, summary_len, summary_checksum, file_size, "summary($ns_name)", mut intervals)?
+        validate_optional_range(fallback_offset, fallback_len, fallback_checksum, file_size, "fallback($ns_name)", mut intervals)?
+
+        by_ns.insert(ns_name.clone(), i)
+        entries.push(BundleEntry {
+            ns_name: move ns_name
+            origin
+            origin_path: move origin_path
+            entry_flags
+            source_hash
+            source_fingerprint
+            dep_macro_hash
+            artifact_offset
+            artifact_len
+            artifact_checksum
+            summary_offset
+            summary_len
+            summary_checksum
+            fallback_offset
+            fallback_len
+            fallback_checksum
+        })
+    }
+    if at != index_bytes.len() {
+        return .Err("JBL1 trailing bytes in index section ($at != ${index_bytes.len()})")
+    }
+
+    // Verify all section and chunk ranges are strictly non-overlapping.
+    intervals.sort_by { a, b =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else if a.1 < b.1 {
+            Ordering.Less
+        } else if a.1 > b.1 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    for i in 1..intervals.len() {
+        if intervals[i].0 < intervals[i - 1].1 {
+            return .Err("JBL1 overlapping section ranges [${intervals[i - 1].0}, ${intervals[i - 1].1}) and [${intervals[i].0}, ${intervals[i].1})")
+        }
+    }
+
+    .Ok((move entries, move by_ns))
+}
+
+priv fn open_index_from_fd(path: str, fd: std.os.Fd) -> Result<BundleIndex, str> needs { std.sys.Fs } {
+    let gen = file_generation_of(fd)?
+    if gen.file_size < BUNDLE_HEADER_SIZE {
+        return .Err("JBL1 file shorter than header (${gen.file_size} < $BUNDLE_HEADER_SIZE)")
+    }
+    let header_bytes = read_bounded_at(fd, 0, BUNDLE_HEADER_SIZE, gen.file_size)?
+    let (flags, index_offset, index_len, index_checksum, entry_count) =
+        validate_header_and_layout(header_bytes.view_of(), gen.file_size)?
+    let index_bytes = if index_len > 0 {
+        read_bounded_at(fd, index_offset, index_len, gen.file_size)?
+    } else {
+        []
+    }
+    let (entries, by_ns) = decode_and_validate_index(
+        index_bytes.view_of(),
+        index_offset,
+        index_len,
+        index_checksum,
+        entry_count,
+        gen.file_size
+    )?
+    let total_meta_read = BUNDLE_HEADER_SIZE + index_len
+    let stats = BundleReadStats.zero()
+    stats.index_bytes_read = total_meta_read
+    stats.bytes_read = total_meta_read
+    .Ok(BundleIndex {
+        path: path.clone()
+        flags
+        generation: gen
+        entries: move entries
+        by_ns: move by_ns
+        stats
+    })
+}
+
+pub fn BundleIndex.open(path: str) -> Result<BundleIndex, str> needs { std.sys.Fs } {
+    let h = BundleHandle.open(path)?
+    let BundleHandle { fd, index } = move h
+    std.sys.Fs.close_quiet(move fd)
+    .Ok(move index)
+}
+
+pub fn BundleIndex.clone_index(idx: BundleIndex) -> BundleIndex {
+    let entries: Vec<BundleEntry> = Vec.with_capacity(idx.entries.len())
+    for i in 0..idx.entries.len() {
+        entries.push(BundleEntry.clone_entry(idx.entries[i]))
+    }
+    let by_ns: Map<str, u64> = Map.with_capacity(idx.by_ns.len())
+    let ks = idx.by_ns.keys_view()
+    let vs = idx.by_ns.values_view()
+    for i in 0..ks.len() {
+        by_ns.insert(ks[i].clone(), vs[i])
+    }
+    BundleIndex {
+        path: idx.path.clone()
+        flags: idx.flags
+        generation: idx.generation
+        entries: move entries
+        by_ns: move by_ns
+        stats: BundleReadStats.clone_stats(idx.stats)
+    }
+}
+
+pub fn BundleIndex.contains(idx: BundleIndex, ns_name: str) -> bool {
+    idx.by_ns.contains(ns_name)
+}
+
+pub fn BundleIndex.lookup_entry(idx: BundleIndex, ns_name: str) -> Option<BundleEntry> {
+    if idx.by_ns.get_view(ns_name) is .Some(pos) {
+        let i = pos
+        if i < idx.entries.len() {
+            return .Some(BundleEntry.clone_entry(idx.entries[i]))
+        }
+    }
+    .None
+}
+
+priv fn open_verified_fd(idx: BundleIndex) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(idx.path, .Read) catch {
+        err => return .Err("failed to reopen JBL1 bundle ${err.path}")
+    }
+    let gen_res = file_generation_of(fd)
+    match move gen_res {
+        .Ok(gen) => {
+            if gen != idx.generation {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("JBL1 bundle file generation changed for ${idx.path}")
+            }
+            .Ok(move fd)
+        }
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err(move msg)
+        }
+    }
+}
+
+priv fn read_artifact_bytes_from_fd(
+    idx: BundleIndex,
+    fd: std.os.Fd,
+    entry: BundleEntry
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if entry.artifact_len == 0 {
+        return .Err("JBL1 entry ${entry.ns_name} has no compiled JBC1 artifact")
+    }
+    let bytes = read_bounded_at(fd, entry.artifact_offset, entry.artifact_len, idx.generation.file_size)?
+    let actual_chk = jolt.vm.image.fnv1a_64(bytes.view_of())
+    if actual_chk != entry.artifact_checksum {
+        return .Err("JBL1 chunk checksum mismatch for ${entry.ns_name}")
+    }
+    .Ok(move bytes)
+}
+
+priv fn read_summary_bytes_from_fd(
+    idx: BundleIndex,
+    fd: std.os.Fd,
+    entry: BundleEntry
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if entry.summary_len == 0 {
+        return .Err("JBL1 entry ${entry.ns_name} has no optimizer summary slice")
+    }
+    let bytes = read_bounded_at(fd, entry.summary_offset, entry.summary_len, idx.generation.file_size)?
+    let actual_chk = jolt.vm.image.fnv1a_64(bytes.view_of())
+    if actual_chk != entry.summary_checksum {
+        return .Err("JBL1 summary checksum mismatch for ${entry.ns_name}")
+    }
+    .Ok(move bytes)
+}
+
+priv fn read_fallback_source_from_fd(
+    idx: BundleIndex,
+    fd: std.os.Fd,
+    entry: BundleEntry
+) -> Result<str, str> needs { std.sys.Fs } {
+    if entry.fallback_len == 0 {
+        return .Err("JBL1 entry ${entry.ns_name} has no fallback source")
+    }
+    let bytes = read_bounded_at(fd, entry.fallback_offset, entry.fallback_len, idx.generation.file_size)?
+    let actual_chk = jolt.vm.image.fnv1a_64(bytes.view_of())
+    if actual_chk != entry.fallback_checksum {
+        return .Err("JBL1 fallback source checksum mismatch for ${entry.ns_name}")
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return .Err("JBL1 fallback source invalid UTF-8 for ${entry.ns_name}")
+    }
+    .Ok(move text)
+}
+
+priv fn read_artifact_bytes_stateless(
+    idx: BundleIndex,
+    entry: BundleEntry
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let fd = open_verified_fd(idx)?
+    let res = read_artifact_bytes_from_fd(idx, fd, entry)
+    std.sys.Fs.close_quiet(move fd)
+    move res
+}
+
+pub fn BundleIndex.read_fallback_source_stateless(
+    idx: BundleIndex,
+    entry: BundleEntry
+) -> Result<str, str> needs { std.sys.Fs } {
+    let fd = open_verified_fd(idx)?
+    let res = read_fallback_source_from_fd(idx, fd, entry)
+    std.sys.Fs.close_quiet(move fd)
+    move res
+}
+
+priv fn decode_bundle_chunk(
+    entry: BundleEntry,
+    bytes: [u8]
+) -> Result<jolt.comp.cache.CachedNsEntry, str> {
+    let decoded = jolt.comp.cache.decode_cached_ns(
+        bytes,
+        .Some(entry.source_hash),
+        .Some(entry.dep_macro_hash)
+    )?
+    if decoded.ns_spec.name != entry.ns_name {
+        return .Err("JBL1 chunk namespace mismatch: expected ${entry.ns_name}, got ${decoded.ns_spec.name}")
+    }
+    .Ok(move decoded)
+}
+
+pub fn BundleIndex.read_chunk_stateless(
+    idx: BundleIndex,
+    ns_name: str
+) -> Result<(jolt.comp.cache.CachedNsEntry, u64), str> needs { std.sys.Fs } {
+    let .Some(entry) = idx.lookup_entry(ns_name) else {
+        return .Err("namespace $ns_name not found in JBL1 bundle ${idx.path}")
+    }
+    let bytes = read_artifact_bytes_stateless(idx, entry)?
+    let n = bytes.len()
+    let decoded = decode_bundle_chunk(entry, bytes.view_of())?
+    .Ok((move decoded, n))
+}
+
+pub fn BundleIndex.read_summary_stateless(
+    idx: BundleIndex,
+    ns_name: str
+) -> Result<jolt.comp.summary.NamespaceSummary, str> needs { std.sys.Fs } {
+    let .Some(entry) = idx.lookup_entry(ns_name) else {
+        return .Err("namespace $ns_name not found in JBL1 bundle ${idx.path}")
+    }
+    let fd = open_verified_fd(idx)?
+    let bytes_res = read_summary_bytes_from_fd(idx, fd, entry)
+    std.sys.Fs.close_quiet(move fd)
+    let bytes = bytes_res?
+    jolt.comp.summary.decode_namespace_summary(
+        bytes.view_of(),
+        .Some(entry.ns_name),
+        .Some(entry.source_hash),
+        .Some(entry.dep_macro_hash)
+    )
+}
+
+pub fn BundleIndex.read_fallback_source(
+    mut idx: BundleIndex,
+    ns_name: str
+) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(entry) = idx.lookup_entry(ns_name) else {
+        return .Err("namespace $ns_name not found in JBL1 bundle ${idx.path}")
+    }
+    let src = idx.read_fallback_source_stateless(entry)?
+    let n = src.len()
+    idx.stats.fallback_reads += 1
+    idx.stats.fallback_bytes_read += n
+    idx.stats.bytes_read += n
+    .Ok(move src)
+}
+
+// ============================================================================
+// Pinned linear BundleHandle (retains open fd across reads)
+// ============================================================================
+
+pub fn BundleHandle.open(path: str) -> Result<BundleHandle, str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        err => return .Err("failed to open JBL1 bundle ${err.path}")
+    }
+    match open_index_from_fd(path, fd) {
+        .Ok(index) => .Ok(BundleHandle { fd: move fd, index: move index })
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err(move msg)
+        }
+    }
+}
+
+pub fn BundleHandle.reopen_verified(idx: BundleIndex) -> Result<BundleHandle, str> needs { std.sys.Fs } {
+    let fd = open_verified_fd(idx)?
+    .Ok(BundleHandle { fd: move fd, index: BundleIndex.clone_index(idx) })
+}
+
+pub fn BundleHandle.read_chunk_entry(
+    mut h: BundleHandle,
+    ns_name: str
+) -> Result<(jolt.comp.cache.CachedNsEntry, u64), str> needs { std.sys.Fs } {
+    let .Some(entry) = h.index.lookup_entry(ns_name) else {
+        return .Err("namespace $ns_name not found in JBL1 bundle ${h.index.path}")
+    }
+    let bytes = match read_artifact_bytes_from_fd(h.index, h.fd, entry) {
+        .Ok(b) => move b
+        .Err(msg) => {
+            h.index.stats.chunks_read += 1
+            h.index.stats.chunk_checksum_failures += 1
+            return .Err(move msg)
+        }
+    }
+    let n = bytes.len()
+    h.index.stats.chunks_read += 1
+    h.index.stats.chunk_bytes_read += n
+    h.index.stats.bytes_read += n
+    let decoded = decode_bundle_chunk(entry, bytes.view_of())?
+    .Ok((move decoded, n))
+}
+
+pub fn BundleHandle.read_summary_entry(
+    mut h: BundleHandle,
+    ns_name: str
+) -> Result<jolt.comp.summary.NamespaceSummary, str> needs { std.sys.Fs } {
+    let .Some(entry) = h.index.lookup_entry(ns_name) else {
+        return .Err("namespace $ns_name not found in JBL1 bundle ${h.index.path}")
+    }
+    let bytes = read_summary_bytes_from_fd(h.index, h.fd, entry)?
+    let n = bytes.len()
+    h.index.stats.summary_reads += 1
+    h.index.stats.summary_bytes_read += n
+    h.index.stats.bytes_read += n
+    jolt.comp.summary.decode_namespace_summary(
+        bytes.view_of(),
+        .Some(entry.ns_name),
+        .Some(entry.source_hash),
+        .Some(entry.dep_macro_hash)
+    )
+}
+
+pub fn BundleHandle.read_fallback_source(
+    mut h: BundleHandle,
+    ns_name: str
+) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(entry) = h.index.lookup_entry(ns_name) else {
+        return .Err("namespace $ns_name not found in JBL1 bundle ${h.index.path}")
+    }
+    let src = read_fallback_source_from_fd(h.index, h.fd, entry)?
+    let n = src.len()
+    h.index.stats.fallback_reads += 1
+    h.index.stats.fallback_bytes_read += n
+    h.index.stats.bytes_read += n
+    .Ok(move src)
+}
+
+pub fn BundleHandle.close(move h: BundleHandle) needs { std.sys.Fs } {
+    let BundleHandle { fd, index: _ } = move h
+    std.sys.Fs.close_quiet(move fd)
+}
+
+// ============================================================================
+// JBL1 v1 encoder & atomic writer
+// ============================================================================
+
+priv fn encoded_entry_size(ns_name: str, origin_path: str) -> u64 {
+    ENTRY_MIN_ENCODED_BYTES + ns_name.len() + origin_path.len()
+}
+
+priv fn push_entry_record(mut out: std.bytes.Bytes, e: BundleEntry) -> Result<(), str> {
+    push_str_le(mut out, e.ns_name)?
+    out.push_byte(origin_to_u8(e.origin))
+    push_str_le(mut out, e.origin_path)?
+    out.push_u32_le(e.entry_flags)
+    out.push_u64_le(e.source_hash)
+    out.push_u64_le(e.source_fingerprint)
+    out.push_u64_le(e.dep_macro_hash)
+    out.push_u64_le(e.artifact_offset)
+    out.push_u64_le(e.artifact_len)
+    out.push_u64_le(e.artifact_checksum)
+    out.push_u64_le(e.summary_offset)
+    out.push_u64_le(e.summary_len)
+    out.push_u64_le(e.summary_checksum)
+    out.push_u64_le(e.fallback_offset)
+    out.push_u64_le(e.fallback_len)
+    out.push_u64_le(e.fallback_checksum)
+    .Ok(())
+}
+
+pub fn encode_bundle(flags: u32, items: [BundleBuildItem]) -> Result<Vec<u8>, str> {
+    if (flags & ~BUNDLE_FLAGS_KNOWN_MASK) != 0 {
+        return .Err("JBL1 encode received unknown header flags $flags")
+    }
+    let order: Vec<u64> = Vec.with_capacity(items.len())
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let it = items[i]
+        if it.ns_name.is_empty() {
+            return .Err("JBL1 encode item $i has empty namespace name")
+        }
+        if (it.entry_flags & ~ENTRY_FLAGS_KNOWN_MASK) != 0 {
+            return .Err("JBL1 encode item ${it.ns_name} has unknown entry flags ${it.entry_flags}")
+        }
+        if seen.contains(it.ns_name) {
+            return .Err("JBL1 encode duplicate namespace: ${it.ns_name}")
+        }
+        let _ = seen.insert(it.ns_name.clone())
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let na = items[a].ns_name
+        let nb = items[b].ns_name
+        if na < nb {
+            Ordering.Less
+        } else if na > nb {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    // Pass 1: exact index byte size (depends only on string lengths).
+    let index_len: u64 = 0
+    for idx in order {
+        let it = items[idx]
+        index_len += encoded_entry_size(it.ns_name, it.origin_path)
+    }
+    let index_offset: u64 = if items.is_empty() { 0u64 } else { BUNDLE_HEADER_SIZE }
+
+    // Pass 2: place all compiled JBC1 artifacts contiguously first, then
+    // reserved summary sections, then fallback source blobs at the tail so
+    // valid sealed hits never pull fallback-source pages into OS page cache.
+    let cursor: u64 = BUNDLE_HEADER_SIZE + index_len
+    let art_offsets: Vec<u64> = Vec.with_capacity(order.len())
+    let art_checksums: Vec<u64> = Vec.with_capacity(order.len())
+    for idx in order {
+        let ab = items[idx].artifact_bytes.view_of()
+        if ab.is_empty() {
+            art_offsets.push(0u64)
+            art_checksums.push(0u64)
+        } else {
+            art_offsets.push(cursor)
+            art_checksums.push(jolt.vm.image.fnv1a_64(ab))
+            cursor += ab.len()
+        }
+    }
+
+    let sum_offsets: Vec<u64> = Vec.with_capacity(order.len())
+    let sum_checksums: Vec<u64> = Vec.with_capacity(order.len())
+    for idx in order {
+        let sb = items[idx].summary_bytes.view_of()
+        if sb.is_empty() {
+            sum_offsets.push(0u64)
+            sum_checksums.push(0u64)
+        } else {
+            sum_offsets.push(cursor)
+            sum_checksums.push(jolt.vm.image.fnv1a_64(sb))
+            cursor += sb.len()
+        }
+    }
+
+    let fb_offsets: Vec<u64> = Vec.with_capacity(order.len())
+    let fb_lens: Vec<u64> = Vec.with_capacity(order.len())
+    let fb_checksums: Vec<u64> = Vec.with_capacity(order.len())
+    for idx in order {
+        match items[idx].fallback_source {
+            .Some(src) => {
+                let raw: [u8] = src
+                if raw.is_empty() {
+                    fb_offsets.push(0u64)
+                    fb_lens.push(0u64)
+                    fb_checksums.push(0u64)
+                } else {
+                    fb_offsets.push(cursor)
+                    fb_lens.push(raw.len())
+                    fb_checksums.push(jolt.vm.image.fnv1a_64(raw))
+                    cursor += raw.len()
+                }
+            }
+            .None => {
+                fb_offsets.push(0u64)
+                fb_lens.push(0u64)
+                fb_checksums.push(0u64)
+            }
+        }
+    }
+    let total_file_len = cursor
+
+    // Build index section bytes.
+    let index_buf = std.bytes.Bytes.with_capacity(index_len)
+    for k in 0..order.len() {
+        let it = items[order[k]]
+        let e = BundleEntry {
+            ns_name: it.ns_name.clone()
+            origin: it.origin
+            origin_path: it.origin_path.clone()
+            entry_flags: it.entry_flags
+            source_hash: it.source_hash
+            source_fingerprint: it.source_fingerprint
+            dep_macro_hash: it.dep_macro_hash
+            artifact_offset: art_offsets[k]
+            artifact_len: it.artifact_bytes.len()
+            artifact_checksum: art_checksums[k]
+            summary_offset: sum_offsets[k]
+            summary_len: it.summary_bytes.len()
+            summary_checksum: sum_checksums[k]
+            fallback_offset: fb_offsets[k]
+            fallback_len: fb_lens[k]
+            fallback_checksum: fb_checksums[k]
+        }
+        push_entry_record(mut index_buf, e)?
+    }
+    let index_slice = index_buf.view_of()
+    if index_slice.len() != index_len {
+        return .Err("JBL1 internal index length mismatch")
+    }
+    let index_checksum = if index_slice.is_empty() { 0u64 } else { jolt.vm.image.fnv1a_64(index_slice) }
+
+    // Assemble complete file.
+    let out = std.bytes.Bytes.with_capacity(total_file_len)
+    out.push_byte('J')
+    out.push_byte('B')
+    out.push_byte('L')
+    out.push_byte('1')
+    out.push_u32_le(BUNDLE_FORMAT_VERSION)
+    out.push_u32_le(jolt.comp.cache.CACHE_FORMAT_VERSION)
+    out.push_u32_le(jolt.vm.image.OPCODE_VERSION)
+    out.push_u32_le(jolt.vm.image.VALUE_LAYOUT_VERSION)
+    out.push_u32_le(jolt.vm.image.HEAP_SCHEMA_VERSION)
+    out.push_u32_le(jolt.vm.image.HOST_ABI_VERSION)
+    out.push_u32_le(flags)
+    out.push_u64_le(total_file_len)
+    out.push_u64_le(index_offset)
+    out.push_u64_le(index_len)
+    out.push_u64_le(index_checksum)
+    out.push_u64_le(order.len())
+    let hdr_chk = jolt.vm.image.fnv1a_64(out.view_of())
+    out.push_u64_le(hdr_chk)
+
+    out.push_bytes(index_slice)
+    for idx in order {
+        let ab = items[idx].artifact_bytes.view_of()
+        if !ab.is_empty() {
+            out.push_bytes(ab)
+        }
+    }
+    for idx in order {
+        let sb = items[idx].summary_bytes.view_of()
+        if !sb.is_empty() {
+            out.push_bytes(sb)
+        }
+    }
+    for idx in order {
+        if items[idx].fallback_source is .Some(src) {
+            let raw: [u8] = src
+            if !raw.is_empty() {
+                out.push_bytes(raw)
+            }
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn write_bundle(path: str, flags: u32, items: [BundleBuildItem]) -> Result<u64, str> needs { std.sys.Fs } {
+    let bytes = encode_bundle(flags, items)?
+    let parent = std.path.parent_in(std.path.host_flavor(), path) catch { NotFound { .. } => "." }
+    let dir = if parent.is_empty() { "." } else { parent }
+    jolt.comp.cache.write_artifact(dir, path, bytes.view_of())?
+    .Ok(bytes.len())
+}
+
+// ============================================================================
+// Embedded stdlib inventory (backed by generated embedded_stdlib.blood)
+// ============================================================================
+
+/// Returns `(ns_name, rel_path)` pairs for every embedded stdlib namespace
+/// present in `jolt.comp.embedded_stdlib`.
+pub fn embedded_stdlib_inventory() -> Vec<(str, str)> {
+    let raw = jolt.comp.embedded_stdlib.embedded_resource_paths()
+    let out: Vec<(str, str)> = Vec.with_capacity(raw.len())
+    for rel in raw {
+        if jolt.comp.deps.rel_path_to_ns_name(rel) is .Some(ns_name) {
+            if jolt.comp.embedded_stdlib.find_embedded_ns_path(ns_name) is .Some(found_rel) {
+                out.push((move ns_name, move found_rel))
+            }
+        }
+    }
+    move out
+}

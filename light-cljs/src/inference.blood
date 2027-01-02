@@ -455,21 +455,66 @@ pub struct Inference {
     typed_params_count: u64
 }
 
-priv fn reads_arguments(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
-    let pending: Vec<light_cljs.ir.ExprId> = [id]
-    let children_buf: Vec<light_cljs.ir.ExprId> = []
-    while pending.len() > 0 {
-        let cur = pending.pop() catch { std.NotFound { .. } => break }
-        if prog.exprs[cur.index].kind is .JsArguments {
-            return true
-        }
-        children_buf.clear()
-        light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut children_buf)
-        for ci in 0..children_buf.len() {
-            pending.push(children_buf[ci])
-        }
+// In a non-strict JS function, arguments[i] may alias the corresponding
+// parameter. A template can also expose that object to a later write.
+pub fn template_exposes_arguments(prog: light_cljs.ir.Program, tid: light_cljs.ir.JsTemplateDataId) -> bool {
+    for segment in prog.js_template_data(tid).segments.view_of() {
+        // Escaped identifiers and direct eval can hide the spelling.
+        if segment.contains("arguments") || segment.contains("\\u") || segment.contains("eval") { return true }
     }
     false
+}
+
+priv fn pin_argument_reads(
+    prog: light_cljs.ir.Program
+    method: light_cljs.ir.FnMethod
+    mut pending: Vec<light_cljs.ir.ExprId>
+    mut pins: Vec<u32>
+) {
+    pending.clear()
+    pending.push(method.body)
+    while !pending.is_empty() {
+        let cur = pending.pop() catch { std.NotFound { .. } => break }
+        let exposed = match prog.exprs[cur.index].kind {
+            .JsArguments => true
+            .JsTemplate(tid) => template_exposes_arguments(prog, tid)
+            .Fn(_) => continue
+            _ => false
+        }
+        if exposed {
+            for p in method.params.view_of() { pins.push(p.index.to_u32()) }
+            if method.rest is .Some(rest) { pins.push(rest.index.to_u32()) }
+            return
+        }
+        light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut pending)
+    }
+}
+
+priv fn argument_pins(
+    prog: light_cljs.ir.Program
+    start: u64
+    end: u64
+) -> Vec<u32> {
+    let pins: Vec<u32> = []
+    let pending: Vec<light_cljs.ir.ExprId> = []
+    for idx in start..end {
+        let methods: [light_cljs.ir.DispatchMethod] = match prog.exprs[idx].kind {
+            .Fn(fid) => {
+                for method in prog.fn_data(fid).methods.view_of() {
+                    pin_argument_reads(prog, method, mut pending, mut pins)
+                }
+                continue
+            }
+            .DefType(id) => prog.def_type_data(id).methods.view_of()
+            .Reify(id) => prog.reify_data(id).methods.view_of()
+            .ExtendType(id) => prog.extend_type_data(id).methods.view_of()
+            _ => continue
+        }
+        for method in methods {
+            pin_argument_reads(prog, method.method, mut pending, mut pins)
+        }
+    }
+    move pins
 }
 
 priv fn constant_truthy(kind: light_cljs.ir.ExprKind) -> bool {
@@ -544,9 +589,8 @@ priv fn build_ctx_and_state_with_slots(
                         }
                     }
                     .Fn(fid) => {
-                        let d = prog.fn_data(fid)
-                        let name = d.name
-                        let methods = d.methods
+                        let name = prog.fn_data(fid).name
+                        let methods = prog.fn_data(fid).methods.view_of()
                         if name is .Some(n) { bound_l.push(n.index.to_u32()) }
                         let any_async = for mi in 0..methods.len() {
                             if methods[mi].asynchronous { break true }
@@ -555,20 +599,21 @@ priv fn build_ctx_and_state_with_slots(
                         fn_l.push((idx.to_u32(), any_async, is_cl))
                     }
                     .SetGlobal { target, .. } => {
-                        if prog.exprs[target.index].kind is .Local(l) { pin_l.push(l.index.to_u32()) }
+                        if prog.exprs[light_cljs.program_facts.assignment_operand(prog, target).index].kind is .Local(l) { pin_l.push(l.index.to_u32()) }
                     }
                     .Binding { bindings: bindings_sp, .. } => {
                         let bindings = prog.expr_pair_slice(bindings_sp)
                         for bi in 0..bindings.len() {
-                            if prog.exprs[bindings[bi].first.index].kind is .Local(l) {
+                            if prog.exprs[light_cljs.program_facts.assignment_operand(prog, bindings[bi].first).index].kind is .Local(l) {
                                 pin_l.push(l.index.to_u32())
                             }
                         }
                     }
                     .JsTemplate(tid) => {
+                        if !saw_args && template_exposes_arguments(prog, tid) { saw_args = true }
                         let args = prog.expr_slice(prog.js_template_data(tid).args)
                         for ai in 0..args.len() {
-                            if prog.exprs[args[ai].index].kind is .Local(l) {
+                            if prog.exprs[light_cljs.program_facts.assignment_operand(prog, args[ai]).index].kind is .Local(l) {
                                 pin_l.push(l.index.to_u32())
                             }
                         }
@@ -620,9 +665,8 @@ priv fn build_ctx_and_state_with_slots(
                     }
                 }
                 .Fn(fid) => {
-                    let d = prog.fn_data(fid)
-                    let name = d.name
-                    let methods = d.methods
+                    let name = prog.fn_data(fid).name
+                    let methods = prog.fn_data(fid).methods.view_of()
                     if name is .Some(n) { bound[n.index] = true }
                     let slot = fn_returns.len().to_u32()
                     fn_slot[idx] = slot
@@ -635,20 +679,21 @@ priv fn build_ctx_and_state_with_slots(
                     }
                 }
                 .SetGlobal { target, .. } => {
-                    if prog.exprs[target.index].kind is .Local(l) { pinned[l.index] = true }
+                    if prog.exprs[light_cljs.program_facts.assignment_operand(prog, target).index].kind is .Local(l) { pinned[l.index] = true }
                 }
                 .Binding { bindings: bindings_sp, .. } => {
                     let bindings = prog.expr_pair_slice(bindings_sp)
                     for bi in 0..bindings.len() {
-                        if prog.exprs[bindings[bi].first.index].kind is .Local(l) {
+                        if prog.exprs[light_cljs.program_facts.assignment_operand(prog, bindings[bi].first).index].kind is .Local(l) {
                             pinned[l.index] = true
                         }
                     }
                 }
                 .JsTemplate(tid) => {
+                    if !has_js_arguments && template_exposes_arguments(prog, tid) { has_js_arguments = true }
                     let args = prog.expr_slice(prog.js_template_data(tid).args)
                     for ai in 0..args.len() {
-                        if prog.exprs[args[ai].index].kind is .Local(l) {
+                        if prog.exprs[light_cljs.program_facts.assignment_operand(prog, args[ai]).index].kind is .Local(l) {
                             pinned[l.index] = true
                         }
                     }
@@ -659,51 +704,16 @@ priv fn build_ctx_and_state_with_slots(
         }
     }
 
+    // One arguments reference anywhere in the program requires checking
+    // each enclosing function. Scan disjoint ranges and union their pins.
     if has_js_arguments {
-        for idx in 0..e_len {
-            match prog.exprs[idx].kind {
-                .Fn(fid) => {
-                    let methods = prog.fn_data(fid).methods
-                    for mi in 0..methods.len() {
-                        if reads_arguments(prog, methods[mi].body) {
-                            let ps = methods[mi].params
-                            for pi in 0..ps.len() { pinned[ps[pi].index] = true }
-                            if methods[mi].rest is .Some(r) { pinned[r.index] = true }
-                        }
-                    }
-                }
-                .DefType(dtid) => {
-                    let methods = prog.def_type_data(dtid).methods
-                    for mi in 0..methods.len() {
-                        if reads_arguments(prog, methods[mi].method.body) {
-                            let ps = methods[mi].method.params
-                            for pi in 0..ps.len() { pinned[ps[pi].index] = true }
-                            if methods[mi].method.rest is .Some(r) { pinned[r.index] = true }
-                        }
-                    }
-                }
-                .Reify(rid) => {
-                    let methods = prog.reify_data(rid).methods
-                    for mi in 0..methods.len() {
-                        if reads_arguments(prog, methods[mi].method.body) {
-                            let ps = methods[mi].method.params
-                            for pi in 0..ps.len() { pinned[ps[pi].index] = true }
-                            if methods[mi].method.rest is .Some(r) { pinned[r.index] = true }
-                        }
-                    }
-                }
-                .ExtendType(etid) => {
-                    let methods = prog.extend_type_data(etid).methods
-                    for mi in 0..methods.len() {
-                        if reads_arguments(prog, methods[mi].method.body) {
-                            let ps = methods[mi].method.params
-                            for pi in 0..ps.len() { pinned[ps[pi].index] = true }
-                            if methods[mi].method.rest is .Some(r) { pinned[r.index] = true }
-                        }
-                    }
-                }
-                _ => ()
-            }
+        let n = light_cljs.scheduler.slice_count(slots, e_len, 4096, slots.count * 4)
+        let step = (e_len + n - 1) / n
+        let parts = std.tasks.for_n_bounded((e_len + step - 1) / step, slots.count) { i =>
+            argument_pins(prog, i * step, std.num.min(e_len, (i + 1) * step))
+        }
+        for part in parts {
+            for idx in part.view_of() { pinned[idx.to_u64()] = true }
         }
     }
 
@@ -715,7 +725,7 @@ priv fn build_ctx_and_state_with_slots(
     let parameters: Vec<light_cljs.ir.LocalId> = []
     for fi in 0..closed_fns.len() {
         if prog.exprs[closed_fns[fi].index].kind is .Fn(fid) {
-            let methods = prog.fn_data(fid).methods
+            let methods = prog.fn_data(fid).methods.view_of()
             for mi in 0..methods.len() {
                 let ps = methods[mi].params
                 for pi in 0..ps.len() {
@@ -1643,7 +1653,7 @@ priv fn pass_to_fn(
     arguments: [light_cljs.inference_types.LatticeValue]
 ) {
     let .Fn(fid) = prog.exprs[function.index].kind else { return }
-    let methods = prog.fn_data(fid).methods
+    let methods = prog.fn_data(fid).methods.view_of()
     if method_idx >= methods.len() { return }
     let m = methods[method_idx]
     for i in 0..m.params.len() {
@@ -1705,7 +1715,7 @@ priv fn pass_callback(
     function: light_cljs.ir.ExprId
 ) {
     let .Fn(fid) = prog.exprs[function.index].kind else { return }
-    let methods = prog.fn_data(fid).methods
+    let methods = prog.fn_data(fid).methods.view_of()
     let n = arguments.len()
     let program_types = light_cljs.core_operations.RECORD.union(light_cljs.core_operations.OBJECT)
     let op = ops[core.table_row()]
@@ -2411,9 +2421,8 @@ priv fn walk_expr(
             walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, body)
         }
         .Fn(fid) => {
-            let d = prog.fn_data(fid)
-            let name = d.name
-            let methods = d.methods
+            let name = prog.fn_data(fid).name
+            let methods = prog.fn_data(fid).methods.view_of()
             let func_v = light_cljs.inference_types.LatticeValue.known_function(id)
             if !is_final {
                 if name is .Some(n) {
@@ -2853,8 +2862,9 @@ priv fn solve_once_seeded_with_slots(
     let r1_local_read_stamp: Vec<u32> = []
 
     if slots.count > 1 && e_len >= 32768 && form_count >= 128 {
-        let num_s = light_cljs.scheduler.slice_count(slots, form_count, 32, slots.count)
-        let chunk = (form_count + num_s - 1) / num_s
+        // The first pass does not know each form's weight yet. Give busy
+        // ranges more than one chance to share work with shorter ones.
+        let chunk = std.num.max(32u64, (form_count + slots.count * 4 - 1) / (slots.count * 4))
         let actual = (form_count + chunk - 1) / chunk
         let r1_outs = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
             let lo = sidx * chunk
@@ -3180,14 +3190,20 @@ priv fn solve_once_seeded_with_slots(
         return (false, light_cljs.inference_types.ROUND_LIMIT, move vals, move locs, move ctx.pinned, move env.uses, move ctx.parameters)
     }
 
-    let values = std.Vec.filled(e_len, light_cljs.inference_types.compact_unvisited())
     let total_nodes: u64 = 0
     for pos in 0..form_count {
         total_nodes += meta.form_nodes[pos].to_u64()
     }
     if slots.count > 1 && total_nodes >= PARALLEL_FINAL_MIN_NODES && slots.count <= form_count / 2 {
-        let slice_ranges = partition_node_ranges(meta.form_nodes, 0, form_count, total_nodes, slots.count)
-        let slice_vals = std.tasks.for_n_bounded(slice_ranges.len(), slots.count) { sidx =>
+        let slice_ranges = partition_node_ranges(meta.form_nodes, 0, form_count, total_nodes, slots.count * 2)
+        // Initializing the output touches every page. Overlap that with
+        // solving disjoint ranges, then merge their facts in form order.
+        let results = std.tasks.for_n_bounded(slice_ranges.len() + 1, slots.count) { task =>
+            if task == 0 {
+                let empty: Vec<(u32, light_cljs.inference_types.CompactInferred)> = []
+                (move empty, std.Vec.filled(e_len, light_cljs.inference_types.compact_unvisited()))
+            } else {
+            let sidx = task - 1
             let sr = slice_ranges[sidx]
             let dummy_state = SolverState.empty()
             let s_env = SolverEnv {
@@ -3235,25 +3251,28 @@ priv fn solve_once_seeded_with_slots(
                 s_env.position = pos
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut dummy_state, state, empty_subs, empty_meta, mut s_env, ctx.forms[pos])
             }
-            move s_env.value_pairs
+            let empty: Vec<light_cljs.inference_types.CompactInferred> = []
+            (move s_env.value_pairs, move empty)
+            }
         }
-        for sidx in 0..slice_vals.len() {
-            let pairs = slice_vals[sidx]
+        let values = std.mem.replace(mut results[0].1, [])
+        for sidx in 1..results.len() {
+            let pairs = results[sidx].0.view_of()
             for pi in 0..pairs.len() {
                 let (idx_u, cv) = pairs[pi]
                 record_value(mut values, light_cljs.ir.ExprId { index: idx_u.to_u64() }, cv)
             }
         }
-        if slice_vals.len() >= 4 {
-            let sd_chunk = light_cljs.scheduler.uniform_chunk_size(slots, slice_vals.len(), 1)
-            std.tasks.par_for_chunks_mut(mut slice_vals.items.slice_mut(0, slice_vals.len()), sd_chunk) { _, mut ch =>
-                for elem in mut ch { elem = [] }
+        if results.len() >= 4 {
+            let sd_chunk = light_cljs.scheduler.uniform_chunk_size(slots, results.len(), 1)
+            std.tasks.par_for_chunks_mut(mut results.items.slice_mut(0, results.len()), sd_chunk) { _, mut ch =>
+                for elem in mut ch { elem.0 = [] }
             }
         }
         env.values = move values
     } else {
         env.phase = .FinalDirect
-        env.values = move values
+        env.values = std.Vec.filled(e_len, light_cljs.inference_types.compact_unvisited())
         for pos in 0..form_count {
             env.position = pos
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut empty_ro, state, empty_subs, empty_meta, mut env, ctx.forms[pos])
@@ -3478,7 +3497,7 @@ pub fn Inference.uses(inf: Inference, local: light_cljs.ir.LocalId) -> u64 {
 pub fn Inference.returns(inf: Inference, prog: light_cljs.ir.Program, function: light_cljs.ir.ExprId) -> light_cljs.inference_types.Inferred {
     match prog.exprs[function.index].kind {
         .Fn(fid) => {
-            let methods = prog.fn_data(fid).methods
+            let methods = prog.fn_data(fid).methods.view_of()
             let acc = light_cljs.inference_types.compact_never()
             for mi in 0..methods.len() {
                 let m = methods[mi]
@@ -3510,8 +3529,40 @@ pub fn Inference.callee(inf: Inference, prog: light_cljs.ir.Program, call_id: li
 }
 
 pub fn Inference.facts(inf: Inference) -> view light_cljs.program_facts.ProgramFacts { inf.facts_data }
+pub fn Inference.into_facts(move inf: Inference) -> light_cljs.program_facts.ProgramFacts { inf.facts_data }
+pub fn Inference.extend_exprs(mut inf: Inference, expr_count: u64) {
+    inf.facts_data.extend_exprs(expr_count)
+}
 pub fn Inference.rounds(inf: Inference) -> u64 { inf.rounds_count }
 pub fn Inference.typed_parameters(inf: Inference) -> u64 { inf.typed_params_count }
+
+pub fn Inference.refine_expr_type(mut inf: Inference, id: light_cljs.ir.ExprId, ty: light_cljs.core_operations.Type) {
+    if id.index >= inf.values.len() || ty.is_never() { return }
+    let prev = inf.values[id.index].ty
+    let next = prev.intersection(ty)
+    if !next.is_never() && next != prev {
+        inf.values[id.index].ty = next
+        if next.intersection(light_cljs.inference_types.known_classes_tag(inf.values[id.index].known_tag)).is_never() {
+            inf.values[id.index].known_tag = light_cljs.inference_types.KNOWN_UNKNOWN
+            inf.values[id.index].known_id = 0
+        }
+        if next.intersection(light_cljs.inference_types.sequential_type()).is_never() {
+            inf.values[id.index].elem_ty = light_cljs.core_operations.NEVER
+            inf.values[id.index].elem_tag = light_cljs.inference_types.KNOWN_UNKNOWN
+            inf.values[id.index].elem_id = 0
+        }
+    }
+}
+
+pub fn Inference.refine_expr_vector(mut inf: Inference, id: light_cljs.ir.ExprId) {
+    if id.index >= inf.values.len() { return }
+    if inf.values[id.index].ty == light_cljs.core_operations.VECTOR
+        && inf.values[id.index].known_tag == light_cljs.inference_types.KNOWN_UNKNOWN
+    {
+        inf.values[id.index].known_tag = light_cljs.inference_types.KNOWN_VECTOR
+        inf.values[id.index].known_id = 0
+    }
+}
 
 test "inference narrows and tracks closed fn parameter types" {
     let src = "(let [f (fn [x] (+ x 1))] (f 2))"

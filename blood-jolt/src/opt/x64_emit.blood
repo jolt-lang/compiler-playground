@@ -1,0 +1,2573 @@
+namespace jolt.opt.x64_emit
+
+// System V AMD64 (x86-64) machine-code emitter for Blood Jolt's optimizing compiler.
+//
+// Consumes `jolt.opt.regalloc.AllocatedLir` (over `jolt.opt.lir.LirGraph` with
+// `target_arch == .X86_64`) and produces position-independent x86-64 machine code
+// (requiring SSE4.1 / x86-64-v2 for `roundsd`) with:
+//   - Outer adapter entry `fn(rdi = ctx_ptr: u64) -> rax: i64` at `outer_entry_off`
+//   - Directly `call`-able internal entry at `internal_entry_off`
+//   - Cold out-of-line exit stubs spilling resolved snapshot recovery values
+//   - Per-callsite bounded nested-recovery unwind stubs (#A4)
+//   - Concise human-readable disassembly summary in `asm_text`
+//
+// ABI invariants (SysV AMD64 private internal ABI):
+//   - `rsp` is 16-byte aligned immediately before EVERY `call` instruction.
+//   - `rbx` = OptCtx*, `r12` = remaining step budget, `r13` = remaining native depth.
+//   - `r10` = emission & parallel-copy scratch0 (never allocated).
+//   - `r11` = emission scratch1 & internal completion status (0 = EXIT_OK, nonzero = EXIT_*);
+//             tested immediately after every internal `call` before any scratch use,
+//             and reloaded from `[rbx + CTX_EXIT_STATUS]` in exit/unwind stubs before `ret`.
+//   - `xmm15` = FP emission & parallel-copy scratch (never allocated).
+//   - Callee-saved allocatable GP: `r14`, `r15` (saved/restored in internal frame).
+//   - Callee-saved FP: NONE (SysV AMD64 has zero callee-saved XMM registers).
+//   - Internal GP args: `rdi, rsi, rdx, rcx, r8, r9` (ret `rax`); FP args: `xmm0..xmm7` (ret `xmm0`).
+//   - Spill slots live at `[rsp + slot * 8]`.
+
+@derive(Copy, Eq, Show)
+priv struct FrameLayout {
+    spill_count: u32
+    gp_save_off: u64
+    saved_descs_off: u64
+    has_saved_descs: bool
+    frame_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingMove {
+    class: jolt.opt.lir.RegClass
+    src: jolt.opt.regalloc.PhysLoc
+    dst: jolt.opt.regalloc.PhysLoc
+}
+
+@derive(Copy, Eq, Show)
+priv struct DivExitPair {
+    exit_id: u32
+    overflow_label: u64
+    div_zero_label: u64
+}
+
+priv fn align_up_16(n: u64) -> u64 {
+    let rem = n & 15u64
+    if rem == 0u64 { n } else { n + (16u64 - rem) }
+}
+
+priv fn collect_saved_gp(mask: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let m = mask & jolt.opt.abi.CALLEE_SAVED_GP_MASK_X64
+    if ((m >> 14u32) & 1u32) != 0u32 {
+        out.push(jolt.jit.x64_asm.R14)
+    }
+    if ((m >> 15u32) & 1u32) != 0u32 {
+        out.push(jolt.jit.x64_asm.R15)
+    }
+    out
+}
+
+priv fn compute_frame(spill_count: u32, saved_gp: [u8], has_saved_descs: bool) -> FrameLayout {
+    let gp_save_off = spill_count.to_u64() * 8u64
+    let saved_descs_off = gp_save_off + saved_gp.len() * 8u64
+    let raw_bytes = saved_descs_off + (if has_saved_descs { 8u64 } else { 0u64 })
+    let frame_bytes = align_up_16(raw_bytes)
+    FrameLayout { spill_count, gp_save_off, saved_descs_off, has_saved_descs, frame_bytes }
+}
+
+priv fn spill_byte_off(slot: u32) -> i32 {
+    (slot.to_u64() * 8u64).to_i32()
+}
+
+priv fn phys_eq(a: jolt.opt.regalloc.PhysLoc, b: jolt.opt.regalloc.PhysLoc) -> bool {
+    match a {
+        .Unassigned => b is .Unassigned
+        .Reg(ra) => match b {
+            .Reg(rb) => ra == rb
+            _ => false
+        }
+        .Spill(sa) => match b {
+            .Spill(sb) => sa == sb
+            _ => false
+        }
+    }
+}
+
+priv fn phys_name(abi: jolt.opt.abi.TargetAbi, class: jolt.opt.lir.RegClass, loc: jolt.opt.regalloc.PhysLoc) -> str {
+    match loc {
+        .Unassigned => "_"
+        .Reg(r) => if class is .Gp { abi.gp_reg_name(r) } else { abi.fp_reg_name(r) }
+        .Spill(s) => "[rsp+${s * 8u32}]"
+    }
+}
+
+priv fn map_int_cond(c: u32) -> Result<u8, str> {
+    match c {
+        0u32 => .Ok(jolt.jit.x64_asm.CC_E)
+        1u32 => .Ok(jolt.jit.x64_asm.CC_NE)
+        2u32 => .Ok(jolt.jit.x64_asm.CC_L)
+        3u32 => .Ok(jolt.jit.x64_asm.CC_LE)
+        4u32 => .Ok(jolt.jit.x64_asm.CC_G)
+        5u32 => .Ok(jolt.jit.x64_asm.CC_GE)
+        _ => .Err("x64_emit: invalid integer cond code $c")
+    }
+}
+
+priv fn is_terminator(op: jolt.opt.lir.LirOp) -> bool {
+    match op {
+        .Jump | .BranchCond | .BranchI64Cmp | .BranchF64Cmp | .BranchZero | .BranchJValFalsy | .BranchJValNil | .Return | .ExitStub => true
+        _ => false
+    }
+}
+
+priv fn inst_op(
+    lir: jolt.opt.lir.LirGraph,
+    inst: jolt.opt.lir.MachineInst,
+    k: u16
+) -> Result<jolt.opt.lir.Operand, str> {
+    if k >= inst.op_count {
+        return .Err("x64_emit: operand index $k out of bounds")
+    }
+    let idx = inst.op_start.to_u64() + k.to_u64()
+    if idx >= lir.operands.len() {
+        return .Err("x64_emit: lir.operands index $idx out of bounds")
+    }
+    .Ok(lir.operands[idx])
+}
+
+priv fn inst_loc(
+    alloc: jolt.opt.regalloc.AllocatedLir,
+    inst: jolt.opt.lir.MachineInst,
+    k: u16
+) -> Result<jolt.opt.regalloc.PhysLoc, str> {
+    if k >= inst.op_count {
+        return .Err("x64_emit: operand loc index $k out of bounds")
+    }
+    let idx = inst.op_start.to_u64() + k.to_u64()
+    if idx >= alloc.op_locs.len() {
+        return .Err("x64_emit: alloc.op_locs index $idx out of bounds")
+    }
+    .Ok(alloc.op_locs[idx])
+}
+
+priv fn inst_rep(
+    lir: jolt.opt.lir.LirGraph,
+    inst: jolt.opt.lir.MachineInst,
+    k: u16
+) -> Result<jolt.opt.ir.Rep, str> {
+    let op = inst_op(lir, inst, k)?
+    let vi = op.vreg.to_u64()
+    if vi >= lir.vreg_rep.len() {
+        return .Err("x64_emit: vreg_rep index $vi out of bounds")
+    }
+    .Ok(lir.vreg_rep[vi])
+}
+
+// ---------------------------------------------------------------------------
+// Low-level stack, spill, constant, and context memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn load_spill_gp(mut a: jolt.jit.x64_asm.AsmBuf, dst: u8, slot: u32) {
+    a.load_r_mem(dst, jolt.jit.x64_asm.RSP, spill_byte_off(slot))
+}
+
+priv fn store_spill_gp(mut a: jolt.jit.x64_asm.AsmBuf, src: u8, slot: u32) {
+    a.store_mem_r(jolt.jit.x64_asm.RSP, spill_byte_off(slot), src)
+}
+
+priv fn load_spill_fp(mut a: jolt.jit.x64_asm.AsmBuf, dst: u8, slot: u32) {
+    a.movsd_xmm_mem(dst, jolt.jit.x64_asm.RSP, spill_byte_off(slot))
+}
+
+priv fn store_spill_fp(mut a: jolt.jit.x64_asm.AsmBuf, src: u8, slot: u32) {
+    a.movsd_mem_xmm(jolt.jit.x64_asm.RSP, spill_byte_off(slot), src)
+}
+
+priv fn emit_mov_imm64_compact(mut a: jolt.jit.x64_asm.AsmBuf, dst: u8, imm: u64) {
+    if imm == 0u64 {
+        a.xor_rr(dst, dst)
+    } else if imm <= 0xFFFF_FFFFu64 {
+        a.mov_ri32(dst, imm.to_u32())
+    } else {
+        a.mov_ri64(dst, imm)
+    }
+}
+
+priv fn load_ctx_table_entry(mut a: jolt.jit.x64_asm.AsmBuf, dst: u8, ctx_slot: u64, byte_off: u64) -> Result<(), str> {
+    if byte_off > 0x7FFF_FFFFu64 {
+        return .Err("x64_emit: context table offset $byte_off exceeds disp32")
+    }
+    a.load_r_mem(dst, jolt.opt.abi.REG_CTX_X64, jolt.opt.abi.ctx_off(ctx_slot).to_i32())
+    a.load_r_mem(dst, dst, byte_off.to_i32())
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Sequential & cycle-safe parallel-copy move emission
+// ---------------------------------------------------------------------------
+
+priv fn emit_single_move(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    class: jolt.opt.lir.RegClass,
+    src: jolt.opt.regalloc.PhysLoc,
+    dst: jolt.opt.regalloc.PhysLoc
+) -> Result<(), str> {
+    if phys_eq(src, dst) {
+        return .Ok(())
+    }
+    match class {
+        .Gp => match src {
+            .Reg(sr) => match dst {
+                .Reg(dr) => a.mov_rr(dr, sr)
+                .Spill(ds) => store_spill_gp(mut a, sr, ds)
+                .Unassigned => return .Err("x64_emit: unassigned GP move dst")
+            }
+            .Spill(ss) => match dst {
+                .Reg(dr) => load_spill_gp(mut a, dr, ss)
+                .Spill(ds) => {
+                    load_spill_gp(mut a, jolt.opt.abi.REG_SCRATCH0_X64, ss)
+                    store_spill_gp(mut a, jolt.opt.abi.REG_SCRATCH0_X64, ds)
+                }
+                .Unassigned => return .Err("x64_emit: unassigned GP move dst")
+            }
+            .Unassigned => return .Err("x64_emit: unassigned GP move src")
+        }
+        .Fp => match src {
+            .Reg(sr) => match dst {
+                .Reg(dr) => a.movsd_rr(dr, sr)
+                .Spill(ds) => store_spill_fp(mut a, sr, ds)
+                .Unassigned => return .Err("x64_emit: unassigned FP move dst")
+            }
+            .Spill(ss) => match dst {
+                .Reg(dr) => load_spill_fp(mut a, dr, ss)
+                .Spill(ds) => {
+                    load_spill_gp(mut a, jolt.opt.abi.REG_SCRATCH0_X64, ss)
+                    store_spill_gp(mut a, jolt.opt.abi.REG_SCRATCH0_X64, ds)
+                }
+                .Unassigned => return .Err("x64_emit: unassigned FP move dst")
+            }
+            .Unassigned => return .Err("x64_emit: unassigned FP move src")
+        }
+    }
+    .Ok(())
+}
+
+priv fn emit_sequential_moves(mut a: jolt.jit.x64_asm.AsmBuf, moves: [PendingMove]) -> Result<(), str> {
+    for i in 0..moves.len() {
+        let m = moves[i]
+        emit_single_move(mut a, m.class, m.src, m.dst)?
+    }
+    .Ok(())
+}
+
+priv fn collect_edge_moves(alloc: jolt.opt.regalloc.AllocatedLir, from_blk: u32, to_blk: u32) -> Vec<PendingMove> {
+    let out: Vec<PendingMove> = []
+    for i in 0..alloc.edge_copies.len() {
+        let ec = alloc.edge_copies[i]
+        if ec.from_blk == from_blk && ec.to_blk == to_blk && !phys_eq(ec.src, ec.dst) {
+            out.push(PendingMove { class: ec.class, src: ec.src, dst: ec.dst })
+        }
+    }
+    out
+}
+
+priv fn collect_slice_moves(
+    moves: [jolt.opt.regalloc.EdgeCopy],
+    starts: [u32],
+    counts: [u16],
+    inst_idx: u64
+) -> Vec<PendingMove> {
+    let out: Vec<PendingMove> = []
+    if inst_idx >= starts.len() || inst_idx >= counts.len() {
+        return out
+    }
+    let start = starts[inst_idx].to_u64()
+    let count = counts[inst_idx].to_u64()
+    for k in 0..count {
+        let idx = start + k
+        if idx >= moves.len() { break }
+        let m = moves[idx]
+        if !phys_eq(m.src, m.dst) {
+            out.push(PendingMove { class: m.class, src: m.src, dst: m.dst })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Operand materialization & two-address helpers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_gp_in(mut a: jolt.jit.x64_asm.AsmBuf, loc: jolt.opt.regalloc.PhysLoc, scratch: u8) -> Result<u8, str> {
+    match loc {
+        .Reg(r) => .Ok(r)
+        .Spill(s) => {
+            load_spill_gp(mut a, scratch, s)
+            .Ok(scratch)
+        }
+        .Unassigned => .Err("x64_emit: unassigned GP operand")
+    }
+}
+
+priv fn ensure_fp_in(mut a: jolt.jit.x64_asm.AsmBuf, loc: jolt.opt.regalloc.PhysLoc, scratch: u8) -> Result<u8, str> {
+    match loc {
+        .Reg(d) => .Ok(d)
+        .Spill(s) => {
+            load_spill_fp(mut a, scratch, s)
+            .Ok(scratch)
+        }
+        .Unassigned => .Err("x64_emit: unassigned FP operand")
+    }
+}
+
+priv fn gp_dst_reg(loc: jolt.opt.regalloc.PhysLoc, fallback: u8) -> Result<u8, str> {
+    match loc {
+        .Reg(r) => .Ok(r)
+        .Spill(_) => .Ok(fallback)
+        .Unassigned => .Err("x64_emit: unassigned GP dst")
+    }
+}
+
+priv fn fp_dst_reg(loc: jolt.opt.regalloc.PhysLoc, fallback: u8) -> Result<u8, str> {
+    match loc {
+        .Reg(d) => .Ok(d)
+        .Spill(_) => .Ok(fallback)
+        .Unassigned => .Err("x64_emit: unassigned FP dst")
+    }
+}
+
+priv fn commit_gp_dst(mut a: jolt.jit.x64_asm.AsmBuf, loc: jolt.opt.regalloc.PhysLoc, reg: u8) {
+    if loc is .Spill(s) {
+        store_spill_gp(mut a, reg, s)
+    }
+}
+
+priv fn commit_fp_dst(mut a: jolt.jit.x64_asm.AsmBuf, loc: jolt.opt.regalloc.PhysLoc, dreg: u8) {
+    if loc is .Spill(s) {
+        store_spill_fp(mut a, dreg, s)
+    }
+}
+
+priv fn load_fp_binary_regs(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    dst: jolt.opt.regalloc.PhysLoc,
+    loc_a: jolt.opt.regalloc.PhysLoc,
+    loc_b: jolt.opt.regalloc.PhysLoc,
+    non_commutative: bool
+) -> Result<(u8, u8, u8), str> {
+    let d_scratch = jolt.opt.abi.REG_FP_SCRATCH_X64
+    if non_commutative && (dst is .Spill(_)) && (loc_b is .Spill(_)) {
+        return .Err("x64_emit: non-commutative FP op with spilled dst and rhs requires register operands")
+    }
+    match loc_a {
+        .Reg(ra) => match loc_b {
+            .Reg(rb) => .Ok((fp_dst_reg(dst, d_scratch)?, ra, rb))
+            .Spill(sb) => {
+                load_spill_fp(mut a, d_scratch, sb)
+                .Ok((fp_dst_reg(dst, d_scratch)?, ra, d_scratch))
+            }
+            .Unassigned => .Err("x64_emit: unassigned FP operand rhs")
+        }
+        .Spill(sa) => match loc_b {
+            .Reg(rb) => {
+                load_spill_fp(mut a, d_scratch, sa)
+                .Ok((fp_dst_reg(dst, d_scratch)?, d_scratch, rb))
+            }
+            .Spill(sb) => match dst {
+                .Reg(rd) => {
+                    load_spill_fp(mut a, rd, sa)
+                    load_spill_fp(mut a, d_scratch, sb)
+                    .Ok((rd, rd, d_scratch))
+                }
+                _ => .Err("x64_emit: dual-spilled FP binary op requires register dst")
+            }
+            .Unassigned => .Err("x64_emit: unassigned FP operand rhs")
+        }
+        .Unassigned => .Err("x64_emit: unassigned FP operand lhs")
+    }
+}
+
+priv fn emit_gp_binary_comm(mut a: jolt.jit.x64_asm.AsmBuf, rd: u8, ra: u8, rb: u8, kind: u8) {
+    // kind: 0 = add, 1 = imul, 2 = and, 3 = or, 4 = xor
+    let src: u8 = if rd == ra {
+        rb
+    } else if rd == rb {
+        ra
+    } else {
+        a.mov_rr(rd, ra)
+        rb
+    }
+    if kind == 0u8 {
+        a.add_rr(rd, src)
+    } else if kind == 1u8 {
+        a.imul_rr(rd, src)
+    } else if kind == 2u8 {
+        a.and_rr(rd, src)
+    } else if kind == 3u8 {
+        a.or_rr(rd, src)
+    } else {
+        a.xor_rr(rd, src)
+    }
+}
+
+priv fn emit_fp_binary(mut a: jolt.jit.x64_asm.AsmBuf, dd: u8, da: u8, db: u8, kind: u8) {
+    // kind: 0=addsd, 1=subsd, 2=mulsd, 3=divsd, 4=addss, 5=subss, 6=mulss, 7=divss
+    let is_f32 = kind >= 4u8
+    let is_comm = kind == 0u8 || kind == 2u8 || kind == 4u8 || kind == 6u8
+    let target: u8 = dd
+    let rhs: u8 = db
+    let copy_back = false
+    if dd == da {
+        target = dd
+        rhs = db
+    } else if is_comm && dd == db {
+        target = dd
+        rhs = da
+    } else if dd != db {
+        if is_f32 { a.movss_rr(dd, da) } else { a.movsd_rr(dd, da) }
+        target = dd
+        rhs = db
+    } else {
+        // Non-commutative with dd == db && dd != da: compute into xmm15 first so db is untouched.
+        let sc = jolt.opt.abi.REG_FP_SCRATCH_X64
+        assert db != sc
+        if da != sc {
+            if is_f32 { a.movss_rr(sc, da) } else { a.movsd_rr(sc, da) }
+        }
+        target = sc
+        rhs = db
+        copy_back = true
+    }
+    match kind {
+        0u8 => a.addsd(target, rhs)
+        1u8 => a.subsd(target, rhs)
+        2u8 => a.mulsd(target, rhs)
+        3u8 => a.divsd(target, rhs)
+        4u8 => a.addss(target, rhs)
+        5u8 => a.subss(target, rhs)
+        6u8 => a.mulss(target, rhs)
+        _ => a.divss(target, rhs)
+    }
+    if copy_back {
+        if is_f32 { a.movss_rr(dd, target) } else { a.movsd_rr(dd, target) }
+    }
+}
+
+priv fn resolve_store_gp_triple(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    loc_base: jolt.opt.regalloc.PhysLoc,
+    loc_idx: jolt.opt.regalloc.PhysLoc,
+    loc_val: jolt.opt.regalloc.PhysLoc
+) -> Result<(u8, u8, u8), str> {
+    let spilled = 0u32
+    if loc_base is .Spill(_) { spilled += 1u32 }
+    if loc_idx is .Spill(_) { spilled += 1u32 }
+    if loc_val is .Spill(_) { spilled += 1u32 }
+    if spilled > 2u32 {
+        return .Err("x64_emit: store op has 3 spilled GP operands")
+    }
+    let next_s = 0u32
+    let base = match loc_base {
+        .Reg(r) => r
+        .Spill(s) => {
+            load_spill_gp(mut a, jolt.opt.abi.REG_SCRATCH0_X64, s)
+            next_s += 1u32
+            jolt.opt.abi.REG_SCRATCH0_X64
+        }
+        .Unassigned => return .Err("x64_emit: unassigned store base")
+    }
+    let idx = match loc_idx {
+        .Reg(r) => r
+        .Spill(s) => {
+            let sr = if next_s == 0u32 { jolt.opt.abi.REG_SCRATCH0_X64 } else { jolt.opt.abi.REG_SCRATCH1_X64 }
+            load_spill_gp(mut a, sr, s)
+            next_s += 1u32
+            sr
+        }
+        .Unassigned => return .Err("x64_emit: unassigned store idx")
+    }
+    let val = match loc_val {
+        .Reg(r) => r
+        .Spill(s) => {
+            let sr = if next_s == 0u32 { jolt.opt.abi.REG_SCRATCH0_X64 } else { jolt.opt.abi.REG_SCRATCH1_X64 }
+            load_spill_gp(mut a, sr, s)
+            sr
+        }
+        .Unassigned => return .Err("x64_emit: unassigned store val")
+    }
+    .Ok((base, idx, val))
+}
+
+// ---------------------------------------------------------------------------
+// Prologues, epilogues, exit spills, div trampolines, and branches
+// ---------------------------------------------------------------------------
+
+priv fn emit_internal_epilogue(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    layout: FrameLayout,
+    saved_gp: [u8],
+    restore_descs: bool
+) {
+    if restore_descs && layout.has_saved_descs {
+        a.load_r_mem(jolt.opt.abi.REG_SCRATCH0_X64, jolt.jit.x64_asm.RSP, layout.saved_descs_off.to_i32())
+        a.store_mem_r(jolt.opt.abi.REG_CTX_X64, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR).to_i32(), jolt.opt.abi.REG_SCRATCH0_X64)
+    }
+    for i in 0..saved_gp.len() {
+        a.load_r_mem(saved_gp[i], jolt.jit.x64_asm.RSP, (layout.gp_save_off + i * 8u64).to_i32())
+    }
+    if layout.frame_bytes > 0u64 {
+        a.add_rsp_imm(layout.frame_bytes.to_i32())
+    }
+    a.pop_r(jolt.jit.x64_asm.RBP)
+    a.ret()
+}
+
+priv fn intern_const_pool_word(mut pool: Vec<u64>, word: u64) -> u32 {
+    for i in 0u64..pool.len() {
+        if pool[i] == word {
+            return i.to_u32()
+        }
+    }
+    let idx = pool.len().to_u32()
+    pool.push(word)
+    idx
+}
+
+priv fn emit_spill_exit_recs(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    alloc: jolt.opt.regalloc.AllocatedLir,
+    ex: jolt.opt.lir.LirExit,
+    dst_ptr_reg: u8
+) -> Result<(), str> {
+    let r10 = jolt.opt.abi.REG_SCRATCH0_X64
+    assert dst_ptr_reg != r10
+    for k in 0..ex.rec_count.to_u64() {
+        let rec_idx = ex.rec_start.to_u64() + k
+        if rec_idx >= alloc.exit_recs_resolved.len() {
+            return .Err("x64_emit: exit_recs_resolved index out of range")
+        }
+        let rec = alloc.exit_recs_resolved[rec_idx]
+        let slot_off_u64 = k * 8u64
+        if slot_off_u64 > 0x7FFF_FFFFu64 {
+            return .Err("x64_emit: exit buffer offset overflow")
+        }
+        let slot_off = slot_off_u64.to_i32()
+        match rec.loc {
+            .Reg(r) => {
+                if rec.rep is .F32 {
+                    a.movd_r32_xmm(r10, r)
+                    a.store_mem_r(dst_ptr_reg, slot_off, r10)
+                } else if rec.rep.is_fp() {
+                    a.movsd_mem_xmm(dst_ptr_reg, slot_off, r)
+                } else {
+                    a.store_mem_r(dst_ptr_reg, slot_off, r)
+                }
+            }
+            .Spill(s) => {
+                let s_off = spill_byte_off(s)
+                if rec.rep is .F32 {
+                    a.load_r_mem32(r10, jolt.jit.x64_asm.RSP, s_off)
+                } else {
+                    a.load_r_mem(r10, jolt.jit.x64_asm.RSP, s_off)
+                }
+                a.store_mem_r(dst_ptr_reg, slot_off, r10)
+            }
+            .Unassigned => {
+                if rec.kind is .ConstWord {
+                    // Never bake process-local JVal IDs into SEC_CODE; runtime recovery reads
+                    // rebound `.ConstWord` values from `CompiledUnit.exit_recs`.
+                    let bits = if (rec.rep is .JVal) && jolt.opt.arm64_emit.is_process_local_jval(rec.const_bits) {
+                        0u64
+                    } else {
+                        rec.const_bits
+                    }
+                    emit_mov_imm64_compact(mut a, r10, bits)
+                    a.store_mem_r(dst_ptr_reg, slot_off, r10)
+                } else if rec.kind is .VirtualClosure {
+                    if (rec.const_bits >> 32u64) == 0u64 {
+                        return .Err("x64_emit: VirtualClosure exit rec missing identity_key")
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn emit_outer_entry(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    abi: jolt.opt.abi.TargetAbi,
+    alloc: jolt.opt.regalloc.AllocatedLir,
+    internal_entry_label: u64
+) -> Result<(), str> {
+    let r10 = jolt.opt.abi.REG_SCRATCH0_X64
+    let r11 = jolt.opt.abi.REG_STATUS_X64
+    let rbx = jolt.opt.abi.REG_CTX_X64
+    let r12 = jolt.opt.abi.REG_BUDGET_X64
+    let r13 = jolt.opt.abi.REG_DEPTH_X64
+
+    // Entry rsp % 16 == 8. Push 6 callee-saved GP regs (48B) + sub rsp, 8 (56B total)
+    // so rsp % 16 == 0 immediately before `call internal_entry_label`.
+    a.push_r(jolt.jit.x64_asm.RBP)
+    a.mov_rr(jolt.jit.x64_asm.RBP, jolt.jit.x64_asm.RSP)
+    a.push_r(jolt.jit.x64_asm.RBX)
+    a.push_r(jolt.jit.x64_asm.R12)
+    a.push_r(jolt.jit.x64_asm.R13)
+    a.push_r(jolt.jit.x64_asm.R14)
+    a.push_r(jolt.jit.x64_asm.R15)
+    a.sub_rsp_imm(8)
+
+    a.mov_rr(rbx, jolt.jit.x64_asm.RDI)
+    a.load_r_mem(r12, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_STEPS_REMAINING).to_i32())
+    a.load_r_mem(r13, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_DEPTH_LIMIT).to_i32())
+
+    let gp_cnt: u32 = 0u32
+    let fp_cnt: u32 = 0u32
+    for pi in 0..alloc.lir.param_reps.len() {
+        let rep = alloc.lir.param_reps[pi]
+        if rep.is_fp() {
+            fp_cnt += 1u32
+        } else if !(rep is .Void) {
+            gp_cnt += 1u32
+        }
+    }
+    if !alloc.lir.param_vregs.is_empty() && (gp_cnt > abi.max_gp_args || fp_cnt > abi.max_fp_args) {
+        return .Err("x64_emit: function entry register params exceed SysV ABI limit")
+    }
+    let can_use_reg_params = (alloc.lir.kind is .Function)
+        && !alloc.lir.param_reps.is_empty()
+        && gp_cnt <= abi.max_gp_args
+        && fp_cnt <= abi.max_fp_args
+
+    if can_use_reg_params {
+        let skip_params = a.new_label()
+        a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ENTRY_REGS_PTR).to_i32())
+        a.test_rr(r10, r10)
+        let _ = a.jcc(jolt.jit.x64_asm.CC_E, skip_params)
+        let gp_idx: u32 = 0u32
+        let fp_idx: u32 = 0u32
+        for pi in 0..alloc.lir.param_reps.len() {
+            let rep = alloc.lir.param_reps[pi]
+            let off = (pi * 8u64).to_i32()
+            if rep.is_fp() {
+                if fp_idx < abi.max_fp_args {
+                    let xr = abi.fp_arg_reg(fp_idx)
+                    if rep is .F32 {
+                        a.movss_xmm_mem(xr, r10, off)
+                    } else {
+                        a.movsd_xmm_mem(xr, r10, off)
+                    }
+                    fp_idx += 1u32
+                }
+            } else if !(rep is .Void) {
+                if gp_idx < abi.max_gp_args {
+                    let gr = abi.gp_arg_reg(gp_idx)
+                    a.load_r_mem(gr, r10, off)
+                    gp_idx += 1u32
+                }
+            }
+        }
+        a.bind_label(skip_params)
+    }
+
+    let _ = a.call_label(internal_entry_label)
+
+    // r11 = internal status (0 = EXIT_OK, nonzero = EXIT_*). Preserve r11 until `mov rax, r11`.
+    let not_ok = a.new_label()
+    a.test_rr(r11, r11)
+    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, not_ok)
+    let ret_rep = alloc.lir.return_rep
+    if ret_rep is .F64 {
+        a.movsd_mem_xmm(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_RESULT_WORD).to_i32(), jolt.jit.x64_asm.XMM0)
+    } else if ret_rep is .F32 {
+        a.movd_r32_xmm(r10, jolt.jit.x64_asm.XMM0)
+        a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_RESULT_WORD).to_i32(), r10)
+    } else if ret_rep is .Void {
+        a.xor_rr(r10, r10)
+        a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_RESULT_WORD).to_i32(), r10)
+    } else {
+        a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_RESULT_WORD).to_i32(), jolt.jit.x64_asm.RAX)
+    }
+    emit_mov_imm64_compact(mut a, r10, ret_rep.to_abi_tag())
+    a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_RESULT_REP).to_i32(), r10)
+    a.xor_rr(r10, r10)
+    a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_STATUS).to_i32(), r10)
+    a.bind_label(not_ok)
+
+    a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_STEPS_REMAINING).to_i32(), r12)
+    a.mov_rr(jolt.jit.x64_asm.RAX, r11)
+
+    a.add_rsp_imm(8)
+    a.pop_r(jolt.jit.x64_asm.R15)
+    a.pop_r(jolt.jit.x64_asm.R14)
+    a.pop_r(jolt.jit.x64_asm.R13)
+    a.pop_r(jolt.jit.x64_asm.R12)
+    a.pop_r(jolt.jit.x64_asm.RBX)
+    a.pop_r(jolt.jit.x64_asm.RBP)
+    a.ret()
+    .Ok(())
+}
+
+priv fn get_exit_label(exit_labels: [u64], exit_id: u32) -> Result<u64, str> {
+    let idx = exit_id.to_u64()
+    if idx >= exit_labels.len() {
+        return .Err("x64_emit: exit_id $exit_id out of range")
+    }
+    .Ok(exit_labels[idx])
+}
+
+// Shift away the sign bit and compare unsigned magnitudes. Exceptional
+// values, including NaNs, resume the cast in the VM before any store.
+priv fn emit_narrow_guard(
+    mut a: jolt.jit.x64_asm.AsmBuf, src: u8, limit: f64, exit_id: u32, exit_labels: [u64]
+) -> Result<(), str> {
+    if exit_id == jolt.opt.lir.NO_ID { return .Ok(()) }
+    let exit_lbl = get_exit_label(exit_labels, exit_id)?
+    let bits = jolt.jit.x64_asm.R10
+    let bound = jolt.jit.x64_asm.R11
+    a.movq_r_xmm(bits, src)
+    a.shl_ri(bits, 1u8)
+    a.mov_ri64(bound, limit.to_bits() << 1u64)
+    a.cmp_rr(bits, bound)
+    let _ = a.jcc(jolt.jit.x64_asm.CC_A, exit_lbl)
+    .Ok(())
+}
+
+priv fn find_or_add_div_exits(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    mut div_exits: Vec<DivExitPair>,
+    exits: [jolt.opt.lir.LirExit],
+    exit_labels: [u64],
+    exit_id: u32
+) -> Result<(u64, u64), str> {
+    for i in 0..div_exits.len() {
+        let p = div_exits[i]
+        if p.exit_id == exit_id {
+            return .Ok((p.div_zero_label, p.overflow_label))
+        }
+    }
+    let base_lbl = get_exit_label(exit_labels, exit_id)?
+    let st = exits[exit_id.to_u64()].exit_status
+    let div_zero_label = if st == jolt.opt.abi.EXIT_DIV_ZERO { base_lbl } else { a.new_label() }
+    let overflow_label = if st == jolt.opt.abi.EXIT_OVERFLOW { base_lbl } else { a.new_label() }
+    div_exits.push(DivExitPair { exit_id, overflow_label, div_zero_label })
+    .Ok((div_zero_label, overflow_label))
+}
+
+priv fn emit_branch_jcc(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    alloc: jolt.opt.regalloc.AllocatedLir,
+    cur_blk: u32,
+    next_blk: u32,
+    target_taken: u32,
+    target_fall: u32,
+    block_labels: [u64],
+    cc: u8
+) -> Result<(), str> {
+    let taken_idx = target_taken.to_u64()
+    let fall_idx = target_fall.to_u64()
+    if taken_idx >= block_labels.len() || fall_idx >= block_labels.len() {
+        return .Err("x64_emit: branch target block out of range")
+    }
+    let taken_moves = collect_edge_moves(alloc, cur_blk, target_taken)
+    let fall_moves = collect_edge_moves(alloc, cur_blk, target_fall)
+    if taken_moves.is_empty() {
+        let _ = a.jcc(cc, block_labels[taken_idx])
+    } else {
+        let skip_taken = a.new_label()
+        let _ = a.jcc((cc ^ 1u8) & 0xFu8, skip_taken)
+        emit_sequential_moves(mut a, taken_moves)?
+        let _ = a.jmp(block_labels[taken_idx])
+        a.bind_label(skip_taken)
+    }
+    emit_sequential_moves(mut a, fall_moves)?
+    if target_fall != next_blk {
+        let _ = a.jmp(block_labels[fall_idx])
+    }
+    .Ok(())
+}
+
+priv fn emit_branch_f64_cmp(
+    mut a: jolt.jit.x64_asm.AsmBuf,
+    alloc: jolt.opt.regalloc.AllocatedLir,
+    cur_blk: u32,
+    next_blk: u32,
+    target_taken: u32,
+    target_fall: u32,
+    block_labels: [u64],
+    cond: u32,
+    da: u8,
+    db: u8
+) -> Result<(), str> {
+    let taken_idx = target_taken.to_u64()
+    let fall_idx = target_fall.to_u64()
+    if taken_idx >= block_labels.len() || fall_idx >= block_labels.len() {
+        return .Err("x64_emit: f64 branch target block out of range")
+    }
+    match cond {
+        // COND_GT: da > db -> ucomisd(da, db); ja (false on NaN)
+        4u32 => {
+            a.ucomisd(da, db)
+            emit_branch_jcc(mut a, alloc, cur_blk, next_blk, target_taken, target_fall, block_labels, jolt.jit.x64_asm.CC_A)
+        }
+        // COND_GE: da >= db -> ucomisd(da, db); jae (false on NaN)
+        5u32 => {
+            a.ucomisd(da, db)
+            emit_branch_jcc(mut a, alloc, cur_blk, next_blk, target_taken, target_fall, block_labels, jolt.jit.x64_asm.CC_AE)
+        }
+        // COND_LT: da < db -> swap operands ucomisd(db, da); ja (false on NaN)
+        2u32 => {
+            a.ucomisd(db, da)
+            emit_branch_jcc(mut a, alloc, cur_blk, next_blk, target_taken, target_fall, block_labels, jolt.jit.x64_asm.CC_A)
+        }
+        // COND_LE: da <= db -> swap operands ucomisd(db, da); jae (false on NaN)
+        3u32 => {
+            a.ucomisd(db, da)
+            emit_branch_jcc(mut a, alloc, cur_blk, next_blk, target_taken, target_fall, block_labels, jolt.jit.x64_asm.CC_AE)
+        }
+        // COND_EQ: taken iff PF==0 && ZF==1 (false on NaN!)
+        0u32 => {
+            a.ucomisd(da, db)
+            let taken_moves = collect_edge_moves(alloc, cur_blk, target_taken)
+            let fall_moves = collect_edge_moves(alloc, cur_blk, target_fall)
+            let fall_lbl = a.new_label()
+            let _ = a.jp(fall_lbl)
+            let _ = a.jcc(jolt.jit.x64_asm.CC_NE, fall_lbl)
+            emit_sequential_moves(mut a, taken_moves)?
+            let _ = a.jmp(block_labels[taken_idx])
+            a.bind_label(fall_lbl)
+            emit_sequential_moves(mut a, fall_moves)?
+            if target_fall != next_blk {
+                let _ = a.jmp(block_labels[fall_idx])
+            }
+            .Ok(())
+        }
+        // COND_NE: taken iff PF==1 || ZF==0 (true on NaN!)
+        1u32 => {
+            a.ucomisd(da, db)
+            let taken_moves = collect_edge_moves(alloc, cur_blk, target_taken)
+            let fall_moves = collect_edge_moves(alloc, cur_blk, target_fall)
+            if taken_moves.is_empty() {
+                let _ = a.jp(block_labels[taken_idx])
+                let _ = a.jcc(jolt.jit.x64_asm.CC_NE, block_labels[taken_idx])
+            } else {
+                let taken_stub = a.new_label()
+                let fall_lbl = a.new_label()
+                let _ = a.jp(taken_stub)
+                let _ = a.jcc(jolt.jit.x64_asm.CC_NE, taken_stub)
+                let _ = a.jmp(fall_lbl)
+                a.bind_label(taken_stub)
+                emit_sequential_moves(mut a, taken_moves)?
+                let _ = a.jmp(block_labels[taken_idx])
+                a.bind_label(fall_lbl)
+            }
+            emit_sequential_moves(mut a, fall_moves)?
+            if target_fall != next_blk {
+                let _ = a.jmp(block_labels[fall_idx])
+            }
+            .Ok(())
+        }
+        _ => .Err("x64_emit: invalid FP cond code $cond")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entrypoint
+// ---------------------------------------------------------------------------
+
+pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_emit.EmittedCode, str> {
+    let abi = jolt.opt.abi.TargetAbi.x64()
+    if (alloc.used_callee_fp_mask & ~abi.callee_saved_fp_mask) != 0u32 {
+        return .Err("x64_emit: SysV AMD64 has zero callee-saved XMM registers")
+    }
+    let r10 = jolt.opt.abi.REG_SCRATCH0_X64
+    let r11 = jolt.opt.abi.REG_SCRATCH1_X64
+    let rbx = jolt.opt.abi.REG_CTX_X64
+    let r12 = jolt.opt.abi.REG_BUDGET_X64
+    let r13 = jolt.opt.abi.REG_DEPTH_X64
+    let xmm15 = jolt.opt.abi.REG_FP_SCRATCH_X64
+
+    let lir = alloc.lir
+    let a = jolt.jit.x64_asm.AsmBuf.new()
+    let call_fixups: Vec<(u32, u32)> = []
+    let const_pool_words: Vec<u64> = []
+    let relocs: Vec<jolt.opt.native_format.RelocEntry> = []
+    let div_exits: Vec<DivExitPair> = []
+    let callsite_unwinds: Vec<(u64, u32)> = []
+    let saved_gp = collect_saved_gp(alloc.used_callee_gp_mask)
+    let layout = compute_frame(alloc.spill_count, saved_gp.view_of(), lir.has_entry_binds)
+    if layout.frame_bytes > 65_536u64 {
+        return .Err("x64_emit: internal stack frame exceeds 64 KiB limit")
+    }
+
+    let block_labels: Vec<u64> = []
+    for _ in 0..lir.blocks.len() {
+        block_labels.push(a.new_label())
+    }
+    let exit_labels: Vec<u64> = []
+    let exit_body_labels: Vec<u64> = []
+    for _ in 0..lir.exits.len() {
+        exit_labels.push(a.new_label())
+        exit_body_labels.push(a.new_label())
+    }
+    let internal_entry_label = a.new_label()
+    let nested_exit_label = a.new_label()
+    let rec_overflow_label = a.new_label()
+    let propagate_exit_label = a.new_label()
+
+    let kind_s = if lir.kind is .Function { "fn" } else { "loop" }
+    let asm = "x64 proto=${lir.proto_id} kind=$kind_s spills=${layout.spill_count} frame=${layout.frame_bytes}\n"
+
+    // 1. Outer entry adapter: fn(rdi = ctx_ptr: u64) -> rax: i64
+    let outer_entry_off = a.len().to_u32()
+    asm.push("outer_entry @ $outer_entry_off:\n")
+    emit_outer_entry(mut a, abi, alloc, internal_entry_label)?
+
+    // 2. Internal directly-callable entry (rsp % 16 == 8 on entry -> push rbp + 16B frame -> rsp % 16 == 0)
+    let internal_entry_off = a.len().to_u32()
+    a.bind_label(internal_entry_label)
+    asm.push("internal_entry @ $internal_entry_off:\n")
+    a.push_r(jolt.jit.x64_asm.RBP)
+    a.mov_rr(jolt.jit.x64_asm.RBP, jolt.jit.x64_asm.RSP)
+    if layout.frame_bytes > 0u64 {
+        a.sub_rsp_imm(layout.frame_bytes.to_i32())
+    }
+    for i in 0..saved_gp.len() {
+        a.store_mem_r(jolt.jit.x64_asm.RSP, (layout.gp_save_off + i * 8u64).to_i32(), saved_gp[i])
+    }
+
+    // Recursion depth check (r13 decremented on entry, restored on every exit).
+    let depth_ok = a.new_label()
+    a.sub_ri8(r13, 1i8)
+    let _ = a.jcc(jolt.jit.x64_asm.CC_GE, depth_ok)
+    a.mov_ri32(r11, jolt.opt.abi.EXIT_DEPTH_LIMIT.to_u32())
+    a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_STATUS).to_i32(), r11)
+    a.mov_ri64(r10, jolt.opt.abi.EXIT_ID_PROLOGUE_DEPTH)
+    a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_ID).to_i32(), r10)
+    let depth_uid_off = a.len().to_u32()
+    a.mov_ri64(r10, lir.unit_id.to_u64())
+    relocs.push(jolt.opt.native_format.RelocEntry {
+        code_off: depth_uid_off
+        kind: .UnitDescSlot
+        symbol_idx: 0u32
+        addend: jolt.opt.arm64_emit.UNIT_DESC_ADDEND_RAW
+    })
+    a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_UNIT_ID).to_i32(), r10)
+    a.add_ri8(r13, 1i8)
+    emit_internal_epilogue(mut a, layout, saved_gp.view_of(), false)
+    a.bind_label(depth_ok)
+
+    // Switch CTX_ARRAY_DESCS_PTR to this unit's descriptor slice when CTX_UNIT_DESCS_PTR != 0.
+    if layout.has_saved_descs {
+        let unit_desc_off = lir.unit_id.to_u64() * 8u64
+        a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR).to_i32())
+        a.store_mem_r(jolt.jit.x64_asm.RSP, layout.saved_descs_off.to_i32(), r10)
+        let skip_desc_switch = a.new_label()
+        a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_UNIT_DESCS_PTR).to_i32())
+        a.test_rr(r10, r10)
+        let _ = a.jcc(jolt.jit.x64_asm.CC_E, skip_desc_switch)
+        let udesc_off = a.len().to_u32()
+        a.mov_ri64(r11, unit_desc_off)
+        relocs.push(jolt.opt.native_format.RelocEntry {
+            code_off: udesc_off
+            kind: .UnitDescSlot
+            symbol_idx: 0u32
+            addend: jolt.opt.arm64_emit.UNIT_DESC_ADDEND_DESC_OFF
+        })
+        a.add_rr(r10, r11)
+        a.load_r_mem(r10, r10, 0)
+        a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR).to_i32(), r10)
+        a.bind_label(skip_desc_switch)
+    }
+
+    let order = lir.block_order.view_of()
+    for oi in 0..order.len() {
+        let cur_blk = order[oi]
+        let next_blk = if oi + 1u64 < order.len() { order[oi + 1u64] } else { jolt.opt.lir.NO_ID }
+        let bi = cur_blk.to_u64()
+        if bi >= lir.blocks.len() {
+            return .Err("x64_emit: block_order index out of range")
+        }
+        let blk = lir.blocks[bi]
+        a.bind_label(block_labels[bi])
+        asm.push("b$cur_blk @ ${a.len()}:\n")
+
+        for ii in 0..blk.inst_count.to_u64() {
+            let inst_idx = blk.inst_start.to_u64() + ii
+            if inst_idx >= lir.insts.len() {
+                return .Err("x64_emit: instruction index out of range")
+            }
+            // Pre-inst moves are already sequentially resolved by regalloc (and on block 0's first
+            // instruction concatenate entry_moves followed by pre_raw), so emit strictly sequentially.
+            let pre_moves = collect_slice_moves(alloc.inst_moves.view_of(), alloc.inst_move_start.view_of(), alloc.inst_move_count.view_of(), inst_idx)
+            if !pre_moves.is_empty() {
+                emit_sequential_moves(mut a, pre_moves)?
+            }
+            let inst = lir.insts[inst_idx]
+            let pc_off = a.len()
+            asm.push("  $pc_off: ${jolt.opt.lir.lir_op_name(inst.op)}")
+            if inst.op_count > 0u16 {
+                let op0 = inst_op(lir, inst, 0u16)?
+                let loc0 = inst_loc(alloc, inst, 0u16)?
+                asm.push(" ${phys_name(abi, op0.class, loc0)}")
+            }
+            asm.push("\n")
+
+            match inst.op {
+                .Nop => {}
+                .Copy => {
+                    let op_dst = inst_op(lir, inst, 0u16)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let src = inst_loc(alloc, inst, 1u16)?
+                    emit_single_move(mut a, op_dst.class, src, dst)?
+                }
+                .ConstImm64 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let rep = inst_rep(lir, inst, 0u16)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    if (rep is .JVal) && jolt.opt.arm64_emit.is_process_local_jval(inst.aux_u64) {
+                        let slot = intern_const_pool_word(mut const_pool_words, inst.aux_u64)
+                        let slot_off = slot.to_u64() * 8u64
+                        if slot_off > 0xFFFF_FFFFu64 {
+                            return .Err("x64_emit: const pool slot offset overflow")
+                        }
+                        a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_CONST_POOL_PTR).to_i32())
+                        let rel_off = a.len().to_u32()
+                        a.mov_ri32(r11, slot_off.to_u32())
+                        a.add_rr(r10, r11)
+                        a.load_r_mem(rd, r10, 0)
+                        relocs.push(jolt.opt.native_format.RelocEntry {
+                            code_off: rel_off
+                            kind: .ConstPoolSlot
+                            symbol_idx: slot
+                            addend: 0i64
+                        })
+                    } else {
+                        emit_mov_imm64_compact(mut a, rd, inst.aux_u64)
+                    }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .ConstF64Bits => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    if dst is .Spill(s) {
+                        emit_mov_imm64_compact(mut a, r10, inst.aux_u64)
+                        store_spill_gp(mut a, r10, s)
+                    } else {
+                        let dd = fp_dst_reg(dst, xmm15)?
+                        if inst.aux_u64 == 0u64 {
+                            a.pxor(dd, dd)
+                        } else {
+                            emit_mov_imm64_compact(mut a, r10, inst.aux_u64)
+                            a.movq_xmm_r(dd, r10)
+                        }
+                    }
+                }
+                .ConstF32Bits => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let bits32 = (inst.aux_u64 & 0xFFFF_FFFFu64).to_u32()
+                    if dst is .Spill(s) {
+                        if bits32 == 0u32 { a.xor_rr(r10, r10) } else { a.mov_ri32(r10, bits32) }
+                        store_spill_gp(mut a, r10, s)
+                    } else {
+                        let sd = fp_dst_reg(dst, xmm15)?
+                        if bits32 == 0u32 {
+                            a.pxor(sd, sd)
+                        } else {
+                            a.mov_ri32(r10, bits32)
+                            a.movd_xmm_r32(sd, r10)
+                        }
+                    }
+                }
+                .LoadEntryReg => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let rep = inst_rep(lir, inst, 0u16)?
+                    let byte_off_u64 = inst.imm.to_u64() * 8u64
+                    if byte_off_u64 > 0x7FFF_FFFFu64 {
+                        return .Err("x64_emit: LoadEntryReg offset overflow")
+                    }
+                    let byte_off = byte_off_u64.to_i32()
+                    a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ENTRY_REGS_PTR).to_i32())
+                    if rep is .F64 {
+                        let dd = fp_dst_reg(dst, xmm15)?
+                        a.movsd_xmm_mem(dd, r10, byte_off)
+                        commit_fp_dst(mut a, dst, dd)
+                    } else if rep is .F32 {
+                        let sd = fp_dst_reg(dst, xmm15)?
+                        a.movss_xmm_mem(sd, r10, byte_off)
+                        commit_fp_dst(mut a, dst, sd)
+                    } else {
+                        let rd = gp_dst_reg(dst, r10)?
+                        a.load_r_mem(rd, r10, byte_off)
+                        commit_gp_dst(mut a, dst, rd)
+                    }
+                }
+                .LoadArrayPtr => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let off = inst.imm.to_u64() * jolt.opt.abi.ARRAY_DESC_BYTES + jolt.opt.abi.ARRAY_DESC_DATA_PTR * 8u64
+                    let rd = gp_dst_reg(dst, r10)?
+                    load_ctx_table_entry(mut a, rd, jolt.opt.abi.CTX_ARRAY_DESCS_PTR, off)?
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .LoadArrayLen => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let off = inst.imm.to_u64() * jolt.opt.abi.ARRAY_DESC_BYTES + jolt.opt.abi.ARRAY_DESC_LEN * 8u64
+                    let rd = gp_dst_reg(dst, r10)?
+                    load_ctx_table_entry(mut a, rd, jolt.opt.abi.CTX_ARRAY_DESCS_PTR, off)?
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .LoadSpill => {
+                    let op_dst = inst_op(lir, inst, 0u16)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    if op_dst.class is .Fp {
+                        let dd = fp_dst_reg(dst, xmm15)?
+                        load_spill_fp(mut a, dd, inst.imm)
+                        commit_fp_dst(mut a, dst, dd)
+                    } else {
+                        let rd = gp_dst_reg(dst, r10)?
+                        load_spill_gp(mut a, rd, inst.imm)
+                        commit_gp_dst(mut a, dst, rd)
+                    }
+                }
+                .StoreSpill => {
+                    let op_src = inst_op(lir, inst, 0u16)?
+                    let src = inst_loc(alloc, inst, 0u16)?
+                    if op_src.class is .Fp {
+                        let ds = ensure_fp_in(mut a, src, xmm15)?
+                        store_spill_fp(mut a, ds, inst.imm)
+                    } else {
+                        let rs = ensure_gp_in(mut a, src, r10)?
+                        store_spill_gp(mut a, rs, inst.imm)
+                    }
+                }
+                .I64Add => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    emit_gp_binary_comm(mut a, rd, ra, rb, 0u8)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64AddChecked => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    a.add_rr(r10, rb)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_O, exit_lbl)
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Sub => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd == ra {
+                        a.sub_rr(rd, rb)
+                    } else if rd != rb {
+                        a.mov_rr(rd, ra)
+                        a.sub_rr(rd, rb)
+                    } else {
+                        assert rb != r10
+                        if ra != r10 { a.mov_rr(r10, ra) }
+                        a.sub_rr(r10, rb)
+                        a.mov_rr(rd, r10)
+                    }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64SubChecked => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    a.sub_rr(r10, rb)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_O, exit_lbl)
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Mul => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    emit_gp_binary_comm(mut a, rd, ra, rb, 1u8)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64MulChecked => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    a.imul_rr(r10, rb)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_O, exit_lbl)
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Quot => {
+                    let (div_zero_lbl, overflow_lbl) = find_or_add_div_exits(mut a, mut div_exits, lir.exits.view_of(), exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let loc_a = inst_loc(alloc, inst, 1u16)?
+                    let loc_b = inst_loc(alloc, inst, 2u16)?
+                    if (loc_a is .Spill(_)) || (loc_b is .Spill(_)) {
+                        return .Err("x64_emit: i64.quot requires register operands")
+                    }
+                    let ra = ensure_gp_in(mut a, loc_a, r10)?
+                    let rb = ensure_gp_in(mut a, loc_b, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    // Save divisor into r10 before overwriting rax (handles rb == rax).
+                    a.mov_rr(r10, rb)
+                    if ra != jolt.jit.x64_asm.RAX { a.mov_rr(jolt.jit.x64_asm.RAX, ra) }
+                    a.test_rr(r10, r10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, div_zero_lbl)
+                    let div_ok = a.new_label()
+                    a.mov_ri64(r11, 0x8000_0000_0000_0000u64)
+                    a.cmp_rr(jolt.jit.x64_asm.RAX, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, div_ok)
+                    a.cmp_ri8(r10, -1i8)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, overflow_lbl)
+                    a.bind_label(div_ok)
+                    a.cqo()
+                    a.idiv_r(r10)
+                    if rd != jolt.jit.x64_asm.RAX { a.mov_rr(rd, jolt.jit.x64_asm.RAX) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Rem => {
+                    let (div_zero_lbl, _overflow_lbl) = find_or_add_div_exits(mut a, mut div_exits, lir.exits.view_of(), exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let loc_a = inst_loc(alloc, inst, 1u16)?
+                    let loc_b = inst_loc(alloc, inst, 2u16)?
+                    if (loc_a is .Spill(_)) || (loc_b is .Spill(_)) {
+                        return .Err("x64_emit: i64.rem requires register operands")
+                    }
+                    let ra = ensure_gp_in(mut a, loc_a, r10)?
+                    let rb = ensure_gp_in(mut a, loc_b, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.mov_rr(r10, rb)
+                    if ra != jolt.jit.x64_asm.RAX { a.mov_rr(jolt.jit.x64_asm.RAX, ra) }
+                    a.test_rr(r10, r10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, div_zero_lbl)
+                    let do_div = a.new_label()
+                    let rem_done = a.new_label()
+                    // INT64_MIN % -1 == 0 without trapping hardware #DE.
+                    a.mov_ri64(r11, 0x8000_0000_0000_0000u64)
+                    a.cmp_rr(jolt.jit.x64_asm.RAX, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, do_div)
+                    a.cmp_ri8(r10, -1i8)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, do_div)
+                    a.xor_rr(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.RDX)
+                    let _ = a.jmp(rem_done)
+                    a.bind_label(do_div)
+                    a.cqo()
+                    a.idiv_r(r10)
+                    a.bind_label(rem_done)
+                    if rd != jolt.jit.x64_asm.RDX { a.mov_rr(rd, jolt.jit.x64_asm.RDX) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Mod => {
+                    let (div_zero_lbl, _overflow_lbl) = find_or_add_div_exits(mut a, mut div_exits, lir.exits.view_of(), exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let loc_a = inst_loc(alloc, inst, 1u16)?
+                    let loc_b = inst_loc(alloc, inst, 2u16)?
+                    if (loc_a is .Spill(_)) || (loc_b is .Spill(_)) {
+                        return .Err("x64_emit: i64.mod requires register operands")
+                    }
+                    let ra = ensure_gp_in(mut a, loc_a, r10)?
+                    let rb = ensure_gp_in(mut a, loc_b, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    // r10 preserves rhs across cqo/idiv even if rb == rax or rb == rdx.
+                    a.mov_rr(r10, rb)
+                    if ra != jolt.jit.x64_asm.RAX { a.mov_rr(jolt.jit.x64_asm.RAX, ra) }
+                    a.test_rr(r10, r10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, div_zero_lbl)
+                    let do_div = a.new_label()
+                    let mod_done = a.new_label()
+                    a.mov_ri64(r11, 0x8000_0000_0000_0000u64)
+                    a.cmp_rr(jolt.jit.x64_asm.RAX, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, do_div)
+                    a.cmp_ri8(r10, -1i8)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, do_div)
+                    a.xor_rr(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.RDX)
+                    let _ = a.jmp(mod_done)
+                    a.bind_label(do_div)
+                    a.cqo()
+                    a.idiv_r(r10)
+                    a.test_rr(jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.RDX)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, mod_done)
+                    a.mov_rr(r11, jolt.jit.x64_asm.RDX)
+                    a.xor_rr(r11, r10)
+                    a.test_rr(r11, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NS, mod_done)
+                    a.add_rr(jolt.jit.x64_asm.RDX, r10)
+                    a.bind_label(mod_done)
+                    if rd != jolt.jit.x64_asm.RDX { a.mov_rr(rd, jolt.jit.x64_asm.RDX) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64IncChecked => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    a.add_ri8(r10, 1i8)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_O, exit_lbl)
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64DecChecked => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    a.sub_ri8(r10, 1i8)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_O, exit_lbl)
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Neg => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != ra { a.mov_rr(rd, ra) }
+                    a.neg_r(rd)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64NegChecked => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    a.neg_r(r10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_O, exit_lbl)
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64And => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    emit_gp_binary_comm(mut a, rd, ra, rb, 2u8)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Or => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    emit_gp_binary_comm(mut a, rd, ra, rb, 3u8)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Xor => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    emit_gp_binary_comm(mut a, rd, ra, rb, 4u8)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Not => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != ra { a.mov_rr(rd, ra) }
+                    a.not_r(rd)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Shl | .I64Shr | .I64UShr => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    if rb != jolt.jit.x64_asm.RCX { a.mov_rr(jolt.jit.x64_asm.RCX, rb) }
+                    match inst.op {
+                        .I64Shl => a.shl_cl(r10)
+                        .I64Shr => a.sar_cl(r10)
+                        _ => a.shr_cl(r10)
+                    }
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .I64Cmp => {
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 0u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r11)?
+                    a.cmp_rr(ra, rb)
+                }
+                .I64SetCond => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    if inst.op_count >= 3u16 {
+                        let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                        let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                        a.cmp_rr(ra, rb)
+                    }
+                    let cc = map_int_cond(inst.imm)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.setcc(cc, r10)
+                    a.movzx_r64_r8(rd, r10)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .F64Add => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let (dd, da, db) = load_fp_binary_regs(mut a, dst, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?, false)?
+                    emit_fp_binary(mut a, dd, da, db, 0u8)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Sub => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let (dd, da, db) = load_fp_binary_regs(mut a, dst, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?, true)?
+                    emit_fp_binary(mut a, dd, da, db, 1u8)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Mul => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let (dd, da, db) = load_fp_binary_regs(mut a, dst, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?, false)?
+                    emit_fp_binary(mut a, dd, da, db, 2u8)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Div => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let (dd, da, db) = load_fp_binary_regs(mut a, dst, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?, true)?
+                    let div_ok = a.new_label()
+                    // Match Blood Jolt `div_exact`: bail EXIT_DIV_ZERO iff db == +-0.0 and da is not NaN.
+                    a.movq_r_xmm(r10, db)
+                    a.shl_ri(r10, 1u8)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, div_ok)
+                    a.ucomisd(da, da)
+                    let _ = a.jp(div_ok)
+                    let _ = a.jmp(exit_lbl)
+                    a.bind_label(div_ok)
+                    emit_fp_binary(mut a, dd, da, db, 3u8)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Neg => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    if da == xmm15 {
+                        a.movq_r_xmm(r10, xmm15)
+                        a.mov_ri64(r11, 0x8000_0000_0000_0000u64)
+                        a.xor_rr(r10, r11)
+                        a.movq_xmm_r(dd, r10)
+                    } else {
+                        a.mov_ri64(r10, 0x8000_0000_0000_0000u64)
+                        a.movq_xmm_r(xmm15, r10)
+                        if dd != da { a.movsd_rr(dd, da) }
+                        a.xorpd(dd, xmm15)
+                    }
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Abs => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    if da == xmm15 {
+                        a.movq_r_xmm(r10, xmm15)
+                        a.mov_ri64(r11, 0x7FFF_FFFF_FFFF_FFFFu64)
+                        a.and_rr(r10, r11)
+                        a.movq_xmm_r(dd, r10)
+                    } else {
+                        a.mov_ri64(r10, 0x7FFF_FFFF_FFFF_FFFFu64)
+                        a.movq_xmm_r(xmm15, r10)
+                        if dd != da { a.movsd_rr(dd, da) }
+                        a.andpd(dd, xmm15)
+                    }
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Sqrt => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    a.sqrtsd(dd, da)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Floor => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    a.roundsd(dd, da, jolt.jit.x64_asm.ROUND_FLOOR)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Ceil => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    a.roundsd(dd, da, jolt.jit.x64_asm.ROUND_CEIL)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Trunc => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    a.roundsd(dd, da, jolt.jit.x64_asm.ROUND_TRUNC)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Rint => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    a.roundsd(dd, da, jolt.jit.x64_asm.ROUND_NEAREST)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64Cmp => {
+                    let loc_a = inst_loc(alloc, inst, 0u16)?
+                    let loc_b = inst_loc(alloc, inst, 1u16)?
+                    if (loc_a is .Spill(_)) && (loc_b is .Spill(_)) {
+                        return .Err("x64_emit: dual-spilled f64.cmp")
+                    }
+                    let da = ensure_fp_in(mut a, loc_a, xmm15)?
+                    let db = ensure_fp_in(mut a, loc_b, xmm15)?
+                    a.ucomisd(da, db)
+                }
+                .F64SetCond => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    if inst.op_count >= 3u16 {
+                        let loc_a = inst_loc(alloc, inst, 1u16)?
+                        let loc_b = inst_loc(alloc, inst, 2u16)?
+                        if (loc_a is .Spill(_)) && (loc_b is .Spill(_)) {
+                            return .Err("x64_emit: dual-spilled f64.setcc")
+                        }
+                        let da = ensure_fp_in(mut a, loc_a, xmm15)?
+                        let db = ensure_fp_in(mut a, loc_b, xmm15)?
+                        match inst.imm {
+                            0u32 => {
+                                a.ucomisd(da, db)
+                                a.setcc(jolt.jit.x64_asm.CC_E, r10)
+                                a.setcc(jolt.jit.x64_asm.CC_NP, r11)
+                                a.and_rr(r10, r11)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            1u32 => {
+                                a.ucomisd(da, db)
+                                a.setcc(jolt.jit.x64_asm.CC_NE, r10)
+                                a.setcc(jolt.jit.x64_asm.CC_P, r11)
+                                a.or_rr(r10, r11)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            2u32 => {
+                                a.ucomisd(db, da)
+                                a.setcc(jolt.jit.x64_asm.CC_A, r10)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            3u32 => {
+                                a.ucomisd(db, da)
+                                a.setcc(jolt.jit.x64_asm.CC_AE, r10)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            4u32 => {
+                                a.ucomisd(da, db)
+                                a.setcc(jolt.jit.x64_asm.CC_A, r10)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            5u32 => {
+                                a.ucomisd(da, db)
+                                a.setcc(jolt.jit.x64_asm.CC_AE, r10)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            c => return .Err("x64_emit: invalid FP cond code $c")
+                        }
+                    } else {
+                        match inst.imm {
+                            0u32 => {
+                                a.setcc(jolt.jit.x64_asm.CC_E, r10)
+                                a.setcc(jolt.jit.x64_asm.CC_NP, r11)
+                                a.and_rr(r10, r11)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            1u32 => {
+                                a.setcc(jolt.jit.x64_asm.CC_NE, r10)
+                                a.setcc(jolt.jit.x64_asm.CC_P, r11)
+                                a.or_rr(r10, r11)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            2u32 => {
+                                a.setcc(jolt.jit.x64_asm.CC_B, r10)
+                                a.setcc(jolt.jit.x64_asm.CC_NP, r11)
+                                a.and_rr(r10, r11)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            3u32 => {
+                                a.setcc(jolt.jit.x64_asm.CC_BE, r10)
+                                a.setcc(jolt.jit.x64_asm.CC_NP, r11)
+                                a.and_rr(r10, r11)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            4u32 => {
+                                a.setcc(jolt.jit.x64_asm.CC_A, r10)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            5u32 => {
+                                a.setcc(jolt.jit.x64_asm.CC_AE, r10)
+                                a.movzx_r64_r8(rd, r10)
+                            }
+                            c => return .Err("x64_emit: invalid FP cond code $c")
+                        }
+                    }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .F32Add => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let (sd, sa, sb) = load_fp_binary_regs(mut a, dst, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?, false)?
+                    emit_fp_binary(mut a, sd, sa, sb, 4u8)
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .F32Sub => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let (sd, sa, sb) = load_fp_binary_regs(mut a, dst, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?, true)?
+                    emit_fp_binary(mut a, sd, sa, sb, 5u8)
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .F32Mul => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let (sd, sa, sb) = load_fp_binary_regs(mut a, dst, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?, false)?
+                    emit_fp_binary(mut a, sd, sa, sb, 6u8)
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .F32Div => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let (sd, sa, sb) = load_fp_binary_regs(mut a, dst, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?, true)?
+                    emit_fp_binary(mut a, sd, sa, sb, 7u8)
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .F32Neg => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let sa = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let sd = fp_dst_reg(dst, xmm15)?
+                    if sa == xmm15 {
+                        a.movd_r32_xmm(r10, xmm15)
+                        a.mov_ri32(r11, 0x8000_0000u32)
+                        a.xor_rr(r10, r11)
+                        a.movd_xmm_r32(sd, r10)
+                    } else {
+                        a.mov_ri32(r10, 0x8000_0000u32)
+                        a.movd_xmm_r32(xmm15, r10)
+                        if sd != sa { a.movss_rr(sd, sa) }
+                        a.xorps(sd, xmm15)
+                    }
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .F32Abs => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let sa = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let sd = fp_dst_reg(dst, xmm15)?
+                    if sa == xmm15 {
+                        a.movd_r32_xmm(r10, xmm15)
+                        a.mov_ri32(r11, 0x7FFF_FFFFu32)
+                        a.and_rr(r10, r11)
+                        a.movd_xmm_r32(sd, r10)
+                    } else {
+                        a.mov_ri32(r10, 0x7FFF_FFFFu32)
+                        a.movd_xmm_r32(xmm15, r10)
+                        if sd != sa { a.movss_rr(sd, sa) }
+                        a.andps(sd, xmm15)
+                    }
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .F32Sqrt => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let sa = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let sd = fp_dst_reg(dst, xmm15)?
+                    a.sqrtss(sd, sa)
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .I64ToF64 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    a.cvtsi2sd(dd, ra)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .I64ToF32 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let sd = fp_dst_reg(dst, xmm15)?
+                    a.cvtsi2ss(sd, ra)
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .F64ToI64 => {
+                    // After any core cast guard, match ARM64 fcvtzs saturation:
+                    // NaN -> 0, >= +2^63 -> i64::MAX, <= -2^63 -> i64::MIN.
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    emit_narrow_guard(mut a, da, jolt.vm.ops.TWO_POW_63_F64, inst.exit_id, exit_labels.view_of())?
+                    let rd = gp_dst_reg(dst, r10)?
+                    let done_lbl = a.new_label()
+                    let not_nan_lbl = a.new_label()
+                    a.cvttsd2si(rd, da)
+                    a.mov_ri64(r11, 0x8000_0000_0000_0000u64)
+                    a.cmp_rr(rd, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, done_lbl)
+                    a.ucomisd(da, da)
+                    let _ = a.jnp(not_nan_lbl)
+                    a.xor_rr(rd, rd)
+                    let _ = a.jmp(done_lbl)
+                    a.bind_label(not_nan_lbl)
+                    a.movq_r_xmm(r11, da)
+                    a.test_rr(r11, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_S, done_lbl)
+                    a.mov_ri64(rd, 0x7FFF_FFFF_FFFF_FFFFu64)
+                    a.bind_label(done_lbl)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .F32ToF64 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let sa = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    a.cvtss2sd(dd, sa)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .F64ToF32 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    emit_narrow_guard(mut a, da, jolt.vm.ops.FLOAT_MAX_F64, inst.exit_id, exit_labels.view_of())?
+                    let sd = fp_dst_reg(dst, xmm15)?
+                    a.cvtsd2ss(sd, da)
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .GuardFixnum => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let src_k: u16 = if inst.op_count >= 2u16 { 1u16 } else { 0u16 }
+                    let src = inst_loc(alloc, inst, src_k)?
+                    let ra = ensure_gp_in(mut a, src, r11)?
+                    a.emit_check_fixnum(ra, r10, exit_lbl)
+                    if inst.op_count >= 2u16 {
+                        emit_single_move(mut a, inst_op(lir, inst, 0u16)?.class, src, inst_loc(alloc, inst, 0u16)?)?
+                    }
+                }
+                .GuardF64 => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let src_k: u16 = if inst.op_count >= 2u16 { 1u16 } else { 0u16 }
+                    let src = inst_loc(alloc, inst, src_k)?
+                    let ra = ensure_gp_in(mut a, src, r11)?
+                    a.emit_check_inline_f64(ra, r10, exit_lbl)
+                    if inst.op_count >= 2u16 {
+                        emit_single_move(mut a, inst_op(lir, inst, 0u16)?.class, src, inst_loc(alloc, inst, 0u16)?)?
+                    }
+                }
+                .GuardF32 => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let src_k: u16 = if inst.op_count >= 2u16 { 1u16 } else { 0u16 }
+                    let src = inst_loc(alloc, inst, src_k)?
+                    let ra = ensure_gp_in(mut a, src, r10)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    a.shr_ri(r10, 32u8)
+                    a.mov_ri32(r11, jolt.opt.abi.JVAL_FLOAT32_TAG32.to_u32())
+                    a.cmp_rr(r10, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, exit_lbl)
+                    if inst.op_count >= 2u16 {
+                        emit_single_move(mut a, inst_op(lir, inst, 0u16)?.class, src, inst_loc(alloc, inst, 0u16)?)?
+                    }
+                }
+                .GuardBool => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let src_k: u16 = if inst.op_count >= 2u16 { 1u16 } else { 0u16 }
+                    let src = inst_loc(alloc, inst, src_k)?
+                    let ra = ensure_gp_in(mut a, src, r11)?
+                    let ok_lbl = a.new_label()
+                    a.mov_ri64(r10, jolt.opt.abi.JVAL_FALSE)
+                    a.cmp_rr(ra, r10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, ok_lbl)
+                    a.mov_ri64(r10, jolt.opt.abi.JVAL_TRUE)
+                    a.cmp_rr(ra, r10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, exit_lbl)
+                    a.bind_label(ok_lbl)
+                    if inst.op_count >= 2u16 {
+                        emit_single_move(mut a, inst_op(lir, inst, 0u16)?.class, src, inst_loc(alloc, inst, 0u16)?)?
+                    }
+                }
+                .UnboxI64 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.emit_unbox_fixnum(rd, ra)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .UnboxF64 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    a.movq_xmm_r(dd, ra)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .UnboxF32 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let sd = fp_dst_reg(dst, xmm15)?
+                    a.movd_xmm_r32(sd, ra)
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .UnboxBool => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    a.or_ri8(r10, 1i8)
+                    a.mov_ri64(r11, jolt.opt.abi.JVAL_FALSE)
+                    a.cmp_rr(r10, r11)
+                    a.setcc(jolt.jit.x64_asm.CC_NE, r10)
+                    a.movzx_r64_r8(rd, r10)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .BoxI64Checked => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r11)?
+                    a.emit_box_fixnum_checked(rd, ra, r10, exit_lbl)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .BoxI64Infallible => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    if rd != ra { a.mov_rr(rd, ra) }
+                    a.mov_ri64(r11, jolt.jit.host.JVAL_PAYLOAD_MASK)
+                    a.and_rr(rd, r11)
+                    a.mov_ri64(r11, jolt.opt.abi.JVAL_FIXNUM_TAG)
+                    a.or_rr(rd, r11)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .BoxF64Checked => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let da = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.movq_r_xmm(r10, da)
+                    a.emit_check_inline_f64(r10, r11, exit_lbl)
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .BoxF32 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let sa = ensure_fp_in(mut a, inst_loc(alloc, inst, 1u16)?, xmm15)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.movd_r32_xmm(rd, sa)
+                    a.mov_ri64(r11, jolt.opt.abi.JVAL_FLOAT32_TAG32 << 32u64)
+                    a.or_rr(rd, r11)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .BoxBool => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.test_rr(ra, ra)
+                    a.mov_ri64(r10, jolt.opt.abi.JVAL_FALSE)
+                    a.mov_ri64(r11, jolt.opt.abi.JVAL_TRUE)
+                    a.cmov_rr(jolt.jit.x64_asm.CC_NE, r10, r11)
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .ToF64Checked => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let src = inst_loc(alloc, inst, 1u16)?
+                    let ra = ensure_gp_in(mut a, src, r10)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    let done_lbl = a.new_label()
+                    let try_fixnum = a.new_label()
+                    let try_f32 = a.new_label()
+                    a.mov_ri64(r11, jolt.opt.abi.JVAL_INLINE_F64_LIMIT)
+                    a.cmp_rr(ra, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_AE, try_fixnum)
+                    a.movq_xmm_r(dd, ra)
+                    let _ = a.jmp(done_lbl)
+                    a.bind_label(try_fixnum)
+                    a.mov_rr(r11, ra)
+                    a.shr_ri(r11, 48u8)
+                    a.cmp_ri32(r11, 0xFFF8)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, try_f32)
+                    a.mov_rr(r11, ra)
+                    a.shl_ri(r11, 16u8)
+                    a.sar_ri(r11, 16u8)
+                    a.cvtsi2sd(dd, r11)
+                    let _ = a.jmp(done_lbl)
+                    a.bind_label(try_f32)
+                    a.mov_rr(r11, ra)
+                    a.shr_ri(r11, 32u8)
+                    a.mov_ri32(r10, jolt.opt.abi.JVAL_FLOAT32_TAG32.to_u32())
+                    a.cmp_rr(r11, r10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, exit_lbl)
+                    let ra_reload = ensure_gp_in(mut a, src, r10)?
+                    a.movd_xmm_r32(dd, ra_reload)
+                    a.cvtss2sd(dd, dd)
+                    a.bind_label(done_lbl)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .BoundsCheck => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let idx_r = ensure_gp_in(mut a, inst_loc(alloc, inst, 0u16)?, r10)?
+                    let len_r = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r11)?
+                    a.cmp_rr(idx_r, len_r)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_AE, exit_lbl)
+                }
+                .LoadF64Scaled => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let dd = fp_dst_reg(dst, xmm15)?
+                    a.movsd_xmm_sib(dd, base, idx, 8u8, 0)
+                    commit_fp_dst(mut a, dst, dd)
+                }
+                .StoreF64Scaled => {
+                    let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 0u16)?, r10)?
+                    let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r11)?
+                    let ds = ensure_fp_in(mut a, inst_loc(alloc, inst, 2u16)?, xmm15)?
+                    a.movsd_sib_xmm(base, idx, 8u8, 0, ds)
+                }
+                .LoadF32Scaled => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let sd = fp_dst_reg(dst, xmm15)?
+                    a.movss_xmm_sib(sd, base, idx, 4u8, 0)
+                    commit_fp_dst(mut a, dst, sd)
+                }
+                .StoreF32Scaled => {
+                    let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 0u16)?, r10)?
+                    let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r11)?
+                    let ss = ensure_fp_in(mut a, inst_loc(alloc, inst, 2u16)?, xmm15)?
+                    a.movss_sib_xmm(base, idx, 4u8, 0, ss)
+                }
+                .LoadI64Scaled => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.load_r_sib(rd, base, idx, 8u8, 0)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .StoreI64Scaled => {
+                    let (base, idx, val) = resolve_store_gp_triple(mut a, inst_loc(alloc, inst, 0u16)?, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?)?
+                    a.store_sib_r(base, idx, 8u8, 0, val)
+                }
+                .LoadI32Scaled => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.load_r_sib32_sx(rd, base, idx, 4u8, 0)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .StoreI32Scaled => {
+                    let (base, idx, val) = resolve_store_gp_triple(mut a, inst_loc(alloc, inst, 0u16)?, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?)?
+                    a.store_sib32_r(base, idx, 4u8, 0, val)
+                }
+                .LoadI16Scaled => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.load_r_sib16_sx(rd, base, idx, 2u8, 0)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .StoreI16Scaled => {
+                    let (base, idx, val) = resolve_store_gp_triple(mut a, inst_loc(alloc, inst, 0u16)?, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?)?
+                    a.store_sib16_r(base, idx, 2u8, 0, val)
+                }
+                .LoadI8Scaled => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r10)?
+                    let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.load_r_sib8_sx(rd, base, idx, 1u8, 0)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .StoreI8Scaled => {
+                    let (base, idx, val) = resolve_store_gp_triple(mut a, inst_loc(alloc, inst, 0u16)?, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?)?
+                    a.store_sib8_r(base, idx, 1u8, 0, val)
+                }
+                .VecLoadJVal => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let loc_ptr = inst_loc(alloc, inst, 1u16)?
+                    let loc_idx = inst_loc(alloc, inst, 2u16)?
+                    if (loc_ptr is .Spill(_)) || (loc_idx is .Spill(_)) {
+                        return .Err("x64_emit: vec.ld.jval requires register operands")
+                    }
+                    let base = ensure_gp_in(mut a, loc_ptr, r10)?
+                    let idx = ensure_gp_in(mut a, loc_idx, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    // 1. Validate idx fits in signed 32-bit integer (else bail for ArithmeticException).
+                    a.movsxd_rr(r10, idx)
+                    a.cmp_rr(r10, idx)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, exit_lbl)
+                    // 2. Load descriptor len (r11) and kind (r10).
+                    let desc_off = inst.imm.to_u64() * jolt.opt.abi.ARRAY_DESC_BYTES
+                    let len_off = desc_off + jolt.opt.abi.ARRAY_DESC_LEN * 8u64
+                    let kind_off = desc_off + jolt.opt.abi.ARRAY_DESC_KIND * 8u64
+                    if kind_off > 0x7FFF_FFFFu64 {
+                        return .Err("x64_emit: vec.ld.jval descriptor offset overflow")
+                    }
+                    a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR).to_i32())
+                    a.load_r_mem(r11, r10, len_off.to_i32())
+                    a.load_r_mem(r10, r10, kind_off.to_i32())
+                    let not_nil_lbl = a.new_label()
+                    let chunked_lbl = a.new_label()
+                    let done_lbl = a.new_label()
+                    // 3. nil vector -> return nil natively.
+                    a.test_rr(r10, r10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, not_nil_lbl)
+                    a.mov_ri64(rd, jolt.opt.abi.JVAL_NIL)
+                    let _ = a.jmp(done_lbl)
+                    // 4. Unsigned bounds check (rejects idx < 0 and idx >= len).
+                    a.bind_label(not_nil_lbl)
+                    a.cmp_rr(idx, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_AE, exit_lbl)
+                    // 5. Flat vs chunked dispatch.
+                    a.cmp_ri8(r10, jolt.opt.abi.VEC_VIEW_FLAT.to_i8())
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, chunked_lbl)
+                    a.load_r_sib(rd, base, idx, 8u8, 0)
+                    let _ = a.jmp(done_lbl)
+                    // 6. Chunked 32-way trie lookup: adj = idx + (kind >> 8); chunk = base[adj >> 5]; rd = chunk[adj & 31].
+                    a.bind_label(chunked_lbl)
+                    a.shr_ri(r10, 8u8)
+                    a.add_rr(r10, idx)
+                    a.mov_rr(r11, r10)
+                    a.shr_ri(r11, 5u8)
+                    a.load_r_sib(r11, base, r11, 8u8, 0)
+                    a.and_ri8(r10, 31i8)
+                    a.load_r_sib(rd, r11, r10, 8u8, 0)
+                    a.bind_label(done_lbl)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .VecLoadDefaultJVal => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let loc_ptr = inst_loc(alloc, inst, 1u16)?
+                    let loc_idx = inst_loc(alloc, inst, 2u16)?
+                    let loc_def = inst_loc(alloc, inst, 3u16)?
+                    if (loc_ptr is .Spill(_)) || (loc_idx is .Spill(_)) || (loc_def is .Spill(_)) {
+                        return .Err("x64_emit: vec.ld_def.jval requires register operands")
+                    }
+                    let base = ensure_gp_in(mut a, loc_ptr, r10)?
+                    let idx = ensure_gp_in(mut a, loc_idx, r11)?
+                    let def_r = ensure_gp_in(mut a, loc_def, r10)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    // 1. Validate idx fits in signed 32-bit integer (else bail for ArithmeticException).
+                    a.movsxd_rr(r10, idx)
+                    a.cmp_rr(r10, idx)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, exit_lbl)
+                    // 2. Load descriptor len (r11) and kind (r10).
+                    let desc_off = inst.imm.to_u64() * jolt.opt.abi.ARRAY_DESC_BYTES
+                    let len_off = desc_off + jolt.opt.abi.ARRAY_DESC_LEN * 8u64
+                    let kind_off = desc_off + jolt.opt.abi.ARRAY_DESC_KIND * 8u64
+                    if kind_off > 0x7FFF_FFFFu64 {
+                        return .Err("x64_emit: vec.ld_def.jval descriptor offset overflow")
+                    }
+                    a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR).to_i32())
+                    a.load_r_mem(r11, r10, len_off.to_i32())
+                    a.load_r_mem(r10, r10, kind_off.to_i32())
+                    let use_def_lbl = a.new_label()
+                    let chunked_lbl = a.new_label()
+                    let done_lbl = a.new_label()
+                    // 3. nil vector -> return default value.
+                    a.test_rr(r10, r10)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_E, use_def_lbl)
+                    // 4. Out-of-bounds or negative index -> return default value.
+                    a.cmp_rr(idx, r11)
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_AE, use_def_lbl)
+                    // 5. Flat vs chunked dispatch.
+                    a.cmp_ri8(r10, jolt.opt.abi.VEC_VIEW_FLAT.to_i8())
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, chunked_lbl)
+                    a.load_r_sib(rd, base, idx, 8u8, 0)
+                    let _ = a.jmp(done_lbl)
+                    a.bind_label(chunked_lbl)
+                    a.shr_ri(r10, 8u8)
+                    a.add_rr(r10, idx)
+                    a.mov_rr(r11, r10)
+                    a.shr_ri(r11, 5u8)
+                    a.load_r_sib(r11, base, r11, 8u8, 0)
+                    a.and_ri8(r10, 31i8)
+                    a.load_r_sib(rd, r11, r10, 8u8, 0)
+                    let _ = a.jmp(done_lbl)
+                    a.bind_label(use_def_lbl)
+                    if rd != def_r { a.mov_rr(rd, def_r) }
+                    a.bind_label(done_lbl)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .SelectJVal => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let loc_c = inst_loc(alloc, inst, 1u16)?
+                    let loc_t = inst_loc(alloc, inst, 2u16)?
+                    let loc_f = inst_loc(alloc, inst, 3u16)?
+                    if (loc_c is .Spill(_)) || (loc_t is .Spill(_)) || (loc_f is .Spill(_)) {
+                        return .Err("x64_emit: select.jval requires register operands")
+                    }
+                    let rc = ensure_gp_in(mut a, loc_c, r10)?
+                    let rt = ensure_gp_in(mut a, loc_t, r10)?
+                    let rf = ensure_gp_in(mut a, loc_f, r11)?
+                    let rd = gp_dst_reg(dst, r10)?
+                    a.test_rr(rc, rc)
+                    a.mov_rr(r10, rf)
+                    a.cmov_rr(jolt.jit.x64_asm.CC_NE, r10, rt)
+                    if rd != r10 { a.mov_rr(rd, r10) }
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .MathCall1 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let arg0 = inst_loc(alloc, inst, 1u16)?
+                    if inst.imm.to_u64() >= jolt.opt.math.MATH_TABLE_SLOTS {
+                        return .Err("x64_emit: MathCall1 math_fn_id ${inst.imm} out of range")
+                    }
+                    emit_single_move(mut a, .Fp, arg0, .Reg(jolt.jit.x64_asm.XMM0))?
+                    a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_MATH_TABLE_PTR).to_i32())
+                    let rel_off = a.len().to_u32()
+                    a.mov_ri32(r11, (inst.imm.to_u64() * 8u64).to_u32())
+                    a.add_rr(r10, r11)
+                    a.load_r_mem(r10, r10, 0)
+                    a.call_reg(r10)
+                    relocs.push(jolt.opt.native_format.RelocEntry {
+                        code_off: rel_off
+                        kind: .MathTableSlot
+                        symbol_idx: inst.imm
+                        addend: 0i64
+                    })
+                    emit_single_move(mut a, .Fp, .Reg(jolt.jit.x64_asm.XMM0), dst)?
+                }
+                .MathCall2 => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let arg0 = inst_loc(alloc, inst, 1u16)?
+                    let arg1 = inst_loc(alloc, inst, 2u16)?
+                    if inst.imm.to_u64() >= jolt.opt.math.MATH_TABLE_SLOTS {
+                        return .Err("x64_emit: MathCall2 math_fn_id ${inst.imm} out of range")
+                    }
+                    if !phys_eq(arg0, .Reg(jolt.jit.x64_asm.XMM0)) || !phys_eq(arg1, .Reg(jolt.jit.x64_asm.XMM1)) {
+                        return .Err("x64_emit: MathCall2 requires fixed XMM0/XMM1 arg locations")
+                    }
+                    a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_MATH_TABLE_PTR).to_i32())
+                    let rel_off = a.len().to_u32()
+                    a.mov_ri32(r11, (inst.imm.to_u64() * 8u64).to_u32())
+                    a.add_rr(r10, r11)
+                    a.load_r_mem(r10, r10, 0)
+                    a.call_reg(r10)
+                    relocs.push(jolt.opt.native_format.RelocEntry {
+                        code_off: rel_off
+                        kind: .MathTableSlot
+                        symbol_idx: inst.imm
+                        addend: 0i64
+                    })
+                    emit_single_move(mut a, .Fp, .Reg(jolt.jit.x64_asm.XMM0), dst)?
+                }
+                .CallDirectNative => {
+                    let target_proto = inst.imm
+                    let target_argc = (inst.aux_u64 >> 32u64).to_u16()
+                    let table_slot = inst.aux_u64 & 0xFFFF_FFFFu64
+                    let self_sig = jolt.opt.ir.encode_sig_bits(lir.param_reps.view_of(), lir.return_rep)
+                    let sig_matches_self = if table_slot < lir.call_target_sigs.len() {
+                        lir.call_target_sigs[table_slot] == self_sig
+                    } else {
+                        true
+                    }
+                    if (lir.kind is .Function) && target_proto == lir.proto_id && target_argc == lir.param_count && sig_matches_self {
+                        let _ = a.call_label(internal_entry_label)
+                    } else {
+                        if table_slot >= lir.call_target_protos.len() {
+                            return .Err("x64_emit: call table slot $table_slot out of range")
+                        }
+                        let actual_slot: u64 = if table_slot < lir.call_target_global_slots.len() {
+                            lir.call_target_global_slots[table_slot].to_u64()
+                        } else {
+                            table_slot
+                        }
+                        let call_off = actual_slot * 8u64
+                        if call_off > 0xFFFF_FFFFu64 {
+                            return .Err("x64_emit: call table byte offset overflow")
+                        }
+                        a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_CALL_TABLE_PTR).to_i32())
+                        let rel_off = a.len().to_u32()
+                        a.mov_ri32(r11, call_off.to_u32())
+                        a.add_rr(r10, r11)
+                        a.load_r_mem(r10, r10, 0)
+                        let fix_off = a.len().to_u32()
+                        a.call_reg(r10)
+                        call_fixups.push((fix_off, target_proto))
+                        relocs.push(jolt.opt.native_format.RelocEntry {
+                            code_off: rel_off
+                            kind: .CallTableSlot
+                            symbol_idx: table_slot.to_u32()
+                            addend: 0i64
+                        })
+                    }
+                    // Immediately test r11 (REG_STATUS) BEFORE touching any scratch or result reg!
+                    a.test_rr(r11, r11)
+                    if inst.exit_id != jolt.opt.lir.NO_ID && inst.exit_id.to_u64() < lir.exits.len() {
+                        let uw_lbl = a.new_label()
+                        callsite_unwinds.push((uw_lbl, inst.exit_id))
+                        let _ = a.jcc(jolt.jit.x64_asm.CC_NE, uw_lbl)
+                    } else {
+                        let _ = a.jcc(jolt.jit.x64_asm.CC_NE, nested_exit_label)
+                    }
+                    if inst.op_count > 0u16 {
+                        let op0 = inst_op(lir, inst, 0u16)?
+                        if op0.kind is .Def {
+                            let dst = inst_loc(alloc, inst, 0u16)?
+                            if op0.class is .Fp {
+                                emit_single_move(mut a, .Fp, .Reg(jolt.jit.x64_asm.XMM0), dst)?
+                            } else {
+                                emit_single_move(mut a, .Gp, .Reg(jolt.jit.x64_asm.RAX), dst)?
+                            }
+                        }
+                    }
+                }
+                .StepPoll => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let cost = inst.imm.to_u64()
+                    if cost <= 127u64 {
+                        a.sub_ri8(r12, cost.to_i8())
+                    } else if cost <= 0x7FFF_FFFFu64 {
+                        a.sub_ri32(r12, cost.to_i32())
+                    } else {
+                        a.mov_ri64(r10, cost)
+                        a.sub_rr(r12, r10)
+                    }
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_LE, exit_lbl)
+                }
+                .Jump => {
+                    let t_idx = inst.target0.to_u64()
+                    if t_idx >= block_labels.len() {
+                        return .Err("x64_emit: jump target out of range")
+                    }
+                    let edge_moves = collect_edge_moves(alloc, cur_blk, inst.target0)
+                    emit_sequential_moves(mut a, edge_moves)?
+                    if inst.target0 != next_blk {
+                        let _ = a.jmp(block_labels[t_idx])
+                    }
+                }
+                .BranchCond => {
+                    if inst.op_count >= 1u16 {
+                        let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 0u16)?, r10)?
+                        a.test_rr(ra, ra)
+                        let cc = if inst.imm == jolt.opt.lir.COND_ZERO { jolt.jit.x64_asm.CC_E } else { jolt.jit.x64_asm.CC_NE }
+                        emit_branch_jcc(mut a, alloc, cur_blk, next_blk, inst.target0, inst.target1, block_labels.view_of(), cc)?
+                    } else {
+                        let cc = map_int_cond(inst.imm)?
+                        emit_branch_jcc(mut a, alloc, cur_blk, next_blk, inst.target0, inst.target1, block_labels.view_of(), cc)?
+                    }
+                }
+                .BranchI64Cmp => {
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 0u16)?, r10)?
+                    let rb = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, r11)?
+                    let cc = map_int_cond(inst.imm)?
+                    a.cmp_rr(ra, rb)
+                    emit_branch_jcc(mut a, alloc, cur_blk, next_blk, inst.target0, inst.target1, block_labels.view_of(), cc)?
+                }
+                .BranchF64Cmp => {
+                    let loc_a = inst_loc(alloc, inst, 0u16)?
+                    let loc_b = inst_loc(alloc, inst, 1u16)?
+                    if (loc_a is .Spill(_)) && (loc_b is .Spill(_)) {
+                        return .Err("x64_emit: dual-spilled br.f64.cmp")
+                    }
+                    let da = ensure_fp_in(mut a, loc_a, xmm15)?
+                    let db = ensure_fp_in(mut a, loc_b, xmm15)?
+                    emit_branch_f64_cmp(mut a, alloc, cur_blk, next_blk, inst.target0, inst.target1, block_labels.view_of(), inst.imm, da, db)?
+                }
+                .BranchZero => {
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 0u16)?, r10)?
+                    a.test_rr(ra, ra)
+                    let cc = if inst.imm == jolt.opt.lir.COND_NONZERO { jolt.jit.x64_asm.CC_NE } else { jolt.jit.x64_asm.CC_E }
+                    emit_branch_jcc(mut a, alloc, cur_blk, next_blk, inst.target0, inst.target1, block_labels.view_of(), cc)?
+                }
+                .BranchJValFalsy => {
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 0u16)?, r10)?
+                    if ra != r10 { a.mov_rr(r10, ra) }
+                    a.or_ri8(r10, 1i8)
+                    a.mov_ri64(r11, jolt.opt.abi.JVAL_FALSE)
+                    a.cmp_rr(r10, r11)
+                    emit_branch_jcc(mut a, alloc, cur_blk, next_blk, inst.target0, inst.target1, block_labels.view_of(), jolt.jit.x64_asm.CC_E)?
+                }
+                .BranchJValNil => {
+                    let ra = ensure_gp_in(mut a, inst_loc(alloc, inst, 0u16)?, r10)?
+                    a.mov_ri64(r11, jolt.opt.abi.JVAL_NIL)
+                    a.cmp_rr(ra, r11)
+                    emit_branch_jcc(mut a, alloc, cur_blk, next_blk, inst.target0, inst.target1, block_labels.view_of(), jolt.jit.x64_asm.CC_E)?
+                }
+                .Return => {
+                    if inst.op_count >= 1u16 {
+                        let op0 = inst_op(lir, inst, 0u16)?
+                        let val_loc = inst_loc(alloc, inst, 0u16)?
+                        if op0.class is .Fp {
+                            emit_single_move(mut a, .Fp, val_loc, .Reg(jolt.jit.x64_asm.XMM0))?
+                        } else {
+                            emit_single_move(mut a, .Gp, val_loc, .Reg(jolt.jit.x64_asm.RAX))?
+                        }
+                    }
+                    a.xor_rr(r11, r11)
+                    a.add_ri8(r13, 1i8)
+                    emit_internal_epilogue(mut a, layout, saved_gp.view_of(), layout.has_saved_descs)
+                }
+                .ExitStub => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let _ = a.jmp(exit_lbl)
+                }
+            }
+
+            if !is_terminator(inst.op) {
+                let post_moves = collect_slice_moves(alloc.inst_after_moves.view_of(), alloc.inst_after_start.view_of(), alloc.inst_after_count.view_of(), inst_idx)
+                if !post_moves.is_empty() {
+                    emit_sequential_moves(mut a, post_moves)?
+                }
+            }
+        }
+    }
+
+    // 3. Per-callsite bounded nested-recovery unwind stubs + shared propagation epilogue.
+    // All caller-saved GP regs (rax, rcx, rdx, r10, r11) were already clobbered by the callee;
+    // live caller recovery values reside only in r14, r15, or stack spill slots.
+    let rax = jolt.jit.x64_asm.RAX
+    let rcx = jolt.jit.x64_asm.RCX
+    let rdx = jolt.jit.x64_asm.RDX
+    for ci in 0..callsite_unwinds.len() {
+        let (uw_lbl, cs_eid) = callsite_unwinds[ci]
+        let ex = lir.exits[cs_eid.to_u64()]
+        a.bind_label(uw_lbl)
+        asm.push("callsite_unwind_$cs_eid @ ${a.len()} (recs=${ex.rec_count}):\n")
+        a.load_r_mem(rax, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_REC_FRAMES_PTR).to_i32())
+        a.test_rr(rax, rax)
+        let _ = a.jcc(jolt.jit.x64_asm.CC_E, nested_exit_label)
+        // Check frame capacity: rec_depth < rec_depth_cap.
+        a.load_r_mem(rcx, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_REC_DEPTH).to_i32())
+        a.load_r_mem(rdx, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_REC_DEPTH_CAP).to_i32())
+        a.cmp_rr(rcx, rdx)
+        let _ = a.jcc(jolt.jit.x64_asm.CC_AE, rec_overflow_label)
+        // Check value capacity: val_top + rec_count <= rec_val_cap.
+        a.load_r_mem(rdx, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_REC_VAL_TOP).to_i32())
+        a.mov_rr(r10, rdx)
+        let rc_u64 = ex.rec_count.to_u64()
+        if rc_u64 <= 127u64 {
+            a.add_ri8(r10, rc_u64.to_i8())
+        } else {
+            a.add_ri32(r10, rc_u64.to_i32())
+        }
+        a.load_r_mem(r11, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_REC_VAL_CAP).to_i32())
+        a.cmp_rr(r10, r11)
+        let _ = a.jcc(jolt.jit.x64_asm.CC_A, rec_overflow_label)
+        // Record RecFrame[rec_depth] = { meta: (unit_id << 32) | cs_eid, val_start: val_top }.
+        a.mov_rr(r11, rcx)
+        a.shl_ri(r11, 4u8)
+        a.add_rr(rax, r11)
+        let meta_word = (lir.unit_id.to_u64() << 32u64) | cs_eid.to_u64()
+        let meta_rel_off = a.len().to_u32()
+        a.mov_ri64(r11, meta_word)
+        relocs.push(jolt.opt.native_format.RelocEntry {
+            code_off: meta_rel_off
+            kind: .UnitDescSlot
+            symbol_idx: 0u32
+            addend: jolt.opt.arm64_emit.encode_unit_meta_addend(cs_eid)
+        })
+        a.store_mem_r(rax, (jolt.opt.abi.REC_FRAME_META * 8u64).to_i32(), r11)
+        a.store_mem_r(rax, (jolt.opt.abi.REC_FRAME_VAL_START * 8u64).to_i32(), rdx)
+        // Advance rec_depth and rec_val_top.
+        a.add_ri8(rcx, 1i8)
+        a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_REC_DEPTH).to_i32(), rcx)
+        a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_REC_VAL_TOP).to_i32(), r10)
+        // Spill live caller recovery values into rec_vals[val_top..].
+        if ex.rec_count > 0u16 {
+            a.load_r_mem(r11, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_REC_VALS_PTR).to_i32())
+            a.lea_r_sib(r11, r11, rdx, 8u8, 0)
+            emit_spill_exit_recs(mut a, alloc, ex, r11)?
+        }
+        let _ = a.jmp(propagate_exit_label)
+    }
+
+    a.bind_label(rec_overflow_label)
+    asm.push("rec_overflow @ ${a.len()}:\n")
+    a.mov_ri32(r10, 1u32)
+    a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_REC_OVERFLOW).to_i32(), r10)
+    let _ = a.jmp(propagate_exit_label)
+
+    a.bind_label(nested_exit_label)
+    asm.push("nested_exit @ ${a.len()}:\n")
+    a.mov_ri64(r10, jolt.opt.abi.EXIT_ID_NESTED_RESTART)
+    a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_ID).to_i32(), r10)
+    a.bind_label(propagate_exit_label)
+    asm.push("propagate_exit @ ${a.len()}:\n")
+    // Reload REG_STATUS (r11) from [rbx + CTX_EXIT_STATUS] before returning to caller.
+    a.load_r_mem(r11, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_STATUS).to_i32())
+    a.add_ri8(r13, 1i8)
+    emit_internal_epilogue(mut a, layout, saved_gp.view_of(), layout.has_saved_descs)
+
+    // 4. Status-override trampolines for div/rem/mod sharing a single recovery exit.
+    for di in 0..div_exits.len() {
+        let pair = div_exits[di]
+        let ex_idx = pair.exit_id.to_u64()
+        let st = lir.exits[ex_idx].exit_status
+        if st != jolt.opt.abi.EXIT_DIV_ZERO {
+            a.bind_label(pair.div_zero_label)
+            a.mov_ri32(r11, jolt.opt.abi.EXIT_DIV_ZERO.to_u32())
+            let _ = a.jmp(exit_body_labels[ex_idx])
+        }
+        if st != jolt.opt.abi.EXIT_OVERFLOW {
+            a.bind_label(pair.overflow_label)
+            a.mov_ri32(r11, jolt.opt.abi.EXIT_OVERFLOW.to_u32())
+            let _ = a.jmp(exit_body_labels[ex_idx])
+        }
+    }
+
+    // 5. Cold out-of-line exit stubs (one per LirExit).
+    for ei in 0..lir.exits.len() {
+        let ex = lir.exits[ei]
+        a.bind_label(exit_labels[ei])
+        asm.push("exit_stub_$ei @ ${a.len()} (status=${ex.exit_status}, recs=${ex.rec_count}):\n")
+        a.mov_ri32(r11, ex.exit_status.to_u32())
+        a.bind_label(exit_body_labels[ei])
+        emit_mov_imm64_compact(mut a, r10, ei)
+        a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_ID).to_i32(), r10)
+        let exit_uid_off = a.len().to_u32()
+        a.mov_ri64(r10, lir.unit_id.to_u64())
+        relocs.push(jolt.opt.native_format.RelocEntry {
+            code_off: exit_uid_off
+            kind: .UnitDescSlot
+            symbol_idx: 0u32
+            addend: jolt.opt.arm64_emit.UNIT_DESC_ADDEND_RAW
+        })
+        a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_UNIT_ID).to_i32(), r10)
+        a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_STATUS).to_i32(), r11)
+
+        let skip_spill = a.new_label()
+        a.load_r_mem(r11, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_BUF_PTR).to_i32())
+        a.test_rr(r11, r11)
+        let _ = a.jcc(jolt.jit.x64_asm.CC_E, skip_spill)
+        emit_spill_exit_recs(mut a, alloc, ex, r11)?
+        a.bind_label(skip_spill)
+
+        // Reload REG_STATUS (r11) before restoring frame and returning.
+        a.load_r_mem(r11, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_STATUS).to_i32())
+        a.add_ri8(r13, 1i8)
+        emit_internal_epilogue(mut a, layout, saved_gp.view_of(), layout.has_saved_descs)
+    }
+
+    let code = a.try_finish()?
+    .Ok(jolt.opt.arm64_emit.EmittedCode {
+        code
+        outer_entry_off
+        internal_entry_off
+        call_fixups
+        asm_text: asm
+        const_pool_words
+        relocs
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked, opcode-verified x86-64 relocation patcher (#19b)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn write_x64_u32(mut code: Vec<u8>, off: u64, v: u32) {
+    code[off] = (v & 0xFFu32).to_u8()
+    code[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    code[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    code[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn write_x64_u64(mut code: Vec<u8>, off: u64, v: u64) {
+    write_x64_u32(mut code, off, (v & 0xFFFF_FFFFu64).to_u32())
+    write_x64_u32(mut code, off + 4u64, (v >> 32u64).to_u32())
+}
+
+priv fn patch_x64_mov_ri32(mut code: Vec<u8>, off: u64, val32: u32, reloc_idx: u64) -> Result<(), str> {
+    if off >= code.len() {
+        return .Err("x64 reloc[$reloc_idx]: mov_ri32 offset $off out of bounds (code_len=${code.len()})")
+    }
+    let b0 = code[off]
+    if b0 == 0x41u8 {
+        if off + 6u64 > code.len() {
+            return .Err("x64 reloc[$reloc_idx]: 6B mov_ri32 at $off truncated (code_len=${code.len()})")
+        }
+        let op = code[off + 1u64]
+        if op < 0xB8u8 || op > 0xBFu8 {
+            return .Err("x64 reloc[$reloc_idx]: expected REX.B mov_ri32 opcode 0xB8..0xBF at ${off + 1u64}, got $op")
+        }
+        write_x64_u32(mut code, off + 2u64, val32)
+        return .Ok(())
+    }
+    if b0 >= 0xB8u8 && b0 <= 0xBFu8 {
+        if off + 5u64 > code.len() {
+            return .Err("x64 reloc[$reloc_idx]: 5B mov_ri32 at $off truncated (code_len=${code.len()})")
+        }
+        write_x64_u32(mut code, off + 1u64, val32)
+        return .Ok(())
+    }
+    .Err("x64 reloc[$reloc_idx]: unexpected mov_ri32 lead byte $b0 at $off")
+}
+
+priv fn patch_x64_mov_ri64(mut code: Vec<u8>, off: u64, val64: u64, reloc_idx: u64) -> Result<(), str> {
+    if off + 10u64 > code.len() {
+        return .Err("x64 reloc[$reloc_idx]: mov_ri64 at $off out of bounds (code_len=${code.len()})")
+    }
+    let rex = code[off]
+    let op = code[off + 1u64]
+    if (rex != 0x48u8 && rex != 0x49u8) || op < 0xB8u8 || op > 0xBFu8 {
+        return .Err("x64 reloc[$reloc_idx]: expected mov_ri64 (48|49 B8..BF) at $off, got ($rex, $op)")
+    }
+    write_x64_u64(mut code, off + 2u64, val64)
+    .Ok(())
+}
+
+pub fn patch_x64_relocs(
+    mut code: Vec<u8>,
+    relocs: [jolt.opt.native_format.RelocEntry],
+    const_pool_slots: [u32],
+    call_table_slots: [u32],
+    unit_id: u32
+) -> Result<(), str> {
+    for i in 0u64..relocs.len() {
+        let r = relocs[i]
+        let off = r.code_off.to_u64()
+        match r.kind {
+            .ConstPoolSlot => {
+                if r.addend != 0i64 {
+                    return .Err("x64 reloc[$i]: ConstPoolSlot addend ${r.addend} != 0")
+                }
+                let si = r.symbol_idx.to_u64()
+                if si >= const_pool_slots.len() {
+                    return .Err("x64 reloc[$i]: ConstPoolSlot index $si >= ${const_pool_slots.len()}")
+                }
+                let byte_off = const_pool_slots[si].to_u64() * 8u64
+                if byte_off > 0xFFFF_FFFFu64 {
+                    return .Err("x64 reloc[$i]: ConstPoolSlot byte_off overflow")
+                }
+                patch_x64_mov_ri32(mut code, off, byte_off.to_u32(), i)?
+            }
+            .CallTableSlot => {
+                if r.addend != 0i64 {
+                    return .Err("x64 reloc[$i]: CallTableSlot addend ${r.addend} != 0")
+                }
+                let si = r.symbol_idx.to_u64()
+                if si >= call_table_slots.len() {
+                    return .Err("x64 reloc[$i]: CallTableSlot index $si >= ${call_table_slots.len()}")
+                }
+                let byte_off = call_table_slots[si].to_u64() * 8u64
+                if byte_off > 0xFFFF_FFFFu64 {
+                    return .Err("x64 reloc[$i]: CallTableSlot byte_off overflow")
+                }
+                patch_x64_mov_ri32(mut code, off, byte_off.to_u32(), i)?
+            }
+            .MathTableSlot => {
+                if r.addend != 0i64 {
+                    return .Err("x64 reloc[$i]: MathTableSlot addend ${r.addend} != 0")
+                }
+                let si = r.symbol_idx.to_u64()
+                if si >= jolt.opt.math.MATH_TABLE_SLOTS {
+                    return .Err("x64 reloc[$i]: MathTableSlot index $si >= ${jolt.opt.math.MATH_TABLE_SLOTS}")
+                }
+                patch_x64_mov_ri32(mut code, off, (si * 8u64).to_u32(), i)?
+            }
+            .UnitDescSlot => {
+                if r.symbol_idx != 0u32 {
+                    return .Err("x64 reloc[$i]: UnitDescSlot symbol_idx ${r.symbol_idx} != 0")
+                }
+                let val64 = jolt.opt.arm64_emit.resolve_unit_desc_patch_value(unit_id, r.addend)?
+                patch_x64_mov_ri64(mut code, off, val64, i)?
+            }
+        }
+    }
+    .Ok(())
+}

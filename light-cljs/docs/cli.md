@@ -22,6 +22,7 @@ light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
 light-cljs [OPTIONS] FILE [ARG ...]
 light-cljs [OPTIONS] - [ARG ...]
 light-cljs repl [OPTIONS]
+light-cljs explain [FILE|-|-e EXPR] [FLAGS]
 
 # Internal pipeline tools (tests, compiler debugging)
 light-cljs debug lex|parse [FILE|-|-e EXPR]
@@ -453,11 +454,14 @@ The flags `--macro-expansions`, `--macro-nodes`, `--macro-timeout-ms` and `--mac
 
 - **Namespace caching:** a namespace whose source, resolution, dependencies, `light.build` inputs, compiler options, `--config` map, and compiler version are unchanged is installed from its cached artifact without re-running its macros.
 - **Output caching:** when every namespace has a cached artifact and emission options match (chunked builds, or single-file builds without source maps or `--size-report`), the cached JS output is written directly without re-running preparation or emission.
-- **Determinism & opt-outs:** for macros obeying the [cache contract](compiler-cache.md#cache-contract), cached output is byte-for-byte identical to an uncached build. Macros with cross-namespace compile-time side effects do not re-run on a hit; declare them with `--cache-blocker NS` (repeatable) to bypass caching for `NS` and its compilation dependents. Namespace metadata `^:dev/always` bypasses caching for the namespace and its consumers; `^:light-cljs/no-cache` bypasses only that namespace.
+- **Output identity.** A full output hit reuses the previously emitted bytes. Clean builds with `--no-cache` are deterministic across `--jobs 1` and `--jobs N`.
+- **Opting out.** Macros with cross-namespace compile-time side effects do not re-run on a hit. See the [cache contract](compiler-cache.md#cache-contract). Use `--cache-blocker NS` (repeatable) to bypass caching for `NS` and its compilation dependents. Namespace metadata `^:dev/always` bypasses caching for the namespace and its consumers. `^:light-cljs/no-cache` bypasses only that namespace.
 - **Retention:** the cache directory is disposable derived data (add `.light-cljs/` to `.gitignore`), bounded by default to 3 artifacts per namespace, 3 cached outputs, and 1 GiB total. Pass `--cache-retention N` (positive integer) when sharing one cache across more than 3 build configurations.
 - **Interactive vs. clean isolation:** cache keys distinguish interactive (`watch`) from clean (`compile`/`release`) builds so both can safely share one cache directory.
 
-On Penpot, a warm no-op build takes ~7% of an uncached build's time, and cold cache population adds ~10% ([benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md)). Embedders can use `light_cljs::compiler::analyze_namespace_entry_cached` or `light_cljs::dev_session::DevSession::compile_entry`.
+See the [OSS application comparisons](../benchmarks/oss-apps/README.md) for uncached, cache-populating, warm unchanged, and incremental leaf-edit timings on Athens Research, Logseq, and Calva.
+
+Embedders can use [`light_cljs.compiler.analyze_module_from_roots_cached`](../src/compiler.blood).
 
 ---
 
@@ -475,13 +479,15 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
   - `memory.live.artifacts`, `memory.live.engines`, `memory.live.engine-handles`, `memory.live.bridge-payloads` — live counts at report time (all `0` after `compile`/`release` drops its macro host; also readable via `light_cljs::compile_stats::live_counts`). In `watch --stats`, each step prints a `live ... value-roots=N` line after a full GC of session engines.
 - **`cache.*` counters:** `cache.hits`, `cache.misses` (broken down by `cache.miss.KIND`), `cache.bypasses` (by `cache.bypass.REASON`), bytes read/written, validation/decode/write timings, `cache.output.reused` / `cache.output.stored`, and a `[cache-misses-and-bypasses]` table (up to 20 rows).
 - **`pool.*` counters (with `--jobs`):** worker count, workers with JavaScript engines, engine-less units analyzed, pool time/utilization, jobs, claims, steals, parks, peak queue depth, and lock contention.
-- **`--stats-file PATH`** (implies `--stats`) writes the exclusive trace as TSV (`stage`, `namespace`, `unit`, `execute`, `read` rows) for `benchmarks/concurrency/dag.bb` ([docs/compiler-concurrency.md](compiler-concurrency.md)).
+- **`--stats-file PATH`** (implies `--stats`) writes the exclusive trace as TSV (`stage`, `namespace`, `unit`, `execute`, `read` rows) ([docs/compiler-concurrency.md](compiler-concurrency.md)).
 
 ---
 
 ## Parallel compilation
 
-`--jobs N` (experimental) with `compile`, `release`, or `debug compile` grants `N` CPU work slots including the calling thread (at most `N - 1` worker threads). The default is `1`: on Penpot, 8 jobs take ~0.79× wall time at ~1.8× peak memory (missing the 0.5× / 1.5× gate in [benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md#stage-a-gate-light-cljs-343-october-19-2026)), though programs with hundreds of definitions per namespace reach ~0.45×.
+Use `--jobs N` with `compile`, `release`, or `debug compile` to set the number of CPU work slots. The default is one. The calling thread uses one slot, so `--jobs 8` allows up to seven worker threads. In `light-cljs.edn`, use [`:compile-threads`](build-configuration.md#top-level-keys) to set the project default.
+
+The speedup depends on how much work can run independently. See the [OSS application comparisons](../benchmarks/oss-apps/README.md) and the [generated project measurements](../benchmarks/three-way-comparison.md#parallel-builds).
 
 - **Parallel work** includes reading and parsing sources, analyzing deferred definition bodies and, when eligible, analyzing later namespaces speculatively. The coordinator merges results in source order.
 - **Determinism & stateful macros:** warnings and errors (first failing unit in source order; remaining work cancelled) match `--jobs 1`. Because each worker isolate has its own compile-time state, cross-namespace macro side effects are invisible across isolates unless the provider is declared with `--cache-blocker NS` (which pins `NS` and all namespaces referencing it to the coordinator isolate in source order; `^:light-cljs/no-cache` does not provide this affinity).
@@ -492,6 +498,26 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
 See [docs/compiler-concurrency.md](compiler-concurrency.md#the-scheduler).
 
 ---
+
+## Inferred types and emitted operations
+
+`light-cljs explain` analyzes a source file, standard input or an expression.
+It defaults to advanced optimization. Each report includes inferred values,
+evidence, storage, emitted operations and checks that remain. The compiler
+can report a mismatched map key at both its constructor and its use, even
+when the source has no contracts.
+
+```sh
+light-cljs explain -e '(defn describe [x] (count (str x)))'
+light-cljs explain --no-katamari-opt -e '(defn describe [x] (count (str x)))'
+```
+
+Use `--no-katamari-opt` to keep analysis while disabling its code generation
+changes. On unannotated programs, `--no-katamari-infer` also skips that
+analysis for baseline comparisons. Set `(set! *warn-on-infer* true)` in
+source to report unresolved JavaScript interop. Set it back to `false`
+to silence subsequent warnings. The warning setting leaves emitted code
+unchanged.
 
 ## Developer tools (`debug`, internal)
 

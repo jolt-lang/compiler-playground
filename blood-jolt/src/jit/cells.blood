@@ -4,7 +4,9 @@ namespace jolt.jit.cells
 // Most bursts can publish without scanning or relocating registers. Longer
 // chains use the last WINDOW mirror slots and only publish escaping cells.
 pub const WINDOW: u64 = 16384
-pub const RESERVED: u64 = 8
+// Allow a full vector leaf of appends interleaved with small
+// literals and record constructors before entering the virtual window.
+pub const RESERVED: u64 = 128
 
 @inline(always)
 pub fn begin(limit: u64, heap: jolt.vm.heap.Heap) -> u64 {
@@ -103,26 +105,38 @@ pub fn uses_third_word(header: u64) -> bool {
         || ((header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE && (header >> 16).to_u16() == 3)
 }
 
-// Capture descriptors are stable only for immutable prototypes. Keep
-// non-local or larger environments and the scalar replacement candidate
-// on their existing helper paths.
-pub fn plan_closures(
-    mut plan: jolt.jit.plan.JitPlan, protos: [jolt.vm.bytecode.FnProto], local_pc: u32
-) {
-    for i in 0..plan.insns.len() {
-        let .MakeClosure { dst, child_proto_id, .. } = plan.insns[i].op else { continue }
-        let pid = child_proto_id.to_u64()
-        if pid >= protos.len() || plan.insns[i].pc == local_pc { continue }
-        let captures = protos[pid].upvalues
-        let n = captures.len()
-        if n > 3 || (n >= 1 && (!captures[0].is_local || captures[0].index >= plan.max_regs))
-            || (n >= 2 && (!captures[1].is_local || captures[1].index >= plan.max_regs))
-            || (n >= 3 && (!captures[2].is_local || captures[2].index >= plan.max_regs)) { continue }
-        let first = if n >= 1 { captures[0].index } else { 0u16 }
-        let second = if n >= 2 { captures[1].index } else { 0u16 }
-        let third = if n >= 3 { captures[2].index } else { 0u16 }
-        plan.insns[i].op = .MakeClosure { dst, child_proto_id, locals: .Some((n.to_u16(), first, second, third)) }
+@derive(Copy)
+pub struct InlineCaptures {
+    pub count: u16
+    pub parent_min: u16
+    pub slots: [jolt.vm.bytecode.UpvalueSpec; 3]
+}
+
+// Inspect only the closure sites the emitter reaches. Keep full capture
+// descriptors out of PlanOp, which is copied for every instruction.
+// The caller supplies only immutable prototypes. The scalar replacement
+// candidate and parent slots beyond the mirror still use the helper.
+pub fn inline_captures(
+    protos: [jolt.vm.bytecode.FnProto], child_proto_id: u32, max_regs: u16, pc: u32, local_pc: u32
+) -> Option<InlineCaptures> {
+    let pid = child_proto_id.to_u64()
+    if pid >= protos.len() || pc == local_pc { return .None }
+    let captures = protos[pid].upvalues
+    let n = captures.len()
+    if n > 3 { return .None }
+    let slots = [jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0 }; 3]
+    let parent_min = 0u16
+    for k in 0..n {
+        let spec = captures[k]
+        if spec.is_local {
+            if spec.index >= max_regs { return .None }
+        } else {
+            if spec.index >= 3 { return .None }
+            if spec.index >= parent_min { parent_min = spec.index + 1 }
+        }
+        slots[k] = spec
     }
+    .Some(InlineCaptures { count: n.to_u16(), parent_min, slots })
 }
 
 priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64, z: u64) -> u32 {
@@ -193,11 +207,59 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64, z: u6
     })
 }
 
+// Keep the tail length and count in their usual positions. Only a
+// subsequent append or a read of the last item can use this layout.
+// The clear valid bit forces all other readers to publish first.
+pub const PENDING_APPEND: u64 = 0x0200
+
+@inline(always)
+priv fn commit_append(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, off: u64) {
+    let parent = jolt.vm.value.JVal { word: engine.obj_fast[off + 1] }.as_obj_id().to_u64()
+    let item = jolt.vm.value.JVal { word: engine.obj_fast[off + 2] }
+    let .Vector { count, shift, root, tail_off, tail_len, meta, .. } = heap.objs[parent].obj else {
+        assert false
+        return
+    }
+    let start = jolt.vm.heap.alloc_jval_slice_copy_push(mut heap, tail_off, tail_len, item)
+    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Vector {
+        count: count + 1, shift, root, tail_off: start, tail_len: tail_len + 1,
+        meta, hash_cache: 0, has_hash: false
+    })
+    assert oid.to_u64() * jolt.jit.runtime.OF_WORDS == off
+    let src = parent * jolt.jit.runtime.OF_WORDS
+    engine.obj_fast[off] = (engine.obj_fast[off] & 0xFFFF_FFFF_FFFF_0000) | (engine.obj_fast[src] & 0xFFFF)
+    engine.obj_fast[off + 1] = engine.obj_fast[src + 1]
+    engine.obj_fast[off + 2] = engine.obj_fast[src + 2]
+    engine.obj_fast[off + 3] = (start.to_u64() << 32) | (tail_len.to_u64() + 1)
+}
+
 // The reserved prefix has stable ids. A forced lazy is the only cell that
 // can be updated to point beyond the prefix, into the relocation window.
 @inline
 priv fn commit(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, id: u64) {
     let offset = id * jolt.jit.runtime.OF_WORDS
+    if (engine.obj_fast[offset] & 0xFFFF) == PENDING_APPEND {
+        commit_append(mut engine, mut heap, offset)
+        return
+    }
+    if (engine.obj_fast[offset] & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_RECORD {
+        // Only stable reserved ids can carry pooled fields. The arguments
+        // therefore refer to real ids or earlier cells in this prefix.
+        let slot = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3]
+        let start = slot >> 32
+        let n = slot.to_u32().to_u64()
+        let fields: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
+        for i in start..start + n {
+            fields.push(jolt.vm.value.JVal { word: engine.vec_tail_cache[i] })
+        }
+        engine.vec_tail_cache_len = start + n
+        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .RecordInstance {
+            type_id: (engine.obj_fast[offset] >> 32).to_u32(), fields: move fields,
+            ext_map: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil()
+        })
+        assert oid.to_u64() == id
+        return
+    }
     if engine.obj_fast[offset] == STAGED_LAZY_META { engine.obj_fast[offset] = LAZY_META }
     let oid = allocate(mut heap, engine.obj_fast[offset], engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1],
         engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2], engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3])

@@ -548,6 +548,102 @@ test "jolt_review_arena_slot_accounting_and_nested_journals" {
     assert h.arena_frames.is_empty() && h.arena_depth == 0u32
 }
 
+test "jolt_vm_arena_external_allocation_commits_nested_frames_and_reuses_slots" {
+    let h = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let nil = jolt.vm.value.JVal.nil()
+    for _ in 0..32 { let _ = jolt.vm.heap.alloc_obj(mut h, .MutCell { val: nil }) }
+    let _ = jolt.vm.gc.collect_with_roots(mut h, [])
+    let outer = jolt.vm.arena.arena_enter_id(mut h, 1)
+    let value = jolt.vm.heap.alloc_obj(mut h, .MutCell { val: nil })
+    let inner = jolt.vm.arena.arena_enter_id(mut h, 1)
+    let mark = h.objs.len()
+    // Primitive arrays still have external storage and may be shared.
+    let .Ok(arr) = jolt.rt.jvm_nio_util.make_int_array(mut h, mut store, 1) else { assert false; return }
+    assert h.arena_depth == 0 && h.arena_frames.len() == 2
+    assert h.objs[value.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_ARENA == 0
+    for _ in 0..16 { let _ = jolt.vm.heap.alloc_obj(mut h, .MutCell { val: nil }) }
+    assert h.objs.len() == mark
+    let (_, a) = jolt.vm.arena.arena_exit_promote_id(mut h, inner, nil)
+    let (_, b) = jolt.vm.arena.arena_exit_promote_id(mut h, outer, arr)
+    assert a.committed && b.committed && h.arena_frames.is_empty()
+    assert jolt.rt.jvm_nio_util.array_get(mut h, store, arr, 0) == .Ok(jolt.vm.value.JVal.fixnum(0))
+}
+
+test "jolt_vm_arena_object_array_rewind_promotion_and_gc" {
+    let h = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let nil = jolt.vm.value.JVal.nil()
+    let cls = jolt.rt.jvm_classes.CLS_OBJECT
+    // Leave a free payload slot below both marks. Only a fully promoted
+    // array may reuse it, otherwise rewind could lose the slot.
+    let _ = jolt.rt.jvm_nio_util.make_object_array_from(mut h, mut store, [nil], cls)
+    let _ = jolt.vm.gc.collect_with_roots(mut h, [])
+    assert h.obj_arrays.free.len() == 1
+    let base = h.alloc_bytes_since_gc
+    let outer = jolt.vm.arena.arena_enter_task(mut h, 1)
+    h.gc_byte_threshold = 72
+    let _ = jolt.rt.jvm_nio_util.make_object_array_from(mut h, mut store, [nil], cls)
+    assert jolt.vm.heap.should_gc(h)
+    let inner = jolt.vm.arena.arena_enter_id(mut h, 1)
+    let _ = jolt.rt.jvm_nio_util.make_object_array_from(mut h, mut store, [nil], cls)
+    assert !jolt.vm.heap.should_gc(h)
+    let value = jolt.vm.heap.alloc_obj(mut h, .MutCell { val: nil })
+    let a = jolt.rt.jvm_nio_util.make_object_array_from(mut h, mut store, [value, value, nil], cls)
+    assert jolt.rt.jvm_nio_util.array_set(mut h, mut store, a, 2, a).is_ok()
+    let (b, inner_stats) = jolt.vm.arena.arena_exit_promote_id(mut h, inner, a)
+    assert !inner_stats.committed && inner_stats.discarded_bytes == 72
+    assert h.obj_arrays.slots.len() == 3 && h.obj_arrays.free.len() == 1
+    let (c, outer_stats) = jolt.vm.arena.arena_exit_promote_id(mut h, outer, b)
+    assert !outer_stats.committed && outer_stats.promoted_bytes == 152
+    assert h.alloc_bytes_since_gc == base + 152 && h.obj_arrays.slots.len() == 1
+    assert h.obj_arrays.free.is_empty()
+    let _ = jolt.vm.gc.collect_with_roots(mut h, [c])
+    let x = h.obj_arrays.slots[0][0]
+    assert h.objs[x.as_obj_id().to_u64()].alive && h.objs[x.as_obj_id().to_u64()].obj is .MutCell { .. }
+    assert jolt.rt.jvm_nio_util.array_get(mut h, store, c, 1) == .Ok(x)
+    assert jolt.rt.jvm_nio_util.array_get(mut h, store, c, 2) == .Ok(c)
+    let _ = jolt.vm.gc.collect_with_roots(mut h, [])
+    assert h.obj_arrays.slots[0].is_empty() && h.obj_arrays.free.len() == 1
+}
+
+test "jolt_vm_arena_object_array_escape_and_discard" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let result = eval_str(mut vm, mut rt, """
+      (let [sink (object-array 3)
+            [v stats] (jolt.arena/with-arena-stats
+                        (let [rows (mapv (fn [i] (object-array (repeat 16 [i]))) (range 64))]
+                          (first (aget (peek rows) 15))))
+            [_ saved] (jolt.arena/with-arena-stats
+                        (aset sink 0 (object-array (repeat 2 (str "kept-" v)))))
+            [_ copied] (jolt.arena/with-arena-stats
+                         (System/arraycopy (object-array (repeat 1 [v])) 0 sink 1 1))
+            [_ filled] (jolt.arena/with-arena-stats
+                         (java.util.Arrays/fill sink 2 3 [(str "fill-" v)]))]
+        (System/gc)
+        [v (:committed? stats) (:promoted-objs stats) (>= (:discarded-objs stats) 128)
+         (:committed? saved) (:committed? copied) (:committed? filled)
+         (aget (aget sink 0) 1) (aget sink 1) (aget sink 2)])
+    """)
+    assert result == "[63 false 0 true true true true \"kept-63\" [63] [\"fill-63\"]]"
+    let retained = eval_str(mut vm, mut rt, """
+      (let [m (java.util.HashMap.) a (java.util.ArrayList.) b (java.util.LinkedList.)]
+        (.add a nil)
+        (.add b nil)
+        (jolt.arena/with-arena (.put m :key (object-array [:map])))
+        (jolt.arena/with-arena (java.util.Collections/fill a (object-array [:fill])))
+        (jolt.arena/with-arena (java.util.Collections/copy b (object-array [(object-array [:copy])])))
+        (System/gc)
+        [(aget (.get m :key) 0) (aget (.get a 0) 0) (aget (.get b 0) 0)])
+    """)
+    assert retained == "[:map :fill :copy]"
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
 test "jolt_vm_gc_owned_payload_credit_follows_nested_arena_promotion" {
     let h = jolt.vm.heap.Heap.new()
     let nil = jolt.vm.value.JVal.nil()

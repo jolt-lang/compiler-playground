@@ -251,7 +251,28 @@ pub const CTX_CELL_STUB_ADDR: u64 = CTX_PAIR_SLAB_LEN + 1
 // A lazy can only transition from unforced to forced once. Heap
 // lazies link their pending writes through unused mirror word 2.
 pub const CTX_PENDING_LAZY: u64 = CTX_CELL_STUB_ADDR + 1
-pub const CTX_SLOT_COUNT: u64 = CTX_PENDING_LAZY + 1
+// One window of boxed characters, valid only for the same receiver
+// and method during an uninterrupted burst. No pointers into strings.
+pub const CTX_CHAR_STRING: u64 = CTX_PENDING_LAZY + 1
+pub const CTX_CHAR_METHOD: u64 = CTX_CHAR_STRING + 1
+pub const CTX_CHAR_FIRST: u64 = CTX_CHAR_METHOD + 1
+pub const CTX_CHAR_LEN: u64 = CTX_CHAR_FIRST + 1
+pub const CTX_CHAR_WORDS: u64 = CTX_CHAR_LEN + 1
+pub const CHAR_WINDOW: u64 = 32
+pub const CTX_VEC_CACHE_CAP: u64 = CTX_CHAR_WORDS + CHAR_WINDOW
+// Partition steps may borrow the transient append buffer until native exit.
+pub const CTX_PARTITION_CELL: u64 = CTX_VEC_CACHE_CAP + 1
+pub const CTX_PARTITION_WIDTH: u64 = CTX_PARTITION_CELL + 1
+pub const CTX_NTH_STUB_ADDR: u64 = CTX_PARTITION_WIDTH + 1
+pub const CTX_EQ_STUB_ADDR: u64 = CTX_NTH_STUB_ADDR + 1
+// The last standard vector leaf, keyed by root, shift and index block.
+// Store an offset into the trie mirror so growing the buffer is safe.
+pub const CTX_VEC_LEAF_KEY: u64 = CTX_EQ_STUB_ADDR + 1
+pub const CTX_VEC_LEAF_OFFSET: u64 = CTX_VEC_LEAF_KEY + 1
+// Binary callback cache, two pairs of words. Closure and prototype table
+// pointer, then compiled entry and packed arity. Valid only in native code.
+pub const CTX_BINARY_FN: u64 = CTX_VEC_LEAF_OFFSET + 1
+pub const CTX_SLOT_COUNT: u64 = CTX_BINARY_FN + 4
 
 // Bail phases (`CTX_BAIL_PHASE`)
 pub const BAIL_PHASE_BEFORE_INSN: u64 = 0
@@ -276,6 +297,7 @@ pub const BAIL_IC_MISS: u64 = 10
 pub const BAIL_HELPER: u64 = 11
 pub const BAIL_RETURN_TO_INTERP: u64 = 12
 pub const BAIL_CAPACITY: u64 = 13
+pub const BAIL_OPT_HEADER: u64 = 14
 
 pub fn ctx_slot_offset(slot: u64) -> u64 {
     slot * 8
@@ -417,16 +439,20 @@ priv fn set_chunk_active(mut pool: CodePool, chunk_id: u64, active: u8) {
 }
 
 priv fn copy_into_macos_jit_locked(dst_addr: u64, bytes: [u8], ptr_stub_addr: u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    // The pointer stub lives in MAP_JIT memory, which is not executable on
+    // this thread while write protection is off. Call it before the window.
+    let src_addr = if ptr_stub_addr != 0u64 && !bytes.is_empty() {
+        bbp.host.sys.BbpHostSys.ptr_of_u8(ptr_stub_addr, bytes)
+    } else {
+        0u64
+    }
     bbp.host.sys.BbpHostSys.jit_write_protect(0)
     defer {
         bbp.host.sys.BbpHostSys.jit_write_protect(1)
     }
-    if ptr_stub_addr != 0u64 && !bytes.is_empty() {
-        let src_addr = bbp.host.sys.BbpHostSys.ptr_of_u8(ptr_stub_addr, bytes)
-        if src_addr != 0u64 {
-            let _ = bbp.host.sys.BbpHostSys.memcpy(dst_addr, src_addr, bytes.len())
-            return
-        }
+    if src_addr != 0u64 {
+        let _ = bbp.host.sys.BbpHostSys.memcpy(dst_addr, src_addr, bytes.len())
+        return
     }
     let dst = std.ffi.MutPtr.from_raw<u8>(dst_addr)
     for i in 0..bytes.len() {
@@ -611,6 +637,97 @@ pub fn CodePool.publish_code_with_chunk(mut pool: CodePool, bytes: [u8]) -> (u64
     }
 
     (0, 0)
+}
+
+@derive(Eq, Show)
+pub struct CodePoolCheckpoint {
+    pub chunks_len: u64
+    pub last_chunk: Option<CodeChunk>
+    pub last_emitted: u64
+    pub next_chunk_id: u64
+    pub chunk_active_len: u64
+    pub stats_cache: CodePoolStats
+}
+
+pub fn CodePoolCheckpoint.empty() -> CodePoolCheckpoint {
+    CodePoolCheckpoint {
+        chunks_len: 0u64
+        last_chunk: .None
+        last_emitted: 0u64
+        next_chunk_id: 1u64
+        chunk_active_len: 1u64
+        stats_cache: CodePoolStats.empty()
+    }
+}
+
+pub fn CodePool.checkpoint(pool: CodePool) -> CodePoolCheckpoint {
+    let chunks_len = pool.chunks.len()
+    let last_chunk: Option<CodeChunk> = if chunks_len > 0u64 {
+        .Some(pool.chunks[chunks_len - 1u64])
+    } else {
+        .None
+    }
+    let last_emitted: u64 = if chunks_len > 0u64 {
+        pool.chunk_emitted[chunks_len - 1u64]
+    } else {
+        0u64
+    }
+    CodePoolCheckpoint {
+        chunks_len
+        last_chunk
+        last_emitted
+        next_chunk_id: pool.next_chunk_id
+        chunk_active_len: pool.chunk_active.len()
+        stats_cache: pool.stats_cache
+    }
+}
+
+pub fn CodePool.rollback_to(mut pool: CodePool, cp: CodePoolCheckpoint) needs { bbp.host.sys.BbpHostSys } {
+    if cp.chunks_len < pool.chunks.len() {
+        for ci in cp.chunks_len..pool.chunks.len() {
+            let ch = pool.chunks[ci]
+            if ch.addr != 0u64 && ch.size > 0u64 {
+                let _ = bbp.host.sys.BbpHostSys.munmap(ch.addr, ch.size)
+            }
+        }
+        pool.chunks.truncate(cp.chunks_len)
+        pool.chunk_emitted.truncate(cp.chunks_len)
+    }
+    if cp.chunks_len > 0u64 && cp.chunks_len <= pool.chunks.len() {
+        if cp.last_chunk is .Some(prev_ch) {
+            pool.chunks[cp.chunks_len - 1u64] = prev_ch
+            pool.chunk_emitted[cp.chunks_len - 1u64] = cp.last_emitted
+        }
+    }
+    pool.next_chunk_id = cp.next_chunk_id
+    if cp.chunk_active_len < pool.chunk_active.len() {
+        pool.chunk_active.truncate(cp.chunk_active_len)
+    }
+    pool.stats_cache = cp.stats_cache
+}
+
+/// Transactionally publish a batch of executable code slices.
+/// If any slice fails to allocate or publish, unmaps every newly created chunk and
+/// restores pool accounting to the exact pre-batch state before returning `.None`.
+pub fn CodePool.publish_code_batch(
+    mut pool: CodePool,
+    slices: [Vec<u8>]
+) -> Option<Vec<(u64, u64)>> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(slices.len())
+    if slices.is_empty() {
+        return .Some(move out)
+    }
+    let cp = pool.checkpoint()
+
+    for i in 0u64..slices.len() {
+        let (base_addr, chunk_id) = pool.publish_code_with_chunk(slices[i].view_of())
+        if base_addr == 0u64 {
+            pool.rollback_to(cp)
+            return .None
+        }
+        out.push((base_addr, chunk_id))
+    }
+    .Some(move out)
 }
 
 /// Publish lifetime-pinned executable code (e.g. shared Sparkplug resume/exit stubs)

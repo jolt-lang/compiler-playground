@@ -34,12 +34,14 @@
           members (second (re-find #"members: (\[.*\])" workspace))]
       (is (.contains workspace (pr-str (:compiler config))))
       ;; Blood requires commas between member paths on the same line.
-      (is (= ["blood-jolt" "katamari/prims" "katamari/syntax"] (json/parse-string members)))
+      (is (= ["blood-jolt" "katamari/prims" "katamari/syntax" "katamari/types"]
+             (json/parse-string members)))
       (doseq [pkg runtime/candidate-packages]
         (is (fs/regular-file? (fs/path dir pkg "package.blood")))
         (is (seq (fs/glob (fs/path dir pkg "src") "*.blood")))))
     (is (fs/regular-file? (fs/path dir "package.lock")))
-    (is (fs/regular-file? (fs/path dir "blood-jolt/native/ffi.c")))
+    (doseq [file ["ffi.c" "nio.c" "zip_time.c" "pow.c" "pow_tables.h"]]
+      (is (fs/regular-file? (fs/path dir "blood-jolt/native" file))))
     (is (not (fs/exists? (fs/path dir "light-cljs"))))))
 
 (deftest compiler-pins
@@ -64,7 +66,7 @@
 
 (deftest selections
   (let [quick (planned "quick") full (planned "full") stress (planned "stress")]
-    (is (= {:cli 6 :warm 22 :gaps 17} (update-vals (:micro quick) count) (update-vals (:micro full) count)))
+    (is (= {:cli 6 :warm 26 :gaps 17} (update-vals (:micro quick) count) (update-vals (:micro full) count)))
     (is (= 199 (reduce + (keep #(first (get-in config [:cache (:id %)])) (:projects quick)))))
     (is (= {"20k" 16 "10k" 4} (frequencies (map :lines (:projects full)))))
     (is (= {:guards 19 :profile 19 :watch 1 :reload 3} (frequencies (mapcat :tasks (:projects full)))))

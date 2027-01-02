@@ -124,14 +124,17 @@
 (defn escape
   "Replaces each UTF-16 character with (str (cmap ch)) when that value is non-nil."
   [s cmap]
-  (js* "((s, cmap, str) => {
-    let result = '';
-    for (let index = 0; index < s.length; index++) {
-      const ch = s.charAt(index), replacement = cmap.call(null, ch);
-      result += replacement == null ? ch : str(replacement);
-    }
-    return result;
-  })(~{s}, ~{cmap}, ~{str})"))
+  ;; js* arguments are potential assignment targets. Pass a local value
+  ;; so requiring this library doesn't mark cljs.core/str as redefined.
+  (let [stringify str]
+    (js* "((s, cmap, str) => {
+      let result = '';
+      for (let index = 0; index < s.length; index++) {
+        const ch = s.charAt(index), replacement = cmap.call(null, ch);
+        result += replacement == null ? ch : str(replacement);
+      }
+      return result;
+    })(~{s}, ~{cmap}, ~{stringify})")))
 
 (defn index-of
   "Returns the UTF-16 index of value, or nil, optionally starting from from-index."

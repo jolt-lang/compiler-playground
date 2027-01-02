@@ -63,14 +63,21 @@
        (boolean (re-find #"(?i)\b(?:read/eof|EOF while reading|unexpected end of (?:input|file))\b"
                          (or error "")))))
 
+(defn chez-command [dir binary]
+  (if (fs/exists? (fs/path dir "chez-support/katamari/types.jolt"))
+    [binary "-A:chez"]
+    [binary]))
+
+(defn measure-command [binary]
+  (into ["/usr/bin/time" (if mac? "-l" "-v")]
+        (concat (if (vector? binary) binary [binary]) ["run" "measure.clj" "42" "1"])))
+
 (defn run-load-and-verify
   "Launch Jolt in measure.clj mode with JOLT_AOT_CACHE=1, measure wall time
   through workload-ready, run each [input iters] check (verifying against
   expected-map if provided), and return {:load-ms :rss-mb :results :ok :error}."
   [dir binary cache-dir checks timeout-sec]
-  (let [cmd (if mac?
-              ["/usr/bin/time" "-l" binary "run" "measure.clj" "42" "1"]
-              ["/usr/bin/time" "-v" binary "run" "measure.clj" "42" "1"])
+  (let [cmd (measure-command binary)
         builder (ProcessBuilder. ^java.util.List cmd)
         _ (.directory builder (fs/file dir))
         env (.environment builder)
@@ -299,7 +306,7 @@
     (let [{:keys [dir blood chez rounds watch-stream timeout out]} opts
           targets (cond-> []
                     blood (conj ["blood" blood])
-                    chez (conj ["chez" chez]))]
+                    chez (conj ["chez" (chez-command dir chez)]))]
       (if watch-stream
         (let [sf (fs/file dir "watch-stream.edn")]
           (when-not (fs/exists? sf)

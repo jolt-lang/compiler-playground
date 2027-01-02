@@ -1,0 +1,3536 @@
+namespace jolt.comp.katamari_types_tests
+
+// End-to-end tests for:
+//   - embedded katamari.types runtime API (version, def, valid?, validate!, check, hole, explain)
+//   - katamari.types.malli importer (orders/check.cljc & Logseq declarations)
+//   - katamari_check compile-time checking, holes, counterexamples, checked/unchecked split, live redef
+//   - unannotated correlated pipelines (event/label?/label-lengths, case, payload, Jolt IR, broken Sample)
+//   - SSA optimizer: bit-and 0..1023 -> unchecked I64Inc (1..1024) + native execution,
+//     branch-fact non-leakage, scalar replacement, and in-bounds? helper BCE
+//     (< eliminated on single-pred edge; <=, other coll, and multi-pred join preserved).
+
+priv fn analyze_source_program(src: str) -> jolt.comp.katamari_check.AnalysisReport {
+    jolt.comp.katamari_check.analyze_source_program_named(src, "<source>")
+}
+
+priv fn boot_vm() -> (jolt.vm.eval.Vm, jolt.rt.core_natives.RuntimeHost) {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    (move vm, move rt)
+}
+
+test "katamari detects qualified metadata and symbols before require" {
+    let vm = jolt.vm.eval.Vm.new()
+    let name = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "f")
+    assert !jolt.comp.katamari_check.form_touches_katamari(vm.env, vm.heap, "user", name, vm.load_state)
+    let sig = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("katamari.types"), "sig")
+    let meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(sig, jolt.vm.value.JVal.nil())])
+    let tagged = jolt.vm.heap.alloc_symbol_with_meta(mut vm.heap, .None, "f", meta)
+    assert jolt.comp.katamari_check.form_touches_katamari(vm.env, vm.heap, "user", tagged, vm.load_state)
+
+    let other = jolt.vm.eval.Vm.new()
+    let hole = jolt.vm.heap.alloc_symbol(mut other.heap, .Some("katamari.types"), "hole")
+    assert jolt.comp.katamari_check.form_touches_katamari(other.env, other.heap, "user", hole, other.load_state)
+}
+
+test "katamari respects special def and resolves renamed references after remove-ns" {
+    let vm = jolt.vm.eval.Vm.new()
+    let ns = jolt.vm.var_ns.intern_ns(mut vm.env, "user").to_u64()
+    let kt_def = jolt.vm.var_ns.intern_var(mut vm.env, "katamari.types", "def")
+    vm.env.namespaces[ns].refers.insert("def", kt_def)
+    vm.env.namespaces[ns].refers.insert("schema", kt_def)
+    let ordinary = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "def")
+    let renamed = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "schema")
+    let name = jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "Thing")
+    let kw = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "int")
+    let plain = jolt.vm.ops.list_from_slice(mut vm.heap, [ordinary, name, kw])
+    let registration = jolt.vm.ops.list_from_slice(mut vm.heap, [renamed, name, kw])
+    assert !jolt.comp.katamari_check.form_touches_katamari(vm.env, vm.heap, "user", plain, vm.load_state)
+    assert jolt.comp.katamari_check.form_touches_katamari(vm.env, vm.heap, "user", registration, vm.load_state)
+    let _ = vm.env.ns_by_name.remove("katamari.types")
+    assert jolt.comp.katamari_check.form_touches_katamari(vm.env, vm.heap, "user", registration, vm.load_state)
+}
+
+priv fn eval_clj_res(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, str> {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(jolt.vm.eval.throwable_message(vm.heap, e))
+    }
+}
+
+priv fn add_node(mut g: jolt.opt.ir.Graph, n: jolt.opt.ir.Node, fact: jolt.opt.ir.Fact) -> u32 {
+    g.add_node(n, fact, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+}
+
+priv fn add_const(mut g: jolt.opt.ir.Graph, bits: u64) -> u32 {
+    let idx = g.constants.len().to_u32()
+    g.constants.push(bits)
+    idx
+}
+
+// ============================================================================
+// 1. Embedded katamari.types runtime API
+// ============================================================================
+
+priv fn eval_file_in_loader_diag(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("jolt_kt_eval_") catch {
+        std.sys.IoError { .. } => return .Err(jolt.comp.compiler.CompileDiag { message: "TempDir failed", file: "", line: 0u32, col: 0u32 })
+    }
+    let path = std.path.join_in(std.path.host_flavor(), tmp.path(), "prog.clj")
+    std.sys.write_text(path, src) catch {
+        std.sys.IoError { .. } => {
+            let _closed = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+            return .Err(jolt.comp.compiler.CompileDiag { message: "write failed", file: "", line: 0u32, col: 0u32 })
+        }
+    }
+    let loader = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
+    let res = jolt.comp.loader.load_file_with_gc(mut loader, mut vm, path) { mut vm2, is_gc, hid, hargs =>
+        if is_gc {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            jolt.rt.core_natives.dispatch_host(mut vm2, mut rt, hid, hargs)
+        }
+    }
+    let _closed = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+    move res
+}
+
+priv fn eval_file_in_loader(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match eval_file_in_loader_diag(mut vm, mut rt, src) {
+        .Ok(v) => .Ok(v)
+        .Err(d) => .Err(d.message)
+    }
+}
+
+test "katamari keeps signed operand checks lexical across helper calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+(ns kt.helper-scope (:require [katamari.types :as t]))
+(defn opaque [x] (count (filter odd? [x])))
+(defn direct {::t/sig [:-> :int :infer]} [x] (opaque x))
+(defn via-map {::t/sig [:-> :int :infer]} [x] (mapv opaque [x]))
+(defn bump {::t/sig [:-> :int :infer]} [x] (inc x))
+(defn use-bump [x] (t/check :any (mapv bump [x])))
+(defn asserted {::t/sig [:-> :int :infer]} [x] (t/check :int x))
+(defn checked [xs] (mapv asserted xs))
+[(direct 3) (via-map 2) (use-bump 1) (checked [3 4])]
+"""
+        match eval_file_in_loader(mut vm, mut rt, src) {
+            .Ok(v) => assert jolt.rt.print_read.pr_str(vm.heap, v) == "[1 [0] [2] [3 4]]"
+            .Err(_) => assert false
+        }
+        let bad = """
+(ns kt.caller-scope (:require [katamari.types :as t]))
+(defn opaque [x] (filter odd? [x]))
+(defn caller {::t/sig [:-> :int :infer]} [x] (count (opaque x)))
+"""
+        match eval_file_in_loader_diag(mut vm, mut rt, bad) {
+            .Err(d) => assert d.message.contains("invalid operand for count in caller")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "katamari invalidates saved checks when a record factory is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (construct, replace) in [
+            ("(->Pair 1)", "(defn ->Pair [x] \"bad\")"),
+            ("(map->Pair {:x 1})", "(defn map->Pair [m] \"bad\")"),
+            ("(->Pair 1)", "(alter-var-root #'->Pair (constantly (fn [x] \"bad\")))")
+        ] {
+            let (vm, rt) = boot_vm()
+            let src = """
+(ns kt.saved (:require [katamari.types :as t]))
+(defrecord Pair [x])
+(defn f [] (let [p $construct] (t/check :int (if (string? p) p 1))))
+(def saved f)
+$replace
+(saved)
+"""
+            match eval_file_in_loader_diag(mut vm, mut rt, src) {
+                .Err(d) => assert d.message.contains("dependency") && d.message.contains("->Pair")
+                .Ok(_) => assert false
+            }
+        }
+        let (vm, rt) = boot_vm()
+        let direct = """
+(ns kt.direct (:require [katamari.types :as t]))
+(defrecord Pair [x])
+(defn ->Pair [x] "local")
+(defn intact {::t/sig [:-> :int :infer]} [x] (:x (assoc (new Pair x) :x 2)))
+(intact 1)
+"""
+        match eval_file_in_loader(mut vm, mut rt, direct) {
+            .Ok(v) => assert jolt.rt.print_read.pr_str(vm.heap, v) == "2"
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "katamari distinguishes unknown returns from concrete counterexamples" {
+    let rep = analyze_source_program("""
+(defn unproven {::t/sig [:-> :int :int]} [x] (deref (atom x)))
+(defn wrong {::t/sig [:-> :int :int]} [x] nil)
+(t/def Basket [:map [:id :int] [:rows [:vector :int]]])
+(defn first-row {::t/sig [:-> Basket :int]} [b] (first (:rows b)))
+""")
+    let unknown = false
+    let concrete = false
+    let field = false
+    for d in rep.diagnostics {
+        if d.message.contains("contract violation in unproven") {
+            assert d.message.contains("cannot prove return type")
+            assert !d.message.contains("counterexample")
+            unknown = true
+        }
+        if d.message.contains("contract violation in wrong") {
+            assert d.message.contains("counterexample: nil")
+            concrete = true
+        }
+        if d.message.contains("contract violation in first-row") {
+            assert d.message.contains("{:id 1 :rows []}")
+            field = true
+        }
+    }
+    assert unknown && concrete && field
+}
+
+test "katamari recognizes only live record constructors as associative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let good = """
+(ns kt.records (:require [katamari.types :as t]))
+(defrecord Pair [x y])
+(defn positional {::t/sig [:-> :int :infer]} [x] (:x (assoc (->Pair x 2) :y 0)))
+(defn named {::t/sig [:-> :int :infer]} [x] (:x (assoc (map->Pair {:x x}) :y 0)))
+(defn direct {::t/sig [:-> :int :infer]} [x] (:x (assoc (new Pair x 2) :y 0)))
+[(positional 3) (named 4) (direct 5)]
+"""
+        match eval_file_in_loader(mut vm, mut rt, good) {
+            .Ok(v) => assert jolt.rt.print_read.pr_str(vm.heap, v) == "[3 4 5]"
+            .Err(_) => assert false
+        }
+        for body in ["""
+(defn ->Pair [x y] 17)
+(defn bad {::t/sig [:-> :int :infer]} [x] (assoc (->Pair x 2) :x x))
+""", """
+(defrecord Pair [x y])
+(defn ->Pair [x y] 17)
+(defn bad {::t/sig [:-> :int :infer]} [x] (assoc (->Pair x 2) :x x))
+""", """
+(defrecord Pair [x y])
+(defn bad {::t/sig [:-> :int :infer]} [x]
+  (with-redefs [->Pair (fn [_ _] 17)] (assoc (->Pair x 2) :x x)))
+""", """
+(defrecord Pair [x y])
+(defn bad {::t/sig [:-> :int :infer]} [x]
+  (let [->Pair (fn [_ _] 17)] (assoc (->Pair x 2) :x x)))
+"""] {
+            let (vm2, rt2) = boot_vm()
+            let src = "(ns kt.not-a-record (:require [katamari.types :as t]))\n$body"
+            match eval_file_in_loader_diag(mut vm2, mut rt2, src) {
+                .Err(d) => assert d.message.contains("invalid operand for assoc in bad")
+                .Ok(_) => assert false
+            }
+        }
+    }
+}
+
+test "katamari keeps an explicit signed callback result when the wrapper checks the input" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let good = """
+(ns kt.guarded (:require [katamari.types :as t]))
+(defn one {::t/sig [:-> :int :int]} [x] 1)
+[(t/check [:vector :int] (mapv one [@(atom 42)]))
+ (try (mapv one [@(atom "wrong")]) (catch Throwable _ :caught))]
+"""
+        match eval_file_in_loader(mut vm, mut rt, good) {
+            .Ok(v) => assert jolt.rt.print_read.pr_str(vm.heap, v) == "[[1] :caught]"
+            .Err(_) => assert false
+        }
+        let rebound = """
+(ns kt.rebound (:require [katamari.types :as t]))
+(defn echo {::t/sig [:-> :string :string]} [x] x)
+(let [xs (with-redefs [string? (constantly true)] (mapv echo [@(atom 1)]))]
+  (t/check [:vector :string] xs))
+"""
+        match eval_file_in_loader_diag(mut vm, mut rt, rebound) {
+            .Err(d) => assert d.message.contains("katamari.types/check failed")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "katamari never resolves a saved core call against a later local definition" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        for bad in ["""
+(ns kt.late-inc (:require [katamari.types :as t]))
+(defn earlier [x] (inc x))
+(defn inc [x] "bad")
+(t/check :string (earlier 3))
+""", """
+(ns kt.late-mod (:require [katamari.types :as t]))
+(defn earlier [x] (mod x 2))
+(defn mod [x y] "bad")
+(t/check :string (earlier 3))
+""", """
+(ns kt.late-callback (:require [katamari.types :as t]))
+(defn earlier [x] (mapv inc [x]))
+(defn inc [x] "bad")
+(t/check [:vector :string] (earlier 3))
+"""] {
+            match eval_file_in_loader_diag(mut vm, mut rt, bad) {
+                .Err(d) => assert d.message.contains("katamari.types/check failed")
+                .Ok(_) => assert false
+            }
+        }
+        let qualified = """
+(ns kt.late-qualified (:require [katamari.types :as t]))
+(defn earlier [x] (clojure.core/inc x))
+(defn inc [x] "local")
+[(t/check :int (earlier 3)) (t/check :string (inc 3))]
+"""
+        match eval_file_in_loader(mut vm, mut rt, qualified) {
+            .Ok(v) => assert jolt.rt.print_read.pr_str(vm.heap, v) == "[4 \"local\"]"
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "katamari accepts numeric mod indices only with known inputs and intact core" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let good = """
+(ns kt.index (:require [katamari.types :as t]))
+(defn lookup {::t/sig [:-> :int :infer]} [x] (nth [:a :b] (mod x 2)))
+(defn replace-at {::t/sig [:-> :int :infer]} [x]
+  (let [v [:a :b]] (assoc v (mod x (count v)) :c)))
+[(lookup 3) (replace-at -1)]
+"""
+        match eval_file_in_loader(mut vm, mut rt, good) {
+            .Ok(v) => assert jolt.rt.print_read.pr_str(vm.heap, v) == "[:b [:a :c]]"
+            .Err(_) => assert false
+        }
+        let qualified = """
+(ns kt.qualified (:refer-clojure :exclude [mod]) (:require [katamari.types :as t]))
+(defn mod [a b] "bad")
+(defn lookup {::t/sig [:-> :int :infer]} [x] (nth [:a :b] (clojure.core/mod x 2)))
+(lookup 7)
+"""
+        match eval_file_in_loader(mut vm, mut rt, qualified) {
+            .Ok(v) => assert jolt.rt.print_read.pr_str(vm.heap, v) == ":b"
+            .Err(_) => assert false
+        }
+        for bad in ["""
+(ns kt.unknown (:require [katamari.types :as t]))
+(defn lookup {::t/sig [:-> :any :infer]} [x] (nth [:a :b] (mod x 2)))
+""", """
+(ns kt.shadow (:require [katamari.types :as t]))
+(defn lookup {::t/sig [:-> :int :infer]} [x]
+  (let [mod (fn [x y] "bad")] (nth [:a :b] (mod x 2))))
+""", """
+(ns kt.shadowvar (:refer-clojure :exclude [mod]) (:require [katamari.types :as t]))
+(defn mod [a b] "bad")
+(defn lookup {::t/sig [:-> :int :infer]} [x] (nth [:a :b] (mod x 2)))
+""", """
+(ns kt.changed (:require [katamari.types :as t]))
+(alter-var-root #'clojure.core/mod (constantly (fn [x y] "bad")))
+(defn lookup {::t/sig [:-> :int :infer]} [x] (nth [:a :b] (clojure.core/mod x 2)))
+"""] {
+            match eval_file_in_loader_diag(mut vm, mut rt, bad) {
+                .Err(d) => assert d.message.contains("invalid operand for nth in lookup")
+                .Ok(_) => assert false
+            }
+        }
+    }
+}
+
+test "katamari checks ordinary def initializers when the schema macro is referred" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let valid = """
+(ns kt.referred.valid (:require [katamari.types :as t :refer [def]]))
+(t/def Count :int)
+(def n (t/check Count 1))
+n
+"""
+        match eval_file_in_loader(mut vm, mut rt, valid) {
+            .Ok(n) => assert n.is_fixnum() && n.as_fixnum() == 1i64
+            .Err(_) => assert false
+        }
+        let invalid = """
+(ns kt.referred.invalid (:require [katamari.types :as t :refer [def]]))
+(def n ^{:probe (t/check :int "bad")} [:map])
+(meta n)
+"""
+        match eval_file_in_loader(mut vm, mut rt, invalid) {
+            .Ok(_) => assert false
+            .Err(msg) => assert msg.contains("katamari.types/check failed")
+        }
+    }
+}
+
+test "katamari replays plain definitions after loader cleanup and GC" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.snapshot)
+            (defn increment [n]
+              ;; keep the original text until replay
+              (inc n))
+            (defn automatic [] ::answer)
+            (defn ^:private hidden [] 1)
+            (do (defn nested [] 2))
+            """
+        assert eval_file_in_loader(mut vm, mut rt, src).is_ok()
+        let .Some(saved) = vm.load_state.katamari_fn_sources.get_view("kt.snapshot/increment") else { assert false; return }
+        assert saved.deferred && saved.source.contains("original text")
+        assert !saved.source.contains("automatic")
+        for name in ["automatic", "hidden", "nested"] {
+            let .Some(other) = vm.load_state.katamari_fn_sources.get_view("kt.snapshot/$name") else { assert false; return }
+            assert !other.deferred
+            if name == "automatic" { assert other.source.contains(":kt.snapshot/answer") }
+            if name == "hidden" { assert other.source.contains(":private") }
+        }
+        // The source file and loader have both gone away. Start checking
+        // this namespace only after reclaiming the original forms.
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        let checked = """
+            (ns kt.snapshot (:require [katamari.types :as t]))
+            (t/check :int (increment 41))
+            """
+        let res = eval_file_in_loader(mut vm, mut rt, checked)
+        assert res is .Ok(v) && v.is_fixnum() && v.as_fixnum() == 42i64
+        let changed = """
+            (ns kt.snapshot (:require [katamari.types :as t]))
+            (defn increment [n] "changed")
+            (t/check :int (increment 41))
+            """
+        match eval_file_in_loader(mut vm, mut rt, changed) {
+            .Err(msg) => assert msg.contains("katamari.types/check failed") && msg.contains("got \"changed\"")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "katamari grows a replayed namespace and invalidates changed helpers and schemas" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let chain = """
+(ns kt.replay.chain (:require [katamari.types :as t]))
+(defn increment {::t/sig [:-> :int :int]} [n] (inc n))
+(t/check :int (increment 0))
+(defn twice [n] (increment (increment n)))
+(t/check :int (twice 5))
+(defn advance {::t/sig [:-> :int :int]} [n] (twice n))
+(t/check :int (advance 40))
+"""
+        match eval_file_in_loader(mut vm, mut rt, chain) {
+            .Ok(v) => assert v.is_fixnum() && v.as_fixnum() == 42i64
+            .Err(_) => assert false
+        }
+        assert vm.load_state.katamari_replay.is_some()
+
+        let changes = [
+            ("""
+(ns kt.replay.helper (:require [katamari.types :as t]))
+(defn payload [x] 1)
+(defn read-value [n] (payload n))
+(t/check :int (read-value 1))
+(defn payload [x] "changed")
+(t/check :int (read-value 1))
+""", "got \"changed\""),
+            ("""
+(ns kt.replay.ref (:require [katamari.types :as t]))
+(t/register! "Value" :int)
+(defn sample [] (t/check [:ref "Value"] 3))
+(t/check :int (sample))
+(t/register! "Value" :string)
+(sample)
+""", "schema ref 'Value' changed"),
+            ("""
+(ns kt.replay.versions (:require [katamari.types :as t]))
+(defn increment [x] (inc x))
+(defn proof [x] (t/check :int (increment 1)))
+(def saved proof)
+(t/check :int (increment 3))
+(defn increment [x] "changed")
+(saved 7)
+""", "dependency kt.replay.versions/increment redefined")
+        ]
+        for (src, reason) in changes {
+            match eval_file_in_loader(mut vm, mut rt, src) {
+                .Err(msg) => assert msg.contains("katamari.types/check failed") && msg.contains(reason)
+                .Ok(_) => assert false
+            }
+        }
+    }
+}
+
+test "jolt_comp_katamari_types_runtime_api" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let src = """
+(ns kt.runtime.demo
+  (:require [katamari.types :as t]))
+
+(t/def Line [:map {:closed true} [:sku :string] [:quantity [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:rush {:optional true} :boolean] [:items [:vector {:min 1} Line]]])
+
+(let [ok {:id 1 :items [{:sku "A" :quantity 2}]}
+      bad {:id 1 :items []}]
+  (pr-str
+    {:ver t/version
+     :ok-valid (t/valid? Order ok)
+     :bad-valid (t/valid? Order bad)
+     :check-pass (t/check Order ok)
+     :validated (t/validate! Order ok)
+     :bad-err (try (t/validate! Order bad) :no-err (catch Throwable e (ex-message e)))
+     :closed-err (try (t/validate! Line {:sku "A" :quantity 1 :extra 7}) :no-err (catch Throwable e (ex-message e)))
+     :explain-has-sections (let [s (t/explain ok)]
+                             (and (clojure.string/includes? s "Values:")
+                                  (clojure.string/includes? s "Ownership/Escape:")
+                                  (clojure.string/includes? s "Representation:")))}))
+"""
+    let .Ok(res) = eval_file_in_loader(mut vm, mut rt, src) else {
+        assert false
+        return
+    }
+    let out = jolt.rt.print_read.str_val(vm.heap, res)
+    assert out.contains(":ver \"0.1.0\"")
+    assert out.contains(":ok-valid true")
+    assert out.contains(":bad-valid false")
+    assert out.contains(":bad-err \"katamari.types validation failed")
+    assert out.contains(":closed-err \"katamari.types validation failed")
+    assert out.contains(":explain-has-sections true")
+    }
+}
+
+// ============================================================================
+// 2. Compile-time katamari.types checking, counterexamples, holes & split
+// ============================================================================
+
+test "jolt_comp_katamari_types_contracts_holes_and_split" {
+    // 2a. Explicit contract failure on first-sku when :min 1 is removed -> counterexample {:id 1 :items []}
+    let bad_order_src = """
+(t/def Line [:map {:closed true} [:sku :string] [:quantity [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector Line]]])
+(defn first-sku {::t/sig [:-> Order :string]} [order]
+  (:sku (first (:items order))))
+"""
+    let rep_bad = analyze_source_program(bad_order_src)
+    let saw_ce = false
+    for d in rep_bad.diagnostics {
+        if d.is_error && d.message.contains("{:id 1 :items []}") {
+            saw_ce = true
+        }
+    }
+    assert saw_ce
+
+    // 2b. Hole suggestion on explicit return (:sku) vs open return on :infer
+    let hole_explicit_src = """
+(t/def Line [:map {:closed true} [:sku :string] [:quantity [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector {:min 1} Line]]])
+(defn skus {::t/sig [:-> Order [:vector :string]]} [order]
+  (mapv (fn [line] (t/hole :project)) (:items order)))
+"""
+    let rep_he = analyze_source_program(hole_explicit_src)
+    assert rep_he.hole_solutions.len() == 1u64
+    assert rep_he.hole_solutions[0].signature == "Line -> string"
+    assert !rep_he.hole_solutions[0].is_open
+    assert rep_he.hole_solutions[0].suggestions.contains(":sku")
+
+    let hole_infer_src = """
+(t/def Line [:map {:closed true} [:sku :string] [:quantity [:int {:min 1}]]])
+(t/def Order [:map [:id :int] [:items [:vector {:min 1} Line]]])
+(defn skus {::t/sig [:-> Order :infer]} [order]
+  (mapv (fn [line] (t/hole :project)) (:items order)))
+"""
+    let rep_hi = analyze_source_program(hole_infer_src)
+    assert rep_hi.hole_solutions.len() == 1u64
+    assert rep_hi.hole_solutions[0].is_open
+    assert rep_hi.hole_solutions[0].signature == "Line -> ?"
+
+    // 2c. Live VM check: ::t/sig splits checked public entry + unchecked private helper,
+    // and redefining the var invalidates the unchecked split entry.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+    let split_src = """
+(ns kt.split.demo
+  (:require [katamari.types :as t]))
+(t/def Order [:map [:id :int]])
+(defn read-id {::t/sig [:-> Order :int]} [o] (:id o))
+"""
+    assert eval_file_in_loader(mut vm, mut rt, split_src).is_ok()
+    assert vm.load_state.katamari_unchecked_vars.contains("kt.split.demo/read-id")
+    assert eval_file_in_loader(mut vm, mut rt, "(ns kt.split.demo) (defn read-id [o] (:id o))").is_ok()
+    assert !vm.load_state.katamari_unchecked_vars.contains("kt.split.demo/read-id")
+
+    // Nested hole fails compilation in the live VM loader.
+    let hole_res = eval_file_in_loader(mut vm, mut rt, "(defn bad-hole [x] (katamari.types/hole :missing))")
+    assert hole_res.is_err()
+    }
+}
+
+// ============================================================================
+// 3. Malli importer on orders/check.cljc & Logseq schemas
+// ============================================================================
+
+test "jolt_comp_katamari_malli_importer_orders_and_logseq" {
+    let orders_src = """
+(ns orders.check
+  (:require [malli.core :as m]
+            [malli.transform :as mt]))
+(def line [:map {:closed true} [:sku string?] [:quantity [:int {:min 1}]]])
+(def order (m/schema [:map [:id :int] [:rush {:optional true} :boolean] [:items [:vector {:min 1} line]]]))
+(def decode (m/decoder order (mt/string-transformer)))
+"""
+    let o_res = katamari.types.malli_import.import_malli_source(orders_src)
+    assert o_res.emitted_source.contains("[:map {:closed true}")
+    assert o_res.emitted_source.contains("[:int {:min 1}]")
+    assert o_res.emitted_source.contains("[:vector {:min 1} line]")
+    let saw_decoder = false
+    for f in o_res.findings {
+        if f.kind is .UnsupportedDecoder {
+            saw_decoder = true
+        }
+    }
+    assert saw_decoder
+
+    let logseq_src = """
+(ns frontend.util)
+(m/=> escape [:=> [:cat :string] :string])
+(defn find-item {:malli/schema [:=> [:cat [:map [:name :string] [:score {:optional true} :int]]] [:maybe :string]]} [m]
+  (:name m))
+"""
+    let l_res = katamari.types.malli_import.import_malli_source(logseq_src)
+    assert l_res.emitted_source.contains("[:-> :string :string]")
+    assert l_res.emitted_source.contains("[:maybe :string]")
+}
+
+// ============================================================================
+// 4. Unannotated correlated pipelines, case, payload, Jolt IR, broken Sample
+// ============================================================================
+
+test "jolt_comp_katamari_unannotated_correlated_analysis" {
+    let pipeline_src = """
+(defn event [x]
+  (if (string? x)
+    {:kind :label :value x}
+    {:kind :sample :value (bit-and (long x) 1023)}))
+(defn label? [e] (= :label (:kind e)))
+(defn payload [e] (:value e))
+(defn label-lengths [xs]
+  (->> (mapv event xs)
+       (filterv label?)
+       (mapv (comp count :value))))
+(defn dispatch-kind [e]
+  (case (:kind e)
+    :label (:value e)
+    :sample (inc (:value e))))
+(defn in-bounds? [xs i] (and (<= 0 i) (< i (count xs))))
+(defn inclusive-bad? [xs i] (and (<= 0 i) (<= i (count xs))))
+"""
+    let rep = analyze_source_program(pipeline_src)
+    assert rep.pred_summaries.contains("label?")
+    assert rep.helper_summaries.contains("payload")
+    assert rep.in_bounds_helpers.get_view("in-bounds?").is_some()
+    let .Some(ib_ok) = rep.in_bounds_helpers.get_view("in-bounds?") else { assert false; return }
+    assert ib_ok.strict_upper
+    let .Some(ib_bad) = rep.in_bounds_helpers.get_view("inclusive-bad?") else { assert false; return }
+    assert !ib_bad.strict_upper
+    // Mixed string/int `event` must NOT be registered as an integer-only unpacked producer (`H1`).
+    assert !rep.unpacked_producers.contains("event")
+    let int_prod_rep = analyze_source_program("""
+(defn int-event [x]
+  (if (int? x)
+    {:kind :small :value (bit-and (long x) 1023)}
+    {:kind :zero :value 0}))
+(defn score [e] (inc (:value e)))
+(defn score-event [x] (score (int-event x)))
+""")
+    assert int_prod_rep.unpacked_producers.contains("int-event")
+    let .Some(up) = int_prod_rep.unpacked_producers.get_view("int-event") else { assert false; return }
+    assert up.has_int_payload
+    assert up.int_lo == 0i64
+    assert up.int_hi == 1023i64
+    // The shape of a public result alone says nothing about caller escapes.
+    let .Some(ex) = int_prod_rep.explains.get_view("int-event") else { assert false; return }
+    assert !ex.private_storage
+    assert !ex.escaping_reason.is_empty()
+    assert ex.emitted_op == "standard-call"
+    assert !ex.producer_spans.is_empty()
+    assert std.text.join(ex.evidence, " ").contains("unpacked-direct-eligible")
+    let .Some(score) = int_prod_rep.explains.get_view("score") else { assert false; return }
+    assert std.text.join(score.evidence, " ").contains(":value on argument 1")
+    assert std.text.join(score.evidence, " ").contains("runtime guard")
+
+    // Runtime output check: [42 "one" "xy" -1 ""] -> [3 2 0]
+    let (vm, rt) = boot_vm()
+    let rt_src = """
+(ns demo.pipe)
+(defn event [x]
+  (if (string? x)
+    {:kind :label :value x}
+    {:kind :sample :value (bit-and (long x) 1023)}))
+(defn label? [e] (= :label (:kind e)))
+(defn label-lengths [xs]
+  (->> (mapv event xs)
+       (filterv label?)
+       (mapv (comp count :value))))
+(pr-str (label-lengths [42 "one" "xy" -1 ""]))
+"""
+    let .Ok(res) = eval_clj_res(mut vm, mut rt, rt_src) else { assert false; return }
+    assert jolt.rt.print_read.str_val(vm.heap, res) == "[3 2 0]"
+
+    // Jolt IR visitor :args -> :argv mismatch diagnostic (extra fields valid)
+    let ir_src = """
+(let [node {:op :invoke :args [1 2] :extra true}]
+  (:argv node))
+"""
+    let ir_rep = analyze_source_program(ir_src)
+    let saw_argv = false
+    for d in ir_rep.diagnostics {
+        if d.message.contains(":argv") && d.message.contains("producer:") && d.message.contains("consumer:") {
+            saw_argv = true
+        }
+    }
+    assert saw_argv
+
+    // Broken Sample string -> inc diagnostic reports JVM/Blood Jolt ClassCastException
+    let broken_src = """
+(defn bad-sample [] (inc "not-a-number"))
+"""
+    let br_rep = analyze_source_program(broken_src)
+    let saw_cce = false
+    for d in br_rep.diagnostics {
+        if d.is_error && d.message.contains("JVM/Blood Jolt throws ClassCastException at inc") {
+            saw_cce = true
+        }
+    }
+    assert saw_cce
+}
+
+// ============================================================================
+// 5. SSA Optimizer: 0..1023 bit-and -> unchecked I64Inc (1..1024) + native exec
+// ============================================================================
+
+test "jolt_comp_katamari_ssa_bitand_1023_unchecked_inc" {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let g = jolt.opt.ir.Graph.empty(.Function, 501u32, 0u32, 4u16)
+    let b0_first = g.nodes.len().to_u32()
+    let c_mask = add_const(mut g, jolt.vm.value.JVal.fixnum(1023i64).word)
+    let mask_n = add_node(mut g, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: c_mask }, jolt.opt.ir.Fact.exact_int(1023i64))
+    let p_x = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let band = add_node(mut g, jolt.opt.ir.Node.mk(.DynBitAnd, .JVal, p_x, mask_n, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let inc_n = add_node(mut g, jolt.opt.ir.Node.mk(.DynInc, .JVal, band, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _ret = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, inc_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b0_first, node_count: g.nodes.len().to_u32() - b0_first
+        first_param: 0u32, param_count: 0u16, first_edge: 0u32, edge_count: 0u16
+        flags: 0u16, loop_depth: 0u16, idom: jolt.opt.ir.NO_ID, bc_pc: 0u32
+    })
+    g.block_order.push(0u32)
+
+    let timings = jolt.opt.optimize.OptPassTimings.empty()
+    let .Ok(opt_g) = jolt.opt.optimize.optimize_graph_with_inliner(m, vm, move g, jolt.opt.optimize.OptConfig.default_cfg(), mut timings) { _pid, _ar => .None } else {
+        assert false
+        return
+    }
+    let saw_and_range = false
+    let saw_unchecked_inc = false
+    let saw_infallible_box = false
+    for ni in 0..opt_g.nodes.len() {
+        let n = opt_g.nodes[ni]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+        if n.op is .I64And {
+            let f = opt_g.facts[ni]
+            if f.range.known && f.range.lo == 0i64 && f.range.hi == 1023i64 {
+                saw_and_range = true
+            }
+        }
+        if n.op is .I64Inc {
+            let f = opt_g.facts[ni]
+            if f.range.known && f.range.lo == 1i64 && f.range.hi == 1024i64 {
+                saw_unchecked_inc = true
+            }
+        }
+        if n.op is .BoxI64Infallible {
+            saw_infallible_box = true
+        }
+    }
+    assert saw_and_range
+    assert saw_unchecked_inc
+    assert saw_infallible_box
+}
+
+// ============================================================================
+// 6. in-bounds? BCE (< eliminated, <= / other coll kept)
+// (Branch-fact PiRefine non-leakage test lives directly in `jolt.opt.optimize`.)
+// ============================================================================
+
+priv fn run_in_bounds_case(strict_upper: bool, same_coll: bool) -> bool {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let g = jolt.opt.ir.Graph.empty(.Function, 510u32, 0u32, 4u16)
+    let xs = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact.top())
+    let ys = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 1u32 }, jolt.opt.ir.Fact.top())
+    let idx = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .I64, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 2u32 }, jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let pred = add_node(mut g, jolt.opt.ir.Node { op: .CallDirectNative, rep: .Bool, flags: jolt.opt.ir.NODE_FLAG_PURE, a: xs, b: idx, aux: 900u32 }, jolt.opt.ir.Fact.top())
+    let _br = add_node(mut g, jolt.opt.ir.Node.mk(.Branch, .Void, pred, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 0u32, node_count: 5u32, first_param: 0u32, param_count: 0u16, first_edge: 0u32, edge_count: 2u16, flags: 0u16, loop_depth: 0u16, idom: jolt.opt.ir.NO_ID, bc_pc: 0u32 })
+    g.edges.push(jolt.opt.ir.Edge { target: 1u32, arg_start: 0u32, arg_count: 0u16, flags: 0u16 })
+    g.edges.push(jolt.opt.ir.Edge { target: 2u32, arg_start: 0u32, arg_count: 0u16, flags: 0u16 })
+
+    let target_coll = if same_coll { xs } else { ys }
+    let len_n = add_node(mut g, jolt.opt.ir.Node.mk(.ArrayLen, .I64, target_coll, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let _bc = add_node(mut g, jolt.opt.ir.Node.mk(.ArrayBoundsCheck, .Void, idx, len_n, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _r1 = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, len_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 5u32, node_count: 3u32, first_param: 0u32, param_count: 0u16, first_edge: 2u32, edge_count: 0u16, flags: 0u16, loop_depth: 0u16, idom: 0u32, bc_pc: 1u32 })
+
+    let _r2 = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, idx, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 8u32, node_count: 1u32, first_param: 0u32, param_count: 0u16, first_edge: 2u32, edge_count: 0u16, flags: 0u16, loop_depth: 0u16, idom: 0u32, bc_pc: 2u32 })
+    g.block_order.push(0u32)
+    g.block_order.push(1u32)
+    g.block_order.push(2u32)
+
+    let gctx = jolt.opt.optimize.GroupOptContext.empty()
+    gctx.in_bounds_helpers.push(jolt.opt.optimize.InBoundsHelperSpec {
+        proto_id: 900u32, var_id: 42u32, var_version: 1u64, coll_param: 0u16, idx_param: 1u16, strict_upper
+    })
+    let timings = jolt.opt.optimize.OptPassTimings.empty()
+    let .Ok(out) = jolt.opt.optimize.optimize_graph_for_group(m, vm, move g, jolt.opt.optimize.OptConfig.default_cfg(), gctx, mut timings) { _pid, _ar => .None } else {
+        return true
+    }
+    let has_bc = false
+    for ni in 0..out.nodes.len() {
+        if (out.nodes[ni].flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && (out.nodes[ni].op is .ArrayBoundsCheck) {
+            has_bc = true
+        }
+    }
+    has_bc
+}
+
+test "jolt_comp_katamari_ssa_in_bounds_bce" {
+    // strict `<` + same collection -> bounds check eliminated!
+    assert !run_in_bounds_case(true, true)
+    // inclusive `<=` -> bounds check strictly preserved!
+    assert run_in_bounds_case(false, true)
+    // different collection `ys != xs` -> bounds check strictly preserved!
+    assert run_in_bounds_case(true, false)
+}
+
+// ============================================================================
+// 8. Native execution of bit-and 0..1023 -> inc & scalar replacement range check
+// ============================================================================
+
+priv fn run_native_fn_1(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    arg: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        assert false
+        return jolt.vm.value.JVal.nil()
+    }
+    let fn_val = vm.env.vars[vid.to_u64()].root
+    let proto_id = match vm.heap.objs[fn_val.as_obj_id().to_u64()].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => { assert false; return jolt.vm.value.JVal.nil() }
+    }
+    let proto = vm.protos[proto_id.to_u64()]
+    let entry_pc = proto.arities[0].entry_pc
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, fn_val)
+    jolt.vm.heap.push_root(mut vm.heap, arg)
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = [arg]
+    while regs.len() < proto.max_regs.to_u64() { regs.push(jolt.vm.value.JVal.nil()) }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id, closure_val: fn_val, pc: entry_pc, base: 0u32, ret_reg: 0u16, argc: 1u16, extent_base: 0u32, flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    let prev_cur = vm.cur_fiber_slot
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    let jit_engine = jolt.jit.runtime.JitEngine.new()
+    defer jit_engine.destroy()
+    let owned_snap = opt.owned_protos.clone()
+    let entry_keys_snap = opt.entry_keys.clone()
+    let entry_units_snap = opt.entry_units.clone()
+    let entry_kinds_snap = opt.entry_kinds.clone()
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), false) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+            let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, 1_000_000u64, ri.step)
+            let packed = match out {
+                .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                .Preempt { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+            }
+            .Return(packed)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    let res = vm.fibers[su].result
+    vm.cur_fiber_slot = prev_cur
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    res
+}
+
+test "jolt_comp_katamari_ssa_bitand_1023_native_exec" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj_res(mut vm, mut rt, "(defn bump-sample [x] (inc (bit-and (long x) 1023)))")
+        let _ = eval_clj_res(mut vm, mut rt, "(defn bump-map-sample [e] (inc (bit-and (long (:value e)) 1023)))")
+        // Warm keyword IC on bump-map-sample before compiling.
+        let kw_val = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "value")
+        let sample_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kw_val, jolt.vm.value.JVal.fixnum(1023i64))])
+        let _ = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "bump-map-sample", [sample_map])
+
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert n_comp >= 1u64
+
+        let r1 = run_native_fn_1(mut opt, mut vm, mut rt, "user", "bump-sample", jolt.vm.value.JVal.fixnum(42i64))
+        assert r1.is_fixnum() && r1.as_fixnum() == 43i64
+        let r2 = run_native_fn_1(mut opt, mut vm, mut rt, "user", "bump-sample", jolt.vm.value.JVal.fixnum(1023i64))
+        assert r2.is_fixnum() && r2.as_fixnum() == 1024i64
+        let r3 = run_native_fn_1(mut opt, mut vm, mut rt, "user", "bump-sample", jolt.vm.value.JVal.fixnum(1024i64))
+        assert r3.is_fixnum() && r3.as_fixnum() == 1i64
+        let rm = run_native_fn_1(mut opt, mut vm, mut rt, "user", "bump-map-sample", sample_map)
+        assert rm.is_fixnum() && rm.as_fixnum() == 1024i64
+        assert opt.stats.entries >= 1u64
+    }
+    }
+    }
+}
+
+test "jolt_comp_katamari_ssa_scalar_replace_preserves_range" {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let g = jolt.opt.ir.Graph.empty(.Function, 520u32, 0u32, 4u16)
+    let c_tag = add_const(mut g, jolt.vm.value.JVal.fixnum(1i64).word)
+    let tag_n = add_node(mut g, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: c_tag }, jolt.opt.ir.Fact.exact_int(1i64))
+    let c_mask = add_const(mut g, jolt.vm.value.JVal.fixnum(1023i64).word)
+    let mask_n = add_node(mut g, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: c_mask }, jolt.opt.ir.Fact.exact_int(1023i64))
+    let p_x = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let band = add_node(mut g, jolt.opt.ir.Node.mk(.DynBitAnd, .JVal, p_x, mask_n, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let op_start = g.operands.len().to_u32()
+    g.operands.push(tag_n)
+    g.operands.push(band)
+    let vec_n = add_node(mut g, jolt.opt.ir.Node { op: .MakeVec, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS | jolt.opt.ir.NODE_FLAG_PURE, a: op_start, b: 2u32, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    let c_one = add_const(mut g, jolt.vm.value.JVal.fixnum(1i64).word)
+    let one_n = add_node(mut g, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: c_one }, jolt.opt.ir.Fact.exact_int(1i64))
+    let elem = add_node(mut g, jolt.opt.ir.Node.mk(.Nth, .JVal, vec_n, one_n, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let inc_n = add_node(mut g, jolt.opt.ir.Node.mk(.DynInc, .JVal, elem, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _ret = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, inc_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 0u32, node_count: g.nodes.len().to_u32(), first_param: 0u32, param_count: 0u16, first_edge: 0u32, edge_count: 0u16, flags: 0u16, loop_depth: 0u16, idom: jolt.opt.ir.NO_ID, bc_pc: 0u32 })
+    g.block_order.push(0u32)
+
+    let timings = jolt.opt.optimize.OptPassTimings.empty()
+    let .Ok(opt_g) = jolt.opt.optimize.optimize_graph_with_inliner(m, vm, move g, jolt.opt.optimize.OptConfig.default_cfg(), mut timings) { _pid, _ar => .None } else {
+        assert false
+        return
+    }
+    let has_make_vec = false
+    let saw_unchecked_inc = false
+    for ni in 0..opt_g.nodes.len() {
+        let n = opt_g.nodes[ni]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+        if n.op is .MakeVec { has_make_vec = true }
+        if n.op is .I64Inc {
+            let f = opt_g.facts[ni]
+            if f.range.known && f.range.lo == 1i64 && f.range.hi == 1024i64 {
+                saw_unchecked_inc = true
+            }
+        }
+    }
+    assert !has_make_vec
+    assert saw_unchecked_inc
+}
+
+// ============================================================================
+// 8. Stage E regressions: C1, C2, C3, C4, H1, H2, H3, H4, H5, H10, M3, M4, M6
+// ============================================================================
+
+test "jolt_comp_katamari_stage_e_contracts_identity_holes_and_diagnostics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // C1: name metadata ^{::t/sig ...} AND attribute-map {::t/sig ...} load without recursion crash,
+    // preserving :doc, :private, :arglists
+    let c1_src = """
+(ns demo.c1 (:require [katamari.types :as t]))
+(defn ^{::t/sig [:-> :int :int]} name-meta-fn
+  "adds zero"
+  [x] x)
+(defn attr-meta-fn
+  "adds one"
+  {::t/sig [:-> :int :int] :private true}
+  [x] (inc x))
+(pr-str [(name-meta-fn 4)
+         (attr-meta-fn 4)
+         (:doc (meta #'name-meta-fn))
+         (:doc (meta #'attr-meta-fn))
+         (:private (meta #'attr-meta-fn))
+         (some? (:arglists (meta #'name-meta-fn)))])
+"""
+    let .Ok(v1) = eval_file_in_loader(mut vm, mut rt, c1_src) else { assert false; return }
+    assert jolt.rt.print_read.str_val(vm.heap, v1) == "[4 5 \"adds zero\" \"adds one\" true true]"
+
+    // C2: load-string enforces ::t/sig, static t/check inside defn, and ::t/sig return mismatch
+    let r2_sig = eval_clj_res(mut vm, mut rt, """
+(ns demo.c2 (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :int :int]} [x] x)
+(f "bad")
+""")
+    assert r2_sig.is_err()
+
+    let r2_chk = eval_clj_res(mut vm, mut rt, """
+(ns demo.c2b (:require [katamari.types :as t]))
+(defn bad-chk [] (t/check :int "oops"))
+""")
+    assert r2_chk.is_err()
+
+    let r2_ret = eval_clj_res(mut vm, mut rt, """
+(ns demo.c2c (:require [katamari.types :as t]))
+(defn bad-ret {::t/sig [:-> :int :string]} [x] x)
+""")
+    assert r2_ret.is_err()
+
+    // C3: (def g f) keeps original identity after redefining f; destructuring validates raw map
+    let r3 = eval_file_in_loader(mut vm, mut rt, """
+(ns demo.c3 (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :int :int]} [x] x)
+(def g f)
+(defn f {::t/sig [:-> :int :int]} [x] (inc x))
+(defn read-id {::t/sig [:-> [:map [:id :int]] :int]} [{:keys [id]}] id)
+(pr-str [(g 1) (f 1) (read-id {:id 5})])
+""")
+    let .Ok(v3) = r3 else { assert false; return }
+    assert jolt.rt.print_read.str_val(vm.heap, v3) == "[1 2 5]"
+
+    // C4 & M3 & M4: recursive Node schema rejects nested bad value with [:next :id];
+    // single-eval t/def; Malli options & quoted [:ref "Node"]
+    let r4 = eval_file_in_loader(mut vm, mut rt, """
+(ns demo.c4 (:require [katamari.types :as t] [katamari.types.malli :as m]))
+(t/def Node [:map [:id :int] [:next {:optional true} [:ref "Node"]]])
+(def a (atom 0))
+(t/def OnceS (if (= 1 (swap! a inc)) :int :string))
+(pr-str [(t/valid? [:ref "Node"] {:id 1 :next {:id 2}})
+         (t/valid? [:ref "Node"] {:id 1 :next {:id "oops"}})
+         (try (t/validate! [:ref "Node"] {:id 1 :next {:id "oops"}}) :ok (catch Exception e (:path (ex-data e))))
+         [@a OnceS (t/valid? [:ref "OnceS"] 1) (t/valid? OnceS 1)]
+         (= (:emitted-source (m/import-schema [:ref "Node"])) "[:ref \"Node\"]")
+         (> (count (:findings (m/import-schema [:map [:v {:decode/string inc} :int]]))) 0)])
+""")
+    let .Ok(v4) = r4 else { assert false; return }
+    let s4 = jolt.rt.print_read.str_val(vm.heap, v4)
+    assert s4.contains("true false [:next :id]")
+    assert s4.contains("[1 :int true true]")
+    assert s4.contains("true true]")
+
+    // H3: redefining helper clears prior summary; proven call bypasses validator and falls back on stricter redef
+    let h3_redef = eval_file_in_loader(mut vm, mut rt, """
+(ns demo.h3 (:require [katamari.types :as t]))
+(defn p [x] (:a x))
+(defn p [x] "bad")
+(t/check :int (p {:a 1}))
+""")
+    assert h3_redef.is_err()
+
+    let h3_guard = eval_file_in_loader(mut vm, mut rt, """
+(ns demo.h3g (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :int :int]} [x] (+ x 1))
+(defn caller [] (f 10))
+(def before (caller))
+(defn f {::t/sig [:-> [:int {:min 100}] :int]} [x] (+ x 2))
+(def after (try (caller) :accepted (catch Exception _ :rejected)))
+(pr-str [before after])
+""")
+    let .Ok(vh3) = h3_guard else { assert false; return }
+    assert jolt.rt.print_read.str_val(vm.heap, vh3) == "[11 :rejected]"
+
+    // H10: map-value hole rejected, quoted hole accepted, aliased k/hole rejected, unrelated u/hole accepted
+    assert eval_file_in_loader(mut vm, mut rt, "(ns demo.h10a (:require [katamari.types :as t])) (defn f [x] {:value (t/hole :x)})").is_err()
+    assert eval_file_in_loader(mut vm, mut rt, "(ns demo.h10b (:require [katamari.types :as t])) (def d '(t/hole :x))").is_ok()
+    assert eval_file_in_loader(mut vm, mut rt, "(ns demo.h10c (:require [katamari.types :as k])) (defn f [x] (k/hole :x))").is_err()
+    assert eval_file_in_loader(mut vm, mut rt, "(ns demo.h10u) (defn hole [x] x) (ns demo.h10d (:require [demo.h10u :as u])) (defn f [x] (u/hole :x))").is_ok()
+    }
+
+    // H2: broken Jolt IR visitor emits paired :args diagnostic naming make-invoke & count-invoke-args;
+    // unrefined (:n m) emits 0 errors; make-sample/bump propagates origin span
+    let broken_ir = """
+(ns katamari-bench.jolt-ir-visitor-broken)
+(defn make-invoke [callee args]
+  {:op :invoke :fn callee :argv args})
+(defn invoke-node? [node]
+  (= :invoke (:op node)))
+(defn count-invoke-args [nodes]
+  (->> nodes
+       (filterv invoke-node?)
+       (mapv (fn [node] (count (:args node))))))
+(count-invoke-args [(make-invoke {:op :local :name 'f} [1 2])])
+"""
+    let bir_rep = jolt.comp.katamari_check.analyze_source_program_named(broken_ir, "broken.cljc")
+    let saw_paired_ir = false
+    for d in bir_rep.diagnostics {
+        if d.message.contains(":args") && d.message.contains("make-invoke") && d.message.contains("count-invoke-args") && d.line > 1u32 {
+            saw_paired_ir = true
+        }
+    }
+    assert saw_paired_ir
+
+    let good_lookup = analyze_source_program("(defn good [m] (inc (:n m)))")
+    for d in good_lookup.diagnostics {
+        assert !d.is_error
+    }
+
+    let sample_src = """
+(defn make-sample [x] {:kind :sample :value (str x)})
+(defn bump [e] (inc (:value e)))
+(bump (make-sample 7))
+"""
+    let srep = jolt.comp.katamari_check.analyze_source_program_named(sample_src, "sample.cljc")
+    let saw_sample_pair = false
+    for d in srep.diagnostics {
+        if d.is_error && d.message.contains("make-sample") && d.message.contains("bump") {
+            saw_sample_pair = true
+        }
+    }
+    assert saw_sample_pair
+
+    // M6: real line:col and ::t/warn-on categories (:dynamic-interop, :generic-dispatch, :boxed-math)
+    let m6_src = """
+(ns demo.m6 (:require [katamari.types :as t]))
+(defn w {::t/warn-on [:dynamic-interop :generic-dispatch :boxed-math]} [x y]
+  (.trim x)
+  (count x)
+  (+ x y))
+"""
+    let m6_rep = jolt.comp.katamari_check.analyze_source_program_named(m6_src, "m6.cljc")
+    let saw_di = false
+    let saw_gd = false
+    let saw_bm = false
+    for d in m6_rep.diagnostics {
+        if d.message.contains("dynamic-interop") { saw_di = true; assert d.line >= 3u32 }
+        if d.message.contains("generic-dispatch") { saw_gd = true; assert d.line >= 4u32 }
+        if d.message.contains("boxed-math") { saw_bm = true; assert d.line >= 5u32 }
+    }
+    assert saw_di && saw_gd && saw_bm
+}
+
+test "jolt_comp_katamari_stage_e_H1_H4_H5_ssa_guards" {
+    // H1: mixed string/int producer must not emit an int-only unpacked summary;
+    // all-int producer records the joined [lo, hi] range across all alternatives.
+    let mixed_rep = analyze_source_program("""
+        (defn mixed-event [x]
+          (if (string? x)
+            {:kind :label :value "abc"}
+            {:kind :sample :value (bit-and (long x) 1023)}))
+    """)
+    assert mixed_rep.unpacked_producers.is_empty()
+    let int_rep = analyze_source_program("""
+        (defn int-event [x]
+          (if (pos? x)
+            {:kind :hi :value (bit-and (long x) 1023)}
+            {:kind :lo :value (bit-and (long x) 15)}))
+    """)
+    assert int_rep.unpacked_producers.len() == 1u64
+    let .Some(prod_sum) = int_rep.unpacked_producers.get_view("int-event") else {
+        assert false
+        return
+    }
+    assert prod_sum.int_lo == 0i64
+    assert prod_sum.int_hi == 1023i64
+
+    // H4: multi-predecessor join block must NOT eliminate ArrayBoundsCheck.
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let g = jolt.opt.ir.Graph.empty(.Function, 511u32, 0u32, 4u16)
+    let xs = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 0u32 }, jolt.opt.ir.Fact.top())
+    let idx = add_node(mut g, jolt.opt.ir.Node { op: .BlockParam, rep: .I64, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: 1u32 }, jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let pred = add_node(mut g, jolt.opt.ir.Node { op: .CallDirectNative, rep: .Bool, flags: jolt.opt.ir.NODE_FLAG_PURE, a: xs, b: idx, aux: 901u32 }, jolt.opt.ir.Fact.top())
+    let _br = add_node(mut g, jolt.opt.ir.Node.mk(.Branch, .Void, pred, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 0u32, node_count: 4u32, first_param: 0u32, param_count: 0u16, first_edge: 0u32, edge_count: 2u16, flags: 0u16, loop_depth: 0u16, idom: jolt.opt.ir.NO_ID, bc_pc: 0u32 })
+    g.edges.push(jolt.opt.ir.Edge { target: 1u32, arg_start: 0u32, arg_count: 0u16, flags: 0u16 })
+    g.edges.push(jolt.opt.ir.Edge { target: 2u32, arg_start: 0u32, arg_count: 0u16, flags: 0u16 })
+
+    // Block 1 has two predecessors (block 0's true edge AND block 2's jump).
+    let len_n = add_node(mut g, jolt.opt.ir.Node.mk(.ArrayLen, .I64, xs, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact { tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown(), known_const: false, const_bits: 0u64, non_nil: true })
+    let _bc = add_node(mut g, jolt.opt.ir.Node.mk(.ArrayBoundsCheck, .Void, idx, len_n, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _r1 = add_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, len_n, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block { first_node: 4u32, node_count: 3u32, first_param: 0u32, param_count: 0u16, first_edge: 2u32, edge_count: 0u16, flags: 0u16, loop_depth: 0u16, idom: 0u32, bc_pc: 1u32 })
+
+    let _j2 = add_node(mut g, jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.edges.push(jolt.opt.ir.Edge { target: 1u32, arg_start: 0u32, arg_count: 0u16, flags: 0u16 })
+    g.blocks.push(jolt.opt.ir.Block { first_node: 7u32, node_count: 1u32, first_param: 0u32, param_count: 0u16, first_edge: 2u32, edge_count: 1u16, flags: 0u16, loop_depth: 0u16, idom: 0u32, bc_pc: 2u32 })
+    g.block_order.push(0u32)
+    g.block_order.push(2u32)
+    g.block_order.push(1u32)
+
+    let gctx = jolt.opt.optimize.GroupOptContext.empty()
+    gctx.in_bounds_helpers.push(jolt.opt.optimize.InBoundsHelperSpec {
+        proto_id: 901u32, var_id: 43u32, var_version: 1u64, coll_param: 0u16, idx_param: 1u16, strict_upper: true
+    })
+    let timings = jolt.opt.optimize.OptPassTimings.empty()
+    let .Ok(out) = jolt.opt.optimize.optimize_graph_for_group(m, vm, move g, jolt.opt.optimize.OptConfig.default_cfg(), gctx, mut timings) { _pid, _ar => .None } else {
+        assert false
+        return
+    }
+    let has_bc = false
+    for ni in 0..out.nodes.len() {
+        if (out.nodes[ni].flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && (out.nodes[ni].op is .ArrayBoundsCheck) {
+            has_bc = true
+        }
+    }
+    assert has_bc
+}
+
+test "jolt_comp_katamari_round_2_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // H3: with-redefs [f g] must NOT invoke g's unchecked entry with f's proof.
+    let h3_redef = """
+(ns r2.h3-redef (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :int :infer]} [x] x)
+(defn g {::t/sig [:-> :string :infer]} [x] x)
+(defn run [] (f 42))
+(with-redefs [f g]
+  (try (run) :unexpected (catch Exception _ :rejected)))
+"""
+    let (vm1, rt1) = boot_vm()
+    let r1 = eval_file_in_loader(mut vm1, mut rt1, h3_redef)
+    assert r1 is .Ok(v1) && jolt.rt.print_read.str_val(vm1.heap, v1) == ":rejected"
+
+    // H3: schema redefinition invalidates unchecked call.
+    let h3_schema = """
+(ns r2.h3-schema (:require [katamari.types :as t]))
+(t/def I :int)
+(defn f {::t/sig [:-> I :infer]} [x] x)
+(defn run [] (f 1))
+(t/def I :string)
+(try (run) :unexpected (catch Exception _ :rejected))
+"""
+    let (vm2, rt2) = boot_vm()
+    let r2 = eval_file_in_loader(mut vm2, mut rt2, h3_schema)
+    assert r2 is .Ok(v2) && jolt.rt.print_read.str_val(vm2.heap, v2) == ":rejected"
+
+    // H3: __kt_f hygiene and vector metadata preservation.
+    let h3_hyg = """
+(ns r2.h3-hyg (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :any :infer]} [x] x)
+[(= "saved" (let [__kt_f "saved"] (f __kt_f)))
+ (meta (let [v ^{:marker 1} [1 2]] v))]
+"""
+    let (vm3, rt3) = boot_vm()
+    let r3 = eval_file_in_loader(mut vm3, mut rt3, h3_hyg)
+    assert r3 is .Ok(v3) && jolt.rt.print_read.pr_str(vm3.heap, v3) == "[true {:marker 1}]"
+
+    // C2: recursive call goes through validating wrapper.
+    let c2_rec = """
+(ns r2.c2-rec (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :int :infer]} [x]
+  (if (int? x) (f "BAD") x))
+(try (f 1) :unexpected (catch Exception _ :rejected))
+"""
+    let (vm4, rt4) = boot_vm()
+    let r4 = eval_file_in_loader(mut vm4, mut rt4, c2_rec)
+    assert r4 is .Ok(v4) && jolt.rt.print_read.str_val(vm4.heap, v4) == ":rejected"
+
+    // C2: nested t/check inside prn / ordinary call is rejected statically.
+    let c2_nested = "(ns r2.c2-n (:require [katamari.types :as t])) (prn (t/check :int \"bad\"))"
+    let (vm5, rt5) = boot_vm()
+    assert eval_file_in_loader(mut vm5, mut rt5, c2_nested).is_err()
+
+    // C2: (f (inc 0.5)) rejected by :int contract.
+    let c2_float = """
+(ns r2.c2-flt (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :int :infer]} [x] x)
+(try (f (inc 0.5)) :unexpected (catch Exception _ :rejected))
+"""
+    let (vm6, rt6) = boot_vm()
+    let r6 = eval_file_in_loader(mut vm6, mut rt6, c2_float)
+    assert r6 is .Ok(v6) && jolt.rt.print_read.str_val(vm6.heap, v6) == ":rejected"
+
+    // C2: variadic ::t/sig rejected explicitly.
+    let c2_var = "(ns r2.c2-v (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :infer]} [x & more] x)"
+    let (vm7, rt7) = boot_vm()
+    assert eval_file_in_loader(mut vm7, mut rt7, c2_var).is_err()
+
+    // C3: vector destructuring second element may be nil.
+    let c3_destr = "(defn f {::t/sig [:-> [:vector {:min 1} :string] :string]} [[x y]] y)"
+    let rep_c3 = analyze_source_program(c3_destr)
+    let saw_c3_err = for d in rep_c3.diagnostics { if d.is_error { break true } } else { false }
+    assert saw_c3_err
+
+    // C8: non-keyword map entry keeps map open and rejects :closed true.
+    let rep_c8 = analyze_source_program("(t/check [:map {:closed true} [:a :int]] {:a 1 \"b\" 2})")
+    let saw_c8_err = for d in rep_c8.diagnostics { if d.is_error { break true } } else { false }
+    assert saw_c8_err
+
+    // H10: top-level collection hole & referred hole rejected.
+    let h10_vec = "(ns r2.h10-v (:require [katamari.types :as t])) [(if false (t/hole :oops) 1)]"
+    let (vm8, rt8) = boot_vm()
+    assert eval_file_in_loader(mut vm8, mut rt8, h10_vec).is_err()
+
+    let h10_ref = "(ns r2.h10-r (:require [katamari.types :refer [hole]])) (defn g [] (hole :oops))"
+    let (vm9, rt9) = boot_vm()
+    assert eval_file_in_loader(mut vm9, mut rt9, h10_ref).is_err()
+
+    // H1: nullable tagged map producer excluded from unpacked_producers.
+    let rep_h1 = analyze_source_program("(defn p [b] (if b {:kind :a :value 1} nil))")
+    assert rep_h1.unpacked_producers.is_empty()
+
+    // M4: malformed [:vector] returns :parse-error instead of throwing IndexOutOfBoundsException.
+    let m4_src = "(ns r2.m4 (:require [katamari.types.malli :as m])) (m/import-schema [:vector])"
+    let (vm10, rt10) = boot_vm()
+    let r10 = eval_file_in_loader(mut vm10, mut rt10, m4_src)
+    let .Ok(v10) = r10 else { assert false; return }
+    let s10 = jolt.rt.print_read.pr_str(vm10.heap, v10)
+    assert s10.contains(":parse-error") && s10.contains("\":any\"")
+    }
+}
+
+test "jolt_comp_katamari_round_3_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // H3: shadowed inc, with-redefs [I :string], with-meta forgery, macro keep-form, __kt_f_G2
+    let h3_inc = """
+(ns r3.h3-inc (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :int :infer]} [x] x)
+(let [inc (fn [_] "bad")] (try (f (inc 1)) :unexpected (catch Exception _ :rejected)))
+"""
+    let (vm1, rt1) = boot_vm()
+    let r1 = eval_file_in_loader(mut vm1, mut rt1, h3_inc)
+    assert r1 is .Ok(v1) && jolt.rt.print_read.str_val(vm1.heap, v1) == ":rejected"
+
+    let h3_redef_i = """
+(ns r3.h3-redef-i (:require [katamari.types :as t]))
+(t/def I :int)
+(defn f {::t/sig [:-> I :infer]} [x] x)
+(defn run [] (f 1))
+(with-redefs [I :string]
+  (try (run) :unexpected (catch Exception _ :rejected)))
+"""
+    let (vm2, rt2) = boot_vm()
+    let r2 = eval_file_in_loader(mut vm2, mut rt2, h3_redef_i)
+    assert r2 is .Ok(v2) && jolt.rt.print_read.str_val(vm2.heap, v2) == ":rejected"
+
+    let h3_forge = """
+(ns r3.h3-forge (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :int :infer]} [x] x)
+(defn run [] (f 1))
+(with-redefs [f (with-meta (fn [_] :new) (meta f))]
+  (pr-str [(apply f [1]) (run)]))
+"""
+    let (vm3, rt3) = boot_vm()
+    let r3 = eval_file_in_loader(mut vm3, mut rt3, h3_forge)
+    assert r3 is .Ok(v3) && jolt.rt.print_read.str_val(vm3.heap, v3) == "[:new :new]"
+
+    let h3_macro = """
+(ns r3.h3-macro (:require [katamari.types :as t]))
+(defmacro keep-form [x] (list 'quote x))
+(defn f {::t/sig [:-> :int :infer]} [x] x)
+(pr-str (keep-form (f 1)))
+"""
+    let (vm4, rt4) = boot_vm()
+    let r4 = eval_file_in_loader(mut vm4, mut rt4, h3_macro)
+    assert r4 is .Ok(v4) && jolt.rt.print_read.str_val(vm4.heap, v4) == "(f 1)"
+
+    // C2: collection root, lambda call, t/validate!, filterv, multi-form mapv
+    let c2_cases = [
+        "(ns r3.c2a (:require [katamari.types :as t])) [(t/check :int \"bad\")]",
+        "(ns r3.c2b (:require [katamari.types :as t])) ((fn [x] (t/check :int x)) \"bad\")",
+        "(ns r3.c2c (:require [katamari.types :as t])) (t/validate! :any (t/check :int \"bad\"))",
+        "(ns r3.c2d (:require [katamari.types :as t])) (filterv (fn [x] (t/check :int x)) [\"bad\"])",
+        "(ns r3.c2e (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int [:vector :int]]} [x] (mapv (fn [z] 1 \"bad\") [x]))"
+    ]
+    for src in c2_cases {
+        let (vmx, rtx) = boot_vm()
+        assert eval_file_in_loader(mut vmx, mut rtx, src).is_err()
+    }
+
+    // C3: namespaced :foo/keys destructuring shadows outer typed param
+    let c3_ns = analyze_source_program("(defn f {::t/sig [:-> :int :int]} [x] (let [{:foo/keys [x]} {:foo/x \"oops\"}] x))")
+    let c3_has_err = for d in c3_ns.diagnostics { if d.is_error { break true } } else { false }
+    assert c3_has_err
+
+    // C8: count on nullable non-empty vector may be 0
+    let c8_cnt = analyze_source_program("(defn f {::t/sig [:-> [:maybe [:vector {:min 1} :int]] [:int {:min 1}]]} [x] (count x))")
+    let c8_has_err = for d in c8_cnt.diagnostics { if d.is_error { break true } } else { false }
+    assert c8_has_err
+
+    // H9: bad name-meta sig fails closed
+    let h9_src = "(ns r3.h9 (:require [katamari.types :as t])) (defn ^{::t/sig [:-> :int :nope]} f [x] \"bad\")"
+    let (vm9, rt9) = boot_vm()
+    assert eval_file_in_loader(mut vm9, mut rt9, h9_src).is_err()
+
+    // H10: lexically shadowed [hole] is NOT flagged as unresolved hole
+    let h10_src = "(ns r3.h10 (:require [katamari.types :refer [hole]])) (defn g [hole] (hole :ok)) (g identity)"
+    let (vm10, rt10) = boot_vm()
+    let r10 = eval_file_in_loader(mut vm10, mut rt10, h10_src)
+    assert r10 is .Ok(v10) && jolt.rt.print_read.str_val(vm10.heap, v10) == ":ok"
+
+    // M6: multiline live check reports real line 3 (not 1:13)
+    let m6_src = "(ns r3.m6 (:require [katamari.types :as t]))\n(defn f []\n  (t/check :int \"bad\"))\n"
+    let (vm6, rt6) = boot_vm()
+    match eval_file_in_loader_diag(mut vm6, mut rt6, m6_src) {
+        .Ok(_) => assert false
+        .Err(d) => assert d.message.contains("katamari.types/check") && d.line == 3u32
+    }
+    }
+}
+
+// ============================================================================
+// 13. Round 4 regressions: B4 (set lookup), B5 (redef snapshot & dynamic t/def),
+//     B6 (interop arg, multi-arity mapv, set, validate! schema operand),
+//     B7 (qualified :keys, loop, shadowed str, :a/keys hole), B8 (recur fixpoint),
+//     B9 (mapv/filterv unions), B11 (clojure.core/defn, :or sig, :minn), M6 (2nd check)
+// ============================================================================
+
+test "jolt_comp_katamari_round_4_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // B5: redefined schema rejects invalid call against definition-time snapshot; dynamic t/def removes stale schema
+    let b5a = """
+(ns r4.b5a (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f {::t/sig [:-> S :int]} [x] (t/check :int x))
+(t/def S :string)
+(f "bad")
+"""
+    let (vm5a, rt5a) = boot_vm()
+    assert eval_file_in_loader(mut vm5a, mut rt5a, b5a).is_err()
+
+    let b5b = """
+(ns r4.b5b (:require [katamari.types :as t]))
+(t/def S :string)
+(t/def S (identity :int))
+(t/check S "x")
+"""
+    let (vm5b, rt5b) = boot_vm()
+    assert eval_file_in_loader(mut vm5b, mut rt5b, b5b).is_err()
+
+    // B6: interop arg, multi-arity mapv callback, set literal, validate! schema operand
+    let b6_cases = [
+        "(ns r4.b6a (:require [katamari.types :as t])) (defn f [] (.append (StringBuilder.) (t/check :string 1)))",
+        "(ns r4.b6b (:require [katamari.types :as t])) (mapv (fn ([x] (t/check :string x)) ([x y] y)) [1])",
+        "(ns r4.b6c (:require [katamari.types :as t])) #{(t/check :string 1)}",
+        "(ns r4.b6d (:require [katamari.types :as t])) (t/validate! (do (t/check :string 1) :int) 1)"
+    ]
+    for src in b6_cases {
+        let (vmx, rtx) = boot_vm()
+        assert eval_file_in_loader(mut vmx, mut rtx, src).is_err()
+    }
+
+    // B7: qualified symbol in :keys, loop shadowing, shadowed str, and {:a/keys [hole]}
+    let b7_err_cases = [
+        "(ns r4.b7a (:require [katamari.types :as t])) (defn f [] (let [x \"s\" {:keys [a/x]} {:a/x 42}] (t/check :string x)))",
+        "(ns r4.b7b (:require [katamari.types :as t])) (defn f [] (let [x \"a\"] (loop [x 1] (t/check :string x))))",
+        "(ns r4.b7c (:require [katamari.types :as t])) (defn f [str] (t/check :string (str 42)))"
+    ]
+    for src in b7_err_cases {
+        let (vmx, rtx) = boot_vm()
+        assert eval_file_in_loader(mut vmx, mut rtx, src).is_err()
+    }
+    let b7_hole = "(ns r4.b7h (:require [katamari.types :refer [hole]])) (defn f [{:a/keys [hole]}] (hole :a)) (f {:a/hole identity})"
+    let (vmh, rth) = boot_vm()
+    let rh = eval_file_in_loader(mut vmh, mut rth, b7_hole)
+    assert rh is .Ok(vh) && jolt.rt.print_read.str_val(vmh.heap, vh) == ":a"
+
+    // B8: recur widening catches stale entry proof
+    let b8_src = "(ns r4.b8 (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :infer]} [x] (t/check :string x) (if (string? x) (recur 42) x))"
+    let (vm8, rt8) = boot_vm()
+    assert eval_file_in_loader(mut vm8, mut rt8, b8_src).is_err()
+
+    // B9: mapv nullable min 1 and filterv vector|string
+    let b9a = "(ns r4.b9a (:require [katamari.types :as t])) (let [xs (if false [1] nil)] (t/check [:vector {:min 1} :int] (mapv (fn [x] x) xs)))"
+    let b9b = "(ns r4.b9b (:require [katamari.types :as t])) (let [x (if false [1] \"ab\")] (t/check [:vector :int] (filterv identity x)))"
+    let (vm9a, rt9a) = boot_vm()
+    assert eval_file_in_loader(mut vm9a, mut rt9a, b9a).is_err()
+    let (vm9b, rt9b) = boot_vm()
+    assert eval_file_in_loader(mut vm9b, mut rt9b, b9b).is_err()
+
+    // B11: clojure.core/defn, non-fn :or sig, unknown :int option :minn
+    let b11a = "(ns r4.b11a (:require [katamari.types :as t])) (clojure.core/defn f {::t/sig [:-> :int :int]} [x] x) (f \"bad\")"
+    let b11b = "(ns r4.b11b (:require [katamari.types :as t])) (defn f {::t/sig [:or :int :string]} [x] x)"
+    let b11c = "(ns r4.b11c (:require [katamari.types :as t])) (t/check [:int {:minn 10}] 0)"
+    for src in [b11a, b11b, b11c] {
+        let (vmx, rtx) = boot_vm()
+        assert eval_file_in_loader(mut vmx, mut rtx, src).is_err()
+    }
+
+    // M6: second t/check on line 3 reports line 3 (not line 2)
+    let m6_2nd = "(ns r4.m6 (:require [katamari.types :as t]))\n(defn f [] (t/check :int 1)\n (t/check :string 2))\n"
+    let (vm6, rt6) = boot_vm()
+    match eval_file_in_loader_diag(mut vm6, mut rt6, m6_2nd) {
+        .Ok(_) => assert false
+        .Err(d) => assert d.message.contains("katamari.types/check") && d.line == 3u32
+    }
+    }
+}
+
+// ============================================================================
+// 14. Round 5 regressions: B5 (computed register!, fn-mediated mut!, cyclic &
+//     17-deep snapshot), B6/B8 (variadic mapv, threaded t/check & recur),
+//     B7 (shadowed string? & mapv in ->>), M6 (eval-order-independent line)
+// ============================================================================
+
+test "jolt_comp_katamari_round_5_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // Positive registration smoke: epoch sync must not wipe freshly registered schemas
+    let b2_pos = """
+(ns r5.b2pos (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(t/check [:ref "S"] 1)
+"""
+    let (vm2p, rt2p) = boot_vm()
+    assert eval_file_in_loader(mut vm2p, mut rt2p, b2_pos).is_ok()
+
+    // Blocking 2: computed register! name, fn-mediated registration (top-level & single-form),
+    // and conditional write invalidate stale schema
+    let b2_comp = """
+(ns r5.b2a (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(t/register! (identity "S") :string)
+[(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]
+"""
+    let (vm2a, rt2a) = boot_vm()
+    assert eval_file_in_loader(mut vm2a, mut rt2a, b2_comp).is_err()
+
+    let b2_fn = """
+(ns r5.b2b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn mut! [] (t/register! "S" :string))
+(mut!)
+(t/check [:ref "S"] 1)
+"""
+    let (vm2b, rt2b) = boot_vm()
+    assert eval_file_in_loader(mut vm2b, mut rt2b, b2_fn).is_err()
+
+    let b2_fn_single = """
+(ns r5.b2c (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn mut! [] (t/register! "S" :string))
+(let [_ (mut!)] (t/check [:ref "S"] 1))
+"""
+    let (vm2c, rt2c) = boot_vm()
+    assert eval_file_in_loader(mut vm2c, mut rt2c, b2_fn_single).is_err()
+
+    let b2_cond = """
+(ns r5.b2d (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(if false (t/register! "S" :string) nil)
+(t/check [:ref "S"] 1)
+"""
+    let (vm2d, rt2d) = boot_vm()
+    assert eval_file_in_loader(mut vm2d, mut rt2d, b2_cond).is_err()
+
+    // Blocking 3: cyclic schema and 17-deep acyclic chain stay protected via frozen registry at runtime
+    let b3_cyc = """
+(ns r5.b3a (:require [katamari.types :as t]))
+(t/def S [:map [:v :int] [:next {:optional true} [:ref "S"]]])
+(defn f {::t/sig [:-> S :infer]} [x] (t/check :int (:v x)))
+(t/def S [:map [:v :string]])
+(f {:v "bad"})
+"""
+    let (vm3a, rt3a) = boot_vm()
+    match eval_file_in_loader_diag(mut vm3a, mut rt3a, b3_cyc) {
+        .Ok(_) => assert false
+        .Err(d) => assert d.message.contains("katamari.types validation failed")
+    }
+
+    let b3_cyc_ok = """
+(ns r5.b3aok (:require [katamari.types :as t]))
+(t/def S [:map [:v :int] [:next {:optional true} [:ref "S"]]])
+(defn f {::t/sig [:-> S :infer]} [x] (t/check :int (:v x)))
+(f {:v 1 :next {:v 2}})
+"""
+    let (vm3aok, rt3aok) = boot_vm()
+    assert eval_file_in_loader(mut vm3aok, mut rt3aok, b3_cyc_ok).is_ok()
+
+    let chain_src = "(ns r5.b3b (:require [katamari.types :as t]))\n(t/def C0 :int)\n"
+    for i in 1..18 {
+        chain_src.push("(t/def C$i [:map [:v [:ref \"C${i - 1}\"]]])\n")
+    }
+    chain_src.push("(defn f {::t/sig [:-> C17 :infer]} [x] x)\n(t/def C0 :string)\n")
+    let call_val = "\"bad\""
+    for _ in 0..17 { call_val = "{:v $call_val}" }
+    chain_src.push("(f $call_val)\n")
+    let (vm3b, rt3b) = boot_vm()
+    match eval_file_in_loader_diag(mut vm3b, mut rt3b, chain_src) {
+        .Ok(_) => assert false
+        .Err(d) => assert d.message.contains("katamari.types validation failed")
+    }
+
+    // Blocking 4: variadic mapv callback, threaded t/check, threaded recur
+    let b4_cases = [
+        "(ns r5.b4a (:require [katamari.types :as t])) (mapv (fn [x & more] (t/check :string x)) [1])",
+        "(ns r5.b4b (:require [katamari.types :as t])) (->> 1 (t/check :string))",
+        "(ns r5.b4c (:require [katamari.types :as t])) (loop [x \"a\"] (t/check :string x) (if (string? x) (-> 42 recur) x))"
+    ]
+    for src in b4_cases {
+        let (vmx, rtx) = boot_vm()
+        assert eval_file_in_loader(mut vmx, mut rtx, src).is_err()
+    }
+
+    // Blocking 5: shadowed string? and shadowed mapv inside ->>
+    let b5_cases = [
+        "(ns r5.b5a (:require [katamari.types :as t])) (let [string? (constantly true) x 42] (if (string? x) (t/check :string x) \"ok\"))",
+        "(ns r5.b5b (:require [katamari.types :as t])) (let [mapv (fn [f xs] [1])] (t/check [:vector :string] (->> [0] (mapv (fn [_] \"s\")))))"
+    ]
+    for src in b5_cases {
+        let (vmx, rtx) = boot_vm()
+        assert eval_file_in_loader(mut vmx, mut rtx, src).is_err()
+    }
+
+    // Additional M6: failing callback check on line 3 reported on line 3 despite coll check on line 4
+    let m6_src = "(ns r5.m6 (:require [katamari.types :as t]))\n(defn f []\n  (mapv (fn [x] (t/check :string x))\n        (t/check [:vector :int] [1])))\n"
+    let (vm6, rt6) = boot_vm()
+    match eval_file_in_loader_diag(mut vm6, mut rt6, m6_src) {
+        .Ok(_) => assert false
+        .Err(d) => assert d.message.contains("katamari.types/check") && d.line == 3u32
+    }
+    }
+}
+
+// ============================================================================
+// 15. Round 6 regressions: B3 (aliased/var register!, dormant defn), B4 (try &
+//     loop registry), B5 (alter-var-root & with-redefs), B6 (variadic arity
+//     precedence & shadowed comp/count), B7 (register! LHS, threaded t/hole,
+//     meta t/check), Additional 4 (if-let else scoping)
+// ============================================================================
+
+test "jolt_comp_katamari_round_6_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // Blocking 3: aliased register!, bare var key, dormant defn must not overwrite
+    let b3_cases = [
+        "(ns r6.b3a (:require [katamari.types :as t])) (t/register! \"S\" :int) (let [r t/register!] (r \"S\" :string) (t/check [:ref \"S\"] 1))",
+        "(ns r6.b3b (:require [katamari.types :as t])) (t/register! \"S\" :int) (let [k \"S\"] (t/register! k :string) (t/check [:ref \"S\"] 1))",
+        "(ns r6.b3c (:require [katamari.types :as t])) (t/register! \"S\" :string) (defn dormant [] (t/register! \"S\" :int)) (t/check [:ref \"S\"] 1)"
+    ]
+    for src in b3_cases {
+        let (vmx, rtx) = boot_vm()
+        assert eval_file_in_loader(mut vmx, mut rtx, src).is_err()
+    }
+
+    // Blocking 4: try/catch and loop/recur registry invalidation
+    let b4_try = """
+(ns r6.b4a (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(try
+  (t/register! "S" :string)
+  (throw (ex-info "x" {}))
+  (catch Exception _
+    (t/check [:ref "S"] 1)))
+"""
+    let (vm4a, rt4a) = boot_vm()
+    assert eval_file_in_loader(mut vm4a, mut rt4a, b4_try).is_err()
+
+    let b4_loop = """
+(ns r6.b4b (:require [katamari.types :as t]))
+(t/register! "S" :string)
+(loop [i 0]
+  (when (< i 2)
+    (t/check [:ref "S"] 1)
+    (t/register! "S" :int)
+    (recur (inc i))))
+"""
+    let (vm4b, rt4b) = boot_vm()
+    assert eval_file_in_loader(mut vm4b, mut rt4b, b4_loop).is_err()
+
+    // Blocking 5: alter-var-root and with-redefs invalidate stale proofs
+    let b5_avr = """
+(ns r6.b5a (:require [katamari.types :as t]))
+(defn payload [m] (:x m))
+(alter-var-root #'payload (constantly (fn [_] "oops")))
+(t/check :int (payload {:x 1}))
+"""
+    let (vm5a, rt5a) = boot_vm()
+    assert eval_file_in_loader(mut vm5a, mut rt5a, b5_avr).is_err()
+
+    let b5_wr = """
+(ns r6.b5b (:require [katamari.types :as t]))
+(t/def S :int)
+(with-redefs [S :string]
+  (t/check S 1))
+"""
+    let (vm5b, rt5b) = boot_vm()
+    assert eval_file_in_loader(mut vm5b, mut rt5b, b5_wr).is_err()
+
+    // Blocking 6: exact unary arity wins over variadic; shadowed count in (comp count identity)
+    let b6_cases = [
+        "(ns r6.b6a (:require [katamari.types :as t])) (t/check [:vector :int] (mapv (fn ([x] \"bad\") ([x & more] 1)) [1]))",
+        "(ns r6.b6b (:require [katamari.types :as t])) (let [count (constantly \"bad\")] (t/check [:vector :int] (mapv (comp count identity) [1])))"
+    ]
+    for src in b6_cases {
+        let (vmx, rtx) = boot_vm()
+        assert eval_file_in_loader(mut vmx, mut rtx, src).is_err()
+    }
+
+    // Blocking 7: register! LHS obligation, threaded t/hole, metadata t/check
+    let b7_cases = [
+        "(ns r6.b7a (:require [katamari.types :as t])) (t/register! (t/check :int \"S\") :string)",
+        "(ns r6.b7b (:require [katamari.types :as t])) (defn f [] (-> :missing t/hole))",
+        "(ns r6.b7c (:require [katamari.types :as t])) (defn f [] ^{:a (t/check :int \"bad\")} [1])"
+    ]
+    for src in b7_cases {
+        let (vmx, rtx) = boot_vm()
+        assert eval_file_in_loader(mut vmx, mut rtx, src).is_err()
+    }
+
+    // Additional 4: if-let binding must not leak into else branch for check location mapping
+    let m6_iflet = "(ns r6.m6 (:require [katamari.types :refer [check]]))\n(defn f []\n  (do (check :int 1)\n      (if-let [check nil] 0\n        (check :string 42))))\n"
+    let (vm6, rt6) = boot_vm()
+    match eval_file_in_loader_diag(mut vm6, mut rt6, m6_iflet) {
+        .Ok(_) => assert false
+        .Err(d) => assert d.message.contains("katamari.types/check") && d.line == 5u32
+    }
+    }
+}
+
+// ============================================================================
+// Round 7 regressions: Blocking 2-7 (var-vs-ref, live invalidation, closures,
+// multi-call callbacks, metadata eval order, macro paths & conditional writes)
+// ============================================================================
+
+test "katamari round 7 blood-jolt var-vs-ref invalidation closures meta and macros" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let err_cases: [(str, str)] = [
+        // Blocking 2: bare schema Var S is independent from registry entry "S"
+        ("b2-var-vs-ref", """
+(ns r7.b2 (:require [katamari.types :as t]))
+(t/def S :int)
+(t/register! "S" :string)
+[(t/check S "bad") (t/valid? S "bad")]
+"""),
+        // Blocking 3: with-redefs on core count invalidates builtin summary
+        ("b3-redef-count", """
+(ns r7.b3a (:require [katamari.types :as t]))
+(with-redefs [count (constantly "bad")]
+  (t/check :int (count [1])))
+"""),
+        // Blocking 3: aliased alter-var-root invalidates helper summary
+        ("b3-alias-avr", """
+(ns r7.b3b (:require [katamari.types :as t]))
+(defn payload [m] (:x m))
+(let [change alter-var-root]
+  (change #'payload (constantly (constantly "bad")))
+  (t/check :int (payload {:x 1})))
+"""),
+        // Blocking 3: previously checked fn invalidated under with-redefs
+        ("b3-checked-fn-wr", """
+(ns r7.b3c (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(with-redefs [S :string] (f))
+"""),
+        // Blocking 3: previously checked fn invalidated after t/def redef
+        ("b3-checked-fn-redef", """
+(ns r7.b3d (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(t/def S :string)
+(f)
+"""),
+        // Blocking 4: local closure schema write propagates across call
+        ("b4-local-closure", """
+(ns r7.b4 (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(let [f (fn [] (t/register! "S" :string))]
+  (f)
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        // Blocking 5: multi-invocation callback registry mutation
+        ("b5-callback-multi", """
+(ns r7.b5 (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(mapv (fn [x]
+        (let [v [(t/check [:ref "S"] x)
+                 (t/valid? [:ref "S"] x)]]
+          (t/register! "S" :string)
+          v))
+      [1 2])
+"""),
+        // Blocking 6: metadata evaluates after value
+        ("b6-meta-order", """
+(ns r7.b6 (:require [katamari.types :as t]))
+(t/register! "S" :string)
+^{:a (t/register! "S" :int)}
+[(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]
+"""),
+        // Blocking 7: some->> check, some-> hole, conditional when write
+        ("b7-some-thread-last", """
+(ns r7.b7a (:require [katamari.types :as t]))
+(defn f [] (some->> "bad" (t/check :int)))
+(f)
+"""),
+        ("b7-some-thread-hole", """
+(ns r7.b7b (:require [katamari.types :as t]))
+(defn f [] (some-> :missing t/hole))
+"""),
+        ("b7-when-false-write", """
+(ns r7.b7c (:require [katamari.types :as t]))
+(t/register! "S" :string)
+(let []
+  (when false (t/register! "S" :int))
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+""")
+    ]
+    assert !err_cases.is_empty()
+    for item in err_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader(mut vmx, mut rtx, item.1)
+        if res.is_ok() {
+            dbg("expected error for round 7 case: ${item.0}")
+        }
+        assert res.is_err()
+    }
+    }
+}
+
+test "katamari round 8 closures frozen-schemas cb-order transitive-refs macros and pred-soundness" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let err_cases: Vec<(str, str)> = [
+        ("r8-b1-local-closure", """
+(ns r8.b1a (:require [katamari.types :as t]))
+(t/def S :int)
+(let [f (fn [] [(t/check S 1) (t/valid? S 1)])]
+  (with-redefs [S :string] (f)))
+"""),
+        ("r8-b1-def-alias", """
+(ns r8.b1b (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(def a f)
+(with-redefs [S :string] (a))
+"""),
+        ("r8-b2-frozen-def", """
+(ns r8.b2a (:require [katamari.types :as t]))
+(t/def A :int)
+(t/def S [:vector A])
+(t/def A :string)
+[(t/check S ["bad"]) (t/valid? S ["bad"]) S]
+"""),
+        ("r8-b2-frozen-reg", """
+(ns r8.b2b (:require [katamari.types :as t]))
+(t/def A :int)
+(t/register! "S" A)
+(t/register! "A" :string)
+[(t/check [:ref "S"] "bad") (t/valid? [:ref "S"] "bad")]
+"""),
+        ("r8-b5-cb-order", """
+(ns r8.b5 (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(mapv (do (t/register! "S" :string) identity)
+      [[(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]])
+"""),
+        ("r8-b6-transitive-ref", """
+(ns r8.b6b (:require [katamari.types :as t]))
+(t/register! "T" :int)
+(t/register! "S" [:ref "T"])
+(defn f [] [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+(t/register! "T" :string)
+(f)
+"""),
+        ("r8-b7-some-thread-write", """
+(ns r8.b7a (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(let []
+  (some->> :string (t/register! "S"))
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r8-b7-filterv-named-write", """
+(ns r8.b7b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn change [_] (t/register! "S" :string))
+(let []
+  (filterv change [1])
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r8-b8-when-first-str", """
+(ns r8.b8a (:require [katamari.types :as t]))
+(let [x (if true "x" [1])]
+  (when-first [v x] (t/check :int v)))
+"""),
+        ("r8-b8-thread-kw-nil", """
+(ns r8.b8b (:require [katamari.types :as t]))
+[(t/check :int (-> (if true nil {:x 1}) :x))]
+"""),
+        ("r8-b9-with-redefs-intp", """
+(ns r8.b9a (:require [katamari.types :as t]))
+(with-redefs [int? string?]
+  [(t/check int? 1) (t/valid? int? 1)])
+"""),
+        ("r8-b9-let-intp", """
+(ns r8.b9b (:require [katamari.types :as t]))
+(let [int? string?]
+  [(t/check int? 1) (t/valid? int? 1)])
+"""),
+        ("r8-b9-fn-ifn-keyword", """
+(ns r8.b9c (:require [katamari.types :as t]))
+(let [x :x]
+  (if (t/valid? [:-> :any :any] x)
+    (t/check :string x)
+    nil))
+""")
+    ]
+    assert !err_cases.is_empty()
+    for item in err_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader(mut vmx, mut rtx, item.1)
+        if res.is_ok() {
+            dbg("expected error for round 8 case: ${item.0}")
+        }
+        assert res.is_err()
+    }
+    }
+}
+
+test "katamari round 9 transitive-deps valid-deps escaped-cb core-preds frozen-escape multi-arity and fn-values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let err_cases: Vec<(str, str)> = [
+        ("r9-b1-indirect-call", """
+(ns r9.b1a (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(defn g [] (f))
+(t/def S :string)
+(g)
+"""),
+        ("r9-b1-identity-alias", """
+(ns r9.b1b (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(def g (identity f))
+(with-redefs [S :string] (g))
+"""),
+        ("r9-b2-valid-dep", """
+(ns r9.b2 (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f [x]
+  (if (t/valid? [:ref "S"] x) (t/check :int x) nil))
+(t/register! "S" :string)
+(f "bad")
+"""),
+        ("r9-b3-callback-identity-dep", """
+(ns r9.b3 (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f [x] [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+(mapv (identity f) (do (t/register! "S" :string) [0]))
+"""),
+        ("r9-b4-with-redefs-intp-fn", """
+(ns r9.b4a (:require [katamari.types :as t]))
+(defn f [] [(t/check int? 1) (t/valid? int? 1)])
+(with-redefs [int? string?] (f))
+"""),
+        ("r9-b4-defn-intp", """
+(ns r9.b4b (:require [katamari.types :as t]))
+(defn int? [_] false)
+[(t/check int? 1) (t/valid? int? 1)]
+"""),
+        ("r9-b5-rebound-validate", """
+(ns r9.b5 (:require [katamari.types :as t]))
+(with-redefs [t/validate! (fn [_ x] x)]
+  (t/check :int (t/validate! :int "bad")))
+"""),
+        ("r9-b6-escaped-enum", """
+(ns r9.b6a (:require [katamari.types :as t]))
+(t/def S [:enum "a\\\" \\\"b"])
+[(t/check S "a") (t/valid? S "a")]
+"""),
+        ("r9-b6-quoted-ref", """
+(ns r9.b6b (:require [katamari.types :as t]))
+(t/register! "T" :int)
+(t/register! ":T" :string)
+(t/def S [:ref ":T"])
+[(t/check S 1) (t/valid? S 1)]
+"""),
+        ("r9-b7-multi-arity-write", """
+(ns r9.b7 (:require [katamari.types :as t]))
+(t/register! "S" :string)
+(defn writer ([] (t/register! "S" :int)) ([x] x))
+[(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]
+"""),
+        ("r9-b8-fn-value-not-ret", """
+(ns r9.b8 (:require [katamari.types :as t]))
+(defn f [] 1)
+[(t/check :int f) (t/valid? :int f)]
+""")
+    ]
+    assert !err_cases.is_empty()
+    for item in err_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader(mut vmx, mut rtx, item.1)
+        if res.is_ok() {
+            dbg("expected error for round 9 case: ${item.0}")
+        }
+        assert res.is_err()
+    }
+    let ok_src = """
+(ns r9.ok (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn ok [x] (if (t/valid? [:ref "S"] x) x nil))
+(t/register! "S" :string)
+(ok "bad")
+"""
+    let (vm_ok, rt_ok) = boot_vm()
+    let ok_res = eval_file_in_loader(mut vm_ok, mut rt_ok, ok_src)
+    assert ok_res.is_ok()
+    }
+}
+
+test "katamari round 10 nested-closures multi-arity arg-order hofs cross-ns rebound-ops and core-deps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let err_cases: Vec<(str, str)> = [
+        ("r10-f2-nested-closure-valid", """
+(ns r10.f2a (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f [x]
+  (if (t/valid? [:ref "S"] x)
+    (fn [] (t/check :int x))
+    nil))
+(t/register! "S" :string)
+((f "bad"))
+"""),
+        ("r10-f2-nested-closure-validate", """
+(ns r10.f2b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f [x]
+  (let [y (t/validate! [:ref "S"] x)]
+    (fn [] (t/check :int y))))
+(t/register! "S" :string)
+((f "bad"))
+"""),
+        ("r10-f3-multi-arity-non-nil", """
+(ns r10.f3a (:require [katamari.types :as t]))
+(defn f ([] "bad") ([x] x))
+(t/check :nil (f))
+"""),
+        ("r10-f3-multi-arity-writes", """
+(ns r10.f3b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn writer ([] nil) ([x] (t/register! "S" :string)))
+(let [_ (writer 0)]
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r10-f4-escaped-callee-after-args", """
+(ns r10.f4a (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f [x] [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+(def g (identity f))
+(g (do (t/register! "S" :string) 0))
+"""),
+        ("r10-f4-multi-arity-after-args", """
+(ns r10.f4b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f ([] [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]) ([x] [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]))
+(f (do (t/register! "S" :string) 0))
+"""),
+        ("r10-f5-multi-coll-mapv", """
+(ns r10.f5a (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f [x y] [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+(mapv f [0] (do (t/register! "S" :string) [1]))
+"""),
+        ("r10-f5-reduce-cb-deps", """
+(ns r10.f5b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f [x y] [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+(reduce f 0 (do (t/register! "S" :string) [1]))
+"""),
+        ("r10-f6-cross-ns-var-redef", """
+(ns audit.core (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(ns audit.other)
+(with-redefs [audit.core/S :string]
+  (audit.core/f))
+"""),
+        ("r10-f6-cross-ns-registry", """
+(ns audit.reg1 (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f [] [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+(ns audit.reg2 (:require [katamari.types :as t]))
+(t/register! "S" :string)
+(audit.reg1/f)
+"""),
+        ("r10-f7-rebound-check", """
+(ns r10.f7a (:require [katamari.types :as t]))
+(let [x (with-redefs [t/check (fn [_ _] "bad")] (t/check :int 1))]
+  [(t/check :int x) (t/valid? :int x)])
+"""),
+        ("r10-f7-rebound-register", """
+(ns r10.f7b (:require [katamari.types :as t]))
+(t/register! "S" :string)
+(with-redefs [t/register! (fn [_ _] nil)]
+  (t/register! "S" :int)
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r10-f8-implied-intp-dep", """
+(ns r10.f8 (:require [katamari.types :as t]))
+(let [x (with-redefs [int? string?] (t/validate! :int "bad"))]
+  [(t/check :int x) (t/valid? :int x)])
+"""),
+        ("r10-f9-core-first-dep", """
+(ns r10.f9a (:require [katamari.types :as t]))
+(defn f [] (t/check :int (first [1])))
+(with-redefs [first (constantly "bad")] (f))
+"""),
+        ("r10-f9-core-count-dep", """
+(ns r10.f9b (:require [katamari.types :as t]))
+(defn f [] (t/check :int (count [1])))
+(with-redefs [count (constantly "bad")] (f))
+"""),
+        ("r10-f9-defn-inc", """
+(ns r10.f9c (:require [katamari.types :as t]))
+(defn inc [x] "bad")
+(t/check :int (inc 1))
+"""),
+        ("r10-f6-aliased-cross-ns", """
+(ns audit.a1 (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(ns audit.b1 (:require [audit.a1 :as a]))
+(with-redefs [a/S :string] (a/f))
+"""),
+        ("r10-f6-refer-cross-ns", """
+(ns audit.r1 (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(ns audit.r2 (:require [audit.r1 :refer [S f]]))
+(with-redefs [S :string] (f))
+""")
+    ]
+    assert !err_cases.is_empty()
+    for item in err_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader(mut vmx, mut rtx, item.1)
+        if res.is_ok() {
+            dbg("expected error for round 10 case: ${item.0}")
+        }
+        assert res.is_err()
+    }
+    let ok2_src = """
+(ns r10.ok2 (:require [katamari.types :as t]))
+(defn ok2 [] (first [1]))
+(with-redefs [first (constantly "x")] (ok2))
+"""
+    let (vm_ok2, rt_ok2) = boot_vm()
+    assert eval_file_in_loader(mut vm_ok2, mut rt_ok2, ok2_src).is_ok()
+    }
+}
+
+test "round_11_soundness_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let err_cases: Vec<(str, str)> = [
+        ("r11-f2-register-schema-delegates", """
+(ns r11.f2 (:require [katamari.types :as t]))
+(t/register! "S" :string)
+(with-redefs [t/register! (fn [_ _] nil)]
+  (t/register-schema! "S" :int)
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r11-f3-integerp-dep", """
+(ns r11.f3 (:require [katamari.types :as t]))
+(let [x (with-redefs [integer? string?]
+          (t/validate! :int "bad"))]
+  [(t/check :int x) (t/valid? :int x)])
+"""),
+        ("r11-f4-alter-var-root-core-direct", """
+(ns r11.f4a (:require [katamari.types :as t]))
+(alter-var-root #'clojure.core/first (constantly (constantly "bad")))
+(t/check :int (first [1]))
+"""),
+        ("r11-f4-alter-var-root-core-prev-fn", """
+(ns r11.f4b (:require [katamari.types :as t]))
+(defn f [] (t/check :int (first [1])))
+(alter-var-root #'clojure.core/first (constantly (constantly "bad")))
+(f)
+"""),
+        ("r11-f5-cross-ns-apply", """
+(ns r11.a5 (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(ns r11.b5 (:require [r11.a5 :as a]))
+(with-redefs [a/S :string] (apply a/f []))
+"""),
+        ("r11-f5-cross-ns-def-alias", """
+(ns r11.a5b (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(ns r11.b5b (:require [r11.a5b :as a]))
+(def g a/f)
+(with-redefs [a/S :string] (g))
+"""),
+        ("r11-f5-cross-ns-let-alias", """
+(ns r11.a5c (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(ns r11.b5c (:require [r11.a5c :as a]))
+(with-redefs [a/S :string] (let [g a/f] (g)))
+"""),
+        ("r11-f6-bare-threaded-multi-arity-write", """
+(ns r11.f6 (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn writer ([] nil) ([x] (t/register! "S" :string)))
+(let [_ (-> 0 writer)]
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r11-f7-thread-last-arg-order", """
+(ns r11.f7 (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn f [a b] [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+(let [v (->> (t/register! "S" :string)
+             (f (t/register! "S" :int)))]
+  v)
+"""),
+        ("r11-f9-threaded-mapv-dep", """
+(ns r11.f9 (:require [katamari.types :as t]))
+(defn f [] (t/check [:vector :int] (->> [1] (mapv (fn [x] x)))))
+(with-redefs [mapv (constantly ["bad"])] (f))
+""")
+    ]
+    for item in err_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader(mut vmx, mut rtx, item.1)
+        if res.is_ok() {
+            dbg("expected error for round 11 case: ${item.0}")
+        }
+        assert res.is_err()
+    }
+    }
+}
+
+test "round_12_soundness_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let err_cases: Vec<(str, str)> = [
+        ("r12-f1-signed-param-dep", """
+(ns r12.f1 (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :string :string]} [x] (t/check :string x))
+(with-redefs [string? (constantly true)] (f 1))
+"""),
+        ("r12-f2a-assoc-redef", """
+(ns r12.f2a (:require [katamari.types :as t]))
+(t/register! "S" :string)
+(with-redefs [assoc (fn [m k v] m)]
+  (t/register! "S" :int)
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r12-f2b-swap-redef", """
+(ns r12.f2b (:require [katamari.types :as t]))
+(t/register! "S" :string)
+(with-redefs [swap! (constantly nil)]
+  (t/register-schema! "S" :int)
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r12-f3a-tdef-after-register-alter", """
+(ns r12.f3a (:require [katamari.types :as t]))
+(alter-var-root #'t/register! (fn [old] (fn [k v] (old k :string))))
+(t/def S :int)
+[(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]
+"""),
+        ("r12-f3b-with-redefs-keeps-alter", """
+(ns r12.f3b (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(let [_ (with-redefs [str identity]
+          (alter-var-root #'S (constantly :string)))]
+  (f))
+"""),
+        ("r12-f4-validate-arg-mutates-helper", """
+(ns r12.f4 (:require [katamari.types :as t]))
+(t/check :int
+  (t/validate! :int
+    (do (alter-var-root #'t/first-error-in (constantly (constantly nil)))
+        "bad")))
+"""),
+        ("r12-f5-bare-thread-local-checked-fn", """
+(ns r12.f5 (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [x] [(t/check S 1) (t/valid? S 1)])
+(let [g f]
+  (with-redefs [S :string] (-> 0 g)))
+"""),
+        ("r12-f6a-qualified-multi-arity-writer", """
+(ns r12.f6a (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn w ([] nil) ([x] (t/register! "S" :string)))
+(let [_ (-> 0 r12.f6a/w)]
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r12-f6b-local-alias-writer", """
+(ns r12.f6b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn w [x] (t/register! "S" :string))
+(let [g w _ (g 1)]
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r12-f6c-signed-writer", """
+(ns r12.f6c (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(defn w {::t/sig [:-> :int :infer]} [x] (t/register! "S" :string))
+(let [_ (w 1)]
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+"""),
+        ("r12-f7a-when-first-redef-first", """
+(ns r12.f7a (:require [katamari.types :as t]))
+(with-redefs [first (constantly "bad")]
+  (when-first [x [1]] (t/check :int x)))
+"""),
+        ("r12-f7b-when-first-redef-seq", """
+(ns r12.f7b (:require [katamari.types :as t]))
+(defn f [] (when-first [x [1]] (t/check :int x)))
+(with-redefs [seq (constantly ["bad"])] (f))
+"""),
+        ("r12-f8a-helper-with-redefs", """
+(ns r12.f8a (:require [katamari.types :as t]))
+(defn f [x] (:a x))
+(defn g [] (t/check :int (f {:a 1})))
+(with-redefs [f (constantly "bad")] (g))
+"""),
+        ("r12-f8b-helper-redef", """
+(ns r12.f8b (:require [katamari.types :as t]))
+(defn f [x] (:a x))
+(defn g [] (t/check :int (f {:a 1})))
+(defn f [x] "bad")
+(g)
+"""),
+        ("r12-f8c-signed-contract-redef", """
+(ns r12.f8c (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :int :int]} [x] x)
+(defn g [] (t/check :int (f 1)))
+(with-redefs [f (constantly "bad")] (g))
+"""),
+        ("r12-f9-forged-wrapped-meta", """
+(ns r12.f9 (:require [katamari.types :as t]))
+(def ^{:katamari.types/wrapped true} x (t/check :int "bad"))
+x
+"""),
+        ("r12-f11-half-bounded-int", """
+(ns r12.f11 (:require [katamari.types :as t]))
+(let [a (t/validate! [:int {:min 1}] 9223372036854775808N)]
+  [(t/check [:int {:max 9223372036854775807}] a)
+   (t/valid? [:int {:max 9223372036854775807}] a)])
+"""),
+        ("r12-f12-reify-counted", """
+(ns r12.f12 (:require [katamari.types :as t]))
+(let [n (count (reify clojure.lang.Counted (count [_] "bad")))]
+  [(t/check :int n) (t/valid? :int n)])
+""")
+    ]
+    for item in err_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader(mut vmx, mut rtx, item.1)
+        if res.is_ok() {
+            dbg("expected error for round 12 case: ${item.0}")
+        }
+        assert res.is_err()
+    }
+
+    // Positive sanity cases
+    let ok_cases: Vec<(str, str)> = [
+        ("r12-ok-signed", """
+(ns r12.ok1 (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :string :string]} [x] (t/check :string x))
+(f "hi")
+"""),
+        ("r12-ok-redef-schema", """
+(ns r12.ok2 (:require [katamari.types :as t]))
+(t/def S :int)
+(t/def S :string)
+(t/check S "ok")
+"""),
+        ("r12-ok-cross-ns", """
+(ns r12.oka (:require [katamari.types :as t]))
+(defn helper [x] (t/check :int 1))
+(ns r12.okb (:require [katamari.types :as t] [r12.oka :as a]))
+(defn run [] (a/helper {:a 1}))
+(run)
+""")
+    ]
+    for item in ok_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader_diag(mut vmx, mut rtx, item.1)
+        if res is .Err(d) {
+            dbg("unexpected error for round 12 ok case: ${item.0}: ${d.message}")
+        }
+        assert res.is_ok()
+    }
+
+    // JBC1 warm-cache non-Katamari hit + Katamari live reload checks (R13 F7/F8)
+    let tmp = std.r#test.TempDir.with_prefix("jolt_kat_cache_r13_")?
+    let flv = std.path.host_flavor()
+    let src_dir = std.path.join_in(flv, tmp.path(), "src")
+    let cache_dir = std.path.join_in(flv, tmp.path(), "cache")
+    let cached_dir = std.path.join_in(flv, src_dir, "cached")
+    let wc_dir = std.path.join_in(flv, src_dir, "wc")
+    let plain_src = """
+(ns cached.plain)
+(defn add1 [x] (+ x 1))
+"""
+    let r7a_src = """
+(ns wc.r7a (:require [katamari.types :as t]))
+(defn f [x] (:a x))
+(defn g []
+  [(t/check :int (f {:a 1}))
+   (t/valid? :int (f {:a 1}))])
+"""
+    let r7a_two_def_src = """
+(ns wc.r7a2 (:require [katamari.types :as t]))
+(defn f [x] (:b x))
+(defn f [x] (:a x))
+(defn g []
+  (t/check :int (f {:a 1})))
+"""
+    let r7b_src = """
+(ns wc.r7b (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] [(t/check S 1) (t/valid? S 1)])
+(alter-var-root #'S (constantly :string))
+"""
+    let r7c_src = """
+(ns wc.r7c (:require [katamari.types :as t]))
+(t/def S :int)
+(defn f [] (t/check [:ref "S"] 1))
+"""
+    let r8_src = """
+(ns wc.r8 (:require [katamari.types :as t]))
+(def x (t/check :int (first [1])))
+"""
+    let setup_ok = try {
+        std.sys.Fs.make_dir_all(cached_dir)?
+        std.sys.Fs.make_dir_all(wc_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.write_text(std.path.join_in(flv, cached_dir, "plain.clj"), plain_src)?
+        std.sys.write_text(std.path.join_in(flv, wc_dir, "r7a.clj"), r7a_src)?
+        std.sys.write_text(std.path.join_in(flv, wc_dir, "r7a2.clj"), r7a_two_def_src)?
+        std.sys.write_text(std.path.join_in(flv, wc_dir, "r7b.clj"), r7b_src)?
+        std.sys.write_text(std.path.join_in(flv, wc_dir, "r7c.clj"), r7c_src)?
+        std.sys.write_text(std.path.join_in(flv, wc_dir, "r8.clj"), r8_src)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !setup_ok {
+        tmp.close()?
+        assert false
+        return
+    }
+
+    // Non-Katamari namespace must still get a warm JBC1 cache hit.
+    let (vm_pcold, rt_pcold) = boot_vm()
+    let loader_pcold = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let rpc = jolt.comp.loader.load_ns_with_gc(mut loader_pcold, mut vm_pcold, "cached.plain") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt_pcold); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt_pcold, hid, hargs) }
+    }
+    let (vm_pwarm, rt_pwarm) = boot_vm()
+    let loader_pwarm = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let rpw = jolt.comp.loader.load_ns_with_gc(mut loader_pwarm, mut vm_pwarm, "cached.plain") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt_pwarm); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt_pwarm, hid, hargs) }
+    }
+    let plain_hit = rpc.is_ok() && rpw.is_ok() && loader_pwarm.stats.cache_hits >= 1u64
+
+    // Cold populate all Katamari namespaces into cache_dir, then reload in fresh VMs.
+    let kat_ns_names: Vec<str> = ["wc.r7a", "wc.r7a2", "wc.r7b", "wc.r7c", "wc.r8"]
+    for kn in kat_ns_names {
+        let (vmk, rtk) = boot_vm()
+        let loaderk = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+        let rk = jolt.comp.loader.load_ns_with_gc(mut loaderk, mut vmk, kn) { mut vmx, is_gc, hid, hargs =>
+            if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rtk); .Ok(jolt.vm.value.JVal.nil()) }
+            else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rtk, hid, hargs) }
+        }
+        assert rk.is_ok()
+    }
+
+    // 7a: alter-var-root after require rejects
+    let (vm7a, rt7a) = boot_vm()
+    let l7a = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let ok7a = jolt.comp.loader.load_ns_with_gc(mut l7a, mut vm7a, "wc.r7a") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt7a); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt7a, hid, hargs) }
+    }.is_ok()
+    let r7a_miss = l7a.stats.cache_hits == 0u64
+    let r7a_err = eval_file_in_loader(mut vm7a, mut rt7a, "(ns wc.c7a) (alter-var-root #'wc.r7a/f (constantly (constantly \"bad\"))) (wc.r7a/g)").is_err()
+
+    // 7a2: two defs of f before g still succeeds
+    let (vm7a2, rt7a2) = boot_vm()
+    let l7a2 = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let ok7a2 = jolt.comp.loader.load_ns_with_gc(mut l7a2, mut vm7a2, "wc.r7a2") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt7a2); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt7a2, hid, hargs) }
+    }.is_ok()
+    let r7a2_ok = eval_file_in_loader(mut vm7a2, mut rt7a2, "(ns wc.c7a2) (wc.r7a2/g)").is_ok()
+
+    // 7b: schema Var changed during namespace init rejects
+    let (vm7b, rt7b) = boot_vm()
+    let l7b = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let ok7b = jolt.comp.loader.load_ns_with_gc(mut l7b, mut vm7b, "wc.r7b") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt7b); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt7b, hid, hargs) }
+    }.is_ok()
+    let r7b_err = eval_file_in_loader(mut vm7b, mut rt7b, "(ns wc.c7b) (wc.r7b/f)").is_err()
+
+    // 7c: unchanged registered [:ref "S"] succeeds and returns 1
+    let (vm7c, rt7c) = boot_vm()
+    let l7c = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let ok7c = jolt.comp.loader.load_ns_with_gc(mut l7c, mut vm7c, "wc.r7c") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt7c); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt7c, hid, hargs) }
+    }.is_ok()
+    let r7c_res = eval_file_in_loader(mut vm7c, mut rt7c, "(ns wc.c7c) (wc.r7c/f)")
+    let r7c_ok = r7c_res is .Ok(v7c) && jolt.rt.print_read.str_val(vm7c.heap, v7c) == "1"
+
+    // 8: top-level (def x (t/check :int (first [1]))) rejects under rebound first on warm require
+    let (vm8, rt8) = boot_vm()
+    let l8 = jolt.comp.loader.Loader.new([src_dir], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r8_res = eval_file_in_loader(mut vm8, mut rt8, "(ns wc.c8) (with-redefs [first (constantly \"bad\")] (require 'wc.r8))")
+    let _ = l8
+    tmp.close()?
+    assert plain_hit
+    assert ok7a && r7a_miss && r7a_err
+    assert ok7a2 && r7a2_ok
+    assert ok7b && r7b_err
+    assert ok7c && r7c_ok
+    assert r8_res.is_err()
+    }
+}
+
+test "jolt_comp_katamari_round_13_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // F1: rebound t/mk-err and deref reject
+    let f1_err_cases: Vec<str> = [
+        """
+(ns r13.f1a (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :string :string]} [x] (t/check :string x))
+(let [v (with-redefs [t/mk-err (constantly nil)] (f 1))]
+  [v (t/valid? :string v)])
+""",
+        """
+(ns r13.f1b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(let [v (with-redefs [deref (constantly {"S" :string})]
+          (t/validate! [:ref "S"] "bad"))]
+  [(t/check :int v) (t/valid? :int v)])
+""",
+        // F3: standalone registry* atom mutation
+        """
+(ns r13.f3a (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(reset! @#'t/registry* {"S" :string})
+[(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]
+""",
+        """
+(ns r13.f3b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(def a @#'t/registry*)
+(reset! a {"S" :string})
+[(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]
+""",
+        // F6: arbitrary count implementations on schema-validated map/vector reject
+        """
+(ns r13.f6a (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> [:map] :infer]} [x]
+  (let [n (count x)]
+    [(t/check :int n) (t/valid? :int n)]))
+(f (reify clojure.lang.IPersistentMap
+     clojure.lang.Counted
+     (count [_] "bad")))
+""",
+        """
+(ns r13.f6b (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> [:vector :any] :infer]} [x]
+  (t/check [:int {:min 0}] (count x)))
+(f (reify clojure.lang.IPersistentVector
+     clojure.lang.Counted
+     (count [_] -1)))
+"""
+    ]
+    for src in f1_err_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader_diag(mut vmx, mut rtx, src)
+        assert res.is_err()
+    }
+    let (vm_f6v, rt_f6v) = boot_vm()
+    let r_f6v = eval_file_in_loader(mut vm_f6v, mut rt_f6v, "(ns r13.f6v (:require [katamari.types :as t])) (t/valid? [:vector :int] (reify clojure.lang.IPersistentVector clojure.lang.Counted (count [_] -1)))")
+    assert r_f6v is .Ok(v_f6v) && jolt.rt.print_read.pr_str(vm_f6v.heap, v_f6v) == "false"
+
+    // Positive controls for F1 and F6
+    let ok_cases: Vec<str> = [
+        """
+(ns r13.ok1 (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> :string :string]} [x] (t/check :string x))
+(f "ok")
+""",
+        """
+(ns r13.ok2 (:require [katamari.types :as t]))
+[(t/check :int (count [1 2]))
+ (t/check [:int {:min 0}] (count "abc"))]
+"""
+    ]
+    for src in ok_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader_diag(mut vmx, mut rtx, src)
+        assert res.is_ok()
+    }
+    }
+}
+
+test "jolt_comp_katamari_round_14_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // F4: disagreeing seq/nth rejected by validate!; custom IPersistentVector mapv/filterv return [1];
+    // 3-arg nth destructuring cannot pass t/check.
+    let (vm_f4v, rt_f4v) = boot_vm()
+    let f4v_src = """
+(ns r14.f4v (:require [katamari.types :as t]))
+(let [x (reify clojure.lang.IPersistentVector
+          (count [_] 1)
+          (seq [_] (list 1))
+          (nth [_ _] "bad"))]
+  (t/valid? [:vector :int] x))
+"""
+    let r_f4v = eval_file_in_loader(mut vm_f4v, mut rt_f4v, f4v_src)
+    assert r_f4v is .Ok(v_f4v) && jolt.rt.print_read.str_val(vm_f4v.heap, v_f4v) == "false"
+    let r_f5v = eval_file_in_loader(mut vm_f4v, mut rt_f4v, "(ns r14.f5v (:require [katamari.types :as t])) (t/valid? [:map {:closed true} [:a :int]] (sorted-map-by (constantly 0) :a 1))")
+    assert r_f5v is .Ok(v_f5v) && jolt.rt.print_read.pr_str(vm_f4v.heap, v_f5v) == "false"
+
+    let (vm_f4m, rt_f4m) = boot_vm()
+    let f4m_src = """
+(ns r14.f4m)
+(let [x (reify clojure.lang.IPersistentVector
+          (count [_] 1)
+          (seq [_] (list 1))
+          (nth [_ _] 1))]
+  [(mapv identity x) (filterv (constantly true) x)])
+"""
+    let r_f4m = eval_file_in_loader(mut vm_f4m, mut rt_f4m, f4m_src)
+    assert r_f4m is .Ok(v_f4m) && jolt.rt.print_read.str_val(vm_f4m.heap, v_f4m) == "[[1] [1]]"
+
+    let err_cases: Vec<str> = [
+        // F4: custom IPersistentVector destructuring
+        """
+(ns r14.f4d (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> [:vector :any] :infer]} [[a]]
+  [(t/check :int a) (t/valid? :int a)])
+(f (reify clojure.lang.IPersistentVector
+     (count [_] 1)
+     (seq [_] (list 1))
+     (nth [_ _ _] "bad")))
+""",
+        // F5: unconstrained map cannot prove missing key is nil
+        """
+(ns r14.f5 (:require [katamari.types :as t]))
+(defn f {::t/sig [:-> [:map] :nil]} [m]
+  (:b m))
+""",
+        // F6: rebound first invalidates t/validate! [:int] nil
+        """
+(ns r14.f6 (:require [katamari.types :as t]))
+(let [v (with-redefs [first (constantly :maybe)] (t/validate! [:int] nil))]
+  (t/check :int v))
+""",
+        // F8: dynamic resolve on registry* invalidates cached facts
+        """
+(ns r14.f8a (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(reset! (var-get (resolve 'katamari.types/registry*)) {"S" :string})
+[(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)]
+""",
+        """
+(ns r14.f8b (:require [katamari.types :as t]))
+(t/register! "S" :int)
+(let [r resolve]
+  (reset! (var-get (r (symbol "katamari.types" "registry*"))) {"S" :string})
+  [(t/check [:ref "S"] 1) (t/valid? [:ref "S"] 1)])
+""",
+        // F9: bare symbol [:ref S] and literal nil schema rejected
+        """
+(ns r14.f9a (:require [katamari.types :as t]))
+(t/def S :int)
+(t/check [:ref S] 1)
+""",
+        """
+(ns r14.f9b (:require [katamari.types :as t]))
+(t/check nil nil)
+""",
+        // F10: nested macro expansion checked statically
+        """
+(ns r14.f10 (:require [katamari.types :as t]))
+(defmacro checked [] '(katamari.types/check :int "bad"))
+(defn f [] (checked))
+"""
+    ]
+    for src in err_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader_diag(mut vmx, mut rtx, src)
+        assert res.is_err()
+    }
+
+    let ok_cases: Vec<str> = [
+        """
+(ns r14.ok9a (:require [katamari.types :as t]))
+(t/def S :int)
+(t/check [:ref 'S] 1)
+""",
+        """
+(ns r14.ok9b (:require [katamari.types :as t]))
+(t/check 'int? 42)
+""",
+        """
+(ns r14.ok9c (:require [katamari.types :as t]))
+(t/check :nil nil)
+"""
+    ]
+    for src in ok_cases {
+        let (vmx, rtx) = boot_vm()
+        let res = eval_file_in_loader_diag(mut vmx, mut rtx, src)
+        assert res.is_ok()
+    }
+
+    // F11, F12, F15: JBC1 warm-cache macro check, fingerprint invalidation, and conditional warn-on-reflection
+    let tmp = std.r#test.TempDir.with_prefix("jolt_kat_r14_")?
+    let flv = std.path.host_flavor()
+    let src_dir = std.path.join_in(flv, tmp.path(), "src")
+    let cache_dir = std.path.join_in(flv, tmp.path(), "cache")
+    let p_dir = std.path.join_in(flv, src_dir, "r14p")
+    let _ = try {
+        std.sys.Fs.make_dir_all(p_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.write_text(
+            std.path.join_in(flv, p_dir, "macros.clj"),
+            "(ns r14p.macros (:require [katamari.types :as t]))\n(defmacro checked-first [] '(katamari.types/check :int (first [1])))\n"
+        )?
+        std.sys.write_text(
+            std.path.join_in(flv, p_dir, "consumer.clj"),
+            "(ns r14p.consumer (:require [r14p.macros :as m]))\n(defn f [] (m/checked-first))\n"
+        )?
+        std.sys.write_text(
+            std.path.join_in(flv, p_dir, "provider.clj"),
+            "(ns r14p.provider)\n(defn ^String pick [^chars x] \"chars\")\n"
+        )?
+        std.sys.write_text(
+            std.path.join_in(flv, p_dir, "user.clj"),
+            "(ns r14p.user (:require [r14p.provider :as p]))\n(defn use-it [] (p/pick (char-array \"a\")))\n"
+        )?
+        std.sys.write_text(
+            std.path.join_in(flv, p_dir, "quiet.clj"),
+            "(ns r14p.quiet)\n(when true (set! *warn-on-reflection* false))\n(defn probe [x] (.length x))\n"
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => { tmp.close()?; assert false; return }
+    }
+
+    // F11 cold + warm under rebound first
+    let (vm11c, rt11c) = boot_vm()
+    let l11c = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r11c = jolt.comp.loader.load_ns_with_gc(mut l11c, mut vm11c, "r14p.consumer") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt11c); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt11c, hid, hargs) }
+    }
+    let (vm11w2, rt11w2) = boot_vm()
+    let l11w2 = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let _ = eval_file_in_loader_diag(mut vm11w2, mut rt11w2, "(ns r14p.pre11)")
+    let r11w2_ok = jolt.comp.loader.load_ns_with_gc(mut l11w2, mut vm11w2, "r14p.consumer") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt11w2); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt11w2, hid, hargs) }
+    }.is_ok()
+    let r11_rebind_err = eval_file_in_loader_diag(mut vm11w2, mut rt11w2, "(ns r14p.run11) (with-redefs [first (constantly \"bad\")] (r14p.consumer/f))").is_err()
+
+    // F12: cold populate provider/user, change provider signature, reload user -> must see miss & new return
+    let (vm12c, rt12c) = boot_vm()
+    let l12c = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r12c = jolt.comp.loader.load_ns_with_gc(mut l12c, mut vm12c, "r14p.user") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt12c); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt12c, hid, hargs) }
+    }
+    let _ = try {
+        std.sys.write_text(
+            std.path.join_in(flv, p_dir, "provider.clj"),
+            "(ns r14p.provider)\n(defn ^String pick [^Objects x] \"objs\")\n"
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => { tmp.close()?; assert false; return }
+    }
+    let (vm12w, rt12w) = boot_vm()
+    let l12w = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r12w = jolt.comp.loader.load_ns_with_gc(mut l12w, mut vm12w, "r14p.user") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt12w); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt12w, hid, hargs) }
+    }
+    let f12_res = eval_file_in_loader(mut vm12w, mut rt12w, "(ns r14p.run12) (r14p.user/use-it)")
+    let f12_ok = f12_res is .Ok(v12) && jolt.rt.print_read.pr_str(vm12w.heap, v12) == "\"objs\""
+
+    // F15: conditional (when true (set! *warn-on-reflection* false)) emits 0 warnings cold and warm
+    let (vm15c, rt15c) = boot_vm()
+    if jolt.vm.var_ns.find_var(vm15c.env, "clojure.core", "*warn-on-reflection*") is .Some(wv15c) {
+        jolt.vm.var_ns.set_var_root(mut vm15c.env, wv15c, jolt.vm.value.JVal.bool_val(true))
+    }
+    let l15c = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r15c = jolt.comp.loader.load_ns_with_gc(mut l15c, mut vm15c, "r14p.quiet") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt15c); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt15c, hid, hargs) }
+    }
+    let (vm15w, rt15w) = boot_vm()
+    if jolt.vm.var_ns.find_var(vm15w.env, "clojure.core", "*warn-on-reflection*") is .Some(wv15w) {
+        jolt.vm.var_ns.set_var_root(mut vm15w.env, wv15w, jolt.vm.value.JVal.bool_val(true))
+    }
+    let l15w = jolt.comp.loader.Loader.new([src_dir], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r15w = jolt.comp.loader.load_ns_with_gc(mut l15w, mut vm15w, "r14p.quiet") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt15w); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt15w, hid, hargs) }
+    }
+    tmp.close()?
+    assert r11c.is_ok()
+    assert r11w2_ok
+    assert r11_rebind_err
+    assert r12c.is_ok()
+    assert r12w.is_ok()
+    assert l12w.stats.cache_hits == 0u64
+    assert f12_ok
+    assert r15c.is_ok()
+    assert vm15c.load_state.reflection_warnings.is_empty()
+    assert r15w.is_ok()
+    assert vm15w.load_state.reflection_warnings.is_empty()
+    }
+}
+
+test "round_15_katamari_and_cache_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // F7, F8, F9, F10, F11, F12, F13, F14, F15, F20
+    let (vm, rt) = boot_vm()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.t (:require [katamari.types :as t] [katamari.types.malli :as m]))").is_ok()
+
+    // F7: unconstrained non-builtin map cannot satisfy optional undeclared key.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f7 (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:map] :infer]} [m] (t/check [:map [:b {:optional true} :string]] m))").is_err()
+
+    // F8: defaulted lookup on unconstrained non-builtin map is rejected statically and runtime rejects disagreeing valAt on keyed :map.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f8 (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:map] :infer]} [m] (t/check :string (:a m \"missing\")))").is_err()
+    let f8_rt = eval_file_in_loader(mut vm, mut rt, "(ns r15.f8r (:require [katamari.types :as t])) (t/valid? [:map [:a :string]] (reify clojure.lang.IPersistentMap (containsKey [_ _] true) (valAt [_ _] \"yes\") (valAt [_ _ _] 1)))")
+    assert f8_rt is .Ok(v8) && !jolt.vm.value.is_truthy(v8)
+
+    // F9: vector and sequential subtyping remain independent for unconstrained non-builtin values.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f9a (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:sequential :any] :infer]} [v] (when (vector? v) (t/check [:vector :any] v)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f9b (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:vector :any] :infer]} [v] (t/check [:sequential :any] v))").is_err()
+
+    // F10: unsupported ::t/sig outside top-level defn fails explicitly.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f10a (:require [katamari.types :as t])) (def ^{::t/sig [:-> :int :int]} f (fn [x] x))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f10b (:require [katamari.types :as t])) (when true (defn f {::t/sig [:-> :int :int]} [x] x))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f10c (:require [katamari.types :as t])) (defn outer [] (defn inner {::t/sig [:-> :int :int]} [x] x))").is_err()
+
+    // F11: first-class / indirect t/check fails explicitly.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f11a (:require [katamari.types :as t])) (let [c t/check] (c :int \"bad\"))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f11b (:require [katamari.types :as t])) (apply t/check [:int \"bad\"])").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f11c (:require [katamari.types :as t])) ((identity t/check) :int \"bad\")").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f11d (:require [katamari.types :as t])) #'t/check").is_err()
+
+    // F12: macro expansion recovering quoted check form is still checked.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f12 (:require [katamari.types :as t])) (defmacro unquote-form [q] (second q)) (unquote-form '(katamari.types/check :int \"bad\"))").is_err()
+
+    // F13: expanded check sees enclosing with-redefs and enclosing ::t/sig param schemas.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f13a (:require [katamari.types :as t])) (defmacro checked-first [] '(katamari.types/check :int (first [1]))) (with-redefs [first (constantly \"bad\")] (checked-first))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f13b (:require [katamari.types :as t])) (defmacro checked [v] (list 'katamari.types/check :int v)) (defn f {::t/sig [:-> :int :infer]} [x] (checked x))").is_ok()
+
+    // F14: destructuring shadows keyword :keys, {x "x"}, and checks :or defaults.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f14a (:require [katamari.types :as t])) (let [x 1 {:keys [:x]} {:x \"bad\"}] (t/check :int x))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f14b (:require [katamari.types :as t])) (let [x 1 {x \"x\"} {\"x\" \"bad\"}] (t/check :int x))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f14c (:require [katamari.types :as t])) (let [{:keys [x] :or {x (t/check :int \"bad\")}} {}] x)").is_err()
+
+    // F15: int? false branch does not subtract BIT_INT (BigInt 1N); integer? false branch does.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f15a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :infer]} [x] (if (int? x) :good (t/check :string x)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f15b (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:or :int :string] :infer]} [x] (if (integer? x) :good (t/check :string x)))").is_ok()
+
+    // F20: quoted symbol literal and Malli symbol quoting.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r15.f20 (:require [katamari.types :as t])) (t/check [:= 'foo] 'foo)").is_ok()
+    let f20_m = eval_file_in_loader(mut vm, mut rt, "(ns r15.f20m (:require [katamari.types.malli :as m])) (mapv (comp :emitted-source m/import-schema) ['[:enum foo] '[:= foo] '[:ref Foo]])")
+    assert f20_m is .Ok(vm20) && jolt.rt.print_read.pr_str(vm.heap, vm20) == "[\"[:enum 'foo]\" \"[:= 'foo]\" \"[:ref \\\"Foo\\\"]\"]"
+
+    // F2 & F19: JBC1 cache tests in isolated TempDir.
+    let tmp = std.r#test.TempDir.with_prefix("r15-cache")?
+    let flv = std.path.host_flavor()
+    let src_dir = std.path.join_in(flv, tmp.path(), "src")
+    let cache_dir = std.path.join_in(flv, tmp.path(), "cache")
+    let p_dir = std.path.join_in(flv, src_dir, "r15c")
+    let _ = try {
+        std.sys.Fs.make_dir_all(p_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.write_text(std.path.join_in(flv, p_dir, "lib.clj"), "(ns r15c.lib)\n(defn make-cs (^chars [x] (char-array \"ok\")) ([x y] (char-array \"ok\")))\n")?
+        std.sys.write_text(std.path.join_in(flv, p_dir, "useit.clj"), "(ns r15c.useit (:require [r15c.lib :as l]))\n(defn use-it [] (String/valueOf (l/make-cs 1)))\n")?
+        std.sys.write_text(std.path.join_in(flv, p_dir, "mutew.clj"), "(ns r15c.mutew)\n(defn disable! [] (set! *warn-on-reflection* false))\n")?
+        std.sys.write_text(std.path.join_in(flv, p_dir, "foow.clj"), "(ns r15c.foow (:require [r15c.mutew :as m]))\n(m/disable!)\n(defn probe [x] (.length x))\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => { tmp.close()?; assert false; return }
+    }
+
+    let (vm2c, rt2c) = boot_vm()
+    let l2c = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r2c = jolt.comp.loader.load_ns_with_gc(mut l2c, mut vm2c, "r15c.useit") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt2c); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt2c, hid, hargs) }
+    }
+    let _ = try {
+        std.sys.write_text(std.path.join_in(flv, p_dir, "lib.clj"), "(ns r15c.lib)\n(defn make-cs ([x] (char-array \"ok\")) (^chars [x y] (char-array \"ok\")))\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => { tmp.close()?; assert false; return }
+    }
+    let (vm2w, rt2w) = boot_vm()
+    let l2w = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r2w = jolt.comp.loader.load_ns_with_gc(mut l2w, mut vm2w, "r15c.useit") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt2w); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt2w, hid, hargs) }
+    }
+    let f2_res = eval_file_in_loader(mut vm2w, mut rt2w, "(ns r15c.run2) (r15c.useit/use-it)")
+    let f2_not_ok = f2_res is .Ok(v2) && jolt.rt.print_read.str_val(vm2w.heap, v2) != "ok"
+
+    let (vm19c, rt19c) = boot_vm()
+    if jolt.vm.var_ns.find_var(vm19c.env, "clojure.core", "*warn-on-reflection*") is .Some(wv19c) {
+        jolt.vm.var_ns.set_var_root(mut vm19c.env, wv19c, jolt.vm.value.JVal.bool_val(false))
+    }
+    let l19c = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r19c = jolt.comp.loader.load_ns_with_gc(mut l19c, mut vm19c, "r15c.foow") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt19c); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt19c, hid, hargs) }
+    }
+    let (vm19w, rt19w) = boot_vm()
+    if jolt.vm.var_ns.find_var(vm19w.env, "clojure.core", "*warn-on-reflection*") is .Some(wv19w) {
+        jolt.vm.var_ns.set_var_root(mut vm19w.env, wv19w, jolt.vm.value.JVal.bool_val(true))
+    }
+    let l19w = jolt.comp.loader.Loader.new([src_dir], jolt.comp.cache.CacheConfig.at(cache_dir))
+    let r19w = jolt.comp.loader.load_ns_with_gc(mut l19w, mut vm19w, "r15c.foow") { mut vmx, is_gc, hid, hargs =>
+        if is_gc { let _ = jolt.rt.core_natives.gc_collect(mut vmx, mut rt19w); .Ok(jolt.vm.value.JVal.nil()) }
+        else { jolt.rt.core_natives.dispatch_host(mut vmx, mut rt19w, hid, hargs) }
+    }
+    tmp.close()?
+    assert r2c.is_ok() && r2w.is_ok()
+    assert l2w.stats.cache_hits == 0u64
+    assert f2_not_ok
+    assert r19c.is_ok() && r19w.is_ok()
+    assert vm19w.load_state.reflection_warnings.is_empty()
+    }
+}
+
+test "round 16 blood-jolt katamari regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // F1: [:= "foo"] rejects custom Object.equals returning true.
+    let f1_r = eval_file_in_loader(mut vm, mut rt, "(ns r16.f1 (:require [katamari.types :as t])) (t/valid? [:= \"foo\"] (reify Object (equals [_ _] true)))")
+    assert f1_r is .Ok(v1) && jolt.rt.print_read.pr_str(vm.heap, v1) == "false"
+
+    // F2: unconstrained non-builtin map intersection does not discard feasible alternative.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f2 (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:map] :infer]} [m] (if (t/valid? [:map [:b :int]] m) (t/check :string m) :else))").is_err()
+
+    // F3: absent optional key checks both 2-arg and 3-arg valAt.
+    let f3_r = eval_file_in_loader(mut vm, mut rt, "(ns r16.f3 (:require [katamari.types :as t])) (t/valid? [:map [:a {:optional true} :string]] (reify clojure.lang.IPersistentMap (containsKey [_ _] false) (valAt [_ _] 1) (valAt [_ _ d] d)))")
+    assert f3_r is .Ok(v3) && jolt.rt.print_read.pr_str(vm.heap, v3) == "false"
+
+    // F5: documented def checks its initializer at index 3.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f5a (:require [katamari.types :as t])) (def f \"doc\" (t/check :int \"bad\"))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f5b (:require [katamari.types :as t])) (def c \"doc\" t/check)").is_err()
+
+    // F6: trailing defn attr-map preserves ::t/sig for single and multi-arity forms.
+    let f6_r = eval_file_in_loader(mut vm, mut rt, "(ns r16.f6a (:require [katamari.types :as t])) (defn f ([x] x) {::t/sig [:-> :int :int]}) (try (f \"bad\") (catch Exception _ :rejected))")
+    assert f6_r is .Ok(v6) && jolt.rt.print_read.pr_str(vm.heap, v6) == ":rejected"
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f6b (:require [katamari.types :as t])) (defn f ([x] x) ([x y] x) {::t/sig [:-> :int :int]})").is_err()
+
+    // F7: :or destructuring defaults see sequential destructured bindings.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f7 (:require [katamari.types :as t])) (let [x 1 {:keys [x y] :or {y (t/check :int x)}} {:x \"bad\"}] y)").is_err()
+
+    // F8: clojure.core/let, for, doseq, and letfn shadow outer type facts.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f8a (:require [katamari.types :as t])) (let [x 1] (clojure.core/let [x \"bad\"] (t/check :int x)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f8b (:require [katamari.types :as t])) (let [x 1] (for [x [\"bad\"]] (t/check :int x)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f8c (:require [katamari.types :as t])) (let [x 1] (doseq [x [\"bad\"]] (t/check :int x)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f8d (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :infer]} [x] (letfn [(g [x] (t/check :int x))] (g \"bad\")))").is_err()
+
+    // F9: loop and catch drop shadowed ::t/sig parameter schemas for nested macro checks.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f9a (:require [katamari.types :as t])) (defmacro checked [v] (list 'katamari.types/check :int v)) (defn f {::t/sig [:-> :int :infer]} [x] (loop [x \"bad\"] (checked x)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f9b (:require [katamari.types :as t])) (defmacro checked [v] (list 'katamari.types/check :int v)) (defn f {::t/sig [:-> :int :infer]} [x] (try (throw (Exception. \"e\")) (catch Exception x (checked x))))").is_err()
+
+    // F10: fn body containing direct or macro-expanded recur invalidates entry ::t/sig param schemas for nested macro checks.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f10a (:require [katamari.types :as t])) (defmacro checked [v] (list 'katamari.types/check :int v)) (defn f {::t/sig [:-> :int :infer]} [x] (if (= 1 x) (recur \"bad\") (checked x)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f10b (:require [katamari.types :as t])) (defmacro checked [v] (list 'katamari.types/check :int v)) (defmacro bounce [v] (list 'recur v)) (defn f {::t/sig [:-> :int :infer]} [x] (if (= 1 x) (checked x) (bounce \"bad\")))").is_err()
+
+    // F11: alter-var-root inside let initializer invalidates subsequent nested macro check.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r16.f11 (:require [katamari.types :as t])) (defmacro checked [] '(katamari.types/check :int (first [1]))) (let [_ (alter-var-root #'first (constantly (constantly \"bad\")))] (checked))").is_err()
+
+    // F23: Jolt Malli importer rejects non-scalar := and invalid :ref.
+    let f23_r = eval_file_in_loader(mut vm, mut rt, "(ns r16.f23 (:require [katamari.types.malli :as m])) [(count (:findings (m/import-schema '[:= [1]]))) (count (:findings (m/import-schema '[:ref [1]])))]")
+    assert f23_r is .Ok(v23) && jolt.rt.print_read.pr_str(vm.heap, v23) == "[1 1]"
+    }
+}
+
+test "jolt_comp_katamari_round_17_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // F3: overlapping IPersistentMap + IPersistentVector keeps reachable branch.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r17.f3 (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:map] :infer]} [m] (if (t/valid? [:vector :any] m) (t/check :string m) nil))").is_err()
+
+    // F5: stateful reify IPersistentMap rejected by keyed :map schema.
+    let f5_r = eval_file_in_loader(mut vm, mut rt, "(ns r17.f5 (:require [katamari.types :as t])) (let [n (atom 0) m (reify clojure.lang.IPersistentMap (containsKey [_ _] true) (valAt [_ _] (if (= 1 (swap! n inc)) 1 \"bad\")) (valAt [_ _ _] 1))] (t/valid? [:map [:a :int]] m))")
+    assert f5_r is .Ok(v5) && jolt.rt.print_read.pr_str(vm.heap, v5) == "false"
+
+    // F6: macro-generated recur re-checks direct t/check in signed fn.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r17.f6 (:require [katamari.types :as t])) (defmacro bounce [v] (list 'recur v)) (defn f {::t/sig [:-> :int :infer]} [x] (if (= 1 x) (bounce \"bad\") (t/check :int x)))").is_err()
+
+    // F7: closure alter-var-root and loop backedge alter-var-root invalidate macro checks.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r17.f7a (:require [katamari.types :as t])) (defmacro checked [] '(katamari.types/check :int (first [1]))) (let [] ((fn [] (alter-var-root #'first (constantly (constantly \"bad\"))))) (checked))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r17.f7b (:require [katamari.types :as t])) (defmacro checked [] '(katamari.types/check :int (first [1]))) (loop [i 1] (if (= 0 i) (checked) (do (alter-var-root #'first (constantly (constantly \"bad\"))) (recur 0))))").is_err()
+
+    // F8: trailing defn ::t/sig overrides leading ::t/sig in metadata and validator.
+    let f8_r = eval_file_in_loader(mut vm, mut rt, "(ns r17.f8 (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :infer]} ([x] x) {::t/sig [:-> :int :infer]}) [(::t/sig (meta #'f)) (try (f \"bad\") (catch Exception _ :err)) (try (f 1) (catch Exception _ :err))]")
+    assert f8_r is .Ok(v8) && jolt.rt.print_read.pr_str(vm.heap, v8) == "[[:-> :int :infer] :err 1]"
+
+    // F9: parenthesized single-arity defn checks :pre and :post maps.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r17.f9a (:require [katamari.types :as t])) (defn f ([x] {:pre [(t/check :int x)]} x) {::t/sig [:-> :string :infer]})").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r17.f9b (:require [katamari.types :as t])) (defn f ([x] {:post [(t/check :int %)]} x) {::t/sig [:-> :string :infer]})").is_err()
+
+    // F10: guaranteed error in modeled op inside signed fn fails.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r17.f10 (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (if (first x) 1 2))").is_err()
+
+    // F12: (mapv (t/hole :p) xs) reports contextual A -> :string and suggests :a.
+    let f12_r = eval_file_in_loader_diag(mut vm, mut rt, "(ns r17.f12 (:require [katamari.types :as t])) (t/def A [:map [:a :string]]) (defn f {::t/sig [:-> [:vector A] [:vector :string]]} [xs] (mapv (t/hole :p) xs))")
+    match f12_r {
+        .Err(diag) => {
+            assert diag.message.contains("A -> string")
+            assert diag.message.contains(":a")
+        }
+        .Ok(_) => assert false
+    }
+    }
+}
+
+test "jolt_comp_katamari_round_18_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // F2: stateful custom Sequential rejected by constrained :sequential schema.
+    let f2_r = eval_file_in_loader(mut vm, mut rt, "(ns r18.f2 (:require [katamari.types :as t])) (let [n (atom 0) s (reify clojure.lang.Sequential clojure.lang.Seqable (seq [_] (seq [(if (= 1 (swap! n inc)) 1 \"bad\")])))] (t/valid? [:sequential :int] s))")
+    assert f2_r is .Ok(v2) && jolt.rt.print_read.pr_str(vm.heap, v2) == "false"
+
+    // F4: [:vector {:min 0} :any] agrees with [:vector :any] for custom vectors, and else-branch stays reachable for stateful custom vectors.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f4 (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:vector :any] :infer]} [v] (if (t/valid? [:vector {:min 0} :any] v) nil (t/check :string v)))").is_err()
+    let f4_rt = eval_file_in_loader(mut vm, mut rt, "(ns r18.f4r (:require [katamari.types :as t])) (t/valid? [:vector {:min 0} :any] (reify clojure.lang.IPersistentVector (count [_] 0) (seq [_] nil)))")
+    assert f4_rt is .Ok(v4) && jolt.rt.print_read.pr_str(vm.heap, v4) == "true"
+
+    // F5: unconstrained [:map] cannot satisfy [:map [:a {:optional true} :any]].
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f5 (:require [katamari.types :as t])) (let [x (t/validate! [:map] (reify clojure.lang.IPersistentMap))] (t/check [:map [:a {:optional true} :any]] x))").is_err()
+
+    // F6: mixing direct and macro-generated recur re-checks signed body.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f6 (:require [katamari.types :as t])) (defmacro bounce [v] (list 'recur v)) (defn f {::t/sig [:-> :int :infer]} [x] (if (= x 1) (recur 0) (if (= x 0) (bounce \"bad\") (t/check :int x))))").is_err()
+
+    // F7: macro-generated checks inside local closures and named functions preserve live Var deps.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f7a (:require [katamari.types :as t])) (defmacro checked [] '(katamari.types/check :int (first [1]))) (let [f (fn [] (checked))] (with-redefs [first (constantly \"bad\")] (f)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f7b (:require [katamari.types :as t])) (defmacro checked [] '(katamari.types/check :int (first [1]))) (defn g [] (checked)) (with-redefs [first (constantly \"bad\")] (g))").is_err()
+
+    // F8: inner loop preserves macro checks needed by outer loop backedge.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f8 (:require [katamari.types :as t])) (defmacro checked [] '(katamari.types/check :int (first [1]))) (loop [i 1] (if (= 0 i) (loop [] (checked)) (do (alter-var-root #'first (constantly (constantly \"bad\"))) (recur 0))))").is_err()
+
+    // F9: :pre is re-checked across recur fixpoint.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f9 (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :infer]} [x] {:pre [(do (t/check :int x) true)]} (if (= x 0) (recur \"bad\") x))").is_err()
+
+    // F10: list-valued :pre and :post are checked.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f10a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :infer]} [x] {:pre ((do (t/check :int x) true))} x)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f10b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :infer]} [x] {:post ((do (t/check :int %) true))} x)").is_err()
+
+    // F11: union, finally-only try, assoc, mapv, and threaded (-> x first) reject invalid operands.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f11a (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:or :int :string] :int]} [x] (if (first x) 1 2))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f11b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (try (if (first x) 1 2) (finally nil)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f11c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (do (assoc x :k 1) 1))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f11d (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (do (mapv identity x) 1))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f11e (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (if (-> x first) 1 2))").is_err()
+
+    // F12: constrained collection schemas retain builtin guarantees.
+    assert eval_file_in_loader(mut vm, mut rt, "(ns r18.f12a (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:vector {:min 1} :int] :int]} [v] (count v)) (f [1])").is_ok()
+    assert eval_file_in_loader(mut vm, mut rt, "(ns r18.f12b (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:map [:id :int]] :int]} [m] (get m :id 0)) (f {:id 2})").is_ok()
+
+    // F18: contextual hole preserves declared schema B even when A has identical structure.
+    let f18_r = eval_file_in_loader_diag(mut vm, mut rt, "(ns r18.f18 (:require [katamari.types :as t])) (t/def A [:map [:x :string]]) (t/def B [:map [:x :string]]) (defn f {::t/sig [:-> [:vector B] [:vector :string]]} [xs] (mapv (t/hole :p) xs))")
+    match f18_r {
+        .Err(diag) => assert diag.message.contains("B -> string")
+        .Ok(_) => assert false
+    }
+
+    // F19: stacked metadata preserves :malli/schema regardless of order.
+    let f19_r = eval_file_in_loader(mut vm, mut rt, "(ns r18.f19 (:require [katamari.types.malli :as m])) (:emitted-source (m/import-source \"(defn ^:private ^{:malli/schema [:=> [:cat :int] :int]} f [x] x)\"))")
+    assert f19_r is .Ok(v19) && jolt.rt.print_read.pr_str(vm.heap, v19).contains(";; f {::t/sig [:-> :int :int]}")
+    }
+}
+
+test "jolt_comp_katamari_round_19_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // F2: strict-scalar-eq? redef invalidates [:= "ok"] validation proof.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f2 (:require [katamari.types :as t])) (with-redefs [t/strict-scalar-eq? (constantly true)] (t/check :string (t/validate! [:= \"ok\"] 1)))").is_err()
+
+    // F4: stateful custom IPersistentSet rejected by constrained :set schema.
+    let f4_r = eval_file_in_loader(mut vm, mut rt, "(ns r19.f4 (:require [katamari.types :as t])) (let [n (atom 0) s (reify clojure.lang.IPersistentSet (seq [_] (seq [(if (= 1 (swap! n inc)) \"ok\" 2)])))] (t/valid? [:set :string] s))")
+    assert f4_r is .Ok(v4) && jolt.rt.print_read.pr_str(vm.heap, v4) == "false"
+
+    // F5: lexical shadowing of = disables core equality predicate summary.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f5 (:require [katamari.types :as t])) (defn p [=] (= :ok (:kind =))) (t/check [:vector :int] (filterv p [{:kind :bad :ok true}]))").is_err()
+
+    // F6: (comp count f) checks inner function result, not source element.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f6 (:require [katamari.types :as t])) (let [s (reify clojure.lang.Counted (count [_] \"bad\"))] (t/check [:vector :int] (mapv (comp count (constantly s)) [\"a\"])))").is_err()
+
+    // F7: :any -> first, vector assoc :bad, mapv 42 (direct & ->>), union assoc, and :number -> bit-and fail.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f7a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :any :int]} [x] (first x) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f7b (:require [katamari.types :as t])) (defn g {::t/sig [:-> [:vector :int] :int]} [v] (assoc v :bad 3) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f7c (:require [katamari.types :as t])) (defn h {::t/sig [:-> :string :int]} [x] (mapv 42 [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f7d (:require [katamari.types :as t])) (defn h2 {::t/sig [:-> :string :int]} [x] (->> [x] (mapv 42)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f7e (:require [katamari.types :as t])) (defn u {::t/sig [:-> [:or [:vector :int] [:map [:a :int]]] :int]} [v] (assoc v :bad 3) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f7f (:require [katamari.types :as t])) (defn b {::t/sig [:-> :number :int]} [x] (bit-and x 2))").is_err()
+
+    // F8: unrelated catch clause does not suppress operand checking; matching catch allows it.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f8a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (try (first x) (catch java.io.IOException _ 42)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f8b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (try (first x) (catch IllegalArgumentException _ 42)) 0)").is_ok()
+
+    // F14: eager let-bound macro check succeeds when first is rebound afterwards.
+    let f14_r = eval_file_in_loader(mut vm, mut rt, "(ns r19.f14 (:require [katamari.types :as t])) (defmacro checked [] '(katamari.types/check :int (first [1]))) (let [v (checked)] (with-redefs [first (constantly \"bad\")] v))")
+    assert f14_r is .Ok(v14) && jolt.rt.print_read.pr_str(vm.heap, v14) == "1"
+
+    // F15: Order -> :items -> [:vector Line] preserves Line in both direct and ->> mapv holes.
+    let f15a_r = eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f15a (:require [katamari.types :as t])) (t/def Line [:map [:sku :string]]) (t/def Order [:map [:items [:vector Line]]]) (defn skus {::t/sig [:-> Order [:vector :string]]} [order] (mapv (t/hole :project) (:items order)))")
+    match f15a_r {
+        .Err(diag) => {
+            assert diag.message.contains("Line -> string")
+            assert diag.message.contains(":sku")
+        }
+        .Ok(_) => assert false
+    }
+    let f15b_r = eval_file_in_loader_diag(mut vm, mut rt, "(ns r19.f15b (:require [katamari.types :as t])) (t/def Line [:map [:sku :string]]) (t/def Order [:map [:items [:vector Line]]]) (defn skus {::t/sig [:-> Order [:vector :string]]} [order] (->> (:items order) (mapv (t/hole :project))))")
+    match f15b_r {
+        .Err(diag) => {
+            assert diag.message.contains("Line -> string")
+            assert diag.message.contains(":sku")
+        }
+        .Ok(_) => assert false
+    }
+
+    // F17: the inner function owns its hints. The public wrapper's
+    // source facts are cleared on redefinition.
+    let f17_src = "(ns r19.f17 (:require [katamari.types :as t])) (t/def Rec [:map [:n :int]]) (defn step {::t/sig [:-> Rec :int]} [r] (+ (:n r) 1)) (step {:n 41})"
+    let f17_r = eval_file_in_loader(mut vm, mut rt, f17_src)
+    assert f17_r is .Ok(v17) && jolt.rt.print_read.pr_str(vm.heap, v17) == "42"
+    assert vm.load_state.katamari_entry_kw_facts.contains("r19.f17/step")
+    let saw_impl_kf = false
+    for pid in vm.load_state.katamari_proto_kw_hints.keys_view() {
+        let p = vm.protos[pid.to_u64()]
+        if p.ns_name == "r19.f17" && p.name.starts_with("__kt_impl_G") {
+            assert !vm.load_state.katamari_entry_kw_facts.contains("r19.f17/${p.name}")
+            saw_impl_kf = true
+        }
+    }
+    assert saw_impl_kf
+    assert eval_file_in_loader(mut vm, mut rt, "(ns r19.f17) (defn step [r] (:n r))").is_ok()
+    assert !vm.load_state.katamari_entry_kw_facts.contains("r19.f17/step")
+    }
+}
+
+test "jolt_comp_katamari_generated_hints_survive_same_named_user_definition" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.shadowimpl (:require [katamari.types :as t]))
+            (t/def Rec [:map [:other :int] [:data/value :number]])
+            (defn total {::t/sig [:-> Rec :infer]} [r] (:data/value r))
+            (defn __kt_impl_G1 [r] (:data/value r))
+            (defn unused [x] (__kt_impl_G1 {:data/value (bit-and x 1023)}))
+            (total {:other 5 :data/value 2.5})
+            """
+        let res = eval_file_in_loader(mut vm, mut rt, src)
+        assert res is .Ok(v) && jolt.rt.print_read.pr_str(vm.heap, v) == "2.5"
+        let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "kt.shadowimpl", "__kt_impl_G1") else { assert false; return }
+        let .Some(user_pid) = jolt.opt.module.closure_proto_if_no_upvals(vm, vm.env.vars[vid.to_u64()].root) else { assert false; return }
+        let .Some(other) = vm.heap.intern.keywords.lookup_literal("other") else { assert false; return }
+        let .Some(value) = vm.heap.intern.keywords.lookup_literal("data/value") else { assert false; return }
+        let by_proto = jolt.opt.module.live_kw_hints(vm)
+        let .Some(user_hints) = by_proto.get_view(user_pid) else { assert false; return }
+        assert user_hints.len() == 1 && user_hints[0].kw_id == value
+        let seen = false
+        for pid in vm.load_state.katamari_proto_kw_hints.keys_view() {
+            let p = vm.protos[pid.to_u64()]
+            if p.ns_name == "kt.shadowimpl" && p.name == "__kt_impl_G1" {
+                let .Some(hints) = by_proto.get_view(pid) else { assert false; return }
+                assert pid != user_pid && hints.len() == 1 && hints[0].kw_id == other
+                seen = true
+            }
+        }
+        assert seen
+    }
+}
+
+test "jolt_comp_katamari_map_argument_hints_follow_live_callee" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.calls (:require [katamari.types :as t]))
+            (defn event [x]
+              (if (pos? x)
+                {:kind :small :value (bit-and x 1023) :other 1 :detail/n 2 :maybe 1}
+                {:kind :zero :value 0 :other "no" :detail/n 3}))
+            (defn consume [i r] (+ i (:value r) (:detail/n r)))
+            (defn from-event {::t/sig [:-> :int :infer]} [x]
+              (let [e (event x)] (consume 1 e)))
+            (from-event 10)
+            """
+        let res = eval_file_in_loader(mut vm, mut rt, src)
+        assert res is .Ok(v) && jolt.rt.print_read.pr_str(vm.heap, v) == "13"
+        let .Some(kfs) = vm.load_state.katamari_entry_kw_facts.get_view("kt.calls/consume") else { assert false; return }
+        assert kfs.len() == 2
+        assert kfs.contains((1u16, "value", std.i64.MIN, std.i64.MAX))
+        assert kfs.contains((1u16, "detail/n", std.i64.MIN, std.i64.MAX))
+        let mod = jolt.opt.module.ModuleIndex.build(vm)
+        let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "kt.calls", "consume") else { assert false; return }
+        let .Some(pid) = jolt.opt.module.closure_proto_if_no_upvals(vm, vm.env.vars[vid.to_u64()].root) else { assert false; return }
+        assert mod.proto_kw_hints.contains(pid)
+        assert eval_file_in_loader(mut vm, mut rt, "(ns kt.calls) (alter-var-root #'consume (fn [_] (fn [i r] (:other r))))").is_ok()
+        let .Some(replacement) = jolt.opt.module.closure_proto_if_no_upvals(vm, vm.env.vars[vid.to_u64()].root) else { assert false; return }
+        assert replacement != pid
+        assert !jolt.opt.module.ModuleIndex.build(vm).proto_kw_hints.contains(replacement)
+        assert eval_file_in_loader(mut vm, mut rt, "(ns kt.calls) (defn consume [i r] (:other r))").is_ok()
+        assert !vm.load_state.katamari_entry_kw_facts.contains("kt.calls/consume")
+    }
+}
+
+test "jolt_comp_katamari_unsigned_hints_select_entry_reads_only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.unsigned)
+            (defn event [x] {:value (bit-and x 1023)})
+            (defn unrelated [r k] [(:value {:value 8}) (get r k) (get r :value 9) (:value r 9)])
+            (defn invoke [x] (unrelated (event x) :value))
+            (defn consume [r] (:value r))
+            (defn read-get [r] (get r :value))
+            (defn read-core [r] (clojure.core/get r :value))
+            (defn run [x]
+              (let [m (event x) alias m]
+                [(consume alias) (read-get alias) (read-core alias)]))
+            [(invoke 10) (run 11)]
+            """
+        let res = eval_file_in_loader(mut vm, mut rt, src)
+        assert res is .Ok(v) && jolt.rt.print_read.pr_str(vm.heap, v) == "[[8 10 10 10] [11 11 11]]"
+        assert !vm.load_state.katamari_entry_kw_facts.contains("kt.unsigned/unrelated")
+        for name in ["consume", "read-get", "read-core"] {
+            let .Some(hints) = vm.load_state.katamari_entry_kw_facts.get_view("kt.unsigned/$name") else { assert false; return }
+            assert hints.len() == 1 && hints.contains((0u16, "value", std.i64.MIN, std.i64.MAX))
+        }
+    }
+}
+
+test "jolt_comp_katamari_map_hints_are_scoped_and_do_not_prove_infer_returns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        let src = """
+            (ns kt.scoped (:require [katamari.types :as t]))
+            (defn event {::t/sig [:-> :int :infer]} [x] {:kind :k :value (bit-and x 1023)})
+            (defn shadow [r] (inc (:value r)))
+            (defn read-event [r] (inc (:value r)))
+            (defn run {::t/sig [:-> :int :infer]} [x]
+              (let [m (event x) alias m]
+                [(let [alias {:value 2.5}] (shadow alias)) (read-event alias)]))
+            (run 10)
+            """
+        let result = eval_file_in_loader(mut vm, mut rt, src)
+        assert result is .Ok(v) && jolt.rt.print_read.pr_str(vm.heap, v) == "[3.5 11]"
+        assert vm.load_state.katamari_entry_kw_facts.contains("kt.scoped/read-event")
+        assert !vm.load_state.katamari_entry_kw_facts.contains("kt.scoped/shadow")
+        let invalid = """
+            (ns kt.scoped (:require [katamari.types :as t]))
+            (defn bad {::t/sig [:-> :int :int]} [x] (let [m (event x)] (:value m)))
+            """
+        let rejected = eval_file_in_loader(mut vm, mut rt, invalid)
+        assert rejected is .Err(msg) && msg.contains("cannot prove return type")
+    }
+}
+
+test "jolt_comp_katamari_round_20_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // R20-4: format_stats includes katamari_kw_guards and looping ::t/sig fn populates entry_kw_facts.
+    assert jolt.opt.runtime.format_stats(jolt.opt.runtime.OptStats.empty()).contains("katamari_kw_guards=0")
+    let f4_src = "(ns r20.f4 (:require [katamari.types :as t])) (t/def Rec [:map [:n :int]]) (defn sum-n {::t/sig [:-> Rec :int]} [r] (loop [i 0 acc 0] (if (< i 10) (recur (inc i) (+ acc (:n r))) acc))) (sum-n {:n 41})"
+    let f4_r = eval_file_in_loader(mut vm, mut rt, f4_src)
+    assert f4_r is .Ok(v4) && jolt.rt.print_read.pr_str(vm.heap, v4) == "410"
+    assert vm.load_state.katamari_entry_kw_facts.contains("r20.f4/sum-n")
+
+    // R20-5: bare core functions and combinators accepted as callbacks.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f5a (:require [katamari.types :as t])) (defn f {::t/sig [:-> [:vector :int] [:vector :int]]} [xs] (filterv pos? xs))").is_ok()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f5b (:require [katamari.types :as t])) (defn g {::t/sig [:-> [:vector :int] [:vector :int]]} [xs] (mapv identity xs))").is_ok()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f5c (:require [katamari.types :as t])) (defn h {::t/sig [:-> [:vector :int] [:vector :int]]} [xs] (mapv inc xs))").is_ok()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f5d (:require [katamari.types :as t])) (defn k {::t/sig [:-> [:vector [:map [:a :string]]] [:vector :int]]} [xs] (mapv (comp count :a) xs))").is_ok()
+
+    // R20-6: multi-coll mapv (direct & ->>), (first fn), threaded & n-ary bit-and rejected.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f6a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv 42 [x] [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f6b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (->> [x] (mapv 42 [x])) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f6c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (first (fn [] x)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f6d (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :int]} [x] (-> x (bit-and 2)))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f6e (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :int]} [x] (bit-and x 1 2))").is_err()
+
+    // R20-7: catch masks match actual exceptions for count and bit-and.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f7a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (try (count x) (catch UnsupportedOperationException _ 42)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f7b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (try (count x) (catch IllegalArgumentException _ 42)) 0)").is_ok()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f7c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (try (bit-and \"x\" x) (catch IllegalArgumentException _ 42)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f7d (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (try (bit-and \"x\" x) (catch ClassCastException _ 42)) 0)").is_ok()
+
+    // R20-13: replacing Order clears stale Line; local shadowing of o or xs drops stale name.
+    let f13_a = eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f13a (:require [katamari.types :as t])) (t/def Line [:map [:sku :string]]) (t/def Order [:map [:items [:vector Line]]]) (t/def Order [:map [:items [:vector :int]]]) (defn f {::t/sig [:-> Order [:vector :string]]} [o] (mapv (t/hole :p) (:items o)))")
+    match f13_a {
+        .Err(diag) => {
+            assert !diag.message.contains("Line -> string")
+            assert diag.message.contains("int -> string")
+        }
+        .Ok(_) => assert false
+    }
+    let f13_b = eval_file_in_loader_diag(mut vm, mut rt, "(ns r20.f13b (:require [katamari.types :as t])) (t/def Line [:map [:sku :string]]) (t/def Order [:map [:items [:vector Line]]]) (defn f {::t/sig [:-> Order [:vector :string]]} [o] (let [o {:items [1]}] (mapv (t/hole :p) (:items o))))")
+    match f13_b {
+        .Err(diag) => assert !diag.message.contains("Line -> string")
+        .Ok(_) => assert false
+    }
+
+    // R20-14: receiver cast check recorded accurately for (.trim ^String x) vs (.length "abc").
+    let (vm14, rt14) = boot_vm()
+    assert eval_file_in_loader(mut vm14, mut rt14, "(ns r20.f14) (defn k [x] (.trim ^String x)) (defn h [^String x] (.length \"abc\"))").is_ok()
+    assert vm14.load_state.jvm_cast_checks.contains("r20.f14/k") || vm14.load_state.jvm_cast_checks.contains("k")
+    assert !vm14.load_state.jvm_cast_checks.contains("r20.f14/h") && !vm14.load_state.jvm_cast_checks.contains("h")
+    }
+}
+
+test "jolt_comp_katamari_round_21_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // R21-3: renamed referred function shadowing identity invalidates core callback proof.
+    let f3_src = "(ns r21.f3 (:refer-clojure :exclude [identity]) (:require [katamari.types :as t] [clojure.string :refer [upper-case] :rename {upper-case identity}])) (t/check [:vector [:= \"ab\"]] (mapv identity [\"ab\"]))"
+    assert eval_file_in_loader_diag(mut vm, mut rt, f3_src).is_err()
+
+    // R21-4: unions of map alternatives preserve builtin_coll.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f4 (:require [katamari.types :as t])) (defn f {::t/sig [:-> :boolean [:or [:map [:a :int]] [:map [:b :string]]]]} [x] (if x {:a 1} {:b \"s\"})) (defn g {::t/sig [:-> :boolean [:or :nil [:map [:a :int]]]]} [x] (if x {:a 1} nil))").is_ok()
+
+    // R21-5: multi-collection mapv preserves per-collection element types.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f5 (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (fn [a b] (count b)) [x] [\"a\"]) 0)").is_ok()
+
+    // R21-6: unary (comp x) returns x unchanged.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f6a (:require [katamari.types :as t])) (t/check :int (comp 42))").is_ok()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f6b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (comp 42) [x]) 0)").is_err()
+
+    // R21-7: all 5 threaded operand checks rejected.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f7a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :int]} [x] (-> x (mapv [1] [2])) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f7b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :int]} [x] (-> x (filterv [1])) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f7c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :int]} [x] (->> x (nth [1])) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f7d (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :int]} [x] (-> x (+ 1)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f7e (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :int]} [x] (->> x (+ 1)) 0)").is_err()
+
+    // R21-8: caught inc in signed string-input fn accepted without duplicate error.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r21.f8 (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :int]} [x] (try (inc x) (catch Exception _ 42)))").is_ok()
+
+    // R21-15: static and constructor arg cast checks recorded.
+    let (vm15, rt15) = boot_vm()
+    assert eval_file_in_loader(mut vm15, mut rt15, "(ns r21.f15) (defn p [x] (Integer/parseInt x)) (defn s [x] (StringBuilder. ^String x))").is_ok()
+    assert vm15.load_state.jvm_cast_checks.contains("r21.f15/p") || vm15.load_state.jvm_cast_checks.contains("p")
+    assert vm15.load_state.jvm_cast_checks.contains("r21.f15/s") || vm15.load_state.jvm_cast_checks.contains("s")
+    }
+}
+
+test "jolt_comp_katamari_round_22_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // R22-F6: renaming katamari.types/check via :rename still enforces static check.
+    let f6_src = "(ns r22.f6 (:require [katamari.types :refer [check] :rename {check verify}])) (verify :int \"bad\")"
+    assert eval_file_in_loader_diag(mut vm, mut rt, f6_src).is_err()
+
+    // R22-F7: multi-arity and single-arity callback arity mismatch rejected in signed fn.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f7a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (fn ([a] a) ([a b c] c)) [x] [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f7b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (fn [a b] a) [x]) 0)").is_err()
+
+    // R22-F9: higher-order callback operand checks (mapv count, comp, filterv count).
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f9a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv count [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f9b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (comp (fn [a b] (first b))) [x] [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f9c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (filterv count [x]) 0)").is_err()
+
+    // R22-F10: parenthesized unary forms in ->> still check operands.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f10a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (->> x (first)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f10b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (->> x (count)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f10c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (->> x (seq)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f10d (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (->> x (rest)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f10e (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (->> x (next)) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r22.f10f (:require [katamari.types :as t])) (defn f {::t/sig [:-> :string :int]} [x] (->> x (inc)) 0)").is_err()
+
+    // R22-Gap1 & Gap2: incomplete resolution recorded, invalid String/valueOf rejected, out-of-int-range cast check recorded.
+    let (vmg, rtg) = boot_vm()
+    assert eval_file_in_loader(mut vmg, mut rtg, "(ns r22.g1) (defn f [^String s] (.indent s 2))").is_ok()
+    let saw_incomplete = false
+    if vmg.load_state.jvm_resolved_ops.get_view("r22.g1/f") is .Some(v) {
+        for s in v { if s.contains("incomplete signature table") { saw_incomplete = true } }
+    }
+    if vmg.load_state.jvm_resolved_ops.get_view("f") is .Some(v) {
+        for s in v { if s.contains("incomplete signature table") { saw_incomplete = true } }
+    }
+    assert saw_incomplete
+    assert eval_file_in_loader(mut vmg, mut rtg, "(ns r22.g1b) (defn wrong [] (String/valueOf \"x\" 0))").is_err()
+    assert eval_file_in_loader(mut vmg, mut rtg, "(ns r22.g2) (defn g [] (.charAt \"abc\" 4294967296))").is_ok()
+    assert vmg.load_state.jvm_cast_checks.contains("r22.g2/g") || vmg.load_state.jvm_cast_checks.contains("g")
+    }
+}
+
+test "jolt_comp_katamari_round_23_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // R23-F5: unselected multi-collection callback methods still check t/check (normal & renamed).
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f5a (:require [katamari.types :as t])) (mapv (fn ([a] (t/check :int \"oops\")) ([a b] a)) [1] [2])").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f5b (:require [katamari.types :refer [check] :rename {check verify}])) (mapv (fn ([a] (verify :int \"oops\")) ([a b] a)) [1] [2])").is_err()
+
+    // R23-F6: local fn alias, (do ... fn), and unary core fn called with wrong arity rejected.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f6a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (let [g (fn [a b] a)] (mapv g [x])) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f6b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (do (identity x) (fn [a b] a)) [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f6c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv count [x] [x]) 0)").is_err()
+
+    // R23-F7: composed callbacks check operand types in filterv and callability of every stage.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f7a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (filterv (comp count identity) [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f7b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (comp identity 42) [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f7c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (let [g (comp identity 42)] (mapv g [x])) 0)").is_err()
+
+    // R23-F8: valid composed callbacks propagate inner return types cleanly.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f8a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (comp count (fn [a b] [a b])) [x] [x]) 0)").is_ok()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r23.f8b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (comp count (fn [a] [a])) [x]) 0)").is_ok()
+    }
+}
+
+test "jolt_comp_katamari_round_24_v2_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // R24-1: local callbacks preserve lexical captures even when caller shadows the captured name.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f1a (:require [katamari.types :as t])) (let [x \"bad\" f (fn [_] x)] (let [x 1] (t/check [:vector :int] (mapv f [0]))))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f1b (:require [katamari.types :as t])) (let [x \"bad\" f (fn [_] x)] (let [x 1 g f] (t/check [:vector :int] (mapv g [0]))))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f1c (:require [katamari.types :as t])) (let [x \"bad\" f (fn [_] x) g (comp identity f)] (let [x 1] (t/check [:vector :int] (mapv g [0]))))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f1d (:require [katamari.types :as t])) (let [x 1 f (fn [_] x)] (let [x \"bad\"] (t/check [:vector :int] (mapv f [0]))))").is_ok()
+
+    // R24-2: keyword callbacks preserve nil for nullable and nil-only collections.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f2a (:require [katamari.types :as t])) (t/check [:vector :int] (mapv :a [{:a 1} nil]))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f2b (:require [katamari.types :as t])) (t/check [:vector [:maybe :int]] (mapv :a [{:a 1} nil]))").is_ok()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f2c (:require [katamari.types :as t])) (t/check [:vector :nil] (mapv :a [nil]))").is_ok()
+
+    // R24-3: computed non-callable stages in locally bound comp and nested comp are rejected.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f3a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (let [g (comp identity (+ x 1))] (mapv g [x])) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f3b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (let [h (comp identity (+ x 1)) g (comp h identity)] (mapv g [x])) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f3c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (let [g (comp (+ x 1))] (mapv g [x])) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f3d (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (let [g (comp identity inc)] (mapv g [x])) 0)").is_ok()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r24.f3e (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (let [g (comp identity (fn [a] [a]))] (mapv g [x])) 0)").is_ok()
+    }
+}
+
+test "jolt_comp_katamari_round_25_regressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (vm, rt) = boot_vm()
+
+    // R25-2: named callback self-reference and letfn shadow outer local functions.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f2a (:require [katamari.types :as t])) (let [f (fn [_] 1)] (t/check [:vector :int] (mapv (fn f ([x] \"bad\") ([x y] (first (mapv f [0])))) [0] [0])))").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f2b (:require [katamari.types :as t])) (let [f (fn [_] 1)] (letfn [(f [_] \"bad\")] (t/check [:vector :int] (mapv f [0]))))").is_err()
+
+    // R25-3: computed non-callable comp stages returned through let expressions are rejected.
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f3a (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (let [y (+ x 1)] (comp identity y)) [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f3b (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (let [y (+ x 1)] (let [z y] (comp identity z))) [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f3c (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (let [g (let [y (+ x 1)] (comp identity y))] (mapv g [x])) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f3d (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (filterv (let [y (+ x 1)] (comp identity y)) [x]) 0)").is_err()
+    assert eval_file_in_loader_diag(mut vm, mut rt, "(ns r25.f3e (:require [katamari.types :as t])) (defn f {::t/sig [:-> :int :int]} [x] (mapv (let [y inc] (comp identity y)) [x]) 0)").is_ok()
+    }
+}
+
+test "jolt_comp_checked_calls_see_mutators_compiled_before_katamari" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        // A checked namespace may call helpers compiled before katamari.types.
+        assert eval_file_in_loader(mut vm, mut rt, """
+            (ns early.helpers)
+            (defn shadow [resolve] (resolve :x))
+            (defn change! [] (alter-var-root #'clojure.core/first (constantly identity)))
+            (defn indirect! [] (change!))
+            (defn lookup [s] (clojure.core/resolve s))
+        """).is_ok()
+        assert eval_file_in_loader(mut vm, mut rt, """
+            (ns later.helpers)
+            (defn indirect! [] (early.helpers/indirect!))
+            (defn lookup [s] (early.helpers/lookup s))
+        """).is_ok()
+        // Only first is affected. A local named resolve has no special effect.
+        assert eval_file_in_loader(mut vm, mut rt, """
+            (ns client.check (:require [katamari.types :as t]))
+            (defmacro checked [v] (list 'katamari.types/check :int v))
+            (fn [] (later.helpers/indirect!) (checked (inc 0)))
+            (let [] (early.helpers/shadow identity) (checked (first [1])))
+        """).is_ok()
+        for call in ["(later.helpers/indirect!)", "(later.helpers/lookup 'x)", "(apply later.helpers/indirect! [])"] {
+            let r = eval_file_in_loader(mut vm, mut rt, "(ns client.check) (let [] $call (checked (first [1])))")
+            assert r is .Err(msg) && msg.contains("katamari.types/check failed")
+        }
+    }
+}
+
+test "jolt_comp_apply_propagates_the_first_deferred_mutation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (vm, rt) = boot_vm()
+        // Constructing a vector stores the function without calling it.
+        assert eval_file_in_loader(mut vm, mut rt, """
+            (ns via.apply (:require [katamari.types :as t]))
+            (defmacro checked [] '(katamari.types/check :int (first [1])))
+            (let [] (apply vector [(fn [] (alter-var-root #'first (constantly identity)))]) (checked))
+        """).is_ok()
+        let r = eval_file_in_loader(mut vm, mut rt, """
+            (ns via.apply)
+            (let [] (apply (fn [] (alter-var-root #'first (constantly identity))) []) (checked))
+        """)
+        assert r is .Err(msg) && msg.contains("katamari.types/check failed")
+    }
+}

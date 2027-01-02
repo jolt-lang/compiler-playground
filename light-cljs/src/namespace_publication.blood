@@ -53,6 +53,8 @@ pub linear struct SharedWaveSnapshot {
 }
 
 pub linear struct NamespaceJob {
+    pub whole: bool = false
+    pub predicted_booleans: Vec<(str, str)> = []
     pub source_index: u64
     base: std.sync.Shared<CompactResolutionSnapshot>
     d0: std.sync.Shared<CompactResolutionDelta>
@@ -69,7 +71,7 @@ pub linear struct NamespaceJob {
 }
 
 pub struct WorkerScratch {
-    nodes: Vec<katamari.syntax.Node>
+    syntax: katamari.syntax.SyntaxTree
     generated: Vec<Option<GeneratedRef>>
     generated_forms: Vec<light_cljs.compiler_data.Form>
     spellings: Vec<Option<str>>
@@ -98,7 +100,7 @@ pub struct WorkerScratch {
 
 pub fn WorkerScratch.new() -> WorkerScratch {
     WorkerScratch {
-        nodes: []
+        syntax: katamari.syntax.SyntaxTree.new()
         generated: []
         generated_forms: []
         spellings: []
@@ -178,7 +180,7 @@ priv fn ws_reclaim_worker_maps(mut ws: WorkerScratch, mut a: Analyzer) {
 }
 
 priv fn WorkerScratch.install_into(mut ws: WorkerScratch, mut a: Analyzer) {
-    a.nodes = std.mem.take(mut ws.nodes)
+    a.syntax = std.mem.replace(mut ws.syntax, katamari.syntax.SyntaxTree.new())
     a.generated = std.mem.take(mut ws.generated)
     a.generated_forms = std.mem.take(mut ws.generated_forms)
     a.spellings = std.mem.take(mut ws.spellings)
@@ -192,8 +194,8 @@ priv fn WorkerScratch.install_into(mut ws: WorkerScratch, mut a: Analyzer) {
 }
 
 priv fn WorkerScratch.reclaim_from(mut ws: WorkerScratch, mut a: Analyzer) {
-    let peak_nodes = a.nodes.len()
-    a.nodes.clear()
+    let peak_nodes = a.syntax.nodes.len()
+    a.syntax.clear()
     a.generated.clear()
     a.spellings.clear()
     a.numbers.clear()
@@ -201,12 +203,12 @@ priv fn WorkerScratch.reclaim_from(mut ws: WorkerScratch, mut a: Analyzer) {
     a.scopes.clear()
     a.local_kinds.clear()
     if peak_nodes <= 32768 {
-        ws.nodes = std.mem.take(mut a.nodes)
+        ws.syntax = std.mem.replace(mut a.syntax, katamari.syntax.SyntaxTree.new())
         ws.generated = std.mem.take(mut a.generated)
         ws.spellings = std.mem.take(mut a.spellings)
         ws.numbers = std.mem.take(mut a.numbers)
     } else {
-        ws.nodes = []
+        ws.syntax = katamari.syntax.SyntaxTree.new()
         ws.generated = []
         ws.spellings = []
         ws.numbers = []
@@ -231,7 +233,7 @@ priv fn WorkerScratch.reclaim_from(mut ws: WorkerScratch, mut a: Analyzer) {
 }
 
 priv fn ws_install_preserving_gen_forms(mut ws: WorkerScratch, mut a: Analyzer) {
-    a.nodes = std.mem.take(mut ws.nodes)
+    a.syntax = std.mem.replace(mut ws.syntax, katamari.syntax.SyntaxTree.new())
     a.generated = std.mem.take(mut ws.generated)
     a.spellings = std.mem.take(mut ws.spellings)
     a.numbers = std.mem.take(mut ws.numbers)
@@ -244,8 +246,8 @@ priv fn ws_install_preserving_gen_forms(mut ws: WorkerScratch, mut a: Analyzer) 
 }
 
 priv fn ws_reclaim_preserving_gen_forms(mut ws: WorkerScratch, mut a: Analyzer) {
-    let peak_nodes = a.nodes.len()
-    a.nodes.clear()
+    let peak_nodes = a.syntax.nodes.len()
+    a.syntax.clear()
     a.generated.clear()
     a.spellings.clear()
     a.numbers.clear()
@@ -253,12 +255,12 @@ priv fn ws_reclaim_preserving_gen_forms(mut ws: WorkerScratch, mut a: Analyzer) 
     a.scopes.clear()
     a.local_kinds.clear()
     if peak_nodes <= 32768 {
-        ws.nodes = std.mem.take(mut a.nodes)
+        ws.syntax = std.mem.replace(mut a.syntax, katamari.syntax.SyntaxTree.new())
         ws.generated = std.mem.take(mut a.generated)
         ws.spellings = std.mem.take(mut a.spellings)
         ws.numbers = std.mem.take(mut a.numbers)
     } else {
-        ws.nodes = []
+        ws.syntax = katamari.syntax.SyntaxTree.new()
         ws.generated = []
         ws.spellings = []
         ws.numbers = []
@@ -289,7 +291,11 @@ pub struct NamespacePublication {
     side_effect_exprs: Vec<u64>
     pub mutated_foreign_ns: bool
     pub added_global_keys: Vec<(str, str)>
+    pending_refers: Vec<(str, str)>
     pub local_unit_count: u64
+    pub completed_units: u64
+    pub completed_bytes: u64
+    pub engine_less_units: u64
     pub entered_engine: bool
     pub reflected_namespaces: Vec<str>
     pub observations: light_cljs.dependency_manifest.ObservationLog
@@ -298,6 +304,52 @@ pub struct NamespacePublication {
     pub macro_nodes: u64
     pub mfree_ver: u64
     pub mfree_flags: Vec<bool>
+}
+
+// loadable reserves its target Var before loading the target namespace.
+// The worker can fill an otherwise empty reservation, just as a later
+// declaration would on the coordinator. Track that binding as a mutation.
+priv fn empty_lazy_reservation(na: NamespaceAnalysis, i: u64) -> bool {
+    let b = na.program.globals[i]
+    if b.declared || b.unbound || b.metadata.is_some() || b.constant || b.define || b.type_descriptor || b.boolean_tag { return false }
+    for lt in na.program.lazy_targets.view_of() {
+        if lt.global is .Some(id) && id.index == i { return true }
+    }
+    false
+}
+
+pub fn NamespaceAnalysis.only_lazy_reservations(na: NamespaceAnalysis, since: u64, publication: NamespacePublication) -> bool {
+    if !publication.analyzer.allow_late_bindings || !na.program.lazy_namespaces.contains(publication.ns_name) { return false }
+    for i in since..na.program.globals.len() {
+        if na.program.globals[i].ns == publication.ns_name && !empty_lazy_reservation(na, i) { return false }
+    }
+    for (ns, nm) in publication.added_global_keys {
+        if na.store.get_str(na.globals, ns, nm) is .Some(id) && id.index >= since {
+            if ns != publication.ns_name || !empty_lazy_reservation(na, id.index) { return false }
+        }
+    }
+    true
+}
+
+pub fn NamespaceAnalysis.refers_available(na: NamespaceAnalysis, publication: NamespacePublication) -> bool {
+    for k in publication.analyzer.late_bindings.items_view() {
+        let missing = publication.program.globals[k]
+        if missing.declared || missing.metadata.is_some() { return false }
+        if na.macro_host.has_macro(missing.ns, missing.name) { return false }
+        let .Some(g) = na.store.get_str(na.globals, missing.ns, missing.name) else { return false }
+        let b = na.program.globals[g.index]
+        if !b.declared || b.boolean_tag != missing.boolean_tag || b.unbound || (b.constant && publication.analyzer.late_writes.contains(k)) { return false }
+        if na.record_field_counts.contains(g.index) || na.program.protocols.contains(g) { return false }
+        let (mbits, _) = compute_meta_flags_in(na.program, 0, 0, b.metadata)
+        let flags = flags_from_binding_and_meta(b, mbits)
+        if flags.meta_private || flags.meta_declared { return false }
+    }
+    for (ns, name) in publication.pending_refers {
+        if na.macro_host.has_macro(ns, name) { continue }
+        let .Some(g) = na.store.get_str(na.globals, ns, name) else { return false }
+        if !na.program.globals[g.index].declared { return false }
+    }
+    true
 }
 
 priv fn clone_str_set(src: Set<str>) -> Set<str> {
@@ -1687,6 +1739,8 @@ priv fn analyze_overlay_impl(
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, Option<light_cljs.macro_host.MacroHost>, bool, bool) needs { light_cljs.build_services.ResourceIo } {
     let NamespaceJob {
         source_index: _job_src_idx
+        whole
+        predicted_booleans
         base: base_shared
         d0: d0_s
         d1: d1_s
@@ -1710,6 +1764,7 @@ priv fn analyze_overlay_impl(
     let s_ns: u64 = 0
     let s_lazy_ns: u64 = 0
     let refer_err: Option<LocatedAnalysisError> = .None
+    let pending_refers: Vec<(str, str)> = []
     let default_err_sp = if inp.syntax.roots.len() > 0 {
         inp.syntax.nodes[inp.syntax.roots[0].index].span
     } else {
@@ -1748,7 +1803,12 @@ priv fn analyze_overlay_impl(
                     }
                 }
             }
-            if !ok {
+            if !ok && !is_core && whole {
+                // A worker can run before an otherwise unused :refer provider
+                // has published. Check this against the exact source prefix at
+                // commit and let the coordinator locate any real error.
+                pending_refers.push((r.ns.clone(), r.original.clone()))
+            } else if !ok {
                 let (err_half, err_sp): (SourceHalf, katamari.tokenizer.Span) = if ri < inp.resolution.refer_origins.len() {
                     (inp.resolution.refer_origins[ri].half, inp.resolution.refer_origins[ri].span)
                 } else {
@@ -1828,12 +1888,7 @@ priv fn analyze_overlay_impl(
 
     let rt_prepared = compiler_syntax_owned(rt_source, move inp.syntax)
     if inp_res.reader_conditionals {
-        let sel_tree = katamari.syntax.SyntaxTree {
-            nodes: move rt_prepared.nodes
-            roots: move rt_prepared.roots
-        }
-        let sel_discards = move rt_prepared.discards
-        match try light_cljs.compiler_reader.select_cljs(rt_source, mut sel_tree, mut sel_discards) {
+        match try light_cljs.compiler_reader.select_cljs(rt_source, mut rt_prepared.tree, mut rt_prepared.discards) {
             .Ok(_) => ()
             .Err(e) => {
                 release_compact_snap(move base_shared)
@@ -1855,11 +1910,6 @@ priv fn analyze_overlay_impl(
                 }), move mh_opt, false, false)
             }
         }
-        rt_prepared = CompilerSyntaxOut {
-            nodes: move sel_tree.nodes
-            roots: move sel_tree.roots
-            discards: move sel_discards
-        }
     }
 
     let ctx: light_cljs.ir.ExprContext = if is_entry_result { .Return } else { .Discard }
@@ -1877,12 +1927,7 @@ priv fn analyze_overlay_impl(
         match inp.compile_half {
             .Some(cljc) => {
                 let cljc_prep = compiler_syntax_owned(cljc.source, move cljc.syntax)
-                let cljc_sel = katamari.syntax.SyntaxTree {
-                    nodes: move cljc_prep.nodes
-                    roots: move cljc_prep.roots
-                }
-                let cljc_sel_discards = move cljc_prep.discards
-                let cljc_sel_res = try light_cljs.compiler_reader.select_cljs(cljc.source, mut cljc_sel, mut cljc_sel_discards)
+                let cljc_sel_res = try light_cljs.compiler_reader.select_cljs(cljc.source, mut cljc_prep.tree, mut cljc_prep.discards)
                 if cljc_sel_res is .Err(e) {
                     err_out = .Some(LocatedAnalysisError {
                         source_index: src_index
@@ -1893,11 +1938,6 @@ priv fn analyze_overlay_impl(
                         }
                     })
                 } else {
-                    cljc_prep = CompilerSyntaxOut {
-                        nodes: move cljc_sel.nodes
-                        roots: move cljc_sel.roots
-                        discards: move cljc_sel_discards
-                    }
                     let rt_source_name = inp_res.source_name.clone()
                     let rt_rc = inp_res.reader_conditionals
                     let rt_path = rt_source_name.clone() ?? ns_name.clone()
@@ -1905,7 +1945,7 @@ priv fn analyze_overlay_impl(
                     inp_res.reader_conditionals = true
                     let a = new_analyzer(
                         cljc.source,
-                        move cljc_prep.nodes,
+                        move cljc_prep.tree,
                         move cljc_prep.discards,
                         ns_name,
                         move aliases_c,
@@ -1942,8 +1982,8 @@ priv fn analyze_overlay_impl(
                     a.two_file_compile_source = cljc.source.clone()
                     a.two_file_runtime_path = move rt_path
                     register_namespace_context(mut a)
-                    let cljc_body_roots = skip_ns_header_roots(a.nodes.view_of(), cljc.source, cljc_prep.roots.view_of())
-                    let rt_body_roots = skip_ns_header_roots(rt_prepared.nodes.view_of(), rt_source, rt_prepared.roots.view_of())
+                    let cljc_body_roots = skip_ns_header_roots(a.syntax, cljc.source)
+                    let rt_body_roots = skip_ns_header_roots(rt_prepared.tree, rt_source)
                     let cljc_ctx: light_cljs.ir.ExprContext = if rt_body_roots.len() > 0 { .Discard } else { ctx }
                     let cljc_res = provide { light_cljs.host_evaluator.ScriptHost.None } {
                         try {
@@ -1957,11 +1997,11 @@ priv fn analyze_overlay_impl(
                             err_out = .Some(LocatedAnalysisError { source_index: src_index, half: .CompileTime, error: e })
                         }
                         .Ok(cljc_root) => {
-                            let has_cljc_forms = cljc_prep.roots.len() > 1
+                            let has_cljc_forms = a.syntax.roots.len() > 1
                             a.two_file_in_runtime = true
                             a.compile_half = false
                             a.source = rt_source.clone()
-                            a.nodes = move rt_prepared.nodes
+                            a.syntax = move rt_prepared.tree
                             a.discards = move rt_prepared.discards
                             a.next_discard = 0
                             a.generated = []
@@ -2012,7 +2052,7 @@ priv fn analyze_overlay_impl(
             .None => {
                 let a = new_analyzer(
                     rt_source,
-                    move rt_prepared.nodes,
+                    move rt_prepared.tree,
                     move rt_prepared.discards,
                     ns_name,
                     move aliases_c,
@@ -2043,7 +2083,9 @@ priv fn analyze_overlay_impl(
                 a.scopes = std.mem.take(mut ws.scopes)
                 a.local_kinds = std.mem.replace(mut ws.local_kinds, Map.new())
                 register_namespace_context(mut a)
-                let body_roots = skip_ns_header_roots(a.nodes.view_of(), rt_source, rt_prepared.roots.view_of())
+                a.allow_late_bindings = whole
+                a.predicted_booleans = move predicted_booleans
+                let body_roots = skip_ns_header_roots(a.syntax, rt_source)
                 let body_res = try {
                     provide { light_cljs.host_evaluator.ScriptHost.None } {
                         let r = an_body(mut a, body_roots, katamari.tokenizer.Span { start: 0, end: rt_source.len() }, ctx)?
@@ -2059,10 +2101,24 @@ priv fn analyze_overlay_impl(
                         ns_root = r
                     }
                 }
+                if whole && !a.needs_coordinator_bail && err_out.is_none() && !a.deferred.is_empty() {
+                    let drain_res = provide { light_cljs.host_evaluator.ScriptHost.None } {
+                        try an_drain_deferred_gs(mut a, needs_gensym_scope)
+                    }
+                    if drain_res is .Err(e) {
+                        err_out = .Some(move e)
+                    }
+                }
                 if !a.needs_coordinator_bail && err_out.is_none() {
                     for gi in 0..a.program.globals.len() {
                         let g = a.program.globals[gi]
-                        if g.ns != ns_name && g.ns != "js" && g.ns != "cljs.core" && !ResolutionBase.has_namespace(g.ns) {
+                        if !a.late_bindings.contains(gi) && g.ns != ns_name && g.ns != "js" && g.ns != "cljs.core" && !ResolutionBase.has_namespace(g.ns) {
+                            if whole && !g.declared && g.metadata.is_none() && (
+                                (g.ns == lazy_namespace() && g.name == "Loadable")
+                                || a.program.lazy_targets.view_of().len() > 0 && (for t in a.program.lazy_targets.view_of() {
+                                    if t.global is .Some(id) && id.index == a.base_globals + gi { break true }
+                                } else { false })
+                            ) { continue }
                             a.needs_coordinator_bail = true
                             break
                         }
@@ -2195,9 +2251,17 @@ priv fn analyze_overlay_impl(
     let added_global_keys: Vec<(str, str)> = Vec.with_capacity(a.program.globals.len())
     for gi in 0..a.program.globals.len() {
         let g = a.program.globals[gi]
-        added_global_keys.push((g.ns.clone(), g.name.clone()))
+        if !a.late_bindings.contains(gi) {
+            added_global_keys.push((g.ns.clone(), g.name.clone()))
+        }
     }
-    let local_unit_count = a.deferred.len()
+    let completed_units = a.drained_units_count
+    // A whole worker result holds its entire local fragment until publication.
+    // The snapshot is external to this program, so count from zero here.
+    let completed_bytes = if whole && completed_units > 0 {
+        empty_shared_prefix(0, 0, 0, 0, 0, 0, 0, 0).added_bytes(a.program)
+    } else { 0 }
+    let local_unit_count = a.deferred.len() + completed_units
     let first_expr = a.first_expr
     let reflected_namespaces = std.mem.take(mut a.reflected_namespaces)
     let removed_rc = std.mem.take(mut a.removed_record_constructors)
@@ -2230,7 +2294,11 @@ priv fn analyze_overlay_impl(
             side_effect_exprs: move side_effect_exprs
             mutated_foreign_ns
             added_global_keys: move added_global_keys
+            pending_refers: move pending_refers
             local_unit_count
+            completed_units
+            completed_bytes
+            engine_less_units: if had_mh { 0 } else { completed_units }
             entered_engine
             reflected_namespaces: move reflected_namespaces
             observations: move obs_out
@@ -2277,7 +2345,7 @@ pub fn NamespaceJob.analyze_overlay_with_host_io_scratch_gs(
     let (res, mh_back, bail, entered_engine) = analyze_overlay_impl(move job, move inp, flags.is_entry_result, move core_bindings, .Some(move mh), mut ws, flags.needs_gensym_scope)
     let out_mh = mh_back ?? light_cljs.macro_host.MacroHost.new()
     out_mh.reset_sync_cursor()
-    let poison = (bail && entered_engine) || (!bail && res.is_err())
+    let poison = entered_engine && (bail || res.is_err())
     (res, move out_mh, bail, poison)
 }
 
@@ -2918,6 +2986,24 @@ priv fn append_delta_owned_fast(
     for mi in 0..mfi.len() {
         let _ = target.macro_functions.insert(fdr_expr(r, mfi[mi]))
     }
+    let woi = fragment.warn_on_infer_exprs.items_view()
+    for wi in 0..woi.len() {
+        let _ = target.warn_on_infer_exprs.insert(fdr_expr(r, woi[wi]))
+    }
+    let lth_keys = fragment.local_type_hints.keys_view()
+    for li in 0..lth_keys.len() {
+        let lid = lth_keys[li]
+        if fragment.local_type_hints.get_view(lid) is .Some(v) {
+            target.local_type_hints.insert(fdr_local(r, lid), v.to_owned())
+        }
+    }
+    let eth_keys = fragment.expr_type_hints.keys_view()
+    for ei in 0..eth_keys.len() {
+        let eid = eth_keys[ei]
+        if fragment.expr_type_hints.get_view(eid) is .Some(v) {
+            target.expr_type_hints.insert(fdr_expr(r, eid), v.to_owned())
+        }
+    }
 
     let g_identity = for gi in 0..r.globals.len() {
         if r.globals[gi].index != r.first_global + gi { break false }
@@ -3103,6 +3189,24 @@ priv fn append_delta_batch_fast(
     let mfi = fragment.macro_functions.items_view()
     for mi in 0..mfi.len() {
         let _ = target.macro_functions.insert(fdr_expr(r, mfi[mi]))
+    }
+    let woi = fragment.warn_on_infer_exprs.items_view()
+    for wi in 0..woi.len() {
+        let _ = target.warn_on_infer_exprs.insert(fdr_expr(r, woi[wi]))
+    }
+    let lth_keys = fragment.local_type_hints.keys_view()
+    for li in 0..lth_keys.len() {
+        let lid = lth_keys[li]
+        if fragment.local_type_hints.get_view(lid) is .Some(v) {
+            target.local_type_hints.insert(fdr_local(r, lid), v.to_owned())
+        }
+    }
+    let eth_keys = fragment.expr_type_hints.keys_view()
+    for ei in 0..eth_keys.len() {
+        let eid = eth_keys[ei]
+        if fragment.expr_type_hints.get_view(eid) is .Some(v) {
+            target.expr_type_hints.insert(fdr_expr(r, eid), v.to_owned())
+        }
     }
     let refs_identity = !r.top_shift_active
         && r.expr_start == r.expr_shared
@@ -3836,7 +3940,7 @@ pub fn NamespaceAnalysis.publish_precompiled_macro_top(
     index_deftypes_range(na.program, start, mut na.record_field_counts)
     na.roots.push(root)
     na.ns_requires.push(move r#requires)
-    let dummy_a = new_analyzer("", [], [], ns_name, [], [], NamespaceResolution.empty(), _src_idx, na.options, light_cljs.ir.Program.new(), light_cljs.name_index.NameIndexStore.new(), light_cljs.name_index.NameIndex.new(), light_cljs.compiler_reader.CoreBindings.empty(), na.scope_override)
+    let dummy_a = new_analyzer("", katamari.syntax.SyntaxTree.new(), [], ns_name, [], [], NamespaceResolution.empty(), _src_idx, na.options, light_cljs.ir.Program.new(), light_cljs.name_index.NameIndexStore.new(), light_cljs.name_index.NameIndex.new(), light_cljs.compiler_reader.CoreBindings.empty(), na.scope_override)
     let pre_b: Option<PreCompiledBody> = .Some(PreCompiledBody {
         program: move body_prog
         shared: move body_shared
@@ -3903,6 +4007,21 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
         }
     }
 
+    if published.analyzer.allow_late_bindings && na.program.lazy_namespaces.contains(published.ns_name) {
+        for id in ids.globals.view_of() {
+            if id.index < shared_globals || id.index >= canonical_globals_len { continue }
+            let g = na.program.globals[id.index]
+            if g.ns == published.ns_name && g.declared {
+                na.dirty_meta_globals.push(id.index)
+                na.mutated_base_globals.push(id.index)
+                na.global_mutations.push(GlobalMutation {
+                    global_idx: id.index, old_metadata: .None, old_declared: false,
+                    new_metadata: g.metadata, new_declared: true
+                })
+            }
+        }
+    }
+
     // Track dirty metadata globals for changed base globals so na_sync_global_meta_flags stays O(delta).
     for ci in 0..published.changed_globals.len() {
         let gi = fdr_global(ids, light_cljs.ir.GlobalId { index: published.changed_globals[ci].0 }).index
@@ -3945,6 +4064,13 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
         let _ = new_checked.insert(fdr_expr(ids, c_items[ci]))
     }
     a.checked_array_exprs = move new_checked
+    let old_woi = std.mem.replace(mut a.warn_on_infer_exprs, Set.new())
+    let new_woi: Set<light_cljs.ir.ExprId> = Set.new()
+    let w_items = old_woi.items_view()
+    for wi in 0..w_items.len() {
+        let _ = new_woi.insert(fdr_expr(ids, w_items[wi]))
+    }
+    a.warn_on_infer_exprs = move new_woi
 
     na.macro_host.merge_observation_log(published.observations)
     na.macro_host.merge_ns_registry_events(published.ns_registry_events.view_of())
@@ -3990,7 +4116,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     }
     a.record_field_counts.clear()
     a.dirty_meta_globals.clear()
-    let wm = canonical_globals_len + published.added_global_keys.len()
+    let wm = na.program.globals.len()
     if wm > na.active_snapshot_watermark {
         na.active_snapshot_watermark = wm
     }
@@ -3999,6 +4125,8 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     na.roots.push(root)
     na.ns_requires.push(move published.r#requires)
     let du_count = a.deferred.len()
+    na.record_deferred_stats(a.drained_units_count, a.drained_units_count, a.drained_units_count,
+        a.drained_executed, a.drained_macro_free, a.drained_macro_free_ns)
     let du_bytes = estimate_pending_deferred_bytes(a)
     let pidx = na.pending.len()
     na.deferred_registered += du_count
@@ -4058,6 +4186,7 @@ pub struct DeferredUnitItem {
     pub hidden_globals_end: u64
     pub extra_hidden_globals: Vec<u64>
     pub unit_overrides: Vec<(u64, Option<light_cljs.ir.ExprId>, bool, GlobalFlags, Option<str>)>
+    pub warn_on_infer: bool = false
 }
 
 pub linear struct DeferredUnitBatchJob {
@@ -4138,6 +4267,8 @@ pub struct DeferredBatchUnitMeta {
     pub warn_end: u64
     pub checked_start: u64
     pub checked_end: u64
+    pub woi_start: u64 = 0
+    pub woi_end: u64 = 0
     pub se_start: u64
     pub se_end: u64
     pub macro_function_expr: Option<light_cljs.ir.ExprId>
@@ -4164,6 +4295,7 @@ pub struct DeferredBatchPublication {
     base_lazy_ns: u64
     warnings: Vec<light_cljs.ir.AnalysisWarning>
     checked_array_exprs: Vec<light_cljs.ir.ExprId>
+    warn_on_infer_exprs: Vec<light_cljs.ir.ExprId> = []
     side_effect_exprs: Vec<u64>
     pub observations: light_cljs.dependency_manifest.ObservationLog
     pub units: Vec<DeferredBatchUnitMeta>
@@ -4234,6 +4366,7 @@ pub linear struct DeferredUnitJob {
     two_file_compile_path: str
     two_file_compile_source: str
     two_file_runtime_path: str
+    warn_on_infer: bool = false
 }
 
 pub fn DeferredUnitJob.release(move job: DeferredUnitJob) {
@@ -4267,6 +4400,7 @@ pub struct DeferredUnitPublication {
     root: light_cljs.ir.ExprId
     warnings: Vec<light_cljs.ir.AnalysisWarning>
     checked_array_exprs: Vec<light_cljs.ir.ExprId>
+    warn_on_infer_exprs: Vec<light_cljs.ir.ExprId> = []
     side_effect_exprs: Vec<u64>
     macro_function_expr: Option<light_cljs.ir.ExprId>
     pub added_global_keys: Vec<(str, str)>
@@ -4928,6 +5062,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
             hidden_globals_end: h_end
             extra_hidden_globals: move extra_h
             unit_overrides: move unit_overrides
+            warn_on_infer: pn.analyzer.deferred[ui].warn_on_infer
         }
         if cur_items.is_empty() {
             cur_needs_engine = needs_engine
@@ -5222,6 +5357,7 @@ pub fn NamespaceAnalysis.prepare_deferred_jobs_shared(
             two_file_compile_path: pn.analyzer.two_file_compile_path.clone()
             two_file_compile_source: pn.analyzer.two_file_compile_source.clone()
             two_file_runtime_path: pn.analyzer.two_file_runtime_path.clone()
+            warn_on_infer: u.warn_on_infer
         })
     }
     move jobs
@@ -5277,6 +5413,7 @@ priv fn analyze_deferred_unit_job_impl(
         two_file_compile_path: job_two_file_compile_path
         two_file_compile_source: job_two_file_compile_source
         two_file_runtime_path: job_two_file_runtime_path
+        warn_on_infer: job_warn_on_infer
     } = move job
     let s_exprs: u64 = 0
     let s_locals: u64 = 0
@@ -5311,7 +5448,7 @@ priv fn analyze_deferred_unit_job_impl(
     }
     let a = new_analyzer(
         job_source,
-        [],
+        katamari.syntax.SyntaxTree.new(),
         [],
         job_ns,
         move job_aliases,
@@ -5335,6 +5472,7 @@ priv fn analyze_deferred_unit_job_impl(
     a.recur_target = .None
     a.definition_name = job_def_name
     a.compile_half = job_compile_half
+    a.warn_on_infer = job_warn_on_infer
     a.assertions_enabled = job_assertions_enabled
     a.record_field_counts = move job_rfc
     a.hidden_globals_start = job_h_start
@@ -5458,6 +5596,9 @@ priv fn analyze_deferred_unit_job_impl(
     let checked_vec: Vec<light_cljs.ir.ExprId> = []
     let c_items = a.checked_array_exprs.items_view()
     for ci in 0..c_items.len() { checked_vec.push(c_items[ci]) }
+    let woi_vec: Vec<light_cljs.ir.ExprId> = []
+    let w_items_pub = a.warn_on_infer_exprs.items_view()
+    for wi in 0..w_items_pub.len() { woi_vec.push(w_items_pub[wi]) }
     let se_vec: Vec<u64> = []
     let se_items = mh_out.side_effect_exprs.items_view()
     for si in 0..se_items.len() {
@@ -5501,6 +5642,7 @@ priv fn analyze_deferred_unit_job_impl(
         root: body_root
         warnings: move warnings_out
         checked_array_exprs: move checked_vec
+        warn_on_infer_exprs: move woi_vec
         side_effect_exprs: move se_vec
         macro_function_expr: macro_fn_expr
         added_global_keys: move added_keys
@@ -5635,7 +5777,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
 
     let a = new_analyzer(
         ctx_source,
-        [],
+        katamari.syntax.SyntaxTree.new(),
         [],
         ctx_ns,
         move ctx_aliases,
@@ -5649,7 +5791,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
         move core_bindings,
         ctx_scope
     )
-    a.nodes = std.mem.take(mut ws.nodes)
+    a.syntax = std.mem.replace(mut ws.syntax, katamari.syntax.SyntaxTree.new())
     a.generated = std.mem.take(mut ws.generated)
     a.generated_forms = std.mem.take(mut ws.generated_forms)
     a.spellings = std.mem.take(mut ws.spellings)
@@ -5685,6 +5827,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
     let batch_prog = light_cljs.ir.Program.new()
     let batch_warnings: Vec<light_cljs.ir.AnalysisWarning> = []
     let batch_checked: Vec<light_cljs.ir.ExprId> = []
+    let batch_woi: Vec<light_cljs.ir.ExprId> = []
     let batch_se: Vec<u64> = []
     let batch_obs = light_cljs.dependency_manifest.ObservationLog.empty()
     let batch_units: Vec<DeferredBatchUnitMeta> = []
@@ -5703,6 +5846,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
             let item_is_def_init = job_items[ii].is_def_init
             let item_is_macro = job_items[ii].is_macro
             let item_compile_half = job_items[ii].compile_half
+            let item_warn_on_infer = job_items[ii].warn_on_infer
             let item_sub = job_items[ii].sub
             let item_def_name = std.mem.replace(mut job_items[ii].def_name, .None)
             let item_h_start = job_items[ii].hidden_globals_start
@@ -5737,6 +5881,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                         base_lazy_ns: s_lazy_ns
                         warnings: std.mem.take(mut batch_warnings)
                         checked_array_exprs: std.mem.take(mut batch_checked)
+                        warn_on_infer_exprs: std.mem.take(mut batch_woi)
                         side_effect_exprs: std.mem.take(mut batch_se)
                         observations: std.mem.replace(mut batch_obs, light_cljs.dependency_manifest.ObservationLog.empty())
                         units: std.mem.take(mut batch_units)
@@ -5748,6 +5893,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                     batch_orig_forms.clear()
                     batch_warnings.clear()
                     batch_checked.clear()
+                    batch_woi.clear()
                     batch_se.clear()
                     batch_obs = light_cljs.dependency_manifest.ObservationLog.empty()
                 }
@@ -5774,6 +5920,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
             a.global_mutations.clear()
             a.warnings.clear()
             a.checked_array_exprs.clear()
+            a.warn_on_infer_exprs.clear()
             a.base_global_overrides.clear()
             a.base_global_override_flags.clear()
             a.base_declared_arglists.clear()
@@ -5786,6 +5933,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
             a.entered_engine = false
             a.definition_name = move item_def_name
             a.compile_half = item_compile_half
+            a.warn_on_infer = item_warn_on_infer
             a.hidden_globals_start = item_h_start
             a.hidden_globals_end = item_h_end
             a.extra_hidden_set.clear()
@@ -5797,7 +5945,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                     set_macro_gensym_scope_io(mut a.macro_host, d, item_sub)
                 }
             }
-            a.nodes.clear()
+            a.syntax.clear()
             a.generated.clear()
             a.generated_forms.clear()
             a.spellings.clear()
@@ -5907,6 +6055,10 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                 .None
             }
             if item_isolated {
+                // JS global IDs belong to this unit's program. The next ordinary
+                // definition resumes batch_prog, even if this unit falls back.
+                a.js_globals_index.clear()
+                a.js_globals_indexed = 0
                 let (own_ns_mut_ok, changed_globals) = collect_changed_globals(a, ctx_ns, item_is_def_init)
                 let failed = res.is_err()
                     || (had_mh && a.macro_host.macros.len() != init_macros)
@@ -5957,6 +6109,9 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                 let checked_vec: Vec<light_cljs.ir.ExprId> = []
                 let c_items = a.checked_array_exprs.items_view()
                 for ci in 0..c_items.len() { checked_vec.push(c_items[ci]) }
+                let woi_vec: Vec<light_cljs.ir.ExprId> = []
+                let w_items_b = a.warn_on_infer_exprs.items_view()
+                for wi in 0..w_items_b.len() { woi_vec.push(w_items_b[wi]) }
                 let se_vec: Vec<u64> = []
                 let obs_out = if had_mh {
                     let se_items = a.macro_host.side_effect_exprs.items_view()
@@ -6003,6 +6158,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                         root: body_root
                         warnings: move warnings_out
                         checked_array_exprs: move checked_vec
+                        warn_on_infer_exprs: move woi_vec
                         side_effect_exprs: move se_vec
                         macro_function_expr: macro_fn_expr
                         added_global_keys: move added_keys
@@ -6083,6 +6239,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                         base_lazy_ns: s_lazy_ns
                         warnings: std.mem.take(mut batch_warnings)
                         checked_array_exprs: std.mem.take(mut batch_checked)
+                        warn_on_infer_exprs: std.mem.take(mut batch_woi)
                         side_effect_exprs: std.mem.take(mut batch_se)
                         observations: std.mem.replace(mut batch_obs, light_cljs.dependency_manifest.ObservationLog.empty())
                         units: std.mem.take(mut batch_units)
@@ -6096,6 +6253,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                     batch_orig_forms.clear()
                     batch_warnings.clear()
                     batch_checked.clear()
+                    batch_woi.clear()
                     batch_se.clear()
                     batch_obs = light_cljs.dependency_manifest.ObservationLog.empty()
                     a.js_globals_index.clear()
@@ -6131,6 +6289,10 @@ pub fn analyze_deferred_batch_with_scratch_slot(
             let c_items = a.checked_array_exprs.items_view()
             for ci in 0..c_items.len() { batch_checked.push(c_items[ci]) }
             let checked_end = batch_checked.len()
+            let woi_start = batch_woi.len()
+            let w_items_p = a.warn_on_infer_exprs.items_view()
+            for wi in 0..w_items_p.len() { batch_woi.push(w_items_p[wi]) }
+            let woi_end = batch_woi.len()
             let se_start = batch_se.len()
             if had_mh {
                 let se_items = a.macro_host.side_effect_exprs.items_view()
@@ -6152,6 +6314,8 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                 warn_end
                 checked_start
                 checked_end
+                woi_start
+                woi_end
                 se_start
                 se_end
                 macro_function_expr: macro_fn_expr
@@ -6189,6 +6353,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
             base_lazy_ns: s_lazy_ns
             warnings: move batch_warnings
             checked_array_exprs: move batch_checked
+            warn_on_infer_exprs: move batch_woi
             side_effect_exprs: move batch_se
             observations: move batch_obs
             units: move batch_units
@@ -6452,6 +6617,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                 let u_is_def_init = units[ui].is_def_init
                 let u_is_macro = units[ui].is_macro
                 let u_compile_half = units[ui].compile_half
+                let u_warn_on_infer = units[ui].warn_on_infer
                 let u_sub = units[ui].sub
                 let u_snap_globals_len = units[ui].snap_globals_len
                 let u_snap_mutation_len = units[ui].snap_mutation_len
@@ -6576,6 +6742,14 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                                 index: if ce.index >= b_sh { b_es + (ce.index - b_sh) } else { ce.index }
                             }
                             let _ = pn.analyzer.checked_array_exprs.insert(me)
+                        }
+                        for wi in um.woi_start..um.woi_end {
+                            let we = batch_pubs[bpos].warn_on_infer_exprs[wi]
+                            let me = light_cljs.ir.ExprId {
+                                index: if we.index >= b_sh { b_es + (we.index - b_sh) } else { we.index }
+                            }
+                            let _ = pn.analyzer.warn_on_infer_exprs.insert(me)
+                            let _ = pn.analyzer.program.warn_on_infer_exprs.insert(me)
                         }
                         for si in um.se_start..um.se_end {
                             let se = batch_pubs[bpos].side_effect_exprs[si]
@@ -6752,6 +6926,11 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                         for ci in 0..du_pub.checked_array_exprs.len() {
                             let _ = pn.analyzer.checked_array_exprs.insert(fdr_expr(ids, du_pub.checked_array_exprs[ci]))
                         }
+                        for wi in 0..du_pub.warn_on_infer_exprs.len() {
+                            let me = fdr_expr(ids, du_pub.warn_on_infer_exprs[wi])
+                            let _ = pn.analyzer.warn_on_infer_exprs.insert(me)
+                            let _ = pn.analyzer.program.warn_on_infer_exprs.insert(me)
+                        }
                         pn.analyzer.macro_host.merge_observation_log(du_pub.observations)
                         let du_skip_tr = u_already_od || (u_trace_has_id && pn.analyzer.traced_unit_ids.contains(u_trace_uid))
                         if !du_skip_tr {
@@ -6853,6 +7032,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                 let dup_saved_mn = pn.analyzer.macro_nodes
                 pn.analyzer.definition_name = move u_def_name
                 pn.analyzer.compile_half = u_compile_half
+                pn.analyzer.warn_on_infer = u_warn_on_infer
                 if pn.analyzer.reader_gen.scope is .Some(d) {
                     pn.analyzer.reader_gen = light_cljs.compiler_reader.NameGen.scoped_child(d, u_sub)
                     pn.analyzer.native_gs = light_cljs.native_core_macros.MacroGensym.new_child(d, u_sub, 1)
@@ -7033,10 +7213,12 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
     for wi in 0..pn.analyzer.warnings.len() { na.warnings.push(pn.analyzer.warnings[wi].clone()) }
     expression_warnings(
         pn.analyzer.program,
+        pn.analyzer.source,
         [pn.range, drained_range],
         [pn.range, drained_range],
         pn.analyzer.source_index,
         pn.analyzer.checked_array_exprs,
+        pn.analyzer.warn_on_infer_exprs,
         mut na.arities,
         mut na.warnings,
         prior_w,

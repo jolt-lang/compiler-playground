@@ -1,0 +1,981 @@
+namespace jolt.opt.groups
+
+// Bounded hot function group compilation (SBCL block compilation + semi-inline
+// expansion) for Blood Jolt's optimizing compiler.
+//
+// Responsibilities:
+// 1. Call-graph SCC detection (iterative Tarjan) and deterministic grouping over
+//    candidate `.Function` regions with hard budget caps:
+//      - MAX_GROUP_MEMBERS    = 8
+//      - MAX_SPECS_PER_HELPER = 2
+//      - MAX_SPEC_IR_NODES    = 1024
+//      - MAX_GROUP_CODE_BYTES = 65_536 (64 KiB)
+// 2. Interprocedural fixed-point argument & return representation agreement
+//    across internal `.CallDirectNative` sites (`I64`, `F64`, `F32`, `Bool`, `JVal`),
+//    sharing compatible specializations keyed by `(proto_id, arity_idx, arg_reps, ret_rep)`.
+
+pub const MAX_GROUP_MEMBERS: u64 = 8u64
+pub const MAX_SPECS_PER_HELPER: u64 = 2u64
+pub const MAX_SPEC_IR_NODES: u32 = 1024u32
+pub const MAX_GROUP_CODE_BYTES: u64 = 65_536u64
+
+priv const MAX_PLAN_ROUNDS: u32 = 6u32
+
+@derive(Copy, Eq, Show)
+pub struct GroupConfig {
+    pub max_group_members: u64
+    pub max_specs_per_helper: u64
+    pub max_spec_ir_nodes: u32
+    pub max_group_code_bytes: u64
+}
+
+pub fn GroupConfig.default_cfg() -> GroupConfig {
+    GroupConfig {
+        max_group_members: MAX_GROUP_MEMBERS
+        max_specs_per_helper: MAX_SPECS_PER_HELPER
+        max_spec_ir_nodes: MAX_SPEC_IR_NODES
+        max_group_code_bytes: MAX_GROUP_CODE_BYTES
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FnKey {
+    pub proto_id: u32
+    pub arity_idx: u16
+    pub param_count: u16
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SpecKey {
+    pub proto_id: u32
+    pub arity_idx: u16
+    pub sig_bits: u64
+}
+
+pub struct CallGraphMember {
+    pub key: FnKey
+    pub callees: Vec<u64>
+    pub has_self_call: bool
+}
+
+pub struct FunctionGroup {
+    pub member_indices: Vec<u64>
+    pub scc_count: u64
+    pub has_cycle: bool
+}
+
+pub struct PlannedSpec {
+    pub member_idx: u64
+    pub key: SpecKey
+    pub param_count: u16
+    pub arg_reps: Vec<jolt.opt.ir.Rep>
+    pub ret_rep: jolt.opt.ir.Rep
+    pub caller_count: u64
+    pub is_shared: bool
+}
+
+pub struct GroupPlan {
+    pub specs: Vec<PlannedSpec>
+    pub agreed_sigs: Map<jolt.opt.optimize.CallSigQuery, u64>
+    pub shared_spec_count: u64
+    pub capped_spec_rejects: u64
+    pub node_cap_rejects: u64
+}
+
+pub fn check_group_code_budget(accumulated_bytes: u64, next_unit_bytes: u64, cfg: GroupConfig) -> bool {
+    accumulated_bytes <= cfg.max_group_code_bytes
+        && next_unit_bytes <= cfg.max_group_code_bytes - accumulated_bytes
+}
+
+// ---------------------------------------------------------------------------
+// IR call-site and return-type inspection helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fn_target_key(proto_id: u32, argc: u16) -> u64 {
+    (proto_id.to_u64() << 16u64) | argc.to_u64()
+}
+
+pub fn extract_direct_callees(g: jolt.opt.ir.Graph) -> Vec<(u32, u16)> {
+    let out: Vec<(u32, u16)> = []
+    let seen: Set<u64> = Set.new()
+    for oi in 0u64..g.block_order.len() {
+        let bi = g.block_order[oi].to_u64()
+        if bi >= g.blocks.len() { continue }
+        let blk = g.blocks[bi]
+        let start = blk.first_node.to_u64()
+        let end = start + blk.node_count.to_u64()
+        for ni in start..end {
+            if ni >= g.nodes.len() { break }
+            let n = g.nodes[ni]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+            if !(n.op is .CallDirectNative) { continue }
+            let argc: u16 = if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+                n.b.to_u16()
+            } else {
+                let c: u16 = (if n.a != jolt.opt.ir.NO_ID { 1u16 } else { 0u16 })
+                    + (if n.b != jolt.opt.ir.NO_ID { 1u16 } else { 0u16 })
+                c
+            }
+            let k = fn_target_key(n.aux, argc)
+            if !seen.contains(k) {
+                let _ = seen.insert(k)
+                out.push((n.aux, argc))
+            }
+        }
+    }
+    out
+}
+
+pub fn count_unboxed_internal_calls(g: jolt.opt.ir.Graph) -> u64 {
+    let cnt: u64 = 0u64
+    for si in 0u64..g.call_site_sigs.len() {
+        let cs = g.call_site_sigs[si]
+        if cs.node_id.to_u64() < g.nodes.len() {
+            let n = g.nodes[cs.node_id.to_u64()]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8
+                && (n.op is .CallDirectNative)
+                && !jolt.opt.ir.sig_is_generic(cs.sig_bits) {
+                cnt += 1u64
+            }
+        }
+    }
+    cnt
+}
+
+priv fn rep_for_node(g: jolt.opt.ir.Graph, nid: u32) -> jolt.opt.ir.Rep {
+    let nu = nid.to_u64()
+    if nid == jolt.opt.ir.NO_ID || nu >= g.nodes.len() {
+        return .JVal
+    }
+    let nr = g.nodes[nu].rep
+    if !(nr is .JVal) && nr.is_sig_rep() {
+        return nr
+    }
+    if nu < g.facts.len() {
+        match g.facts[nu].tag {
+            .Int => return .I64
+            .F64 => return .F64
+            .F32 => return .F32
+            .Bool => return .Bool
+            _ => ()
+        }
+    }
+    .JVal
+}
+
+pub fn infer_call_arg_reps(g: jolt.opt.ir.Graph, call_nid: u32) -> Option<Vec<jolt.opt.ir.Rep>> {
+    let cu = call_nid.to_u64()
+    if cu >= g.nodes.len() { return .None }
+    let n = g.nodes[cu]
+    if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 || !(n.op is .CallDirectNative) {
+        return .None
+    }
+    let reps: Vec<jolt.opt.ir.Rep> = []
+    if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+        let cnt = n.b.to_u64()
+        if cnt > jolt.opt.abi.MAX_SIG_PARAMS || n.a.to_u64() + cnt > g.operands.len() {
+            return .None
+        }
+        for k in 0u64..cnt {
+            reps.push(rep_for_node(g, g.operands[n.a.to_u64() + k]))
+        }
+    } else {
+        if n.a != jolt.opt.ir.NO_ID {
+            reps.push(rep_for_node(g, n.a))
+        }
+        if n.b != jolt.opt.ir.NO_ID {
+            reps.push(rep_for_node(g, n.b))
+        }
+    }
+    let sbits = jolt.opt.ir.encode_sig_bits(reps.view_of(), .JVal)
+    if !jolt.opt.ir.sig_is_valid_for_abi(sbits) {
+        return .None
+    }
+    .Some(move reps)
+}
+
+priv fn join_ret_tag(a: jolt.opt.ir.TypeTag, b: jolt.opt.ir.TypeTag) -> jolt.opt.ir.TypeTag {
+    if a is .Bottom { return b }
+    if b is .Bottom { return a }
+    if a == b { return a }
+    .Any
+}
+
+pub fn tag_to_return_rep(t: jolt.opt.ir.TypeTag) -> jolt.opt.ir.Rep {
+    match t {
+        .Int => .I64
+        .F64 => .F64
+        .F32 => .F32
+        .Bool => .Bool
+        _ => .JVal
+    }
+}
+
+priv fn call_has_bottom_arg_g(g: jolt.opt.ir.Graph, n: jolt.opt.ir.Node) -> bool {
+    if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+        let cnt = n.b.to_u64()
+        if n.a.to_u64() + cnt > g.operands.len() { return false }
+        for k in 0u64..cnt {
+            let aid = g.operands[n.a.to_u64() + k].to_u64()
+            if aid < g.facts.len() && (g.facts[aid].tag is .Bottom) {
+                return true
+            }
+        }
+    } else {
+        if n.a != jolt.opt.ir.NO_ID && n.a.to_u64() < g.facts.len() && (g.facts[n.a.to_u64()].tag is .Bottom) {
+            return true
+        }
+        if n.b != jolt.opt.ir.NO_ID && n.b.to_u64() < g.facts.len() && (g.facts[n.b.to_u64()].tag is .Bottom) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn node_ret_tag(
+    g: jolt.opt.ir.Graph,
+    nid: u32,
+    ret_tags: Map<jolt.opt.optimize.CallSigQuery, jolt.opt.ir.TypeTag>
+) -> jolt.opt.ir.TypeTag {
+    let nu = nid.to_u64()
+    if nid == jolt.opt.ir.NO_ID || nu >= g.nodes.len() {
+        return .Any
+    }
+    let n = g.nodes[nu]
+    match n.rep {
+        .I64 => return .Int
+        .F64 => return .F64
+        .F32 => return .F32
+        .Bool => return .Bool
+        _ => ()
+    }
+    if n.op is .CallDirectNative {
+        if !ret_tags.is_empty() && call_has_bottom_arg_g(g, n) {
+            return .Bottom
+        }
+        if infer_call_arg_reps(g, nid) is .Some(arg_reps) {
+            let asig = jolt.opt.ir.encode_sig_bits(arg_reps.view_of(), .JVal)
+            let q = jolt.opt.optimize.CallSigQuery { proto_id: n.aux, arg_sig_bits: asig }
+            if ret_tags.lookup(q) is .Some(rt) {
+                return rt
+            }
+        }
+    }
+    if nu < g.facts.len() {
+        return match g.facts[nu].tag {
+            .Bottom => .Bottom
+            .Int => .Int
+            .F64 => .F64
+            .F32 => .F32
+            .Bool => .Bool
+            _ => .Any
+        }
+    }
+    .Any
+}
+
+pub fn infer_graph_return_tag(
+    g: jolt.opt.ir.Graph,
+    ret_tags: Map<jolt.opt.optimize.CallSigQuery, jolt.opt.ir.TypeTag>
+) -> jolt.opt.ir.TypeTag {
+    let acc: jolt.opt.ir.TypeTag = .Bottom
+    let saw_return = false
+    for oi in 0u64..g.block_order.len() {
+        let bi = g.block_order[oi].to_u64()
+        if bi >= g.blocks.len() { continue }
+        let blk = g.blocks[bi]
+        let start = blk.first_node.to_u64()
+        let end = start + blk.node_count.to_u64()
+        for ni in start..end {
+            if ni >= g.nodes.len() { break }
+            let n = g.nodes[ni]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+            if !(n.op is .Return) { continue }
+            saw_return = true
+            let rt = node_ret_tag(g, n.a, ret_tags)
+            acc = join_ret_tag(acc, rt)
+        }
+    }
+    if !saw_return {
+        return .Any
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Call-graph SCC detection (iterative Tarjan) & bounded group partitioning
+// ---------------------------------------------------------------------------
+
+priv fn compare_fn_key(a: FnKey, b: FnKey) -> Ordering {
+    if a.proto_id < b.proto_id { return .Less }
+    if a.proto_id > b.proto_id { return .Greater }
+    if a.arity_idx < b.arity_idx { return .Less }
+    if a.arity_idx > b.arity_idx { return .Greater }
+    if a.param_count < b.param_count { return .Less }
+    if a.param_count > b.param_count { return .Greater }
+    .Equal
+}
+
+priv fn sort_member_indices(members: [CallGraphMember], mut idxs: Vec<u64>) {
+    idxs.sort_by { a, b =>
+        compare_fn_key(members[a].key, members[b].key)
+    }
+}
+
+// Iterative Tarjan SCC algorithm. Returns SCCs in reverse topological order
+// (callees before callers) with deterministic member ordering inside each SCC.
+priv fn tarjan_sccs(members: [CallGraphMember]) -> Vec<Vec<u64>> {
+    let n = members.len()
+    let undef = jolt.opt.ir.NO_ID
+    let disc: Vec<u32> = Vec.filled(n, undef)
+    let low: Vec<u32> = Vec.filled(n, undef)
+    let on_stack: Vec<bool> = Vec.filled(n, false)
+    let tarjan_stack: Vec<u64> = []
+    let dfs_node: Vec<u64> = []
+    let dfs_edge: Vec<u64> = []
+    let sccs: Vec<Vec<u64>> = []
+    let next_disc: u32 = 0u32
+
+    for start in 0u64..n {
+        if disc[start] != undef { continue }
+        disc[start] = next_disc
+        low[start] = next_disc
+        next_disc += 1u32
+        tarjan_stack.push(start)
+        on_stack[start] = true
+        dfs_node.push(start)
+        dfs_edge.push(0u64)
+
+        while !dfs_node.is_empty() {
+            let top = dfs_node.len() - 1u64
+            let u = dfs_node[top]
+            let ei = dfs_edge[top]
+            if ei < members[u].callees.len() {
+                dfs_edge[top] = ei + 1u64
+                let v = members[u].callees[ei]
+                if v >= n || v == u { continue }
+                if disc[v] == undef {
+                    disc[v] = next_disc
+                    low[v] = next_disc
+                    next_disc += 1u32
+                    tarjan_stack.push(v)
+                    on_stack[v] = true
+                    dfs_node.push(v)
+                    dfs_edge.push(0u64)
+                } else if on_stack[v] && disc[v] < low[u] {
+                    low[u] = disc[v]
+                }
+            } else {
+                let _ = dfs_node.pop() ?? 0u64
+                let _ = dfs_edge.pop() ?? 0u64
+                if low[u] == disc[u] {
+                    let comp: Vec<u64> = []
+                    while !tarjan_stack.is_empty() {
+                        let w = tarjan_stack.pop() ?? 0u64
+                        on_stack[w] = false
+                        comp.push(w)
+                        if w == u { break }
+                    }
+                    sort_member_indices(members, mut comp)
+                    sccs.push(move comp)
+                }
+                if !dfs_node.is_empty() {
+                    let parent = dfs_node[dfs_node.len() - 1u64]
+                    if low[u] < low[parent] {
+                        low[parent] = low[u]
+                    }
+                }
+            }
+        }
+    }
+    move sccs
+}
+
+priv fn group_has_internal_edge(members: [CallGraphMember], idxs: [u64]) -> bool {
+    let in_grp: Set<u64> = Set.new()
+    for i in 0u64..idxs.len() {
+        let _ = in_grp.insert(idxs[i])
+    }
+    for i in 0u64..idxs.len() {
+        let u = idxs[i]
+        if members[u].has_self_call {
+            return true
+        }
+        for ei in 0u64..members[u].callees.len() {
+            let v = members[u].callees[ei]
+            if in_grp.contains(v) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn finalize_group_chunk(
+    members: [CallGraphMember],
+    node_to_scc: [u64],
+    scc_is_cyclic: [bool],
+    move idxs: Vec<u64>
+) -> Option<FunctionGroup> {
+    if idxs.is_empty() || !group_has_internal_edge(members, idxs.view_of()) {
+        return .None
+    }
+    let sorted = move idxs
+    sort_member_indices(members, mut sorted)
+    let seen_sccs: Set<u64> = Set.new()
+    let has_cycle = false
+    for i in 0u64..sorted.len() {
+        let u = sorted[i]
+        let sid = node_to_scc[u]
+        let _ = seen_sccs.insert(sid)
+        if scc_is_cyclic[sid] || members[u].has_self_call {
+            has_cycle = true
+        }
+    }
+    .Some(FunctionGroup {
+        member_indices: move sorted
+        scc_count: seen_sccs.len()
+        has_cycle
+    })
+}
+
+pub fn build_call_graph_groups(members: [CallGraphMember], cfg: GroupConfig) -> Vec<FunctionGroup> {
+    let n = members.len()
+    let max_m = if cfg.max_group_members < 1u64 { 1u64 } else { cfg.max_group_members }
+    if n == 0u64 {
+        return []
+    }
+
+    // Identify active candidates participating in at least one internal call edge.
+    let active: Vec<bool> = Vec.filled(n, false)
+    let undir_adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        undir_adj.push([])
+    }
+    for u in 0u64..n {
+        if members[u].has_self_call {
+            active[u] = true
+        }
+        for ei in 0u64..members[u].callees.len() {
+            let v = members[u].callees[ei]
+            if v < n {
+                active[u] = true
+                active[v] = true
+                if u != v {
+                    undir_adj[u].push(v)
+                    undir_adj[v].push(u)
+                }
+            }
+        }
+    }
+
+    let sccs = tarjan_sccs(members)
+    let node_to_scc: Vec<u64> = Vec.filled(n, 0u64)
+    let scc_is_cyclic: Vec<bool> = Vec.filled(sccs.len(), false)
+    for si in 0u64..sccs.len() {
+        let is_cyc = sccs[si].len() > 1u64 || (sccs[si].len() == 1u64 && members[sccs[si][0u64]].has_self_call)
+        scc_is_cyclic[si] = is_cyc
+        for k in 0u64..sccs[si].len() {
+            node_to_scc[sccs[si][k]] = si
+        }
+    }
+
+    // Partition active members by weakly connected components, preserving SCCs and
+    // enforcing the hard `max_group_members` cap per emitted group.
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let groups: Vec<FunctionGroup> = []
+    for start in 0u64..n {
+        if !active[start] || visited[start] { continue }
+        let comp_nodes: Vec<u64> = [start]
+        visited[start] = true
+        let qpos: u64 = 0u64
+        while qpos < comp_nodes.len() {
+            let u = comp_nodes[qpos]
+            qpos += 1u64
+            for ai in 0u64..undir_adj[u].len() {
+                let v = undir_adj[u][ai]
+                if active[v] && !visited[v] {
+                    visited[v] = true
+                    comp_nodes.push(v)
+                }
+            }
+        }
+
+        if comp_nodes.len() <= max_m {
+            if finalize_group_chunk(members, node_to_scc.view_of(), scc_is_cyclic.view_of(), move comp_nodes) is .Some(fg) {
+                groups.push(move fg)
+            }
+            continue
+        }
+
+        // Oversized connected component: collect its SCCs in topological callee-first order
+        // (matching `sccs` order from Tarjan) and pack into groups <= max_m.
+        let comp_scc_set: Set<u64> = Set.new()
+        for ci in 0u64..comp_nodes.len() {
+            let _ = comp_scc_set.insert(node_to_scc[comp_nodes[ci]])
+        }
+        let cur_chunk: Vec<u64> = []
+        for si in 0u64..sccs.len() {
+            if !comp_scc_set.contains(si) { continue }
+            let scc_len = sccs[si].len()
+            if scc_len > max_m {
+                if !cur_chunk.is_empty() {
+                    let flush = std.mem.replace(mut cur_chunk, [])
+                    if finalize_group_chunk(members, node_to_scc.view_of(), scc_is_cyclic.view_of(), move flush) is .Some(fg) {
+                        groups.push(move fg)
+                    }
+                }
+                let off: u64 = 0u64
+                while off < scc_len {
+                    let take = if scc_len - off < max_m { scc_len - off } else { max_m }
+                    let slice_chunk: Vec<u64> = Vec.with_capacity(take)
+                    for k in 0u64..take {
+                        slice_chunk.push(sccs[si][off + k])
+                    }
+                    if finalize_group_chunk(members, node_to_scc.view_of(), scc_is_cyclic.view_of(), move slice_chunk) is .Some(fg) {
+                        groups.push(move fg)
+                    }
+                    off += take
+                }
+                continue
+            }
+            if cur_chunk.len() + scc_len > max_m {
+                let flush = std.mem.replace(mut cur_chunk, [])
+                if finalize_group_chunk(members, node_to_scc.view_of(), scc_is_cyclic.view_of(), move flush) is .Some(fg) {
+                    groups.push(move fg)
+                }
+            }
+            for k in 0u64..scc_len {
+                cur_chunk.push(sccs[si][k])
+            }
+        }
+        if !cur_chunk.is_empty() {
+            if finalize_group_chunk(members, node_to_scc.view_of(), scc_is_cyclic.view_of(), move cur_chunk) is .Some(fg) {
+                groups.push(move fg)
+            }
+        }
+    }
+
+    move groups
+}
+
+// ---------------------------------------------------------------------------
+// Interprocedural representation agreement & specialization planner
+// ---------------------------------------------------------------------------
+
+priv struct WorkSpec {
+    member_idx: u64
+    proto_id: u32
+    arity_idx: u16
+    param_count: u16
+    arg_reps: Vec<jolt.opt.ir.Rep>
+    arg_sig_bits: u64
+    ret_tag: jolt.opt.ir.TypeTag
+    pre_graph: Option<jolt.opt.ir.Graph>
+    caller_members: Set<u64>
+    aborted: bool
+}
+
+priv fn has_any_unboxed_arg(reps: [jolt.opt.ir.Rep]) -> bool {
+    for i in 0u64..reps.len() {
+        if !(reps[i] is .JVal) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_ret_tag_map(specs: [WorkSpec]) -> Map<jolt.opt.optimize.CallSigQuery, jolt.opt.ir.TypeTag> {
+    let out: Map<jolt.opt.optimize.CallSigQuery, jolt.opt.ir.TypeTag> = Map.new()
+    for si in 0u64..specs.len() {
+        if specs[si].aborted { continue }
+        let q = jolt.opt.optimize.CallSigQuery {
+            proto_id: specs[si].proto_id
+            arg_sig_bits: specs[si].arg_sig_bits
+        }
+        out.insert(q, specs[si].ret_tag)
+    }
+    move out
+}
+
+priv fn build_optimistic_group_protos(
+    members: [FnKey],
+    member_eligible: [bool],
+    specs_per_member: [u64],
+    cfg: GroupConfig
+) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for mi in 0u64..members.len() {
+        if member_eligible[mi] && specs_per_member[mi] < cfg.max_specs_per_helper {
+            let _ = out.insert(members[mi].proto_id)
+        }
+    }
+    move out
+}
+
+priv fn discover_calls_in_graph(
+    g: jolt.opt.ir.Graph,
+    caller_mi: u64,
+    members: [FnKey],
+    member_lookup: Map<u64, u64>,
+    member_eligible: [bool],
+    generic_ret_tags: [jolt.opt.ir.TypeTag],
+    cfg: GroupConfig,
+    mut specs: Vec<WorkSpec>,
+    mut specs_per_member: Vec<u64>,
+    mut spec_index: Map<SpecKey, u64>,
+    mut capped_spec_rejects: u64
+) -> bool {
+    let changed = false
+    for oi in 0u64..g.block_order.len() {
+        let bi = g.block_order[oi].to_u64()
+        if bi >= g.blocks.len() { continue }
+        let blk = g.blocks[bi]
+        let start = blk.first_node.to_u64()
+        let end = start + blk.node_count.to_u64()
+        for ni in start..end {
+            if ni >= g.nodes.len() { break }
+            let n = g.nodes[ni]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 || !(n.op is .CallDirectNative) {
+                continue
+            }
+            let .Some(arg_reps) = infer_call_arg_reps(g, ni.to_u32()) else {
+                continue
+            }
+            let argc = arg_reps.len().to_u16()
+            let tkey = fn_target_key(n.aux, argc)
+            let .Some(target_mi) = member_lookup.get_view(tkey) else {
+                continue
+            }
+            if !member_eligible[target_mi] {
+                continue
+            }
+            let any_unboxed_arg = has_any_unboxed_arg(arg_reps.view_of())
+            let target_generic_ret_unboxed = !(tag_to_return_rep(generic_ret_tags[target_mi]) is .JVal)
+            if !any_unboxed_arg && !target_generic_ret_unboxed {
+                continue
+            }
+            let arg_sig_bits = jolt.opt.ir.encode_sig_bits(arg_reps.view_of(), .JVal)
+            let sk = SpecKey {
+                proto_id: members[target_mi].proto_id
+                arity_idx: members[target_mi].arity_idx
+                sig_bits: arg_sig_bits
+            }
+            if spec_index.get_view(sk) is .Some(existing_si) {
+                if caller_mi != target_mi {
+                    let _ = specs[existing_si].caller_members.insert(caller_mi)
+                }
+                continue
+            }
+            if specs_per_member[target_mi] >= cfg.max_specs_per_helper {
+                capped_spec_rejects += 1u64
+                continue
+            }
+            let callers: Set<u64> = Set.new()
+            if caller_mi != target_mi {
+                let _ = callers.insert(caller_mi)
+            }
+            let new_si = specs.len()
+            specs.push(WorkSpec {
+                member_idx: target_mi
+                proto_id: members[target_mi].proto_id
+                arity_idx: members[target_mi].arity_idx
+                param_count: members[target_mi].param_count
+                arg_reps: move arg_reps
+                arg_sig_bits
+                ret_tag: .Bottom
+                pre_graph: .None
+                caller_members: move callers
+                aborted: false
+            })
+            specs_per_member[target_mi] += 1u64
+            spec_index.insert(sk, new_si)
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn plan_group_specializations(
+    members: [FnKey],
+    lifted_graphs: [jolt.opt.ir.Graph],
+    initial_pre_graphs: [jolt.opt.ir.Graph],
+    cfg: GroupConfig,
+    analyze_fn: (jolt.opt.ir.Graph, jolt.opt.optimize.GroupOptContext) -> Result<jolt.opt.ir.Graph, str>
+) -> GroupPlan {
+    let k = members.len()
+    let empty_sigs: Map<jolt.opt.optimize.CallSigQuery, u64> = Map.new()
+    if k == 0u64 || k != lifted_graphs.len() || k != initial_pre_graphs.len() {
+        return GroupPlan {
+            specs: []
+            agreed_sigs: move empty_sigs
+            shared_spec_count: 0u64
+            capped_spec_rejects: 0u64
+            node_cap_rejects: 0u64
+        }
+    }
+
+    let member_lookup: Map<u64, u64> = Map.new()
+    let member_eligible: Vec<bool> = Vec.with_capacity(k)
+    let cur_generic_pre: Vec<jolt.opt.ir.Graph> = Vec.with_capacity(k)
+    let generic_ret_tags: Vec<jolt.opt.ir.TypeTag> = Vec.with_capacity(k)
+    let node_cap_rejects: u64 = 0u64
+    let empty_rtags: Map<jolt.opt.optimize.CallSigQuery, jolt.opt.ir.TypeTag> = Map.new()
+
+    for mi in 0u64..k {
+        let mk = fn_target_key(members[mi].proto_id, members[mi].param_count)
+        member_lookup.insert(mk, mi)
+        let n_live = jolt.opt.optimize.count_live_nodes(initial_pre_graphs[mi])
+        let ok_nodes = n_live <= cfg.max_spec_ir_nodes
+        if !ok_nodes {
+            node_cap_rejects += 1u64
+        }
+        member_eligible.push(ok_nodes)
+        cur_generic_pre.push(initial_pre_graphs[mi].clone())
+        generic_ret_tags.push(infer_graph_return_tag(initial_pre_graphs[mi], empty_rtags))
+    }
+
+    let specs: Vec<WorkSpec> = []
+    let specs_per_member: Vec<u64> = Vec.filled(k, 0u64)
+    let spec_index: Map<SpecKey, u64> = Map.new()
+    let capped_spec_rejects: u64 = 0u64
+
+    // Pre-pass: re-analyze generic templates that contain internal group calls with
+    // optimistic group callee facts so accumulator loops `(recur ... (helper acc i))`
+    // immediately see `acc`'s unboxed type instead of widening to `.Any` and spawning
+    // suboptimal `(jval, ...)` specializations.
+    let init_opt_protos = build_optimistic_group_protos(members, member_eligible.view_of(), specs_per_member.view_of(), cfg)
+    if !init_opt_protos.is_empty() {
+        for mi in 0u64..k {
+            let direct = extract_direct_callees(cur_generic_pre[mi])
+            for ci in 0u64..direct.len() {
+                let (tp, targc) = direct[ci]
+                if member_lookup.contains(fn_target_key(tp, targc)) {
+                    break
+                }
+            } else {
+                continue
+            }
+            let gctx = jolt.opt.optimize.GroupOptContext {
+                seeded_param_reps: []
+                target_return_rep: .JVal
+                use_target_return_rep: false
+                agreed_ret_tags: Map.new()
+                agreed_sigs: Map.new()
+                optimistic_group_protos: build_optimistic_group_protos(members, member_eligible.view_of(), specs_per_member.view_of(), cfg)
+                suppress_call_speculation: true
+            }
+            if analyze_fn(lifted_graphs[mi], gctx) is .Ok(og) {
+                cur_generic_pre[mi] = move og
+            }
+        }
+    }
+
+    let round: u32 = 0u32
+    while round < MAX_PLAN_ROUNDS {
+        round += 1u32
+        let changed = false
+
+        // 1. Discover call sites from generic templates and active specializations.
+        for mi in 0u64..k {
+            if discover_calls_in_graph(
+                cur_generic_pre[mi],
+                mi,
+                members,
+                member_lookup,
+                member_eligible.view_of(),
+                generic_ret_tags.view_of(),
+                cfg,
+                mut specs,
+                mut specs_per_member,
+                mut spec_index,
+                mut capped_spec_rejects
+            ) {
+                changed = true
+            }
+        }
+        let spec_snap_len = specs.len()
+        for si in 0u64..spec_snap_len {
+            if specs[si].aborted { continue }
+            let pg_opt = std.mem.replace(mut specs[si].pre_graph, .None)
+            if pg_opt is .Some(pg) {
+                let cmi = specs[si].member_idx
+                if discover_calls_in_graph(
+                    pg,
+                    cmi,
+                    members,
+                    member_lookup,
+                    member_eligible.view_of(),
+                    generic_ret_tags.view_of(),
+                    cfg,
+                    mut specs,
+                    mut specs_per_member,
+                    mut spec_index,
+                    mut capped_spec_rejects
+                ) {
+                    changed = true
+                }
+                specs[si].pre_graph = .Some(move pg)
+            }
+        }
+
+        if specs.is_empty() {
+            break
+        }
+
+        // 2. Analyze every specialization under its seeded arg_reps + current return tags.
+        //    During discovery rounds (`round < MAX_PLAN_ROUNDS`), undiscovered group callees
+        //    below their spec cap are treated optimistically as `.Bottom` so accumulator loops
+        //    like `(recur (+ i 1) (helper acc i))` discover `helper`'s unboxed arg signature.
+        let ret_tag_map = build_ret_tag_map(specs.view_of())
+        let ret_changed = false
+        for si in 0u64..specs.len() {
+            if specs[si].aborted { continue }
+            let mi = specs[si].member_idx
+            let opt_protos = if round < MAX_PLAN_ROUNDS {
+                build_optimistic_group_protos(members, member_eligible.view_of(), specs_per_member.view_of(), cfg)
+            } else {
+                Set.new()
+            }
+            let gctx = jolt.opt.optimize.GroupOptContext {
+                seeded_param_reps: specs[si].arg_reps.clone()
+                target_return_rep: .JVal
+                use_target_return_rep: false
+                agreed_ret_tags: build_ret_tag_map(specs.view_of())
+                agreed_sigs: Map.new()
+                optimistic_group_protos: move opt_protos
+                suppress_call_speculation: true
+            }
+            match analyze_fn(lifted_graphs[mi], gctx) {
+                .Ok(pre_g) => {
+                    if jolt.opt.optimize.count_live_nodes(pre_g) > cfg.max_spec_ir_nodes {
+                        specs[si].aborted = true
+                        node_cap_rejects += 1u64
+                        changed = true
+                    } else {
+                        let new_rt = infer_graph_return_tag(pre_g, ret_tag_map)
+                        if new_rt != specs[si].ret_tag {
+                            specs[si].ret_tag = new_rt
+                            ret_changed = true
+                            changed = true
+                        }
+                        specs[si].pre_graph = .Some(move pre_g)
+                    }
+                }
+                .Err(_) => {
+                    specs[si].aborted = true
+                    changed = true
+                }
+            }
+        }
+
+        // 3. Refresh generic templates when return tags changed so callers discover
+        //    downstream unboxed call chains (e.g., loop -> helper_b -> helper_a).
+        if ret_changed {
+            let updated_ret_tags = build_ret_tag_map(specs.view_of())
+            for mi in 0u64..k {
+                let opt_protos = if round < MAX_PLAN_ROUNDS {
+                    build_optimistic_group_protos(members, member_eligible.view_of(), specs_per_member.view_of(), cfg)
+                } else {
+                    Set.new()
+                }
+                let gctx = jolt.opt.optimize.GroupOptContext {
+                    seeded_param_reps: []
+                    target_return_rep: .JVal
+                    use_target_return_rep: false
+                    agreed_ret_tags: build_ret_tag_map(specs.view_of())
+                    agreed_sigs: Map.new()
+                    optimistic_group_protos: move opt_protos
+                    suppress_call_speculation: false
+                }
+                if analyze_fn(lifted_graphs[mi], gctx) is .Ok(ug) {
+                    generic_ret_tags[mi] = infer_graph_return_tag(ug, updated_ret_tags)
+                    cur_generic_pre[mi] = move ug
+                }
+            }
+        }
+
+        if !changed {
+            break
+        }
+    }
+
+    // Final soundness verification pass with empty `optimistic_group_protos` so no
+    // unspecialized/capped callee can remain optimistically `.Bottom` in any return tag.
+    if !specs.is_empty() {
+        let final_rtags = build_ret_tag_map(specs.view_of())
+        for si in 0u64..specs.len() {
+            if specs[si].aborted { continue }
+            let mi = specs[si].member_idx
+            let gctx = jolt.opt.optimize.GroupOptContext {
+                seeded_param_reps: specs[si].arg_reps.clone()
+                target_return_rep: .JVal
+                use_target_return_rep: false
+                agreed_ret_tags: build_ret_tag_map(specs.view_of())
+                agreed_sigs: Map.new()
+                optimistic_group_protos: Set.new()
+                suppress_call_speculation: true
+            }
+            match analyze_fn(lifted_graphs[mi], gctx) {
+                .Ok(pre_g) => {
+                    if jolt.opt.optimize.count_live_nodes(pre_g) > cfg.max_spec_ir_nodes {
+                        specs[si].aborted = true
+                        node_cap_rejects += 1u64
+                    } else {
+                        specs[si].ret_tag = infer_graph_return_tag(pre_g, final_rtags)
+                        specs[si].pre_graph = .Some(move pre_g)
+                    }
+                }
+                .Err(_) => {
+                    specs[si].aborted = true
+                }
+            }
+        }
+    }
+
+    // Finalize agreed signatures and sharing telemetry.
+    let out_specs: Vec<PlannedSpec> = []
+    let agreed_sigs: Map<jolt.opt.optimize.CallSigQuery, u64> = Map.new()
+    let shared_spec_count: u64 = 0u64
+
+    for si in 0u64..specs.len() {
+        if specs[si].aborted { continue }
+        let ret_rep = tag_to_return_rep(specs[si].ret_tag)
+        let full_sig = jolt.opt.ir.encode_sig_bits(specs[si].arg_reps.view_of(), ret_rep)
+        if jolt.opt.ir.sig_is_generic(full_sig) || !jolt.opt.ir.sig_is_valid_for_abi(full_sig) {
+            continue
+        }
+        let caller_cnt = specs[si].caller_members.len()
+        let is_shared = caller_cnt >= 2u64
+        if is_shared {
+            shared_spec_count += 1u64
+        }
+        let q = jolt.opt.optimize.CallSigQuery {
+            proto_id: specs[si].proto_id
+            arg_sig_bits: specs[si].arg_sig_bits
+        }
+        agreed_sigs.insert(q, full_sig)
+        out_specs.push(PlannedSpec {
+            member_idx: specs[si].member_idx
+            key: SpecKey {
+                proto_id: specs[si].proto_id
+                arity_idx: specs[si].arity_idx
+                sig_bits: full_sig
+            }
+            param_count: specs[si].param_count
+            arg_reps: specs[si].arg_reps.clone()
+            ret_rep
+            caller_count: caller_cnt
+            is_shared
+        })
+    }
+
+    GroupPlan {
+        specs: move out_specs
+        agreed_sigs: move agreed_sigs
+        shared_spec_count
+        capped_spec_rejects
+        node_cap_rejects
+    }
+}

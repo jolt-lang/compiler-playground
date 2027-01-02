@@ -1,0 +1,1727 @@
+namespace jolt.opt.native_format
+
+// Comprehensive test suite for the standalone bounded "JNC1" relocatable
+// native format codec (#19a/#19b).
+
+// ============================================================================
+// Test Helpers: binary patching, checksum recomputation, rich fixture builders
+// ============================================================================
+
+@overflow(wrap)
+priv fn patch_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn patch_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    patch_u32_le(mut buf, off, (v & 0xFFFF_FFFFu64).to_u32())
+    patch_u32_le(mut buf, off + 4u64, (v >> 32u64).to_u32())
+}
+
+priv fn recompute_header_checksum(mut buf: Vec<u8>) {
+    let hdr_chk = jolt.vm.image.fnv1a_64(buf.view_of()[0u64..88u64])
+    patch_u64_le(mut buf, 88u64, hdr_chk)
+}
+
+priv fn recompute_payload_and_header_checksums(mut buf: Vec<u8>) {
+    let pchk = jolt.vm.image.fnv1a_64(buf.view_of()[NATIVE_HEADER_SIZE..buf.len()])
+    patch_u64_le(mut buf, 56u64, pchk)
+    recompute_header_checksum(mut buf)
+}
+
+priv fn recompute_all_checksums(mut buf: Vec<u8>) {
+    for i in 0u32..SECTION_COUNT {
+        let base = SECTION_DIR_OFFSET + i.to_u64() * SECTION_DIR_ENTRY_SIZE
+        let off = le_u64(buf.view_of(), base + 8u64)
+        let len = le_u64(buf.view_of(), base + 16u64)
+        if off + len <= buf.len() {
+            let schk = jolt.vm.image.fnv1a_64(buf.view_of()[off..(off + len)])
+            patch_u64_le(mut buf, base + 24u64, schk)
+        }
+    }
+    patch_u64_le(mut buf, 48u64, buf.len())
+    recompute_payload_and_header_checksums(mut buf)
+}
+
+priv fn sample_source_identity() -> SourceIdentity {
+    SourceIdentity {
+        ns_name: "app.math.kernels"
+        proto_name: "dot-product"
+        proto_index: 7u32
+        entry_pc: 12u32
+        exit_pc: 96u32
+        proto_bytecode_hash: 0x1122_3344_5566_7788u64
+        source_hash: 0x99aa_bbcc_ddee_ff00u64
+        dep_macro_hash: 0x0102_0304_0506_0708u64
+        jbc_checksum: 0xfedc_ba98_7654_3210u64
+    }
+}
+
+priv fn sample_compat_for(u: NativeUnitArtifact) -> NativeCompatSpec {
+    NativeCompatSpec {
+        target_arch: u.target_arch
+        available_cpu_features: u.cpu_features_mask
+        compiler_version: u.compiler_version
+        abi_version: u.abi_version
+        jbc_version: u.jbc_version
+        heap_schema_version: u.heap_schema_version
+        host_abi_version: u.host_abi_version
+        expected_source: .Some(u.source.clone())
+    }
+}
+
+priv fn build_nested_vclosure_recs(depth: u32) -> Vec<SymbolicResolvedRec> {
+    // depth = 0 => single VirtualClosure with 1 NodeVal capture (2 recs total).
+    // depth = D => chain of D+1 VirtualClosures ending in a NodeVal capture (D+2 recs total).
+    let recs: Vec<SymbolicResolvedRec> = []
+    for d in 0u32..(depth + 1u32) {
+        let vm_reg = if d == 0u32 { 3u16 } else { 0xFFFFu16 }
+        recs.push(SymbolicResolvedRec {
+            vm_reg
+            kind: .VirtualClosure
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualClosure {
+                proto_ref: SymbolicProtoRef {
+                    ns_name: "app.closures"
+                    proto_idx: 100u32 + d
+                    proto_bytecode_hash: 0xabcd_0000u64 + d.to_u64()
+                }
+                identity_key: 1u32 + d
+            }
+            aux: 1u32
+        })
+    }
+    recs.push(SymbolicResolvedRec {
+        vm_reg: 0xFFFFu16
+        kind: .NodeVal
+        loc: .Reg(22u8)
+        rep: .I64
+        payload: .NodeVal { box_key: 0u64 }
+        aux: 0u32
+    })
+    recs
+}
+
+priv fn sample_arm64_unit() -> NativeUnitArtifact {
+    let param_reps: Vec<jolt.opt.ir.Rep> = [.F64, .I64, .JVal]
+    let sig_bits = jolt.opt.ir.encode_sig_bits(param_reps.view_of(), .F64)
+
+    // 32 bytes of dummy ARM64 machine code (8 instructions, 4-byte aligned)
+    let code: Vec<u8> = [
+        0x00u8, 0x00u8, 0x80u8, 0xd2u8,
+        0x01u8, 0x00u8, 0x80u8, 0xd2u8,
+        0x00u8, 0x00u8, 0x01u8, 0x8bu8,
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
+        0x20u8, 0x00u8, 0x80u8, 0xd2u8,
+        0x41u8, 0x00u8, 0x80u8, 0xd2u8,
+        0x00u8, 0x00u8, 0x01u8, 0x8bu8,
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8
+    ]
+
+    // Exercise ALL 12 SymbolicLiteral variants
+    let const_pool: Vec<SymbolicLiteral> = [
+        .I64(-42i64),
+        .F64Bits(0x4009_21fb_5444_2d18u64),
+        .F32Bits(0x3f80_0000u32),
+        .Bool(true),
+        .Bool(false),
+        .Nil,
+        .Keyword { ns: "app.math", name: "stride" },
+        .Keyword { ns: "", name: "x" },
+        .Symbol { ns: "clojure.core", name: "+" },
+        .Symbol { ns: "", name: "acc" },
+        .String("hello-jnc1"),
+        .VarRef { ns: "app.math", name: "scale" },
+        .HostFn("sin"),
+        .TypeRef { ns: "app.math", name: "Vec3" },
+        .ProtoRef { ns: "app.math.kernels", proto_idx: 8u32, bytecode_hash: 0x5555_6666_7777_8888u64 },
+        .VarRootVal { ns: "app.math", name: "shared-box" }
+    ]
+
+    // Exercise ALL 4 RelocKind variants with valid per-kind symbol_idx bounds
+    let relocs: Vec<RelocEntry> = [
+        RelocEntry { code_off: 0u32, kind: .ConstPoolSlot, symbol_idx: 0u32, addend: 0i64 },
+        RelocEntry { code_off: 4u32, kind: .CallTableSlot, symbol_idx: 0u32, addend: 8i64 },
+        RelocEntry { code_off: 8u32, kind: .MathTableSlot, symbol_idx: 12u32, addend: -16i64 },
+        RelocEntry { code_off: 16u32, kind: .UnitDescSlot, symbol_idx: 0u32, addend: 32i64 }
+    ]
+
+    // Exercise ALL 6 DepKind variants symbolically
+    let deps: Vec<SymbolicDep> = [
+        .VarDep {
+            ns_name: "app.math"
+            var_name: "scale"
+            root_version: 3u64
+            expected_fingerprint: 0x1010_2020u64
+            expected_val: .Some(.F64Bits(0x3ff0_0000_0000_0000u64))
+        },
+        .ProtocolDep {
+            protocol_ns: "app.proto"
+            protocol_name: "Measurable"
+            method_name: "norm"
+            recv_type: SymbolicTypeRef { ns_name: "app.math", type_name: "Vec3" }
+            protocol_version: 5u64
+            impl_proto: SymbolicProtoRef {
+                ns_name: "app.math"
+                proto_idx: 19u32
+                proto_bytecode_hash: 0x1357_2468_9ace_bdf0u64
+            }
+        },
+        .BuiltinDep {
+            protocol_ns: "app.proto"
+            protocol_name: "Measurable"
+            expect_empty: true
+        },
+        .ShapeDep {
+            type_ref: SymbolicTypeRef { ns_name: "app.math", type_name: "Vec3" }
+            field_idx: 1u32
+            field_kw_ns: ""
+            field_kw_name: "y"
+            require_immutable_record: true
+        },
+        .ProtoDep {
+            proto: SymbolicProtoRef {
+                ns_name: "app.math.kernels"
+                proto_idx: 8u32
+                proto_bytecode_hash: 0x5555_6666_7777_8888u64
+            }
+            require_jit_enabled: true
+        },
+        .KeywordIcDep {
+            owner_proto: SymbolicProtoRef {
+                ns_name: "app.math.kernels"
+                proto_idx: 7u32
+                proto_bytecode_hash: 0x1122_3344_5566_7788u64
+            }
+            site_pc: 24u32
+            kw_ns: ""
+            kw_name: "z"
+            expected_type: .Some(SymbolicTypeRef { ns_name: "app.math", type_name: "Vec3" })
+            expected_field_idx: 2u32
+        }
+    ]
+
+    // Exercise ALL 8 EntryBindKind variants symbolically
+    let entry_binds: Vec<SymbolicEntryBind> = [
+        SymbolicEntryBind {
+            kind: .VarRoot { ns_name: "app.math", var_name: "cfg" }
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: 0u8
+            owner_bind: jolt.opt.ir.NO_ID
+        },
+        SymbolicEntryBind {
+            kind: .VmReg { vm_reg: 0u32, expected_type: .None }
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: 0u8
+            owner_bind: jolt.opt.ir.NO_ID
+        },
+        SymbolicEntryBind {
+            kind: .RecordField {
+                field_idx: 0u32
+                expected_type: .Some(SymbolicTypeRef { ns_name: "app.math", type_name: "Vec3" })
+            }
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: 0u8
+            owner_bind: 0u32
+        },
+        SymbolicEntryBind {
+            kind: .ArrayView { vm_reg: 0u32, from_vm_reg: false }
+            access: jolt.opt.ir.BIND_ACCESS_READ_WRITE
+            array_kind: jolt.opt.abi.ARR_KIND_DOUBLE.to_u8()
+            owner_bind: 2u32
+        },
+        SymbolicEntryBind {
+            kind: .ArrayView { vm_reg: 1u32, from_vm_reg: true }
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: jolt.opt.abi.ARR_KIND_LONG.to_u8()
+            owner_bind: jolt.opt.ir.NO_ID
+        },
+        SymbolicEntryBind {
+            kind: .ConstVal { literal: .I64(1024i64) }
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: 0u8
+            owner_bind: jolt.opt.ir.NO_ID
+        },
+        SymbolicEntryBind {
+            kind: .KeywordGet {
+                kw_ns: ""
+                kw_name: "weights"
+                default_val: .Some(.Nil)
+            }
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: 0u8
+            owner_bind: 0u32
+        },
+        SymbolicEntryBind {
+            kind: .VecElem { elem_idx: 2i32, has_default: false }
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: 0u8
+            owner_bind: 6u32
+        },
+        SymbolicEntryBind {
+            kind: .VecView
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: jolt.opt.abi.VEC_VIEW_FLAT.to_u8()
+            owner_bind: 6u32
+        },
+        SymbolicEntryBind {
+            kind: .VmReg {
+                vm_reg: 1u32
+                expected_type: .Some(SymbolicTypeRef { ns_name: "app.math", type_name: "Vec3" })
+            }
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: 0u8
+            owner_bind: jolt.opt.ir.NO_ID
+        }
+    ]
+
+    let call_targets: Vec<SymbolicCallTarget> = [
+        SymbolicCallTarget {
+            ns_name: "app.math.kernels"
+            proto_idx: 8u32
+            proto_bytecode_hash: 0x5555_6666_7777_8888u64
+            param_count: 4u16
+            sig_bits
+        }
+    ]
+    let call_arg_origins: Vec<SymbolicCallArgOrigin> = [
+        .Dynamic,
+        .CallerReg(1u32),
+        .ConstLiteral(.String("tag")),
+        .CallerBind(3u32)
+    ]
+    let call_edges: Vec<SymbolicCallEdge> = [
+        SymbolicCallEdge { target_idx: 0u32, arg_start: 0u32, arg_count: 4u16 }
+    ]
+
+    // Ordinary values plus nested VirtualClosure (depth 2), VirtualRecord and VirtualVec3.
+    let exit_recs: Vec<SymbolicResolvedRec> = [
+        // Exit 0 records [0..14]: NodeVal(Reg), NodeVal(Spill), ConstWord, EntryReg, VirtualVec3(3), VirtualRecord(2), nested VirtualClosure(depth=2)
+        SymbolicResolvedRec {
+            vm_reg: 0u16
+            kind: .NodeVal
+            loc: .Reg(9u8)
+            rep: .F64
+            payload: .NodeVal { box_key: 42u64 }
+            aux: 0u32
+        },
+        SymbolicResolvedRec {
+            vm_reg: 1u16
+            kind: .NodeVal
+            loc: .Spill(2u32)
+            rep: .I64
+            payload: .NodeVal { box_key: 43u64 }
+            aux: 0u32
+        },
+        SymbolicResolvedRec {
+            vm_reg: 2u16
+            kind: .ConstWord
+            loc: .Unassigned
+            rep: .JVal
+            payload: .Literal(.Keyword { ns: "app", name: "ok" })
+            aux: 0u32
+        },
+        SymbolicResolvedRec {
+            vm_reg: 3u16
+            kind: .EntryReg
+            loc: .Unassigned
+            rep: .JVal
+            payload: .EntrySlot(1u32)
+            aux: 1u32
+        },
+        SymbolicResolvedRec {
+            vm_reg: 4u16
+            kind: .VirtualVec3
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualVec { identity_key: 77u64 }
+            aux: 3u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(10u8), rep: .F64, payload: .NodeVal { box_key: 42u64 }, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(11u8), rep: .F64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Spill(0u32), rep: .F64, payload: .NodeVal { box_key: 43u64 }, aux: 0u32 },
+        SymbolicResolvedRec {
+            vm_reg: 5u16
+            kind: .VirtualRecord
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualRecord {
+                type_ref: SymbolicTypeRef { ns_name: "app.math", type_name: "Vec3" }
+                identity_key: 11u32
+            }
+            aux: 2u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(12u8), rep: .I64, payload: .NodeVal { box_key: 44u64 }, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(23u8), rep: .I64, payload: .NodeVal { box_key: 44u64 }, aux: 0u32 },
+        // Nested VirtualClosure (depth 0 -> depth 1 -> depth 2 -> NodeVal)
+        SymbolicResolvedRec {
+            vm_reg: 6u16
+            kind: .VirtualClosure
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualClosure {
+                proto_ref: SymbolicProtoRef { ns_name: "app.math", proto_idx: 20u32, proto_bytecode_hash: 0x1111u64 }
+                identity_key: 101u32
+            }
+            aux: 2u32
+        },
+        SymbolicResolvedRec {
+            vm_reg: 0xFFFFu16
+            kind: .NodeVal
+            loc: .Reg(24u8)
+            rep: .I64
+            payload: .NodeVal { box_key: 42u64 }
+            aux: 0u32
+        },
+        SymbolicResolvedRec {
+            vm_reg: 0xFFFFu16
+            kind: .VirtualClosure
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualClosure {
+                proto_ref: SymbolicProtoRef { ns_name: "app.math", proto_idx: 21u32, proto_bytecode_hash: 0x2222u64 }
+                identity_key: 102u32
+            }
+            aux: 1u32
+        },
+        SymbolicResolvedRec {
+            vm_reg: 0xFFFFu16
+            kind: .NodeVal
+            loc: .Spill(4u32)
+            rep: .F64
+            payload: .NodeVal { box_key: 0u64 }
+            aux: 0u32
+        }
+    ]
+
+    let origin_proto = SymbolicProtoRef {
+        ns_name: "app.math.kernels"
+        proto_idx: 7u32
+        proto_bytecode_hash: 0x1122_3344_5566_7788u64
+    }
+
+    // Exercise ALL 4 SymbolicCalleeClosure variants & multiple ExitPhase variants
+    let exits: Vec<SymbolicExit> = [
+        SymbolicExit {
+            origin: SymbolicOrigin {
+                proto: origin_proto.clone()
+                pc: 20u32
+                completed_steps: 5u32
+                phase: .BeforeInstruction
+                inline_parent: jolt.opt.ir.NO_ID
+            }
+            exit_status: jolt.opt.abi.EXIT_DEOPT
+            rec_start: 0u32
+            rec_count: 15u16
+            dst_reg: 7u16
+            exit_pc: 20u32
+            is_normal_loop_exit: false
+            resume_pc: 24u32
+            is_tail_call: false
+            callee_proto: .None
+            callee_argc: 0u16
+            callee_closure: .Synth
+        },
+        SymbolicExit {
+            origin: SymbolicOrigin {
+                proto: origin_proto.clone()
+                pc: 44u32
+                completed_steps: 12u32
+                phase: .Safepoint
+                inline_parent: 0u32
+            }
+            exit_status: jolt.opt.abi.EXIT_DEPTH_LIMIT
+            rec_start: 0u32
+            rec_count: 2u16
+            dst_reg: 2u16
+            exit_pc: 44u32
+            is_normal_loop_exit: false
+            resume_pc: 48u32
+            is_tail_call: true
+            callee_proto: .Some(SymbolicProtoRef {
+                ns_name: "app.math.kernels"
+                proto_idx: 8u32
+                proto_bytecode_hash: 0x5555_6666_7777_8888u64
+            })
+            callee_argc: 2u16
+            callee_closure: .Var { ns_name: "app.math", var_name: "helper" }
+        },
+        SymbolicExit {
+            origin: SymbolicOrigin {
+                proto: origin_proto.clone()
+                pc: 60u32
+                completed_steps: 18u32
+                phase: .AfterInstruction
+                inline_parent: jolt.opt.ir.NO_ID
+            }
+            exit_status: jolt.opt.abi.EXIT_PREEMPT
+            rec_start: 0u32
+            rec_count: 0u16
+            dst_reg: 0u16
+            exit_pc: 60u32
+            is_normal_loop_exit: false
+            resume_pc: 60u32
+            is_tail_call: false
+            callee_proto: .None
+            callee_argc: 1u16
+            callee_closure: .Proto {
+                proto: SymbolicProtoRef {
+                    ns_name: "app.math"
+                    proto_idx: 19u32
+                    proto_bytecode_hash: 0x1357_2468_9ace_bdf0u64
+                }
+                recv_type: SymbolicTypeRef { ns_name: "app.math", type_name: "Vec3" }
+            }
+        },
+        SymbolicExit {
+            origin: SymbolicOrigin {
+                proto: origin_proto
+                pc: 80u32
+                completed_steps: 25u32
+                phase: .Return
+                inline_parent: jolt.opt.ir.NO_ID
+            }
+            exit_status: jolt.opt.abi.EXIT_OK
+            rec_start: 0u32
+            rec_count: 0u16
+            dst_reg: 0u16
+            exit_pc: 80u32
+            is_normal_loop_exit: true
+            resume_pc: 96u32
+            is_tail_call: false
+            callee_proto: .None
+            callee_argc: 3u16
+            callee_closure: .SelfClosure
+        }
+    ]
+
+    NativeUnitArtifact {
+        target_arch: ARCH_ARM64
+        flags: FLAG_PIC | FLAG_HAS_RELOCS | FLAG_GROUP_MEMBER
+        cpu_features_mask: 0x0000_0000_0000_0005u64
+        compiler_version: NATIVE_COMPILER_VERSION
+        abi_version: NATIVE_ABI_VERSION
+        jbc_version: jolt.comp.cache.CACHE_FORMAT_VERSION
+        heap_schema_version: jolt.vm.image.HEAP_SCHEMA_VERSION
+        host_abi_version: jolt.vm.image.HOST_ABI_VERSION
+        meta: NativeUnitMeta {
+            kind: .Function
+            arity_idx: 1u16
+            param_count: 3u16
+            max_regs: 16u16
+            param_reps
+            return_rep: .F64
+            sig_bits
+            group_id: 42u32
+            outer_entry_off: 0u32
+            internal_entry_off: 16u32
+            loop_header_regs: [0u16, 2u16, 5u16]
+            is_external_entry: true
+            has_side_effects: false
+            has_bail_unsupported: false
+            has_non_self_calls: true
+        }
+        source: sample_source_identity()
+        code
+        const_pool
+        relocs
+        deps
+        entry_binds
+        call_targets
+        call_edges
+        call_arg_origins
+        exits
+        exit_recs
+    }
+}
+
+priv fn sample_x86_64_loop_unit() -> NativeUnitArtifact {
+    // 19 bytes of x86-64 machine code (odd length & odd internal_entry_off & odd reloc offset are valid on x86-64!)
+    let code: Vec<u8> = [
+        0x55u8, 0x48u8, 0x89u8, 0xe5u8, 0x48u8, 0x01u8, 0xf8u8, 0x5du8, 0xc3u8,
+        0x90u8, 0x48u8, 0x83u8, 0xc0u8, 0x01u8, 0x48u8, 0x39u8, 0xf8u8, 0x7cu8, 0xc3u8
+    ]
+    NativeUnitArtifact {
+        target_arch: ARCH_X86_64
+        flags: FLAG_PIC | FLAG_HAS_RELOCS
+        cpu_features_mask: 0x0000_0000_0000_000fu64 // e.g. x86-64-v3 feature bits
+        compiler_version: NATIVE_COMPILER_VERSION
+        abi_version: NATIVE_ABI_VERSION
+        jbc_version: jolt.comp.cache.CACHE_FORMAT_VERSION
+        heap_schema_version: jolt.vm.image.HEAP_SCHEMA_VERSION
+        host_abi_version: jolt.vm.image.HOST_ABI_VERSION
+        meta: NativeUnitMeta {
+            kind: .NaturalLoop
+            arity_idx: 0u16
+            param_count: 0u16
+            max_regs: 12u16
+            param_reps: []
+            return_rep: .Void
+            sig_bits: 0u64
+            group_id: jolt.opt.abi.GROUP_ID_NONE
+            outer_entry_off: 0u32
+            internal_entry_off: 9u32
+            loop_header_regs: [1u16, 2u16, 3u16, 4u16]
+            is_external_entry: false
+            has_side_effects: true
+            has_bail_unsupported: true
+            has_non_self_calls: false
+        }
+        source: SourceIdentity {
+            ns_name: "app.loops"
+            proto_name: ""
+            proto_index: 2u32
+            entry_pc: 16u32
+            exit_pc: 48u32
+            proto_bytecode_hash: 0xaabb_ccdd_1122_3344u64
+            source_hash: 0x1111_2222_3333_4444u64
+            dep_macro_hash: 0x5555_6666_7777_8888u64
+            jbc_checksum: 0x9999_aaaa_bbbb_ccccu64
+        }
+        code
+        const_pool: [.I64(99i64), .HostFn("exp")]
+        relocs: [
+            RelocEntry { code_off: 3u32, kind: .ConstPoolSlot, symbol_idx: 0u32, addend: -4i64 },
+            RelocEntry { code_off: 11u32, kind: .MathTableSlot, symbol_idx: 1u32, addend: 0i64 }
+        ]
+        deps: []
+        entry_binds: []
+        call_targets: []
+        call_edges: []
+        call_arg_origins: []
+        exits: [
+            SymbolicExit {
+                origin: SymbolicOrigin {
+                    proto: SymbolicProtoRef {
+                        ns_name: "app.loops"
+                        proto_idx: 2u32
+                        proto_bytecode_hash: 0xaabb_ccdd_1122_3344u64
+                    }
+                    pc: 32u32
+                    completed_steps: 100u32
+                    phase: .Preempt
+                    inline_parent: jolt.opt.ir.NO_ID
+                }
+                exit_status: jolt.opt.abi.EXIT_PREEMPT
+                rec_start: 0u32
+                rec_count: 1u16
+                dst_reg: 0u16
+                exit_pc: 32u32
+                is_normal_loop_exit: false
+                resume_pc: 16u32
+                is_tail_call: false
+                callee_proto: .None
+                callee_argc: 0u16
+                callee_closure: .Synth
+            }
+        ]
+        exit_recs: [
+            SymbolicResolvedRec {
+                vm_reg: 1u16
+                kind: .NodeVal
+                loc: .Reg(3u8)
+                rep: .I64
+                payload: .NodeVal { box_key: 7u64 }
+                aux: 0u32
+            }
+        ]
+    }
+}
+
+// ============================================================================
+// Tests: Header layout, round-trips (ARM64 & x86-64), virtual closures depth 16
+// ============================================================================
+
+test "jolt_opt_jnc1_header_layout_and_alignment" {
+    let unit = sample_arm64_unit()
+    let .Ok(bytes) = encode_native_unit(unit) else {
+        assert false
+        return
+    }
+    let v = bytes.view_of()
+    // Exact 96-byte header byte offsets
+    assert v.len() >= SECTION_DATA_START
+    assert v[0] == 'J' && v[1] == 'N' && v[2] == 'C' && v[3] == '1'
+    assert le_u32(v, 4u64) == NATIVE_FORMAT_VERSION
+    assert le_u32(v, 8u64) == ARCH_ARM64
+    assert le_u32(v, 12u64) == (FLAG_PIC | FLAG_HAS_RELOCS | FLAG_GROUP_MEMBER)
+    assert le_u64(v, 16u64) == 0x5u64
+    assert le_u32(v, 24u64) == NATIVE_COMPILER_VERSION
+    assert le_u32(v, 28u64) == NATIVE_ABI_VERSION
+    assert le_u32(v, 32u64) == jolt.comp.cache.CACHE_FORMAT_VERSION
+    assert le_u32(v, 36u64) == jolt.vm.image.HEAP_SCHEMA_VERSION
+    assert le_u32(v, 40u64) == jolt.vm.image.HOST_ABI_VERSION
+    assert le_u32(v, 44u64) == SECTION_COUNT
+    assert le_u64(v, 48u64) == v.len()
+    assert le_u64(v, 56u64) == jolt.vm.image.fnv1a_64(v[NATIVE_HEADER_SIZE..v.len()])
+    assert le_u64(v, 64u64) == 0u64
+    assert le_u64(v, 72u64) == 0u64
+    assert le_u64(v, 80u64) == 0u64
+    assert le_u64(v, 88u64) == jolt.vm.image.fnv1a_64(v[0u64..88u64])
+
+    // Verify section directory layout & alignment
+    let .Ok(insp) = inspect_native_unit(v) else {
+        assert false
+        return
+    }
+    assert insp.sections.len() == 5u64
+    assert insp.sections[0].kind == SEC_META
+    assert insp.sections[0].offset == SECTION_DATA_START
+    assert (insp.sections[0].offset % SECTION_ALIGN) == 0u64
+    assert insp.sections[1].kind == SEC_CODE
+    assert insp.sections[1].flags == SEC_FLAG_EXEC
+    assert (insp.sections[1].offset % CODE_SECTION_ALIGN) == 0u64
+    assert insp.sections[2].kind == SEC_RELOCS
+    assert (insp.sections[2].offset % SECTION_ALIGN) == 0u64
+    assert insp.sections[3].kind == SEC_DEPS
+    assert (insp.sections[3].offset % SECTION_ALIGN) == 0u64
+    assert insp.sections[4].kind == SEC_EXITS
+    assert (insp.sections[4].offset % SECTION_ALIGN) == 0u64
+    assert insp.sections[4].offset + insp.sections[4].len == v.len()
+    assert insp.meta == unit.meta
+    assert insp.source == unit.source
+}
+
+test "jolt_opt_jnc1_roundtrip_arm64_full" {
+    let unit = sample_arm64_unit()
+    let compat = sample_compat_for(unit)
+    let .Ok(bytes) = encode_native_unit(unit) else {
+        assert false
+        return
+    }
+    let .Ok(decoded) = decode_native_unit(bytes.view_of(), .Some(compat)) else {
+        assert false
+        return
+    }
+    assert decoded == unit
+
+    // Decode without compat spec also succeeds identically.
+    let .Ok(decoded_unfiltered) = decode_native_unit(bytes.view_of(), .None) else {
+        assert false
+        return
+    }
+    assert decoded_unfiltered == unit
+}
+
+test "jolt_opt_jnc1_roundtrip_x86_64_loop" {
+    let unit = sample_x86_64_loop_unit()
+    let compat = sample_compat_for(unit)
+    let .Ok(bytes) = encode_native_unit(unit) else {
+        assert false
+        return
+    }
+    let .Ok(decoded) = decode_native_unit(bytes.view_of(), .Some(compat)) else {
+        assert false
+        return
+    }
+    assert decoded == unit
+}
+
+test "jolt_opt_jnc1_virtual_map_roundtrip_and_malformed_children" {
+    assert jolt.opt.ir.valid_virtual_map_count(48u64)
+    assert !jolt.opt.ir.valid_virtual_map_count(50u64)
+    assert !jolt.opt.ir.valid_virtual_map_count(3u64)
+    let unit = sample_x86_64_loop_unit()
+    unit.exit_recs = [
+        SymbolicResolvedRec { vm_reg: 0u16, kind: .VirtualMap, loc: .Unassigned, rep: .JVal, payload: .VirtualMap { identity_key: 43u32 }, aux: 2u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .JVal, payload: .NodeVal { box_key: 7u64 }, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Spill(0u32), rep: .I64, payload: .NodeVal { box_key: 8u64 }, aux: 0u32 }
+    ]
+    unit.exits[0].rec_start = 0u32
+    unit.exits[0].rec_count = 3u16
+    let .Ok(bytes) = encode_native_unit(unit) else { assert false; return }
+    let .Ok(decoded) = decode_native_unit(bytes.view_of(), .None) else { assert false; return }
+    assert decoded == unit
+    unit.exit_recs[0].aux = 1u32
+    unit.exits[0].rec_count = 2u16
+    assert encode_native_unit(unit) is .Err(.InvalidRecoveryStream { .. })
+    unit.exit_recs[0].aux = 2u32
+    assert encode_native_unit(unit) is .Err(.InvalidRecoveryStream { .. })
+    unit.exits[0].rec_count = 3u16
+    unit.exit_recs[1].rep = .I64
+    assert encode_native_unit(unit) is .Err(.InvalidRecoveryStream { .. })
+    unit.exit_recs[1].rep = .JVal
+    unit.exit_recs[2].vm_reg = 1u16
+    assert encode_native_unit(unit) is .Err(.InvalidRecoveryStream { .. })
+}
+
+test "jolt_opt_jnc1_vclosure_depth_16_ok_and_depth_17_rejected" {
+    // Depth 16 (exactly MAX_VCLOSURE_DEPTH) MUST succeed.
+    let u16 = sample_x86_64_loop_unit()
+    let recs16 = build_nested_vclosure_recs(16u32)
+    u16.exits[0].rec_start = 0u32
+    u16.exits[0].rec_count = recs16.len().to_u16()
+    u16.exit_recs = recs16
+    let .Ok(bytes16) = encode_native_unit(u16) else {
+        assert false
+        return
+    }
+    let .Ok(dec16) = decode_native_unit(bytes16.view_of(), .None) else {
+        assert false
+        return
+    }
+    assert dec16 == u16
+
+    // Depth 17 (> MAX_VCLOSURE_DEPTH) MUST be rejected on encode.
+    let u17 = sample_x86_64_loop_unit()
+    let recs17 = build_nested_vclosure_recs(17u32)
+    u17.exits[0].rec_start = 0u32
+    u17.exits[0].rec_count = recs17.len().to_u16()
+    u17.exit_recs = recs17
+    match encode_native_unit(u17) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// Tests: Container corruption matrix (magic, truncation, checksums, flags, sections)
+// ============================================================================
+
+test "jolt_opt_jnc1_corrupt_magic_truncation_and_trailing" {
+    let .Ok(good) = encode_native_unit(sample_arm64_unit()) else {
+        assert false
+        return
+    }
+
+    // Bad magic
+    let bad_magic = good.clone()
+    bad_magic[0] = 'X'
+    match inspect_native_unit(bad_magic.view_of()) {
+        .Err(.BadMagic) => ()
+        _ => assert false
+    }
+
+    // Truncated header (< 96 bytes)
+    let trunc_hdr = good.slice(0u64, 48u64)
+    match inspect_native_unit(trunc_hdr.view_of()) {
+        .Err(.TruncatedHeader { actual, expected }) => {
+            assert actual == 48u64 && expected == NATIVE_HEADER_SIZE
+        }
+        _ => assert false
+    }
+
+    // Truncated section directory (96..255 bytes, header checksum intact!)
+    let trunc_dir = good.slice(0u64, 180u64)
+    match inspect_native_unit(trunc_dir.view_of()) {
+        .Err(.TruncatedSectionDir { actual, expected }) => {
+            assert actual == 180u64 && expected == SECTION_DATA_START
+        }
+        _ => assert false
+    }
+
+    // Truncated payload (valid header & section dir, body cut short)
+    let trunc_pay = good.slice(0u64, good.len() - 4u64)
+    match inspect_native_unit(trunc_pay.view_of()) {
+        .Err(.TruncatedPayload { actual, expected }) => {
+            assert actual == good.len() - 4u64 && expected == good.len()
+        }
+        _ => assert false
+    }
+
+    // Trailing bytes appended without updating total_file_len
+    let trailing = good.clone()
+    trailing.push(0xdeu8)
+    trailing.push(0xadu8)
+    match inspect_native_unit(trailing.view_of()) {
+        .Err(.TrailingBytes { actual, expected }) => {
+            assert actual == good.len() + 2u64 && expected == good.len()
+        }
+        _ => assert false
+    }
+}
+
+test "jolt_opt_jnc1_corrupt_checksums_flags_reserved_and_sec_count" {
+    let .Ok(good) = encode_native_unit(sample_arm64_unit()) else {
+        assert false
+        return
+    }
+
+    // Bad header checksum
+    let bad_hchk = good.clone()
+    bad_hchk[90] = bad_hchk[90] ^ 0xFFu8
+    match inspect_native_unit(bad_hchk.view_of()) {
+        .Err(.HeaderChecksumMismatch { .. }) => ()
+        _ => assert false
+    }
+
+    // Non-zero reserved header field (recomputed header checksum)
+    let bad_res = good.clone()
+    patch_u64_le(mut bad_res, 72u64, 1u64)
+    recompute_header_checksum(mut bad_res)
+    match inspect_native_unit(bad_res.view_of()) {
+        .Err(.NonZeroReservedHeader) => ()
+        _ => assert false
+    }
+
+    // Unknown header flags bit (recomputed header checksum)
+    let bad_flags = good.clone()
+    patch_u32_le(mut bad_flags, 12u64, 0x8000u32)
+    recompute_header_checksum(mut bad_flags)
+    match inspect_native_unit(bad_flags.view_of()) {
+        .Err(.UnknownHeaderFlags { flags }) => assert flags == 0x8000u32
+        _ => assert false
+    }
+
+    // Invalid section count (recomputed header checksum)
+    let bad_sc = good.clone()
+    patch_u32_le(mut bad_sc, 44u64, 4u32)
+    recompute_header_checksum(mut bad_sc)
+    match inspect_native_unit(bad_sc.view_of()) {
+        .Err(.InvalidSectionCount { count }) => assert count == 4u32
+        _ => assert false
+    }
+
+    // Bad section checksum (flip byte inside SEC_CODE without recomputing checksum)
+    let .Ok(insp) = inspect_native_unit(good.view_of()) else {
+        assert false
+        return
+    }
+    let bad_schk = good.clone()
+    let code_off = insp.sections[1].offset
+    bad_schk[code_off] = bad_schk[code_off] ^ 0x55u8
+    match inspect_native_unit(bad_schk.view_of()) {
+        .Err(.SectionChecksumMismatch { kind, .. }) => assert kind == SEC_CODE
+        _ => assert false
+    }
+
+    // Bad payload checksum (tamper header.payload_checksum & recompute header_checksum only)
+    let bad_pchk = good.clone()
+    let orig_pchk = le_u64(bad_pchk.view_of(), 56u64)
+    patch_u64_le(mut bad_pchk, 56u64, orig_pchk ^ 1u64)
+    recompute_header_checksum(mut bad_pchk)
+    match inspect_native_unit(bad_pchk.view_of()) {
+        .Err(.PayloadChecksumMismatch { .. }) => ()
+        _ => assert false
+    }
+
+    // Unknown section flags bit (recomputed payload + header checksum)
+    let bad_sflags = good.clone()
+    patch_u32_le(mut bad_sflags, SECTION_DIR_OFFSET + 4u64, SEC_FLAG_EXEC) // SEC_META forbids EXEC
+    recompute_payload_and_header_checksums(mut bad_sflags)
+    match inspect_native_unit(bad_sflags.view_of()) {
+        .Err(.UnknownSectionFlags { kind, flags }) => {
+            assert kind == SEC_META && flags == SEC_FLAG_EXEC
+        }
+        _ => assert false
+    }
+}
+
+test "jolt_opt_jnc1_corrupt_section_geometry" {
+    let .Ok(good) = encode_native_unit(sample_arm64_unit()) else {
+        assert false
+        return
+    }
+    let .Ok(insp) = inspect_native_unit(good.view_of()) else {
+        assert false
+        return
+    }
+
+    // 1. Out-of-bounds section (overflow-safe offset + len > file_len)
+    let oob = good.clone()
+    let reloc_dir = SECTION_DIR_OFFSET + 2u64 * SECTION_DIR_ENTRY_SIZE
+    patch_u64_le(mut oob, reloc_dir + 16u64, 0xFFFF_FFFF_FFFF_FF00u64) // triggers SectionTooLarge or OOB
+    recompute_payload_and_header_checksums(mut oob)
+    match inspect_native_unit(oob.view_of()) {
+        .Err(.SectionTooLarge { kind, .. }) => assert kind == SEC_RELOCS
+        _ => assert false
+    }
+
+    let oob2 = good.clone()
+    patch_u64_le(mut oob2, reloc_dir + 8u64, good.len() - 4u64)
+    patch_u64_le(mut oob2, reloc_dir + 16u64, 16u64)
+    recompute_payload_and_header_checksums(mut oob2)
+    match inspect_native_unit(oob2.view_of()) {
+        .Err(.SectionOutOfBounds { kind, .. }) => assert kind == SEC_RELOCS
+        _ => assert false
+    }
+
+    // 1b. Overflow-safe offset + len wrap-around (len <= max_len, offset near u64::MAX)
+    let ovf = good.clone()
+    patch_u64_le(mut ovf, reloc_dir + 8u64, 0xFFFF_FFFF_FFFF_FFF0u64)
+    patch_u64_le(mut ovf, reloc_dir + 16u64, 32u64)
+    recompute_payload_and_header_checksums(mut ovf)
+    match inspect_native_unit(ovf.view_of()) {
+        .Err(.SectionOutOfBounds { kind, .. }) => assert kind == SEC_RELOCS
+        _ => assert false
+    }
+
+    // 2. Misaligned SEC_CODE (offset not 16-byte aligned)
+    let mis = good.clone()
+    let code_dir = SECTION_DIR_OFFSET + 1u64 * SECTION_DIR_ENTRY_SIZE
+    patch_u64_le(mut mis, code_dir + 8u64, insp.sections[1].offset + 4u64)
+    patch_u64_le(mut mis, code_dir + 16u64, insp.sections[1].len - 4u64)
+    recompute_payload_and_header_checksums(mut mis)
+    match inspect_native_unit(mis.view_of()) {
+        .Err(.SectionMisaligned { kind, align, .. }) => {
+            assert kind == SEC_CODE && align == CODE_SECTION_ALIGN
+        }
+        _ => assert false
+    }
+
+    // 3. Overlapping sections (SEC_DEPS offset backed up into SEC_RELOCS, still 8-byte aligned)
+    let ovl = good.clone()
+    let deps_dir = SECTION_DIR_OFFSET + 3u64 * SECTION_DIR_ENTRY_SIZE
+    patch_u64_le(mut ovl, deps_dir + 8u64, insp.sections[2].offset)
+    recompute_payload_and_header_checksums(mut ovl)
+    match inspect_native_unit(ovl.view_of()) {
+        .Err(.SectionOverlap { kind, .. }) => assert kind == SEC_DEPS
+        _ => assert false
+    }
+
+    // 4. Non-contiguous section (8-byte gap inserted before SEC_EXITS)
+    let gap = good.clone()
+    let exits_dir = SECTION_DIR_OFFSET + 4u64 * SECTION_DIR_ENTRY_SIZE
+    let orig_ex_off = insp.sections[4].offset
+    let orig_ex_len = insp.sections[4].len
+    // Insert 8 zero bytes at orig_ex_off and shift SEC_EXITS forward by 8.
+    let gap_buf = std.bytes.Bytes.with_capacity(gap.len() + 8u64)
+    gap_buf.push_bytes(gap.view_of()[0u64..orig_ex_off])
+    push_zero_pad(mut gap_buf, 8u64)
+    gap_buf.push_bytes(gap.view_of()[orig_ex_off..gap.len()])
+    let gap_vec = std.bytes.Bytes.into_vec(move gap_buf)
+    patch_u64_le(mut gap_vec, exits_dir + 8u64, orig_ex_off + 8u64)
+    patch_u64_le(mut gap_vec, exits_dir + 16u64, orig_ex_len)
+    recompute_all_checksums(mut gap_vec)
+    match inspect_native_unit(gap_vec.view_of()) {
+        .Err(.SectionNotContiguous { kind, offset, expected }) => {
+            assert kind == SEC_EXITS && offset == orig_ex_off + 8u64 && expected == orig_ex_off
+        }
+        _ => assert false
+    }
+
+    // 5. Non-zero padding byte between sections (if padding exists, or create a 1-byte padded meta)
+    let pad_unit = sample_x86_64_loop_unit()
+    let .Ok(pad_good) = encode_native_unit(pad_unit) else {
+        assert false
+        return
+    }
+    let .Ok(pad_insp) = inspect_native_unit(pad_good.view_of()) else {
+        assert false
+        return
+    }
+    let code_end = pad_insp.sections[1].offset + pad_insp.sections[1].len // x86-64 code len=19, so 5 bytes of pad before SEC_RELOCS!
+    assert code_end < pad_insp.sections[2].offset
+    let bad_pad = pad_good.clone()
+    bad_pad[code_end] = 0x7fu8
+    recompute_payload_and_header_checksums(mut bad_pad)
+    match inspect_native_unit(bad_pad.view_of()) {
+        .Err(.NonZeroPadding { offset }) => assert offset == code_end
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// Tests: Code entry offsets, relocs, recovery streams, and allocation-bomb defense
+// ============================================================================
+
+test "jolt_opt_jnc1_invalid_entry_offsets_and_relocs" {
+    // 1. Out-of-bounds outer_entry_off on encode
+    let u1 = sample_arm64_unit()
+    u1.meta.outer_entry_off = u1.code.len().to_u32()
+    assert encode_native_unit(u1) is .Err(.InvalidCodeEntryOffset { .. })
+
+    // 2. Non-4-byte-aligned ARM64 internal_entry_off on encode
+    let u2 = sample_arm64_unit()
+    u2.meta.internal_entry_off = 6u32
+    assert encode_native_unit(u2) is .Err(.InvalidCodeEntryOffset { .. })
+
+    // 3. Patch ARM64 outer_entry_off to 2 (misaligned) directly in SEC_META + recompute checksums -> decode rejects!
+    let .Ok(good) = encode_native_unit(sample_arm64_unit()) else {
+        assert false
+        return
+    }
+    let .Ok(insp) = inspect_native_unit(good.view_of()) else {
+        assert false
+        return
+    }
+    // In SEC_META: kind(1)+mflags(1)+arity(2)+params(2)+max_regs(2)+ret(1)+sig(8)+group(4) = 21 bytes before outer_entry_off
+    let meta_off = insp.sections[0].offset
+    let bad_ent = good.clone()
+    patch_u32_le(mut bad_ent, meta_off + 21u64, 2u32)
+    recompute_all_checksums(mut bad_ent)
+    assert decode_native_unit(bad_ent.view_of(), .None) is .Err(.InvalidCodeEntryOffset { .. })
+
+    // 4. Out-of-bounds reloc code_off on encode & decode
+    let u3 = sample_arm64_unit()
+    u3.relocs[0].code_off = u3.code.len().to_u32()
+    assert encode_native_unit(u3) is .Err(.InvalidReloc { .. })
+
+    // 5. Out-of-bounds reloc symbol_idx per RelocKind on encode
+    let u4 = sample_arm64_unit()
+    u4.relocs[0].symbol_idx = u4.const_pool.len().to_u32() // ConstPoolSlot >= const_pool.len()
+    assert encode_native_unit(u4) is .Err(.InvalidReloc { .. })
+
+    let u4_call = sample_arm64_unit()
+    u4_call.relocs[1].symbol_idx = u4_call.call_targets.len().to_u32() // CallTableSlot >= call_targets.len()
+    assert encode_native_unit(u4_call) is .Err(.InvalidReloc { .. })
+
+    let u4_math = sample_arm64_unit()
+    u4_math.relocs[2].symbol_idx = jolt.opt.math.MATH_TABLE_SLOTS.to_u32() // MathTableSlot >= MATH_TABLE_SLOTS
+    assert encode_native_unit(u4_math) is .Err(.InvalidReloc { .. })
+
+    let u4_unit = sample_arm64_unit()
+    u4_unit.relocs[3].symbol_idx = 1u32 // UnitDescSlot != 0
+    assert encode_native_unit(u4_unit) is .Err(.InvalidReloc { .. })
+
+    // 6. Patch reloc symbol_idx out-of-bounds in SEC_RELOCS + recompute checksums -> decode rejects!
+    let bad_rel = good.clone()
+    let rel_sec_end = insp.sections[2].offset + insp.sections[2].len
+    // Last reloc entry is UnitDescSlot (17 bytes): code_off(4) + kind(1) + symbol_idx(4) + addend(8)
+    let last_sym_off = rel_sec_end - 12u64
+    patch_u32_le(mut bad_rel, last_sym_off, 1u32)
+    recompute_all_checksums(mut bad_rel)
+    assert decode_native_unit(bad_rel.view_of(), .None) is .Err(.InvalidReloc { .. })
+
+    // Also patch CallTableSlot (reloc[1]) symbol_idx out-of-bounds -> decode rejects against SEC_DEPS call_targets!
+    let bad_call_rel = good.clone()
+    let call_sym_off = rel_sec_end - 17u64 * 2u64 - 12u64
+    patch_u32_le(mut bad_call_rel, call_sym_off, 1u32)
+    recompute_all_checksums(mut bad_call_rel)
+    assert decode_native_unit(bad_call_rel.view_of(), .None) is .Err(.InvalidReloc { .. })
+
+    // 7. VarRootVal is rejected inside VarDep.expected_val on encode and decode.
+    let u_vr = sample_arm64_unit()
+    u_vr.deps[0] = .VarDep {
+        ns_name: "app.math"
+        var_name: "scale"
+        root_version: 3u64
+        expected_fingerprint: 0u64
+        expected_val: .Some(.VarRootVal { ns: "app.math", name: "scale" })
+    }
+    assert encode_native_unit(u_vr) is .Err(.InvalidEncodeInput { .. })
+}
+
+test "jolt_opt_jnc1_malformed_recovery_streams" {
+    // 1. VirtualClosure child with wrong vm_reg != 0xFFFF
+    let u1 = sample_x86_64_loop_unit()
+    let r1 = build_nested_vclosure_recs(0u32)
+    r1[1].vm_reg = 4u16 // must be 0xFFFF
+    u1.exits[0].rec_start = 0u32
+    u1.exits[0].rec_count = r1.len().to_u16()
+    u1.exit_recs = r1
+    match encode_native_unit(u1) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 2. VirtualClosure with identity_key == 0 (S6: record-table validation must not report exit[ri])
+    let u2 = sample_x86_64_loop_unit()
+    let r2 = build_nested_vclosure_recs(0u32)
+    r2[0].payload = .VirtualClosure {
+        proto_ref: SymbolicProtoRef { ns_name: "app.c", proto_idx: 1u32, proto_bytecode_hash: 1u64 }
+        identity_key: 0u32
+    }
+    u2.exits[0].rec_start = 0u32
+    u2.exits[0].rec_count = r2.len().to_u16()
+    u2.exit_recs = r2
+    match encode_native_unit(u2) {
+        .Err(err) => {
+            match err {
+                .InvalidRecoveryStream { exit_idx, .. } => assert exit_idx == std.u64.MAX
+                _ => assert false
+            }
+            let msg = format_native_format_error(err)
+            assert msg.contains("record[0]")
+            assert !msg.contains("exit[0]")
+        }
+        _ => assert false
+    }
+
+    // 3. VirtualClosure truncated capture count (aux=3, only 1 child present)
+    let u3 = sample_x86_64_loop_unit()
+    let r3 = build_nested_vclosure_recs(0u32)
+    r3[0].aux = 3u32
+    u3.exits[0].rec_start = 0u32
+    u3.exits[0].rec_count = r3.len().to_u16()
+    u3.exit_recs = r3
+    match encode_native_unit(u3) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 4. Malformed VirtualVec3 count (aux=3, only 2 children follow)
+    let u4 = sample_x86_64_loop_unit()
+    u4.exit_recs = [
+        SymbolicResolvedRec {
+            vm_reg: 0u16
+            kind: .VirtualVec3
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualVec { identity_key: 1u64 }
+            aux: 3u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(2u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 }
+    ]
+    u4.exits[0].rec_start = 0u32
+    u4.exits[0].rec_count = 3u16
+    match encode_native_unit(u4) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 5. Malformed VirtualRecord count (aux=5, only 1 child follows)
+    let u5 = sample_x86_64_loop_unit()
+    u5.exit_recs = [
+        SymbolicResolvedRec {
+            vm_reg: 0u16
+            kind: .VirtualRecord
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualRecord {
+                type_ref: SymbolicTypeRef { ns_name: "app", type_name: "Pt" }
+                identity_key: 9u32
+            }
+            aux: 5u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 }
+    ]
+    u5.exits[0].rec_start = 0u32
+    u5.exits[0].rec_count = 2u16
+    match encode_native_unit(u5) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 5b. Non-NodeVal children under VirtualVec3 / VirtualRecord must be rejected
+    let u_vv_child = sample_x86_64_loop_unit()
+    u_vv_child.exit_recs = [
+        SymbolicResolvedRec {
+            vm_reg: 0u16
+            kind: .VirtualVec3
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualVec { identity_key: 2u64 }
+            aux: 1u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .ConstWord, loc: .Unassigned, rep: .JVal, payload: .Literal(.Nil), aux: 0u32 }
+    ]
+    u_vv_child.exits[0].rec_start = 0u32
+    u_vv_child.exits[0].rec_count = 2u16
+    match encode_native_unit(u_vv_child) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    let u_vr_child = sample_x86_64_loop_unit()
+    u_vr_child.exit_recs = [
+        SymbolicResolvedRec {
+            vm_reg: 0u16
+            kind: .VirtualRecord
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualRecord {
+                type_ref: SymbolicTypeRef { ns_name: "app", type_name: "Pt" }
+                identity_key: 10u32
+            }
+            aux: 1u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .EntryReg, loc: .Unassigned, rep: .JVal, payload: .EntrySlot(0u32), aux: 0u32 }
+    ]
+    u_vr_child.exits[0].rec_start = 0u32
+    u_vr_child.exits[0].rec_count = 2u16
+    match encode_native_unit(u_vr_child) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 5c. Unreferenced malformed record outside any exit slice fails encode
+    let u_unref = sample_x86_64_loop_unit()
+    u_unref.exit_recs.push(SymbolicResolvedRec {
+        vm_reg: 2u16
+        kind: .NodeVal
+        loc: .Unassigned
+        rep: .I64
+        payload: .NodeVal { box_key: 0u64 }
+        aux: 0u32
+    })
+    match encode_native_unit(u_unref) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 5d. Cumulative recovery visits exceeding MAX_TOTAL_RECOVERY_VISITS fails encode
+    let u_visits = sample_x86_64_loop_unit()
+    let base_exit = u_visits.exits[0]
+    let shared_recs: Vec<SymbolicResolvedRec> = Vec.with_capacity(256u64)
+    for ri in 0u64..256u64 {
+        shared_recs.push(SymbolicResolvedRec {
+            vm_reg: ri.to_u16()
+            kind: .NodeVal
+            loc: .Reg(1u8)
+            rep: .I64
+            payload: .NodeVal { box_key: 0u64 }
+            aux: 0u32
+        })
+    }
+    u_visits.exit_recs = shared_recs
+    let many_exits: Vec<SymbolicExit> = Vec.with_capacity(513u64)
+    for _ in 0u64..513u64 {
+        let ex_copy = base_exit.clone()
+        ex_copy.rec_start = 0u32
+        ex_copy.rec_count = 256u16
+        many_exits.push(ex_copy)
+    }
+    u_visits.exits = many_exits
+    match encode_native_unit(u_visits) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 6. Allocation bomb defense: patch const_pool count in SEC_RELOCS to 0x7FFF_FFFF with valid checksums
+    let .Ok(good) = encode_native_unit(sample_x86_64_loop_unit()) else {
+        assert false
+        return
+    }
+    let .Ok(insp) = inspect_native_unit(good.view_of()) else {
+        assert false
+        return
+    }
+    let bomb = good.clone()
+    patch_u32_le(mut bomb, insp.sections[2].offset, 0x7FFF_FFFFu32)
+    recompute_all_checksums(mut bomb)
+    match decode_native_unit(bomb.view_of(), .None) {
+        .Err(.CorruptSectionData { section, .. }) => assert section == "SEC_RELOCS"
+        _ => assert false
+    }
+
+    // 7. Decode-path validation of patched SEC_EXITS: VirtualClosure wrong child vm_reg,
+    //    malformed VirtualVec3 count, and malformed VirtualRecord count.
+    let u_vc = sample_x86_64_loop_unit()
+    let r_vc = build_nested_vclosure_recs(1u32) // 3 recs: vc0(vm_reg=3), vc1(vm_reg=0xFFFF), node(vm_reg=0xFFFF)
+    u_vc.exits[0].rec_start = 0u32
+    u_vc.exits[0].rec_count = r_vc.len().to_u16()
+    u_vc.exit_recs = r_vc
+    let .Ok(vc_bytes) = encode_native_unit(u_vc) else {
+        assert false
+        return
+    }
+    // Last record is NodeVal: vm_reg(2) + kind(1) + loc_tag(1) + loc_reg(1) + rep(1) + aux(4) + box_key(8) = 18 bytes at end of SEC_EXITS.
+    let node_rec_len: u64 = 18u64
+    let vc_bad_reg = vc_bytes.clone()
+    let node_rec_off = vc_bad_reg.len() - node_rec_len
+    assert le_u16(vc_bad_reg.view_of(), node_rec_off) == 0xFFFFu16
+    vc_bad_reg[node_rec_off] = 0x05u8
+    vc_bad_reg[node_rec_off + 1u64] = 0x00u8
+    recompute_all_checksums(mut vc_bad_reg)
+    match decode_native_unit(vc_bad_reg.view_of(), .None) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // Patch VirtualVec3 aux count in SEC_EXITS to 9 (exceeding remaining recs) + recompute checksums -> decode rejects!
+    let u_vv = sample_x86_64_loop_unit()
+    u_vv.exit_recs = [
+        SymbolicResolvedRec {
+            vm_reg: 0u16
+            kind: .VirtualVec3
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualVec { identity_key: 1u64 }
+            aux: 1u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 }
+    ]
+    u_vv.exits[0].rec_start = 0u32
+    u_vv.exits[0].rec_count = 2u16
+    let .Ok(vv_bytes) = encode_native_unit(u_vv) else {
+        assert false
+        return
+    }
+    // Layout of the last 2 recs at end of SEC_EXITS:
+    //   rec[0] (VirtualVec3): vm_reg(2)+kind(1)+loc_tag(1)+rep(1)+aux(4)+identity_key(8) = 17 bytes
+    //   rec[1] (NodeVal):     18 bytes
+    let vv_aux_off = vv_bytes.len() - node_rec_len - 12u64
+    assert le_u32(vv_bytes.view_of(), vv_aux_off) == 1u32
+    let vv_bad = vv_bytes.clone()
+    patch_u32_le(mut vv_bad, vv_aux_off, 9u32)
+    recompute_all_checksums(mut vv_bad)
+    match decode_native_unit(vv_bad.view_of(), .None) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // Patch VirtualRecord aux count in SEC_EXITS to 7 (exceeding remaining recs) + recompute checksums -> decode rejects!
+    let u_vr = sample_x86_64_loop_unit()
+    u_vr.exit_recs = [
+        SymbolicResolvedRec {
+            vm_reg: 0u16
+            kind: .VirtualRecord
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualRecord {
+                type_ref: SymbolicTypeRef { ns_name: "a", type_name: "R" }
+                identity_key: 5u32
+            }
+            aux: 1u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 }
+    ]
+    u_vr.exits[0].rec_start = 0u32
+    u_vr.exits[0].rec_count = 2u16
+    let .Ok(vr_bytes) = encode_native_unit(u_vr) else {
+        assert false
+        return
+    }
+    // rec[0] payload after aux: str("a")(5) + str("R")(5) + identity_key(4) = 14 bytes; rec[1] = 18 bytes
+    let vr_aux_off = vr_bytes.len() - node_rec_len - 18u64
+    assert le_u32(vr_bytes.view_of(), vr_aux_off) == 1u32
+    let vr_bad = vr_bytes.clone()
+    patch_u32_le(mut vr_bad, vr_aux_off, 7u32)
+    recompute_all_checksums(mut vr_bad)
+    match decode_native_unit(vr_bad.view_of(), .None) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// Tests: Compatibility matrix & strict integrity-first ordering
+// ============================================================================
+
+test "jolt_opt_jnc1_compat_mismatch_matrix" {
+    let unit = sample_arm64_unit()
+    let .Ok(good) = encode_native_unit(unit) else {
+        assert false
+        return
+    }
+    let base_compat = sample_compat_for(unit)
+
+    // 1. Previous format version with recomputed header checksum.
+    let bad_ver = good.clone()
+    patch_u32_le(mut bad_ver, 4u64, NATIVE_FORMAT_VERSION - 1u32)
+    recompute_header_checksum(mut bad_ver)
+    match decode_native_unit(bad_ver.view_of(), .Some(base_compat.clone())) {
+        .Err(err) => {
+            let .UnsupportedFormatVersion { found, expected } = err else { assert false; return }
+            assert found == NATIVE_FORMAT_VERSION - 1u32 && expected == NATIVE_FORMAT_VERSION
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    // 2. Unsupported arch in header (recomputed header checksum)
+    let bad_arch = good.clone()
+    patch_u32_le(mut bad_arch, 8u64, 99u32)
+    recompute_header_checksum(mut bad_arch)
+    match decode_native_unit(bad_arch.view_of(), .Some(base_compat.clone())) {
+        .Err(err) => {
+            assert err is .UnsupportedArch { .. }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    // 3. TargetArchMismatch (valid ARM64 artifact checked against x86-64 spec)
+    let c_arch = base_compat.clone()
+    c_arch.target_arch = ARCH_X86_64
+    match decode_native_unit(good.view_of(), .Some(c_arch)) {
+        .Err(err) => {
+            assert err is .TargetArchMismatch { .. }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    // 4. CpuFeaturesMismatch (artifact needs 0x5, host only has 0x1)
+    let c_cpu = base_compat.clone()
+    c_cpu.available_cpu_features = 0x1u64
+    match decode_native_unit(good.view_of(), .Some(c_cpu)) {
+        .Err(err) => {
+            assert err is .CpuFeaturesMismatch { .. }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+    // Superset host CPU features (host has 0xFF, artifact needs 0x5) MUST succeed!
+    let c_cpu_sup = base_compat.clone()
+    c_cpu_sup.available_cpu_features = 0xFFu64
+    assert decode_native_unit(good.view_of(), .Some(c_cpu_sup)).is_ok()
+
+    // 5. Compiler / ABI / JBC / HeapSchema / HostAbi version mismatches
+    let c_comp = base_compat.clone()
+    c_comp.compiler_version = 99u32
+    match decode_native_unit(good.view_of(), .Some(c_comp)) {
+        .Err(err) => {
+            assert err is .CompilerVersionMismatch { .. }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    let c_abi = base_compat.clone()
+    c_abi.abi_version = 99u32
+    match decode_native_unit(good.view_of(), .Some(c_abi)) {
+        .Err(err) => {
+            assert err is .AbiVersionMismatch { .. }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    let c_jbc = base_compat.clone()
+    c_jbc.jbc_version = 99u32
+    match decode_native_unit(good.view_of(), .Some(c_jbc)) {
+        .Err(err) => {
+            assert err is .JbcVersionMismatch { .. }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    let c_heap = base_compat.clone()
+    c_heap.heap_schema_version = 99u32
+    match decode_native_unit(good.view_of(), .Some(c_heap)) {
+        .Err(err) => {
+            assert err is .HeapSchemaVersionMismatch { .. }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    let c_host = base_compat.clone()
+    c_host.host_abi_version = 99u32
+    match decode_native_unit(good.view_of(), .Some(c_host)) {
+        .Err(err) => {
+            assert err is .HostAbiVersionMismatch { .. }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    // 6. SourceIdentity mismatches across fields via validate_native_unit_compat
+    let .Ok(insp) = inspect_native_unit(good.view_of()) else {
+        assert false
+        return
+    }
+    let bad_src = sample_source_identity()
+    bad_src.proto_bytecode_hash = bad_src.proto_bytecode_hash ^ 1u64
+    let c_src = base_compat.clone()
+    c_src.expected_source = .Some(bad_src)
+    match validate_native_unit_compat(insp.header, insp.source, c_src) {
+        .Err(err) => {
+            assert err is .SourceIdentityMismatch { field: "proto_bytecode_hash" }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    let bad_src2 = sample_source_identity()
+    bad_src2.ns_name = "other.ns"
+    let c_src2 = base_compat.clone()
+    c_src2.expected_source = .Some(bad_src2)
+    match validate_native_unit_compat(insp.header, insp.source, c_src2) {
+        .Err(err) => {
+            assert err is .SourceIdentityMismatch { field: "ns_name" }
+            assert is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+}
+
+test "jolt_opt_jnc1_integrity_first_before_version_arch_cpu" {
+    let unit = sample_arm64_unit()
+    let compat = sample_compat_for(unit)
+    let .Ok(good) = encode_native_unit(unit) else {
+        assert false
+        return
+    }
+
+    // Flipping format_version (offset 4), target_arch (offset 8), or cpu_features_mask (offset 16)
+    // WITHOUT recomputing header_checksum MUST report HeaderChecksumMismatch (corruption), NOT compat error!
+    let offsets: Vec<u64> = [4u64, 8u64, 16u64, 24u64, 28u64, 32u64, 36u64, 40u64]
+    for i in 0u64..offsets.len() {
+        let corrupted = good.clone()
+        let off = offsets[i]
+        corrupted[off] = corrupted[off] ^ 0x01u8
+        match decode_native_unit(corrupted.view_of(), .Some(compat.clone())) {
+            .Err(err) => {
+                assert err is .HeaderChecksumMismatch { .. }
+                assert !is_incompatible_or_stale_error(err)
+            }
+            _ => assert false
+        }
+    }
+
+    // Even if header has format_version=99 with a valid header_checksum, a corrupt SEC_CODE byte
+    // WITHOUT recomputed section/payload checksum MUST report SectionChecksumMismatch (corruption!),
+    // NOT UnsupportedFormatVersion!
+    let .Ok(insp) = inspect_native_unit(good.view_of()) else {
+        assert false
+        return
+    }
+    // Also verify flipping a byte inside SEC_META's SourceIdentity WITHOUT recomputing checksums
+    // reports SectionChecksumMismatch (corruption), NOT SourceIdentityMismatch!
+    let bad_meta_byte = good.clone()
+    let meta_end = insp.sections[0].offset + insp.sections[0].len
+    bad_meta_byte[meta_end - 1u64] = bad_meta_byte[meta_end - 1u64] ^ 0x01u8
+    match decode_native_unit(bad_meta_byte.view_of(), .Some(compat.clone())) {
+        .Err(err) => {
+            assert err is .SectionChecksumMismatch { kind: SEC_META, .. }
+            assert !is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+
+    let mixed = good.clone()
+    patch_u32_le(mut mixed, 4u64, 99u32)
+    recompute_header_checksum(mut mixed)
+    let code_off = insp.sections[1].offset
+    mixed[code_off] = mixed[code_off] ^ 0xFFu8
+    match decode_native_unit(mixed.view_of(), .Some(compat)) {
+        .Err(err) => {
+            assert err is .SectionChecksumMismatch { kind: SEC_CODE, .. }
+            assert !is_incompatible_or_stale_error(err)
+        }
+        _ => assert false
+    }
+}
+
+test "jolt_opt_jnc1_error_classification_and_formatting" {
+    let corrupt_errs: Vec<NativeFormatError> = [
+        .TruncatedHeader { actual: 10u64, expected: 96u64 },
+        .BadMagic,
+        .HeaderChecksumMismatch { expected: 1u64, actual: 2u64 },
+        .NonZeroReservedHeader,
+        .UnknownHeaderFlags { flags: 99u32 },
+        .InvalidSectionCount { count: 3u32 },
+        .FileTooLarge { actual: 100u64, limit: 50u64 },
+        .TruncatedSectionDir { actual: 100u64, expected: 256u64 },
+        .TruncatedPayload { actual: 300u64, expected: 400u64 },
+        .TrailingBytes { actual: 404u64, expected: 400u64 },
+        .InvalidSectionKind { index: 0u32, found: 9u32, expected: 1u32 },
+        .UnknownSectionFlags { kind: 1u32, flags: 8u32 },
+        .SectionTooLarge { kind: 2u32, actual: 99u64, limit: 10u64 },
+        .SectionOutOfBounds { kind: 2u32, offset: 300u64, len: 500u64, file_len: 400u64 },
+        .SectionMisaligned { kind: 2u32, offset: 260u64, align: 16u64 },
+        .SectionOverlap { kind: 3u32, offset: 256u64, prev_end: 300u64 },
+        .SectionNotContiguous { kind: 3u32, offset: 320u64, expected: 304u64 },
+        .NonZeroPadding { offset: 299u64 },
+        .SectionChecksumMismatch { kind: 2u32, expected: 1u64, actual: 2u64 },
+        .PayloadChecksumMismatch { expected: 1u64, actual: 2u64 },
+        .TrailingSectionBytes { kind: 1u32, remaining: 4u64 },
+        .CorruptSectionData { section: "SEC_META", detail: "bad" },
+        .InvalidCodeEntryOffset { field: "outer_entry_off", offset: 99u32, code_len: 16u64 },
+        .InvalidReloc { index: 0u64, detail: "oob" },
+        .InvalidRecoveryStream { exit_idx: 0u64, detail: "bad" },
+        .InvalidEncodeInput { detail: "bad" }
+    ]
+    for i in 0u64..corrupt_errs.len() {
+        let e = corrupt_errs[i]
+        assert !is_incompatible_or_stale_error(e)
+        let msg = format_native_format_error(e)
+        assert msg.starts_with("JNC1 ")
+    }
+
+    let compat_errs: Vec<NativeFormatError> = [
+        .UnsupportedFormatVersion { found: 1u32, expected: 2u32 },
+        .UnsupportedArch { found: 9u32 },
+        .TargetArchMismatch { found: 2u32, expected: 1u32 },
+        .CpuFeaturesMismatch { required: 7u64, available: 1u64 },
+        .CompilerVersionMismatch { found: 2u32, expected: 1u32 },
+        .AbiVersionMismatch { found: 2u32, expected: 1u32 },
+        .JbcVersionMismatch { found: 2u32, expected: 1u32 },
+        .HeapSchemaVersionMismatch { found: 2u32, expected: 1u32 },
+        .HostAbiVersionMismatch { found: 2u32, expected: 1u32 },
+        .SourceIdentityMismatch { field: "source_hash" }
+    ]
+    for i in 0u64..compat_errs.len() {
+        let e = compat_errs[i]
+        assert is_incompatible_or_stale_error(e)
+        let msg = format_native_format_error(e)
+        assert msg.starts_with("JNC1 ")
+    }
+}
+
+test "jolt_opt_jnc1_cache_key_determinism_and_sensitivity" {
+    let base = NativeCacheKeyInput {
+        format_version: NATIVE_FORMAT_VERSION
+        target_arch: ARCH_ARM64
+        cpu_features_mask: 0x5u64
+        compiler_version: NATIVE_COMPILER_VERSION
+        abi_version: NATIVE_ABI_VERSION
+        jbc_version: jolt.comp.cache.CACHE_FORMAT_VERSION
+        heap_schema_version: jolt.vm.image.HEAP_SCHEMA_VERSION
+        host_abi_version: jolt.vm.image.HOST_ABI_VERSION
+        source: sample_source_identity()
+        kind: .Function
+        arity_idx: 1u16
+        sig_bits: 0x1234u64
+    }
+    let k0 = compute_cache_key_hex(base)
+    let k1 = compute_cache_key_hex(base)
+    assert k0 == k1
+    assert k0.len() == 32u64
+    let kb: [u8] = k0
+    for i in 0u64..kb.len() {
+        let c = kb[i]
+        assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    }
+
+    // Mutate each dimension independently and verify the cache key changes.
+    let v_arch = base.clone()
+    v_arch.target_arch = ARCH_X86_64
+    assert compute_cache_key_hex(v_arch) != k0
+
+    let v_cpu = base.clone()
+    v_cpu.cpu_features_mask = 0x7u64
+    assert compute_cache_key_hex(v_cpu) != k0
+
+    let v_fmt = base.clone()
+    v_fmt.format_version = 1u32
+    assert compute_cache_key_hex(v_fmt) != k0
+
+    let v_comp = base.clone()
+    v_comp.compiler_version = NATIVE_COMPILER_VERSION + 1u32
+    assert compute_cache_key_hex(v_comp) != k0
+
+    let v_abi = base.clone()
+    v_abi.abi_version = 2u32
+    assert compute_cache_key_hex(v_abi) != k0
+
+    let v_jbc = base.clone()
+    v_jbc.jbc_version = jolt.comp.cache.CACHE_FORMAT_VERSION + 1u32
+    assert compute_cache_key_hex(v_jbc) != k0
+
+    let v_heap = base.clone()
+    v_heap.heap_schema_version = jolt.vm.image.HEAP_SCHEMA_VERSION + 1u32
+    assert compute_cache_key_hex(v_heap) != k0
+
+    let v_host = base.clone()
+    v_host.host_abi_version = jolt.vm.image.HOST_ABI_VERSION + 1u32
+    assert compute_cache_key_hex(v_host) != k0
+
+    let v_kind = base.clone()
+    v_kind.kind = .NaturalLoop
+    assert compute_cache_key_hex(v_kind) != k0
+
+    let v_arity = base.clone()
+    v_arity.arity_idx = 2u16
+    assert compute_cache_key_hex(v_arity) != k0
+
+    let v_sig = base.clone()
+    v_sig.sig_bits = 0x5678u64
+    assert compute_cache_key_hex(v_sig) != k0
+
+    let v_src = base.clone()
+    v_src.source.proto_bytecode_hash = v_src.source.proto_bytecode_hash ^ 1u64
+    assert compute_cache_key_hex(v_src) != k0
+
+    let v_src2 = base.clone()
+    v_src2.source.jbc_checksum = v_src2.source.jbc_checksum ^ 1u64
+    assert compute_cache_key_hex(v_src2) != k0
+
+    // Length-prefixed string framing prevents ("ab", "c") == ("a", "bc") collisions.
+    let s1 = base.clone()
+    s1.source.ns_name = "ab"
+    s1.source.proto_name = "c"
+    let s2 = base.clone()
+    s2.source.ns_name = "a"
+    s2.source.proto_name = "bc"
+    assert compute_cache_key_hex(s1) != compute_cache_key_hex(s2)
+}

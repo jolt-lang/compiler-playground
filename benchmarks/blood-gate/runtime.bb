@@ -8,9 +8,9 @@
 
 (def root (-> *file* fs/absolutize fs/parent fs/parent fs/parent))
 (def source "blood-jolt")
-(def candidate-packages [source "katamari/prims" "katamari/syntax"])
+(def candidate-packages [source "katamari/prims" "katamari/syntax" "katamari/types"])
 (def candidate-sources
-  (into ["package.lock" (str source "/native/ffi.c")]
+  (into ["package.lock" (str source "/native")]
         (for [pkg candidate-packages file ["package.blood" "src"]] (str pkg "/" file))))
 (def candidate-inputs (into ["workspace.blood"] candidate-sources))
 (def flags ["build" "jolt.cli.main" "--opt" "3" "--lto" "thin"])
@@ -104,6 +104,10 @@
   ["jolt_comp_edit_chain_fusion_and_fallbacks"
    "jolt_edit_guard_relocates_original_closure_across_vms"
    "jolt_jbc1_reserves_narrow_keyword_slots_across_protos"
+   "jolt_jbc1_inlined_reduce_reserves_each_lookup_or_rolls_back"
+   "jolt_comp_inline_reduce_requires_single_entry_and_proven_results"
+   "jolt_vm_vector_window_crosses_leaves_and_survives_callback_edits_and_collection"
+   "jolt_jit_sparkplug_indexed_callbacks_keep_captures_arity_and_steps"
    "jolt_wave2_owned_inplace_vector_arraymap_hamt_and_alloc_reduction"
    "jolt_rt_core_vector_fold_filters_and_terminal_lookups"
    "jolt_rt_core_numeric_fold_rechecks_helper_roots_and_captures"

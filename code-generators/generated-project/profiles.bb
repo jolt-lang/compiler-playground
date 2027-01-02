@@ -2,7 +2,7 @@
 (ns generated-project.profiles
   "Colorado-hunt-code-style composable workload profiles for Jolt (Blood vs. Chez).
 
-  Hunt codes contain level 0..3 pairs in the order M D B P U G R J T C S F E V.
+  Hunt codes contain level 0..3 pairs in the order M D B P U G R J T C S F E V A.
   Partial codes override the preset or the calibrated baseline. Omitted
   T/C/S/F/E/V axes retain the original generator's mix. An explicit zero
   selects the restrictive level, so it must survive a format/parse round trip.
@@ -13,12 +13,22 @@
   ~/.m2 + ~/.gitlibs census (226.7k SLOC, 1,152 files)."
   (:require [clojure.string :as str]))
 
-(def axis-order [:M :D :B :P :U :G :R :J :T :C :S :F :E :V])
-(def extension-axes (subvec axis-order 8))
 (def core-axes [:M :D :B :P :U :G :R])
+;; Only the operation mix feeds the feature generator. A decorates its output.
+(def extension-axes [:T :C :S :F :E :V])
+(def axis-order (into (conj core-axes :J) (conj extension-axes :A)))
 
 (def axis-meta
-  {:M {:name "Macros"
+  {:A {:name "Type Annotations"
+       :levels {0 {:label "Type Hater"
+                   :desc "No signatures, rely on inference"}
+                1 {:label "Type Microdoser"
+                   :desc "Sign namespace boundaries (~10% of eligible functions)"}
+                2 {:label "Type Respecter"
+                   :desc "Add public APIs and kernels (~50% of eligible functions)"}
+                3 {:label "Type Maxxer"
+                   :desc "Sign all eligible functions, including private helpers"}}}
+   :M {:name "Macros"
        :levels {0 {:label "Macro Luddite"
                    :desc "0 custom defmacros, 0 macro namespaces (reitit-core, bb-cli, honeysql)"}
                 1 {:label "Macro Enjoyer"
@@ -149,6 +159,10 @@
 
 (def presets
   {"calibrated"          {:code "M1D1B1P1U1G1R1J0" :desc "Empirical ecosystem median across 100+ Clojure/CLJS libraries"}
+   "type-hater"          {:code "A0" :desc (get-in axis-meta [:A :levels 0 :desc])}
+   "type-microdoser"     {:code "A1" :desc (get-in axis-meta [:A :levels 1 :desc])}
+   "type-respecter"      {:code "A2" :desc (get-in axis-meta [:A :levels 2 :desc])}
+   "type-maxxer"         {:code "A3" :desc (get-in axis-meta [:A :levels 3 :desc])}
    "macro-hater"         {:code "M0D1B2P0U0G1R1J0" :desc "Zero custom macros, zero protocols/defmethods, idiomatic map/fn code (reitit-core, bb-cli, honeysql)"}
    "macro-maxxer"        {:code "M3D1B1P2U1G2R2J0" :desc "Heavy codegen, recursive & arity-unrolling macros + macro hub (SCI, persistent-sorted-set, encore)"}
    "data-vegan"          {:code "M1D0B0P2U0G1R0J0" :desc "Near-zero data literals; scalar, mutable deftype & numeric focus, 0 defmethods"}
@@ -177,7 +191,7 @@
    "the-unspeakable"        {:code "M3D3B3P3U3G3R3J3T3C3S3F3E3V3" :desc "All fourteen axes at maximum intensity"}})
 
 (defn format-code [segments]
-  (let [extensions (filterv #(contains? segments %) extension-axes)
+  (let [extensions (filterv #(contains? segments %) (conj extension-axes :A))
         axes (cond-> core-axes
                (or (seq extensions) (pos? (:J segments 0))) (conj :J)
                (seq extensions) (into extensions))]
@@ -194,7 +208,7 @@
    (let [cleaned (-> s str/trim str/upper-case (str/replace #"[-_\s]+" ""))]
      (when (or (odd? (count cleaned)) (empty? cleaned))
        (throw (ex-info (str "Invalid hunt code " (pr-str s)
-                            ": expected pairs of [MDBPUGRJTCSFEV][0-3], e.g. M2D3B2P2U3G2R3 or M0D3J2")
+                            ": expected pairs of [MDBPUGRJTCSFEVA][0-3], e.g. M2D3B2P2U3G2R3 or M0D3J2")
                        {:code s})))
      (loop [pairs (partition 2 cleaned) seen #{} acc (merge baseline-code base)]
        (if-let [[ch dg] (first pairs)]
@@ -305,7 +319,7 @@
          (str/join ", "
                    (for [k axis-order
                          :when (and (contains? segs k)
-                                    (or (not= k :J) (pos? (:J segs)) (seq (:extensions profile))))]
+                                    (or (not= k :J) (pos? (:J segs)) (seq (:extensions profile)) (contains? segs :A)))]
                      (str (name k) (segs k) "=" (get-in axis-meta [k :levels (segs k) :label])))))))
 
 (defn codes-help []
@@ -314,7 +328,7 @@
    (concat
     ["Colorado-style Workload Hunt Codes (--code / --preset)"
      "======================================================"
-     "Each letter M D B P U G R J T C S F E V takes a level from 0 to 3. Hyphens are optional."
+     "Each letter M D B P U G R J T C S F E V A takes a level from 0 to 3. Hyphens are optional."
      "Omitting T, C, S, F, E or V keeps the legacy mix. Use an explicit 0 to restrict it."
      "Partial codes (e.g. --code M0D3P0U3 or --code T3C3) override those segments over"
      "baseline M1D1B1P1U1G1R1J0 (or over --preset NAME when both are supplied)."

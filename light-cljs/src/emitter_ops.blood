@@ -737,14 +737,41 @@ pub fn Emitter.lowered_call(
     app: Application
     shared: SharedTables
     fns: FunctionNames
+    call_id: light_cljs.ir.ExprId
     callee: light_cljs.ir.ExprId
     args: [light_cljs.ir.ExprId]
 ) -> bool {
     if !app.has_inference || !e.has_direct { return false }
+    // The plan has checked the protocols used by these stages and their base.
+    if app.katamari.active
+        && !e.replaced(app, "mapv") && !e.replaced(app, "filterv") {
+        if app.katamari.buf_chains.get_view(call_id) is .Some(chain) {
+            let n = chain.stages.len()
+            if n >= 2 {
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("bufToVector", .None), .Call)
+                e.output.push_byte('(')
+                let i = n
+                while i > 0 {
+                    i -= 1
+                    let st = chain.stages[i]
+                    let op = st.runtime_name(i == 0)
+                    e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(op, .None), .Call)
+                    e.output.push_byte('(')
+                    e.value(prog, manifest, app, shared, fns, st.callback)
+                    e.output.push_str(", ")
+                }
+                e.value(prog, manifest, app, shared, fns, chain.base_coll)
+                for _ in 0..n { e.output.push_byte(')') }
+                e.output.push_byte(')')
+                return true
+            }
+        }
+    }
     match prog.exprs[callee.index].kind {
         .Keyword(lit) => {
             if args.len() == 1 {
                 if e.field_read(prog, manifest, app, shared, fns, args[0], lit) { return true }
+                if e.record_keyword_lookup(prog, manifest, app, shared, fns, args[0], lit) { return true }
                 let pair: [light_cljs.ir.ExprId; 2] = [args[0], callee]
                 e.site_call(prog, manifest, app, shared, fns, .Get, pair)
             } else if args.len() == 2 {
@@ -756,7 +783,7 @@ pub fn Emitter.lowered_call(
         }
         .CoreFn(core) => {
             if e.replaced(app, core.runtime_name()) { return false }
-            e.lowered_core_call(prog, manifest, app, shared, fns, core, args)
+            e.lowered_core_call(prog, manifest, app, shared, fns, call_id, core, args)
         }
         .Map(items_sp) | .LiteralMap(items_sp) => {
             if args.len() == 1 {
@@ -815,6 +842,7 @@ priv fn Emitter.lowered_core_call(
     app: Application
     shared: SharedTables
     fns: FunctionNames
+    call_id: light_cljs.ir.ExprId
     core: light_cljs.core_fn_id.CoreFnId
     args: [light_cljs.ir.ExprId]
 ) -> bool {
@@ -940,7 +968,7 @@ priv fn Emitter.lowered_core_call(
             if n == 2 || n == 3 {
                 let has_nf = n == 3
                 let nf = if has_nf { args[2] } else { args[0] }
-                if e.nth(prog, manifest, app, shared, fns, args[0], args[1], has_nf, nf) { return true }
+                if e.nth(prog, manifest, app, shared, fns, call_id, args[0], args[1], has_nf, nf) { return true }
             }
             return e.site_call(prog, manifest, app, shared, fns, core, args)
         }
@@ -970,6 +998,29 @@ priv fn Emitter.lowered_core_call(
     true
 }
 
+// A literal gives the JS engine one precompiled pattern per site, while
+// still creating a fresh RegExp (and lastIndex) on each evaluation. Keep
+// constructor-only spellings and invalid patterns on the runtime path.
+pub fn Emitter.regex_literal(mut e: Emitter, prog: light_cljs.ir.Program, args: [light_cljs.ir.ExprId]) -> bool {
+    if args.len() != 1 { return false }
+    let .String(sid) = prog.exprs[args[0].index].kind else { return false }
+    let pattern = prog.strings[sid.index].view_of()
+    let .Some(start) = light_cljs.application.validated_regex_body_start(pattern) else { return false }
+    let slash: u16 = '/'
+    for u in pattern[start..pattern.len()] {
+        if u < 32 || u > 126 || u == slash { return false }
+    }
+    e.output.push_str("(/")
+    if start == pattern.len() { e.output.push_str("(?:)") }
+    for u in pattern[start..pattern.len()] { e.output.push_byte(u.to_u8()) }
+    e.output.push_byte('/')
+    if start > 0 {
+        for i in 2..(start - 1) { e.output.push_byte(pattern[i].to_u8()) }
+    }
+    e.output.push_byte(')')
+    true
+}
+
 @cold
 priv fn Emitter.lowered_core_call_rare(
     mut e: Emitter
@@ -983,6 +1034,10 @@ priv fn Emitter.lowered_core_call_rare(
 ) -> bool {
     let n = args.len()
     match core {
+        .RePattern => {
+            if e.regex_literal(prog, args) { return true }
+            return e.site_call(prog, manifest, app, shared, fns, core, args)
+        }
         .BitClear | .BitFlip | .BitSet | .BitTest => {
             if n != 2 { return e.site_call(prog, manifest, app, shared, fns, core, args) }
             let (bef, op, aft) = match core {
@@ -1343,7 +1398,9 @@ priv fn Emitter.site_call(
     args: [light_cljs.ir.ExprId]
 ) -> bool {
     let facts = app.inference.facts()
-    if !facts.core_slots_runtime_only() { return false }
+    // -nth reads the current method and dispatches normally on host
+    // values even when other core protocols are extended.
+    if !facts.core_slots_runtime_only() && (core != .NthProtocol || facts.core_method_write().is_some()) { return false }
     let n = args.len()
     let entry = match core {
         .Distinct => if n == 0 { "distinctKeysXf" } else if n == 1 { "distinctKeys" } else { "" }
@@ -1715,6 +1772,7 @@ priv fn Emitter.nth(
     app: Application
     shared: SharedTables
     fns: FunctionNames
+    call_id: light_cljs.ir.ExprId
     vector: light_cljs.ir.ExprId
     index: light_cljs.ir.ExprId
     has_nf: bool
@@ -1726,6 +1784,18 @@ priv fn Emitter.nth(
         || !light_cljs.core_operations.VECTOR.contains(inf.ty)
         || !light_cljs.core_operations.NUMBER.contains(app.inference.ty(index)) {
         return false
+    }
+    if !has_nf && app.katamari.active && app.katamari.unchecked_nth.contains(call_id)
+        && !e.replaced(app, "nth") && !e.replaced(app, "count") {
+        e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("vectorNthUnchecked", .None), .Call)
+        e.output.push_byte('(')
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("vectorStore"))
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, vector)
+        e.output.push_str("), ")
+        e.value(prog, manifest, app, shared, fns, index)
+        e.output.push_byte(')')
+        return true
     }
     e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("vectorNth"))
     e.output.push_byte('(')
@@ -1766,6 +1836,43 @@ pub fn Emitter.keyword_get(
         e.value(prog, manifest, app, shared, fns, not_found)
     }
     e.output.push_byte(')')
+}
+
+// A field name hints at frequent record access, but doesn't prove a type.
+// Inline get2 for a local and an eager keyword so the JS engine can
+// specialize each site. Keep the live method, receiver and getOf fallback.
+priv fn Emitter.record_keyword_lookup(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    receiver: light_cljs.ir.ExprId
+    lit: light_cljs.ir.NamedLiteralId
+) -> bool {
+    if !e.has_operands || !e.has_constants || e.demand_roots || e.native_forms { return false }
+    if !(prog.exprs[receiver.index].kind is .Local(_)) { return false }
+    let key = prog.named_literals[lit.index]
+    if key.ns.is_some() || !shared.record_fields.contains(key.name)
+        || e.replaced(app, "get") || app.inference.facts().core_method_write().is_some() { return false }
+    let num = e.named_entry(prog, manifest, app, lit, false, .None)
+    if e.constants.is_lazy[num] { return false }
+    let v = e.operands.live
+    let m = v + 1
+    e.operands.live = v + 2
+    if e.operands.live > e.operands.declared { e.operands.declared = e.operands.live }
+    e.output.push_str("((operand$v = ")
+    e.value(prog, manifest, app, shared, fns, receiver)
+    e.output.push_str(")?.cljs$$lang$$kind$$$$LKEY !== undefined && (operand$m = operand$v.cljs$$core$$ILookup$$_lookup$$arity$$2$$LKEY) ? operand$m.call(operand$v, operand$v, ")
+    e.constant_reference(num)
+    e.output.push_str(") : ")
+    e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("getOf", .None), .Call)
+    e.output.push_str("(operand$v, ")
+    e.constant_reference(num)
+    e.output.push_str(", undefined, 2))")
+    e.operands.live = v
+    true
 }
 
 priv fn Emitter.field_read(

@@ -21,6 +21,8 @@
 (def kit (fs/parent (fs/absolutize *file*)))
 (def repo-root (fs/parent (fs/parent kit)))
 (load-file (str (fs/path kit "profiles.bb")))
+(load-file (str (fs/path kit "reload-bench.bb")))
+(alias 'reload 'generated-project.reload-bench)
 (alias 'prof 'generated-project.profiles)
 
 (def mac? (str/starts-with? (str/lower-case (System/getProperty "os.name")) "mac"))
@@ -130,9 +132,7 @@
   load-ms, rss-mb, and per-command results. Untimed probes can also request
   the runtime's boot counters on stderr."
   [dir binary cache-dir commands timeout-sec & [profile-boot?]]
-  (let [cmd (if mac?
-              ["/usr/bin/time" "-l" binary "run" "measure.clj" "42" "1"]
-              ["/usr/bin/time" "-v" binary "run" "measure.clj" "42" "1"])
+  (let [cmd (reload/measure-command binary)
         builder (ProcessBuilder. ^java.util.List cmd)
         _ (.directory builder (fs/file dir))
         env (.environment builder)
@@ -292,7 +292,7 @@
           (when (every? :ok (if (= which :blood) @blood-samples @chez-samples))
             (let [cdir (fs/create-temp-dir {:prefix (str "jolt-sweep-" (name which) "-")})]
               (try
-                (let [bin (if (= which :blood) (:blood opts) (:chez opts))
+                (let [bin (if (= which :blood) (:blood opts) (reload/chez-command dir (:chez opts)))
                       res (measure-one-runtime (str dir) bin opts oracle-exp cdir)]
                   (swap! (if (= which :blood) blood-samples chez-samples) conj res))
                 (finally
@@ -311,6 +311,7 @@
         (delete-tree-safe! dir))
       {:label label
        :code hunt-code
+       :annotations (:annotations manifest)
        :loc loc
        :workers (:worker-namespaces manifest)
        :blood b
@@ -352,18 +353,20 @@
                         (:blood opts) (:chez opts) thr))
     (.append sb "| Profile | Hunt Code | LOC | Cold Load B/C (ms) | Warm Cache B/C (ms) | Workers/iter B/C (ms) | Pipelines/iter B/C (ms) | Total Exec/iter B/C (ms) | Peak RSS B/C (MB) |\n")
     (.append sb "|---|---|---:|---:|---:|---:|---:|---:|---:|\n")
-    (doseq [{:keys [label code loc blood chez ratios]} rows]
+    (doseq [{:keys [label code loc blood chez ratios annotations]} rows
+            :let [code-label (str "`" code "`" (when annotations
+                                            (str " (" (:signed annotations) "/" (:eligible annotations) " signed)")))]]
       (if (and (:ok blood) (:ok chez))
-        (.append sb (format "| `%s` | `%s` | %,d | %s | %s | %s | %s | %s | %.1f / %.1f (%.2fx) |\n"
-                            label code loc
+        (.append sb (format "| `%s` | %s | %,d | %s | %s | %s | %s | %s | %.1f / %.1f (%.2fx) |\n"
+                            label code-label loc
                             (fmt-pair (:cold-ms blood) (:cold-ms chez) (:cold ratios))
                             (fmt-pair (:warm-cache-ms blood) (:warm-cache-ms chez) (:warm-cache ratios))
                             (fmt-pair (:work-iter-ms blood) (:work-iter-ms chez) (:work-iter ratios))
                             (fmt-pair (:pipe-iter-ms blood) (:pipe-iter-ms chez) (:pipe-iter ratios))
                             (fmt-pair (:exec-iter-ms blood) (:exec-iter-ms chez) (:exec-iter ratios))
                             (:cold-rss-mb blood) (:cold-rss-mb chez) (or (:rss ratios) 0.0)))
-        (.append sb (format "| `%s` | `%s` | %,d | %s | — | — | — | — | — |\n"
-                            label code loc
+        (.append sb (format "| `%s` | %s | %,d | %s | — | — | — | — | — |\n"
+                            label code-label loc
                             (str (when-not (:ok blood) (str "BLOOD FAIL (" (name (:stage blood)) ") "))
                                  (when-not (:ok chez) (str "CHEZ FAIL (" (name (:stage chez)) ")")))))))
     (when (seq ok-rows)

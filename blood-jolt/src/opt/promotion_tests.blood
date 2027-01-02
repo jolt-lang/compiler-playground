@@ -1,0 +1,1291 @@
+namespace jolt.opt.promotion
+
+// Unit & runtime integration tests for ABCL-style on-demand Tier 2 native entry
+// materialization: single-flight ownership, concurrent multi-fiber first use,
+// reentrant resolution, mid-promotion epoch invalidation & rollback, JNC1 cache
+// hit (0 SSA lifts) vs miss vs corrupt cache, zero unit/CodePool leak on failed
+// loads, namespace init order & Clojure Var identity (`identical?`), Sparkplug
+// fallback, and natural loop-header OSR handoff.
+
+priv fn test_host_opt_supported() -> bool {
+    let target = jolt.jit.host.detect_target()
+    ((target.arch is .Arm64) || (target.arch is .X86_64)) && target.is_supported()
+}
+
+priv fn test_boot_vm() -> (jolt.vm.eval.Vm, jolt.rt.core_natives.RuntimeHost) {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    (move vm, move rt)
+}
+
+priv fn test_eval_clj(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> jolt.vm.value.JVal {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
+priv fn test_find_proto(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> u32 {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        assert false
+        return jolt.vm.value.NO_ID
+    }
+    let fv = vm.env.vars[vid.to_u64()].root
+    match vm.heap.objs[fv.as_obj_id().to_u64()].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => {
+            assert false
+            jolt.vm.value.NO_ID
+        }
+    }
+}
+
+priv fn test_make_sparkplug() -> jolt.jit.runtime.JitEngine needs { bbp.host.sys.BbpHostSys } {
+    let eng = jolt.jit.runtime.JitEngine.new()
+    eng.sparkplug_enabled = true
+    eng.immutable_protos = true
+    eng.hot_threshold = 4u64
+    move eng
+}
+
+priv fn test_spawn_var_fiber(
+    mut vm: jolt.vm.eval.Vm,
+    ns_name: str,
+    var_name: str,
+    args: [jolt.vm.value.JVal]
+) -> (u32, u64, jolt.vm.value.JVal) {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        assert false
+        return (0u32, 0u64, jolt.vm.value.JVal.nil())
+    }
+    let fn_val = vm.env.vars[vid.to_u64()].root
+    let proto_id = match vm.heap.objs[fn_val.as_obj_id().to_u64()].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => {
+            assert false
+            0u32
+        }
+    }
+    let proto = vm.protos[proto_id.to_u64()]
+    let entry_pc: u32 = 0u32
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if !ar.is_variadic && ar.param_count.to_u64() == args.len() {
+            entry_pc = ar.entry_pc
+            break
+        }
+    }
+    let (slot, fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let su = slot.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(proto.max_regs.to_u64() + args.len())
+    for a in args { regs.push(a) }
+    while regs.len() < proto.max_regs.to_u64() { regs.push(jolt.vm.value.JVal.nil()) }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: fn_val
+        pc: entry_pc
+        base: 0u32
+        ret_reg: 0u16
+        argc: args.len().to_u16()
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    (slot, fid, hval)
+}
+
+priv fn test_run_lazy_var(
+    mut promo: PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    args: [jolt.vm.value.JVal],
+    use_cache: bool
+) -> jolt.vm.value.JVal needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
+    let (slot, _fid, hval) = test_spawn_var_fiber(mut vm, ns_name, var_name, args)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let prev_cur = vm.cur_fiber_slot
+    let prev_q = vm.preempt_quantum
+    vm.preempt_quantum = 100_000u64
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    jit_engine.tier2_promote_enabled = promo.enabled && promo.host_supported
+    jit_engine.tier2_threshold = promo.threshold
+    jit_engine.tier2_first_user_proto_id = promo.first_user_proto_id
+
+    let owned_snap: Vec<u8> = if opt.enabled { opt.owned_protos.clone() } else { [] }
+    let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
+    let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
+    let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+        mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), false
+    ) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+            let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, ri.val.word, ri.step)
+            if opt.last_enter_disabled || opt.last_enter_invalidated_all {
+                on_unit_retired(mut promo, opt, vm2, hid, ri.cont_kind)
+            }
+            let packed = match out {
+                .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                .Preempt { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+            }
+            .Return(packed)
+        } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_PROMOTE {
+            let pres = if use_cache {
+                handle_promote_request_cached(mut promo, mut opt, mut vm2, hid, ri.cont_kind, ri.step, ri.meta0)
+            } else {
+                handle_promote_request(mut promo, mut opt, mut vm2, hid, ri.cont_kind, ri.step, ri.meta0)
+            }
+            .Return(jolt.vm.value.JVal { word: pres })
+        } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_SYNC {
+            sync_epoch_invalidations(mut promo, mut opt, mut vm2)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let rm = jolt.vm.heap.root_mark(vm2.heap)
+            jolt.opt.runtime.push_opt_roots(mut vm2, opt)
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            jolt.vm.heap.pop_roots(mut vm2.heap, rm)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    let su = slot.to_u64()
+    assert vm.fibers[su].state is .Done
+    let res = vm.fibers[su].result
+    vm.preempt_quantum = prev_q
+    vm.cur_fiber_slot = prev_cur
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    res
+}
+
+test "opt_promotion_disabled_zero_alloc" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let opt = jolt.opt.runtime.OptEngine.disabled()
+            defer opt.destroy()
+            assert !opt.enabled
+            assert opt.pool is .None
+            assert opt.ctx.addr == 0u64
+            assert opt.call_table.addr == 0u64
+            assert opt.entry_buf.addr == 0u64
+            assert opt.array_descs.addr == 0u64
+            assert opt.exit_buf.addr == 0u64
+            assert !opt.lazy_inited
+            assert opt.engine_init_ns == 0u64
+            assert opt.units.is_empty()
+
+            let mgr = PromotionManager.disabled()
+            assert !mgr.enabled
+            assert !mgr.host_supported
+            assert !mgr.stats.lazy_inited
+            assert mgr.stats.engine_init_ns == 0u64
+            assert mgr.stats.promote_attempts == 0u64
+            assert mgr.stats.promote_compiled == 0u64
+            assert mgr.stats.promote_rejected == 0u64
+
+            let k = RegionKey { proto_id: 100u32, entry_pc: 0u32, kind: .Function }
+            let ep = EpochStamp { proto_cache_epoch: 1u64, var_epoch: 1u64, proto_epoch: 1u64 }
+            assert entry_state_of(mgr, k) is .Cold
+            assert state_of(mgr, k) is .Cold
+            assert !can_consider(mgr, k, ep)
+            assert begin_resolve(mut mgr, k, 1u64, ep) is .Disabled
+            assert gen_of(mgr, k) == 0u64
+            assert entry_state_of(mgr, k) is .Cold
+        }
+    }
+}
+
+test "opt_promotion_abcl_state_machine_and_monotonic_gen" {
+    let opts = jolt.opt.runtime.OptCompileOpts.default_opts(10u32)
+    let mgr = PromotionManager.new(10u32, 0u64, opts)
+    assert mgr.threshold == 1u64
+    mgr.enabled = true
+    mgr.host_supported = true
+
+    let ep0 = EpochStamp { proto_cache_epoch: 2u64, var_epoch: 5u64, proto_epoch: 7u64 }
+    let loop_hdr_key = RegionKey { proto_id: 12u32, entry_pc: 12u32, kind: .NaturalLoop }
+    let loop_other_key = RegionKey { proto_id: 12u32, entry_pc: 20u32, kind: .NaturalLoop }
+
+    // 1. Cold -> Resolving -> Ready with single-flight concurrent & reentrant rejection.
+    assert entry_state_of(mgr, loop_hdr_key) is .Cold
+    assert gen_of(mgr, loop_hdr_key) == 0u64
+    assert can_consider(mgr, loop_hdr_key, ep0)
+
+    let c1 = begin_resolve(mut mgr, loop_hdr_key, 101u64, ep0)
+    assert c1 is .Acquired { gen: 1u64 }
+    assert mgr.stats.promote_attempts == 1u64
+    assert gen_of(mgr, loop_hdr_key) == 1u64
+    assert !can_consider(mgr, loop_hdr_key, ep0)
+    match entry_state_of(mgr, loop_hdr_key) {
+        .Resolving { owner_fiber, gen, epochs } => {
+            assert owner_fiber == 101u64
+            assert gen == 1u64
+            assert epochs == ep0
+        }
+        _ => assert false
+    }
+
+    // Concurrent other fiber -> InFlightOther (no duplicate compile, no gen bump).
+    assert begin_resolve(mut mgr, loop_hdr_key, 202u64, ep0) is .InFlightOther { owner_fiber: 101u64, gen: 1u64 }
+    assert mgr.stats.promote_concurrent_skips == 1u64
+    assert gen_of(mgr, loop_hdr_key) == 1u64
+
+    // Same fiber re-entry -> ReentrantSameFiber (no deadlock, no gen bump).
+    assert begin_resolve(mut mgr, loop_hdr_key, 101u64, ep0) is .ReentrantSameFiber { owner_fiber: 101u64, gen: 1u64 }
+    assert mgr.stats.promote_reentrant_skips == 1u64
+    assert gen_of(mgr, loop_hdr_key) == 1u64
+
+    // Non-owner or stale gen cannot commit.
+    assert commit_ready(mut mgr, loop_hdr_key, 202u64, 1u64, 3u32, 12u32, .NaturalLoop, ep0, 100u64) is .NotOwnerOrStaleGen
+    assert commit_ready(mut mgr, loop_hdr_key, 101u64, 2u64, 3u32, 12u32, .NaturalLoop, ep0, 100u64) is .NotOwnerOrStaleGen
+
+    // Committing a different key with matching entry_pc MUST NOT overwrite an active Resolving canonical owner.
+    assert begin_resolve(mut mgr, loop_other_key, 202u64, ep0) is .Acquired { gen: 1u64 }
+    assert commit_ready(mut mgr, loop_other_key, 202u64, 1u64, 99u32, 12u32, .NaturalLoop, ep0, 10u64) is .Published { gen: 1u64 }
+    assert entry_state_of(mgr, loop_hdr_key) == .Resolving { owner_fiber: 101u64, gen: 1u64, epochs: ep0 }
+    invalidate_ready_entry(mut mgr, 12u32, 12u32)
+    assert entry_state_of(mgr, loop_other_key) is .Cold
+    assert entry_state_of(mgr, loop_hdr_key) == .Resolving { owner_fiber: 101u64, gen: 1u64, epochs: ep0 }
+
+    // Owner commits Ready on the canonical header key.
+    assert commit_ready(mut mgr, loop_hdr_key, 101u64, 1u64, 3u32, 12u32, .NaturalLoop, ep0, 150_000u64) is .Published { gen: 1u64 }
+    assert mgr.stats.promote_compiled == 2u64
+    assert mgr.stats.promote_compile_ns == 150_010u64
+    assert published_gen_of(mgr, loop_hdr_key) == 1u64
+    assert !can_consider(mgr, loop_hdr_key, ep0)
+    assert entry_state_of(mgr, loop_hdr_key) is .Ready { uidx: 3u32, entry_pc: 12u32, kind: .NaturalLoop, gen: 1u64 }
+
+    // Duplicate commit after Ready is refused; begin_resolve returns AlreadyReady.
+    assert commit_ready(mut mgr, loop_hdr_key, 101u64, 1u64, 3u32, 12u32, .NaturalLoop, ep0, 100u64) is .NotOwnerOrStaleGen
+    assert begin_resolve(mut mgr, loop_hdr_key, 202u64, ep0) is .AlreadyReady { uidx: 3u32, entry_pc: 12u32, kind: .NaturalLoop, gen: 1u64 }
+
+    // Invalidate Ready -> resets to Cold while keeping monotonic gen == 1 -> next resolve gets gen == 2!
+    invalidate_ready_entry(mut mgr, 12u32, 12u32)
+    assert entry_state_of(mgr, loop_hdr_key) is .Cold
+    assert gen_of(mgr, loop_hdr_key) == 1u64
+    let ep1 = EpochStamp { proto_cache_epoch: 2u64, var_epoch: 6u64, proto_epoch: 7u64 }
+    assert begin_resolve(mut mgr, loop_hdr_key, 202u64, ep1) is .Acquired { gen: 2u64 }
+
+    // Epoch drift before commit -> StaleEpochRolledBack, resets to Cold, monotonic gen == 2!
+    let ep2 = EpochStamp { proto_cache_epoch: 2u64, var_epoch: 7u64, proto_epoch: 7u64 }
+    assert commit_ready(mut mgr, loop_hdr_key, 202u64, 2u64, 4u32, 12u32, .NaturalLoop, ep2, 90_000u64) is .StaleEpochRolledBack { gen: 2u64 }
+    assert mgr.stats.promote_stale_rollbacks == 1u64
+    assert entry_state_of(mgr, loop_hdr_key) is .Cold
+    assert published_gen_of(mgr, loop_hdr_key) == 1u64
+    assert gen_of(mgr, loop_hdr_key) == 2u64
+
+    // Next attempt acquires gen == 3 and publishes cleanly at ep2.
+    assert begin_resolve(mut mgr, loop_hdr_key, 101u64, ep2) is .Acquired { gen: 3u64 }
+    assert commit_ready(mut mgr, loop_hdr_key, 101u64, 3u64, 5u32, 12u32, .NaturalLoop, ep2, 80_000u64) is .Published { gen: 3u64 }
+    assert published_gen_of(mgr, loop_hdr_key) == 3u64
+
+    // 2. Cold -> Resolving -> Failed, negative caching per epoch, and retry on epoch advance.
+    let fn_key = RegionKey { proto_id: 15u32, entry_pc: 0u32, kind: .Function }
+    assert begin_resolve(mut mgr, fn_key, 101u64, ep0) is .Acquired { gen: 1u64 }
+    assert fail_resolve(mut mgr, fn_key, 101u64, 1u64, .Rejected(.PrescreenFailed), ep0, 25_000u64)
+    assert mgr.stats.promote_rejected == 1u64
+    assert mgr.stats.promote_screen_ns == 25_000u64
+    assert entry_state_of(mgr, fn_key) == .Failed { reason: .Rejected(.PrescreenFailed), epochs: ep0 }
+    assert state_of(mgr, fn_key) is .Rejected { proto_cache_epoch: 2u64, var_epoch: 5u64, proto_epoch: 7u64 }
+    assert !can_consider(mgr, fn_key, ep0)
+    assert begin_resolve(mut mgr, fn_key, 202u64, ep0) is .AlreadyFailed { .. }
+    assert mgr.stats.promote_already_rejected_skips == 1u64
+
+    // Advance proto_epoch -> retryable with gen == 2 -> Ready!
+    let ep3 = EpochStamp { proto_cache_epoch: 2u64, var_epoch: 5u64, proto_epoch: 8u64 }
+    assert can_consider(mgr, fn_key, ep3)
+    assert begin_resolve(mut mgr, fn_key, 202u64, ep3) is .Acquired { gen: 2u64 }
+    assert commit_ready(mut mgr, fn_key, 202u64, 2u64, 9u32, 0u32, .Function, ep3, 120_000u64) is .Published { gen: 2u64 }
+    assert entry_state_of(mgr, fn_key) is .Ready { uidx: 9u32, entry_pc: 0u32, kind: .Function, gen: 2u64 }
+}
+
+test "opt_promotion_first_user_proto_id_and_unsupported_host" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(50u32)
+            let mgr = PromotionManager.new(50u32, 1024u64, opts)
+            mgr.enabled = true
+            mgr.host_supported = true
+            let ep = EpochStamp { proto_cache_epoch: 0u64, var_epoch: 0u64, proto_epoch: 0u64 }
+
+            for pid in [0u32, 1u32, 49u32] {
+                let k = RegionKey { proto_id: pid, entry_pc: 0u32, kind: .Function }
+                assert !can_consider(mgr, k, ep)
+                assert begin_resolve(mut mgr, k, 1u64, ep) is .Disabled
+                assert entry_state_of(mgr, k) is .Cold
+            }
+            let user_k = RegionKey { proto_id: 50u32, entry_pc: 0u32, kind: .Function }
+            assert can_consider(mgr, user_k, ep)
+
+            mgr.host_supported = false
+            assert !can_consider(mgr, user_k, ep)
+            assert begin_resolve(mut mgr, user_k, 1u64, ep) is .Disabled
+
+            let vm = jolt.vm.eval.Vm.new()
+            let opt = jolt.opt.runtime.OptEngine.disabled()
+            defer opt.destroy()
+            let res = handle_promote_request(mut mgr, mut opt, mut vm, 50u32, 0u32, 1u32, PROMOTE_FLAG_CALL)
+            assert res == PROMOTE_RESULT_NONE
+            assert opt.pool is .None
+            assert !opt.lazy_inited
+            assert mgr.stats.promote_attempts == 0u64
+        }
+    }
+    }
+}
+
+test "opt_promotion_telemetry_median_and_format" {
+    let stats = PromotionStats.empty()
+    assert median_region_compile_ns(stats) == 0u64
+
+    stats.lazy_inited = true
+    stats.engine_init_ns = 42_000u64
+    stats.promote_attempts = 4u64
+    stats.promote_compiled = 3u64
+    stats.promote_rejected = 1u64
+    stats.promote_already_rejected_skips = 2u64
+    stats.promote_concurrent_skips = 5u64
+    stats.promote_reentrant_skips = 1u64
+    stats.promote_stale_rollbacks = 2u64
+    stats.promote_cache_hits = 3u64
+    stats.promote_cache_misses = 1u64
+    stats.promote_screen_ns = 15_000u64
+    stats.promote_compile_ns = 900_000u64
+    stats.region_compile_ns = [500_000u64, 100_000u64, 300_000u64]
+    assert median_region_compile_ns(stats) == 300_000u64
+
+    stats.region_compile_ns.push(200_000u64)
+    assert median_region_compile_ns(stats) == 250_000u64
+
+    let line = format_promotion_stats(stats)
+    assert line.contains("opt_lazy_inited=1")
+    assert line.contains("opt_engine_init_ns=42000")
+    assert line.contains("promote_attempts=4")
+    assert line.contains("promote_compiled=3")
+    assert line.contains("promote_rejected=1")
+    assert line.contains("promote_already_rejected_skips=2")
+    assert line.contains("promote_screen_ns=15000")
+    assert line.contains("promote_compile_ns=900000")
+    assert line.contains("promote_median_region_ns=250000")
+    assert line.contains("promote_concurrent_skips=5")
+    assert line.contains("promote_reentrant_skips=1")
+    assert line.contains("promote_stale_rollbacks=2")
+    assert line.contains("promote_cache_hits=3")
+    assert line.contains("promote_cache_misses=1")
+}
+
+test "opt_promotion_cold_path_untouched_until_threshold" {
+    if !test_host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let (vm, rt) = test_boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm, mut rt, """
+        (defn promo-cold-sum [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i 3) 1))
+              acc)))
+        """)
+        let pid = test_find_proto(vm, "user", "promo-cold-sum")
+        let epc = vm.protos[pid.to_u64()].arities[0].entry_pc
+        let fn_key = RegionKey { proto_id: pid, entry_pc: epc, kind: .Function }
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = PromotionManager.new(first_user, 80u64, jolt.opt.runtime.OptCompileOpts.default_opts(first_user))
+        let jit = test_make_sparkplug()
+        defer jit.destroy()
+
+        // Below threshold (n = 15): stays completely Cold on Tier 0 / Sparkplug with ZERO OptEngine allocation.
+        let r_cold = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "promo-cold-sum", [jolt.vm.value.JVal.fixnum(15i64)], false)
+        assert r_cold.as_fixnum() == 330i64
+        assert opt.pool is .None
+        assert !opt.enabled && !opt.lazy_inited
+        assert opt.units.is_empty()
+        assert promo.stats.promote_attempts == 0u64
+        assert entry_state_of(promo, fn_key) is .Cold
+
+        // Crossing threshold (n = 200): materializes on demand and runs Tier 2 native code.
+        let r_hot1 = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "promo-cold-sum", [jolt.vm.value.JVal.fixnum(200i64)], false)
+        let r_hot2 = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "promo-cold-sum", [jolt.vm.value.JVal.fixnum(200i64)], false)
+        assert r_hot1.as_fixnum() == 59_900i64
+        assert r_hot2.as_fixnum() == 59_900i64
+        assert opt.enabled && opt.lazy_inited
+        assert promo.stats.promote_compiled >= 1u64
+        assert opt.stats.entries >= 1u64
+        assert entry_state_of(promo, fn_key) is .Ready { gen: 1u64, .. }
+    } } }
+}
+
+test "opt_promotion_jnc1_cache_miss_vs_hit_zero_ssa_lifts" {
+    if !test_host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_promo_jnc1_")?
+        let cache_dir = std.path.join(tmp.path(), "ncache")
+        let src = """
+        (ns promo.cache.demo)
+        (defn sum-sq [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i i)))
+              acc)))
+        """
+
+        // VM A: cold JNC1 cache miss -> compiles, persists .jnc1, executes natively.
+        let (vm_a, rt_a) = test_boot_vm()
+        let first_a = vm_a.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm_a, mut rt_a, src)
+        let pid_a = test_find_proto(vm_a, "promo.cache.demo", "sum-sq")
+        let epc_a = vm_a.protos[pid_a.to_u64()].arities[0].entry_pc
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(first_a)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let promo_a = PromotionManager.new(first_a, 40u64, opts_a)
+        let opt_a = jolt.opt.runtime.OptEngine.disabled()
+        defer opt_a.destroy()
+        let jit_a = test_make_sparkplug()
+        defer jit_a.destroy()
+
+        let ra1 = test_run_lazy_var(mut promo_a, mut opt_a, mut jit_a, mut vm_a, mut rt_a, "promo.cache.demo", "sum-sq", [jolt.vm.value.JVal.fixnum(100i64)], true)
+        let ra2 = test_run_lazy_var(mut promo_a, mut opt_a, mut jit_a, mut vm_a, mut rt_a, "promo.cache.demo", "sum-sq", [jolt.vm.value.JVal.fixnum(100i64)], true)
+        assert ra1.as_fixnum() == 328_350i64
+        assert ra2.as_fixnum() == 328_350i64
+        assert opt_a.stats.opt_ssa_lifts >= 1u64
+        assert opt_a.stats.ncache_writes >= 1u64
+        assert promo_a.stats.promote_compiled >= 1u64
+        assert entry_state_of(promo_a, RegionKey { proto_id: pid_a, entry_pc: epc_a, kind: .Function }) is .Ready { gen: 1u64, .. }
+
+        // VM B (shifted proto IDs): warm JNC1 cache hit -> 0 SSA lifts, Ready gen == 1!
+        let (vm_b, rt_b) = test_boot_vm()
+        let first_b = vm_b.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm_b, mut rt_b, "(ns promo.pad) (defn pad-a [x] (+ x 1)) (defn pad-b [x] (* x 2))")
+        let _ = test_eval_clj(mut vm_b, mut rt_b, src)
+        let pid_b = test_find_proto(vm_b, "promo.cache.demo", "sum-sq")
+        assert pid_b > pid_a
+        let epc_b = vm_b.protos[pid_b.to_u64()].arities[0].entry_pc
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(first_b)
+        opts_b.native_cache_dir = .Some(cache_dir)
+        let promo_b = PromotionManager.new(first_b, 40u64, opts_b)
+        let opt_b = jolt.opt.runtime.OptEngine.disabled()
+        defer opt_b.destroy()
+        let jit_b = test_make_sparkplug()
+        defer jit_b.destroy()
+
+        let rb1 = test_run_lazy_var(mut promo_b, mut opt_b, mut jit_b, mut vm_b, mut rt_b, "promo.cache.demo", "sum-sq", [jolt.vm.value.JVal.fixnum(100i64)], true)
+        let rb2 = test_run_lazy_var(mut promo_b, mut opt_b, mut jit_b, mut vm_b, mut rt_b, "promo.cache.demo", "sum-sq", [jolt.vm.value.JVal.fixnum(100i64)], true)
+        assert rb1.as_fixnum() == 328_350i64
+        assert rb2.as_fixnum() == 328_350i64
+        assert opt_b.enabled && opt_b.lazy_inited
+        assert opt_b.stats.ncache_hits >= 1u64
+        assert promo_b.stats.promote_cache_hits >= 1u64
+        assert opt_b.stats.opt_ssa_lifts == 0u64
+        assert opt_b.stats.entries >= 1u64
+        assert entry_state_of(promo_b, RegionKey { proto_id: pid_b, entry_pc: epc_b, kind: .Function }) is .Ready { gen: 1u64, .. }
+
+        tmp.close()?
+    } } }
+}
+
+test "opt_promotion_concurrent_multi_fiber_first_use" {
+    if !test_host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let (vm, rt) = test_boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm, mut rt, """
+        (defn conc-hot [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i 2) 1))
+              acc)))
+        """)
+        let pid = test_find_proto(vm, "user", "conc-hot")
+        let epc = vm.protos[pid.to_u64()].arities[0].entry_pc
+        let fn_key = RegionKey { proto_id: pid, entry_pc: epc, kind: .Function }
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = PromotionManager.new(first_user, 32u64, jolt.opt.runtime.OptCompileOpts.default_opts(first_user))
+        let jit = test_make_sparkplug()
+        defer jit.destroy()
+
+        // Fiber A claims single-flight Resolving ownership first (simulating an in-flight resolve).
+        let saved = jolt.vm.heap.root_mark(vm.heap)
+        let n120 = jolt.vm.value.JVal.fixnum(120i64)
+        let (slot_a, fid_a, ha) = test_spawn_var_fiber(mut vm, "user", "conc-hot", [n120])
+        jolt.vm.heap.push_root(mut vm.heap, ha)
+        let start_ep = EpochStamp.from_vm(vm)
+        assert begin_resolve(mut promo, fn_key, fid_a, start_ep) is .Acquired { gen: 1u64 }
+        assert entry_state_of(promo, fn_key) == .Resolving { owner_fiber: fid_a, gen: 1u64, epochs: start_ep }
+
+        // Fiber B runs the SAME hot function concurrently while Fiber A holds Resolving:
+        // Fiber B MUST NOT start a duplicate compile or observe partial code, and MUST finish safely on Sparkplug!
+        vm.protos[pid.to_u64()].call_count = 40u64
+        let sp_steps_before = jit.stats.native_steps
+        let r_b1 = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "conc-hot", [n120], false)
+        assert r_b1.as_fixnum() == 14_400i64
+        assert promo.stats.promote_concurrent_skips >= 1u64
+        assert promo.stats.promote_compiled == 0u64
+        assert opt.units.is_empty()
+        assert opt.stats.entries == 0u64
+        assert jit.stats.native_steps > sp_steps_before
+        assert entry_state_of(promo, fn_key) == .Resolving { owner_fiber: fid_a, gen: 1u64, epochs: start_ep }
+
+        // Now Fiber A completes compilation and publishes gen == 1 ONCE.
+        let req = jolt.opt.runtime.RegionRequest {
+            proto_id: pid
+            entry_pc: epc
+            arity_idx: 0u16
+            param_count: 1u16
+            kind: .Function
+        }
+        let comp = jolt.opt.runtime.compile_region(mut opt, vm, req, true)
+        let pub_uidx: u32 = match comp {
+            .Compiled { uidx, .. } => uidx
+            _ => {
+                assert false
+                0u32
+            }
+        }
+        assert commit_ready(mut promo, fn_key, fid_a, 1u64, pub_uidx, epc, .Function, EpochStamp.from_vm(vm), 50_000u64) is .Published { gen: 1u64 }
+        vm.opt_sync_entries.push((jolt.opt.runtime.entry_key(pid, epc), pub_uidx, jolt.opt.runtime.OPT_ENTRY_KIND_FN))
+
+        // Now run Fiber A AND a fresh Fiber C concurrently inside ONE scheduler call:
+        // both MUST enter the single published Tier 2 entry without recompiling!
+        let (slot_c, _fid_c, hc) = test_spawn_var_fiber(mut vm, "user", "conc-hot", [n120])
+        jolt.vm.heap.push_root(mut vm.heap, hc)
+        jolt.vm.fiber.enqueue_ready(mut vm, slot_a)
+        jolt.vm.fiber.enqueue_ready(mut vm, slot_c)
+        jit.tier2_promote_enabled = true
+        jit.tier2_threshold = promo.threshold
+        jit.tier2_first_user_proto_id = promo.first_user_proto_id
+        // Pass empty pre-publication snapshots to prove `vm.opt_sync_entries` drains
+        // the newly published entry directly into the scheduler.
+        let empty_owned: Vec<u8> = []
+        let empty_keys: Vec<u64> = []
+        let empty_units: Vec<u32> = []
+        let empty_kinds: Vec<u8> = []
+        jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+            mut jit, mut vm, empty_owned.view_of(), empty_keys.view_of(), empty_units.view_of(), empty_kinds.view_of(), false
+        ) { mut vm2, ev, hid, hargs, ri =>
+            if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+                let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, ri.val.word, ri.step)
+                let packed = match out {
+                    .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                    .Preempt { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                    .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                    .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                    .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+                }
+                .Return(packed)
+            } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_PROMOTE {
+                let pres = handle_promote_request(mut promo, mut opt, mut vm2, hid, ri.cont_kind, ri.step, ri.meta0)
+                .Return(jolt.vm.value.JVal { word: pres })
+            } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_SYNC {
+                sync_epoch_invalidations(mut promo, mut opt, mut vm2)
+                .Return(jolt.vm.value.JVal.nil())
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+                jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+                jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+            } else {
+                .Return(jolt.vm.value.JVal.nil())
+            }
+        }
+        assert vm.fibers[slot_a.to_u64()].state is .Done
+        assert vm.fibers[slot_c.to_u64()].state is .Done
+        assert vm.fibers[slot_a.to_u64()].result.as_fixnum() == 14_400i64
+        assert vm.fibers[slot_c.to_u64()].result.as_fixnum() == 14_400i64
+        assert vm.opt_sync_entries.is_empty()
+        assert promo.stats.promote_compiled == 1u64
+        assert published_gen_of(promo, fn_key) == 1u64
+        assert opt.stats.entries >= 2u64
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    } } }
+}
+
+test "opt_promotion_reentrant_resolution_no_deadlock_or_double_publish" {
+    if !test_host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let (vm, rt) = test_boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm, mut rt, """
+        (defn reen-hot [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc i 2))
+              acc)))
+        """)
+        let pid = test_find_proto(vm, "user", "reen-hot")
+        let epc = vm.protos[pid.to_u64()].arities[0].entry_pc
+        let fn_key = RegionKey { proto_id: pid, entry_pc: epc, kind: .Function }
+
+        let saved = jolt.vm.heap.root_mark(vm.heap)
+        let (slot_a, fid_a, ha) = test_spawn_var_fiber(mut vm, "user", "reen-hot", [jolt.vm.value.JVal.fixnum(10i64)])
+        jolt.vm.heap.push_root(mut vm.heap, ha)
+        vm.cur_fiber_slot = slot_a
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = PromotionManager.new(first_user, 32u64, jolt.opt.runtime.OptCompileOpts.default_opts(first_user))
+
+        // While Fiber A is resolving `reen-hot`, trigger a reentrant promotion on the SAME fiber `fid_a`.
+        let reentrant_seen = false
+        let reentrant_res: u64 = 0u64
+        let outer_res = handle_promote_request_with(mut promo, mut opt, mut vm, pid, epc, 1u32, PROMOTE_FLAG_CALL) { mut mgr2, mut opt2, mut vm2, req2, ep2 =>
+            // Inside resolution, state MUST be Resolving owned by fid_a.
+            assert entry_state_of(mgr2, fn_key) == .Resolving { owner_fiber: fid_a, gen: 1u64, epochs: ep2 }
+            // Re-enter promotion on the exact same fiber!
+            reentrant_res = handle_promote_request(mut mgr2, mut opt2, mut vm2, pid, epc, 1u32, PROMOTE_FLAG_CALL)
+            reentrant_seen = true
+            // Must still be Resolving (never stuck, deadlocked, or prematurely Ready) and fallback works!
+            assert entry_state_of(mgr2, fn_key) == .Resolving { owner_fiber: fid_a, gen: 1u64, epochs: ep2 }
+            let fb_val = jolt.rt.core_natives.eval_var_call(mut vm2, mut rt, "user", "reen-hot", [jolt.vm.value.JVal.fixnum(10i64)]).ok() ?? jolt.vm.value.JVal.nil()
+            assert fb_val.as_fixnum() == 65i64
+            // Restore Fiber A slot as current fiber before finishing outer compile.
+            vm2.cur_fiber_slot = slot_a
+            jolt.opt.runtime.compile_region(mut opt2, vm2, req2, true)
+        }
+
+        assert reentrant_seen
+        assert (reentrant_res & PROMOTE_RESULT_DEFERRED_RESOLVING) != 0u64
+        assert (reentrant_res & (PROMOTE_RESULT_SETTLED_REJECTED | PROMOTE_RESULT_SETTLED_PROTO_REJECTED | PROMOTE_RESULT_PROMOTED)) == 0u64
+        assert (outer_res & PROMOTE_RESULT_PROMOTED) != 0u64
+        assert promo.stats.promote_reentrant_skips >= 1u64
+        assert promo.stats.promote_compiled == 1u64
+        assert published_gen_of(promo, fn_key) == 1u64
+        assert entry_state_of(promo, fn_key) is .Ready { gen: 1u64, .. }
+        assert vm.opt_sync_entries.len() == 1u64
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    } } }
+}
+
+test "opt_promotion_invalidation_mid_promotion_rollback_and_re_resolve" {
+    if !test_host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let (vm, rt) = test_boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm, mut rt, """
+        (def mid-k 10)
+        (defn mid-fn [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc i mid-k))
+              acc)))
+        (defn mid-fn2 [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i 2) mid-k))
+              acc)))
+        """)
+        let pid = test_find_proto(vm, "user", "mid-fn")
+        let epc = vm.protos[pid.to_u64()].arities[0].entry_pc
+        let fn_key = RegionKey { proto_id: pid, entry_pc: epc, kind: .Function }
+        let pid2 = test_find_proto(vm, "user", "mid-fn2")
+        let epc2 = vm.protos[pid2.to_u64()].arities[0].entry_pc
+        let fn2_key = RegionKey { proto_id: pid2, entry_pc: epc2, kind: .Function }
+        let .Some(vid_k) = jolt.vm.var_ns.find_var(vm.env, "user", "mid-k") else { assert false; return }
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = PromotionManager.new(first_user, 32u64, jolt.opt.runtime.OptCompileOpts.default_opts(first_user))
+        let jit = test_make_sparkplug()
+        defer jit.destroy()
+
+        // Part A: Mutate `mid-k` BEFORE compile_region_checked publishes -> EpochDrift aborts
+        // BEFORE CodePool emission (zero units AND zero CodePool bytes leaked!).
+        let res_pre = handle_promote_request_with(mut promo, mut opt, mut vm, pid, epc, 1u32, PROMOTE_FLAG_CALL) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
+            jolt.vm.var_ns.set_var_root(mut vm2.env, vid_k, jolt.vm.value.JVal.fixnum(25i64))
+            jolt.opt.runtime.compile_region(mut opt2, vm2, req2, true)
+        }
+        assert (res_pre & PROMOTE_RESULT_STALE_ABORT) != 0u64
+        assert (res_pre & (PROMOTE_RESULT_PROMOTED | PROMOTE_RESULT_SETTLED_REJECTED | PROMOTE_RESULT_SETTLED_PROTO_REJECTED)) == 0u64
+        assert opt.pool is .None
+        assert opt.units.is_empty()
+        assert opt.entry_map.is_empty()
+        assert vm.opt_sync_entries.is_empty()
+        assert entry_state_of(promo, fn_key) is .Cold
+        assert gen_of(promo, fn_key) == 1u64
+        assert published_gen_of(promo, fn_key) == 0u64
+        assert promo.stats.promote_stale_rollbacks == 1u64
+
+        // Part B: Mutate `mid-k` AFTER compile_region compiled (simulating race right before
+        // PromotionManager commit) -> commit_ready rolls back OptEngine units, entry_map, AND CodePool cleanly!
+        let res_post = handle_promote_request_with(mut promo, mut opt, mut vm, pid, epc, 1u32, PROMOTE_FLAG_CALL) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
+            let out = jolt.opt.runtime.compile_region(mut opt2, vm2, req2, true)
+            jolt.vm.var_ns.set_var_root(mut vm2.env, vid_k, jolt.vm.value.JVal.fixnum(40i64))
+            out
+        }
+        assert (res_post & PROMOTE_RESULT_STALE_ABORT) != 0u64
+        assert (res_post & PROMOTE_RESULT_PROMOTED) == 0u64
+        assert opt.units.is_empty()
+        assert opt.entry_map.is_empty()
+        assert opt.const_pool_len == 0u64
+        assert opt.stats.compiled_regions == 0u64
+        let post_stats = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert post_stats.reserved_bytes == 0u64
+        assert post_stats.committed_bytes == 0u64
+        assert post_stats.emitted_bytes == 0u64
+        assert post_stats.chunk_count == 0u64
+        assert vm.opt_sync_entries.is_empty()
+        assert entry_state_of(promo, fn_key) is .Cold
+        assert gen_of(promo, fn_key) == 2u64
+        assert published_gen_of(promo, fn_key) == 0u64
+        assert promo.stats.promote_stale_rollbacks == 2u64
+
+        // Part C: Protocol epoch drift BEFORE CodePool emission -> EpochDrift, 0 emitted bytes!
+        let emitted_before_proto: u64 = match opt.pool {
+            .Some(p) => p.stats().emitted_bytes
+            .None => 0u64
+        }
+        let res_proto_drift = handle_promote_request_with(mut promo, mut opt, mut vm, pid, epc, 1u32, PROMOTE_FLAG_CALL) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
+            vm2.env.protocol_epoch += 1u64
+            jolt.opt.runtime.compile_region(mut opt2, vm2, req2, true)
+        }
+        assert (res_proto_drift & PROMOTE_RESULT_STALE_ABORT) != 0u64
+        assert opt.units.is_empty()
+        assert entry_state_of(promo, fn_key) is .Cold
+        assert gen_of(promo, fn_key) == 3u64
+        let emitted_after_proto: u64 = match opt.pool {
+            .Some(p) => p.stats().emitted_bytes
+            .None => 0u64
+        }
+        assert emitted_after_proto == emitted_before_proto
+
+        // Part D: Subsequent promotion resolves cleanly at gen == 4 against mid-k == 40!
+        let res_ok = handle_promote_request(mut promo, mut opt, mut vm, pid, epc, 1u32, PROMOTE_FLAG_CALL)
+        assert (res_ok & PROMOTE_RESULT_PROMOTED) != 0u64
+        assert entry_state_of(promo, fn_key) is .Ready { gen: 4u64, .. }
+        assert published_gen_of(promo, fn_key) == 4u64
+        assert opt.units.len() >= 1u64
+        vm.opt_sync_entries.clear()
+
+        // Execute via Tier 2 and verify exact updated value: sum(0..9) + 10*40 = 45 + 400 = 445!
+        let got = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "mid-fn", [jolt.vm.value.JVal.fixnum(10i64)], false)
+        assert got.as_fixnum() == 445i64
+        assert opt.stats.entries >= 1u64
+
+        // Part E: With a live published unit already in `opt.pool` (`emitted_bytes > 0`, `chunk_count > 0`),
+        // post-compile epoch drift on a second function MUST restore `CodePool.stats()` identically!
+        let live_pool_before = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert live_pool_before.emitted_bytes > 0u64
+        assert live_pool_before.chunk_count > 0u64
+        let units_before_e = opt.units.len()
+        let res_live_drift = handle_promote_request_with(mut promo, mut opt, mut vm, pid2, epc2, 1u32, PROMOTE_FLAG_CALL) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
+            let out = jolt.opt.runtime.compile_region(mut opt2, vm2, req2, true)
+            jolt.vm.var_ns.set_var_root(mut vm2.env, vid_k, jolt.vm.value.JVal.fixnum(55i64))
+            out
+        }
+        assert (res_live_drift & PROMOTE_RESULT_STALE_ABORT) != 0u64
+        assert (res_live_drift & PROMOTE_RESULT_PROMOTED) == 0u64
+        assert opt.units.len() == units_before_e
+        assert entry_state_of(promo, fn2_key) is .Cold
+        let live_pool_after = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert live_pool_after.reserved_bytes == live_pool_before.reserved_bytes
+        assert live_pool_after.committed_bytes == live_pool_before.committed_bytes
+        assert live_pool_after.emitted_bytes == live_pool_before.emitted_bytes
+        assert live_pool_after.chunk_count == live_pool_before.chunk_count
+
+        // Part F: Post-JNC1-restore epoch drift MUST also restore `CodePool.stats()` identically!
+        let tmp = std.r#test.TempDir.with_prefix("jolt_promo_jnc1_drift_")?
+        let cache_dir = std.path.join(tmp.path(), "ncache")
+        let seed_opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        seed_opts.native_cache_dir = .Some(cache_dir.clone())
+        let seed_opt = jolt.opt.runtime.OptEngine.disabled()
+        defer seed_opt.destroy()
+        let seed_promo = PromotionManager.new(first_user, 32u64, seed_opts)
+        let seed_res = handle_promote_request_cached(mut seed_promo, mut seed_opt, mut vm, pid2, epc2, 1u32, PROMOTE_FLAG_CALL)
+        assert (seed_res & PROMOTE_RESULT_PROMOTED) != 0u64
+        assert seed_opt.stats.ncache_writes >= 1u64
+        vm.opt_sync_entries.clear()
+
+        promo.opts.native_cache_dir = .Some(cache_dir)
+        let jnc1_pool_before = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert jnc1_pool_before.emitted_bytes > 0u64
+        assert jnc1_pool_before.chunk_count > 0u64
+        let units_before_f = opt.units.len()
+        let hits_before_f = opt.stats.ncache_hits
+        let lifts_before_f = opt.stats.opt_ssa_lifts
+        let jnc1_hit_restored = false
+        let res_jnc1_drift = handle_promote_request_with(mut promo, mut opt, mut vm, pid2, epc2, 1u32, PROMOTE_FLAG_CALL) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
+            let out = jolt.opt.runtime.compile_region_cached(mut opt2, mut vm2, req2, true)
+            jnc1_hit_restored = opt2.stats.ncache_hits > hits_before_f && opt2.stats.opt_ssa_lifts == lifts_before_f
+            jolt.vm.var_ns.set_var_root(mut vm2.env, vid_k, jolt.vm.value.JVal.fixnum(70i64))
+            out
+        }
+        assert jnc1_hit_restored
+        assert (res_jnc1_drift & PROMOTE_RESULT_STALE_ABORT) != 0u64
+        assert (res_jnc1_drift & PROMOTE_RESULT_PROMOTED) == 0u64
+        assert opt.units.len() == units_before_f
+        assert opt.stats.ncache_hits == hits_before_f
+        assert entry_state_of(promo, fn2_key) is .Cold
+        let jnc1_pool_after = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert jnc1_pool_after.reserved_bytes == jnc1_pool_before.reserved_bytes
+        assert jnc1_pool_after.committed_bytes == jnc1_pool_before.committed_bytes
+        assert jnc1_pool_after.emitted_bytes == jnc1_pool_before.emitted_bytes
+        assert jnc1_pool_after.chunk_count == jnc1_pool_before.chunk_count
+
+        tmp.close()?
+    } } }
+}
+
+test "opt_promotion_failed_load_and_corrupt_cache_no_leak" {
+    if !test_host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_promo_fail_")?
+        let cache_dir = std.path.join(tmp.path(), "corrupt_nc")
+
+        let (vm, rt) = test_boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm, mut rt, """
+        (defn fail-ineligible [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (apply + [i 1])))
+              acc)))
+        (defn fail-budget-fn [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i 5)))
+              acc)))
+        """)
+        let pid_inel = test_find_proto(vm, "user", "fail-ineligible")
+        let epc_inel = vm.protos[pid_inel.to_u64()].arities[0].entry_pc
+        let pid_bud = test_find_proto(vm, "user", "fail-budget-fn")
+        let epc_bud = vm.protos[pid_bud.to_u64()].arities[0].entry_pc
+
+        // 1. Seed a real .jnc1 for `fail-budget-fn`, then corrupt it on disk -> verify corrupt cache
+        //    is rejected (0 hits, >=1 miss), never exposes partial code, and falls back safely!
+        let seed_opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        seed_opts.native_cache_dir = .Some(cache_dir.clone())
+        let seed_opt = jolt.opt.runtime.OptEngine.disabled()
+        defer seed_opt.destroy()
+        let seed_promo = PromotionManager.new(first_user, 20u64, seed_opts)
+        let pr_seed = handle_promote_request_cached(mut seed_promo, mut seed_opt, mut vm, pid_bud, epc_bud, 1u32, PROMOTE_FLAG_CALL)
+        assert (pr_seed & PROMOTE_RESULT_PROMOTED) != 0u64
+        vm.opt_sync_entries.clear()
+        let entries = (try std.sys.Fs.list(cache_dir)).unwrap_or([])
+        let corrupted_count: u64 = 0u64
+        for ent in entries {
+            if ent.name.ends_with(".jnc1") {
+                let cpath = std.path.join(cache_dir, ent.name)
+                let bad_bytes: Vec<u8> = [0x4Au8, 0x4Eu8, 0x43u8, 0x31u8, 0xFFu8, 0x00u8, 0xDEu8, 0xADu8]
+                assert (try std.sys.Fs.write(cpath, bad_bytes)).is_ok()
+                corrupted_count += 1u64
+            }
+        }
+        assert corrupted_count >= 1u64
+
+        // 2. Rejected compile (ineligible OP_APPLY) -> transitions to Failed, zero OptEngine materialization,
+        // Sparkplug fallback runs cleanly, retryable on epoch change.
+        let opts_rej = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        opts_rej.profitability_gate = true
+        opts_rej.native_cache_dir = .Some(cache_dir.clone())
+        let promo_rej = PromotionManager.new(first_user, 20u64, opts_rej)
+        let opt_rej = jolt.opt.runtime.OptEngine.disabled()
+        defer opt_rej.destroy()
+        let jit = test_make_sparkplug()
+        defer jit.destroy()
+
+        let inel_key = RegionKey { proto_id: pid_inel, entry_pc: epc_inel, kind: .Function }
+        let r_inel = test_run_lazy_var(mut promo_rej, mut opt_rej, mut jit, mut vm, mut rt, "user", "fail-ineligible", [jolt.vm.value.JVal.fixnum(50i64)], true)
+        assert r_inel.as_fixnum() == 1275i64
+        assert opt_rej.pool is .None
+        assert opt_rej.units.is_empty()
+        assert entry_state_of(promo_rej, inel_key) is .Failed { .. }
+        assert state_of(promo_rej, inel_key) is .Rejected { .. }
+
+        // 3. Forced CodePool budget exhaustion -> PublishFailed with ZERO leaked units, const_pool, gc_roots, or CodePool bytes!
+        let opts_bud = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        opts_bud.native_cache_dir = .Some(cache_dir)
+        let .Ok(opt_bud) = jolt.opt.runtime.OptEngine.new(opts_bud) else {
+            assert false
+            let _ = try tmp.close()
+            return
+        }
+        defer opt_bud.destroy()
+        if std.mem.replace(mut opt_bud.pool, .None) is .Some(p) {
+            p.budget_bytes = 16u64
+            opt_bud.pool = .Some(move p)
+        }
+        let snap_before = jolt.opt.runtime.snapshot_opt_publish(opt_bud)
+        let emitted_before: u64 = match opt_bud.pool {
+            .Some(p) => p.stats().emitted_bytes
+            .None => 0u64
+        }
+        let committed_before: u64 = match opt_bud.pool {
+            .Some(p) => p.stats().committed_bytes
+            .None => 0u64
+        }
+        let promo_bud = PromotionManager.new(first_user, 20u64, opts_bud)
+        let bud_key = RegionKey { proto_id: pid_bud, entry_pc: epc_bud, kind: .Function }
+        let pr_bud = handle_promote_request_cached(mut promo_bud, mut opt_bud, mut vm, pid_bud, epc_bud, 1u32, PROMOTE_FLAG_CALL)
+        let snap_after = jolt.opt.runtime.snapshot_opt_publish(opt_bud)
+        assert (pr_bud & PROMOTE_RESULT_PROMOTED) == 0u64
+        assert opt_bud.stats.ncache_hits == 0u64
+        assert opt_bud.stats.ncache_misses >= 1u64
+        assert entry_state_of(promo_bud, bud_key) is .Failed { reason: .Rejected(.PublishFailed), .. }
+        assert opt_bud.units.is_empty()
+        assert opt_bud.entry_map.is_empty()
+        assert opt_bud.const_pool_len == 0u64
+        assert opt_bud.gc_roots.is_empty()
+        assert opt_bud.next_unit_id == snap_before.next_unit_id
+        assert snap_after.next_call_slot == snap_before.next_call_slot
+        assert snap_after.sig_call_slot_len == snap_before.sig_call_slot_len
+        assert opt_bud.proto_call_slot.is_empty()
+        assert snap_after.pool_cp == snap_before.pool_cp
+        assert opt_bud.stats.compiled_regions == 0u64
+        assert opt_bud.stats.code_bytes == 0u64
+        let emitted_after: u64 = match opt_bud.pool {
+            .Some(p) => p.stats().emitted_bytes
+            .None => 0u64
+        }
+        let committed_after: u64 = match opt_bud.pool {
+            .Some(p) => p.stats().committed_bytes
+            .None => 0u64
+        }
+        assert emitted_after == emitted_before
+        assert committed_after == committed_before
+
+        // Even after PublishFailed, Sparkplug fallback still computes the exact result!
+        let r_fb = test_run_lazy_var(mut promo_bud, mut opt_bud, mut jit, mut vm, mut rt, "user", "fail-budget-fn", [jolt.vm.value.JVal.fixnum(40i64)], true)
+        assert r_fb.as_fixnum() == 3900i64
+
+        // 4. Populated-engine proto_cache_epoch invalidation followed by PublishFailed (R2 S2):
+        //    Reservations made AFTER invalidation (e.g. unit_id 0 < previous next_unit_id >= 2)
+        //    MUST be rolled back against a post-invalidation snapshot, leaving counters at 0
+        //    and CodePool stats untouched.
+        let _ = test_eval_clj(mut vm, mut rt, """
+        (defn pop-fn-a [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i 3)))
+              acc)))
+        (defn pop-fn-b [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i 7)))
+              acc)))
+        """)
+        let pid_pop_a = test_find_proto(vm, "user", "pop-fn-a")
+        let epc_pop_a = vm.protos[pid_pop_a.to_u64()].arities[0].entry_pc
+        let pid_pop_b = test_find_proto(vm, "user", "pop-fn-b")
+        let epc_pop_b = vm.protos[pid_pop_b.to_u64()].arities[0].entry_pc
+
+        let opts_pop = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt_pop) = jolt.opt.runtime.OptEngine.new(opts_pop) else {
+            assert false
+            let _ = try tmp.close()
+            return
+        }
+        defer opt_pop.destroy()
+        let promo_pop = PromotionManager.new(first_user, 20u64, opts_pop)
+        let pr_pop_a = handle_promote_request(mut promo_pop, mut opt_pop, mut vm, pid_pop_a, epc_pop_a, 1u32, PROMOTE_FLAG_CALL)
+        let pr_pop_b = handle_promote_request(mut promo_pop, mut opt_pop, mut vm, pid_pop_b, epc_pop_b, 1u32, PROMOTE_FLAG_CALL)
+        assert (pr_pop_a & PROMOTE_RESULT_PROMOTED) != 0u64
+        assert (pr_pop_b & PROMOTE_RESULT_PROMOTED) != 0u64
+        let snap_pop_pre = jolt.opt.runtime.snapshot_opt_publish(opt_pop)
+        assert snap_pop_pre.next_unit_id >= 2u32
+        assert snap_pop_pre.next_call_slot >= 2u32
+        assert snap_pop_pre.sig_call_slot_len >= 2u64
+        vm.opt_sync_entries.clear()
+
+        // Advance proto_cache_epoch WITHOUT clearing opt_pop first, then cap CodePool budget
+        // and retire the active chunk so the next emit must allocate a new chunk and hit PublishFailed.
+        vm.proto_cache_epoch += 1u64
+        let pop_stats_before = match opt_pop.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        if std.mem.replace(mut opt_pop.pool, .None) is .Some(p) {
+            p.budget_bytes = p.stats().reserved_bytes
+            if !p.chunks.is_empty() {
+                let last_ci = p.chunks.len() - 1u64
+                p.chunks[last_ci].retired_epoch = 1u64
+            }
+            opt_pop.pool = .Some(move p)
+        }
+        let pr_pop_fail = handle_promote_request(mut promo_pop, mut opt_pop, mut vm, pid_bud, epc_bud, 1u32, PROMOTE_FLAG_CALL)
+        let snap_pop_after = jolt.opt.runtime.snapshot_opt_publish(opt_pop)
+        let pop_stats_after = match opt_pop.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert (pr_pop_fail & PROMOTE_RESULT_PROMOTED) == 0u64
+        assert entry_state_of(promo_pop, bud_key) is .Failed { reason: .Rejected(.PublishFailed), .. }
+        assert opt_pop.next_unit_id == 0u32
+        assert snap_pop_after.next_call_slot == 0u32
+        assert snap_pop_after.sig_call_slot_len == 0u64
+        assert opt_pop.proto_call_slot.is_empty()
+        assert pop_stats_after == pop_stats_before
+
+        tmp.close()?
+    } } }
+}
+
+test "opt_promotion_preserves_ns_init_order_and_var_identity" {
+    if !test_host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_promo_nsid_")?
+        let cache_dir = std.path.join(tmp.path(), "ncache")
+
+        let ns_src = """
+        (ns promo.init.log)
+        (def init-order (atom []))
+        (swap! init-order conj :a)
+
+        (ns promo.init.mid)
+        (swap! promo.init.log/init-order conj :b)
+        (def factor 3)
+
+        (ns promo.init.top)
+        (swap! promo.init.log/init-order conj :c)
+        (defn hot-fn [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i promo.init.mid/factor)))
+              acc)))
+        (defn fail-fn [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (apply + [i 1])))
+              acc)))
+        (def v-hot-before #'hot-fn)
+        (def f-hot-before hot-fn)
+        (def v-fail-before #'fail-fn)
+        (def f-fail-before fail-fn)
+        """
+
+        // VM A: cold -> compile miss -> invalidation -> re-promote -> failed promotion.
+        let (vm_a, rt_a) = test_boot_vm()
+        let first_a = vm_a.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm_a, mut rt_a, ns_src)
+
+        // Verify deterministic ns init order [:a :b :c].
+        let order_ok = test_eval_clj(mut vm_a, mut rt_a, "(= @promo.init.log/init-order [:a :b :c])")
+        assert jolt.vm.value.is_truthy(order_ok)
+
+        let .Some(vid_hot) = jolt.vm.var_ns.find_var(vm_a.env, "promo.init.top", "hot-fn") else { assert false; let _ = try tmp.close(); return }
+        let .Some(vid_fail) = jolt.vm.var_ns.find_var(vm_a.env, "promo.init.top", "fail-fn") else { assert false; let _ = try tmp.close(); return }
+        let .Some(vid_factor) = jolt.vm.var_ns.find_var(vm_a.env, "promo.init.mid", "factor") else { assert false; let _ = try tmp.close(); return }
+        let hot_root_before = vm_a.env.vars[vid_hot.to_u64()].root.word
+        let fail_root_before = vm_a.env.vars[vid_fail.to_u64()].root.word
+
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(first_a)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let promo_a = PromotionManager.new(first_a, 32u64, opts_a)
+        let opt_a = jolt.opt.runtime.OptEngine.disabled()
+        defer opt_a.destroy()
+        let jit_a = test_make_sparkplug()
+        defer jit_a.destroy()
+
+        // Cold call + hot compile miss promotion + failed promotion (writes JNC1 with factor=3).
+        let r1 = test_run_lazy_var(mut promo_a, mut opt_a, mut jit_a, mut vm_a, mut rt_a, "promo.init.top", "hot-fn", [jolt.vm.value.JVal.fixnum(10i64)], true)
+        assert r1.as_fixnum() == 135i64
+        let r2 = test_run_lazy_var(mut promo_a, mut opt_a, mut jit_a, mut vm_a, mut rt_a, "promo.init.top", "hot-fn", [jolt.vm.value.JVal.fixnum(80i64)], true)
+        assert r2.as_fixnum() == 9480i64
+        let rf = test_run_lazy_var(mut promo_a, mut opt_a, mut jit_a, mut vm_a, mut rt_a, "promo.init.top", "fail-fn", [jolt.vm.value.JVal.fixnum(60i64)], true)
+        assert rf.as_fixnum() == 1830i64
+
+        // VM B: warm JNC1 cache hit (factor=3) -> verify Var identity & ns init order preserved on cache restore!
+        let (vm_b, rt_b) = test_boot_vm()
+        let first_b = vm_b.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm_b, mut rt_b, ns_src)
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(first_b)
+        opts_b.native_cache_dir = .Some(cache_dir)
+        let promo_b = PromotionManager.new(first_b, 32u64, opts_b)
+        let opt_b = jolt.opt.runtime.OptEngine.disabled()
+        defer opt_b.destroy()
+        let jit_b = test_make_sparkplug()
+        defer jit_b.destroy()
+
+        let rb = test_run_lazy_var(mut promo_b, mut opt_b, mut jit_b, mut vm_b, mut rt_b, "promo.init.top", "hot-fn", [jolt.vm.value.JVal.fixnum(80i64)], true)
+        assert rb.as_fixnum() == 9480i64
+        assert opt_b.stats.ncache_hits >= 1u64
+        assert opt_b.stats.opt_ssa_lifts == 0u64
+        let id_check_b = test_eval_clj(mut vm_b, mut rt_b, """
+        (and
+          (= @promo.init.log/init-order [:a :b :c])
+          (identical? promo.init.top/v-hot-before #'promo.init.top/hot-fn)
+          (identical? promo.init.top/f-hot-before promo.init.top/hot-fn))
+        """)
+        assert jolt.vm.value.is_truthy(id_check_b)
+
+        // Invalidate `promo.init.mid/factor` -> re-promote hot-fn in VM A and verify Var identity still intact!
+        jolt.vm.var_ns.set_var_root(mut vm_a.env, vid_factor, jolt.vm.value.JVal.fixnum(5i64))
+        let r3 = test_run_lazy_var(mut promo_a, mut opt_a, mut jit_a, mut vm_a, mut rt_a, "promo.init.top", "hot-fn", [jolt.vm.value.JVal.fixnum(80i64)], true)
+        assert r3.as_fixnum() == 15_800i64
+
+        // Var identity (`identical?`) AND raw Var root words AND ns init order MUST remain strictly preserved!
+        assert vm_a.env.vars[vid_hot.to_u64()].root.word == hot_root_before
+        assert vm_a.env.vars[vid_fail.to_u64()].root.word == fail_root_before
+        let id_check_a = test_eval_clj(mut vm_a, mut rt_a, """
+        (and
+          (= @promo.init.log/init-order [:a :b :c])
+          (identical? promo.init.top/v-hot-before #'promo.init.top/hot-fn)
+          (identical? promo.init.top/f-hot-before promo.init.top/hot-fn)
+          (identical? promo.init.top/v-fail-before #'promo.init.top/fail-fn)
+          (identical? promo.init.top/f-fail-before promo.init.top/fail-fn))
+        """)
+        assert jolt.vm.value.is_truthy(id_check_a)
+
+        tmp.close()?
+    } } }
+}
+
+test "opt_promotion_sparkplug_fallback_and_loop_header_handoff" {
+    if !test_host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let (vm, rt) = test_boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = test_eval_clj(mut vm, mut rt, """
+        (def osr-bias 5)
+        (defn osr-loop-fn [n]
+          (let [box (atom 2)
+                s (loop [i 0 acc @box]
+                    (if (< i n)
+                      (recur (+ i 1) (+ acc (* i 2) osr-bias))
+                      acc))]
+            (+ s @box)))
+        """)
+        let pid = test_find_proto(vm, "user", "osr-loop-fn")
+        let .Some(vid_bias) = jolt.vm.var_ns.find_var(vm.env, "user", "osr-bias") else { assert false; return }
+        let proto = vm.protos[pid.to_u64()].clone()
+        let fn_epc = proto.arities[0u64].entry_pc
+        let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else { assert false; return }
+        let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+        assert !loops.is_empty()
+        let hdr_pc = loops[0u64].header_pc
+        let fn_key = RegionKey { proto_id: pid, entry_pc: fn_epc, kind: .Function }
+        let loop_key = RegionKey { proto_id: pid, entry_pc: hdr_pc, kind: .NaturalLoop }
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = PromotionManager.new(first_user, 40u64, jolt.opt.runtime.OptCompileOpts.default_opts(first_user))
+        let jit = test_make_sparkplug()
+        defer jit.destroy()
+
+        // 1. Cold below threshold -> Sparkplug/Tier 0 only, zero Opt entries or handoffs.
+        let r_cold = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "osr-loop-fn", [jolt.vm.value.JVal.fixnum(10i64)], false)
+        assert r_cold.as_fixnum() == 144i64
+        assert opt.stats.loop_entries == 0u64
+        assert jit.stats.sp_opt_header_handoffs == 0u64
+
+        // 2. While another fiber holds Resolving on the loop header -> Sparkplug fallback executes cleanly with ZERO handoffs!
+        let ep0 = EpochStamp.from_vm(vm)
+        assert begin_resolve(mut promo, fn_key, 999u64, ep0) is .Acquired { gen: 1u64 }
+        assert fail_resolve(mut promo, fn_key, 999u64, 1u64, .Rejected(.PrescreenFailed), ep0, 10u64)
+        assert begin_resolve(mut promo, loop_key, 999u64, ep0) is .Acquired { gen: 1u64 }
+        let sp_steps0 = jit.stats.native_steps
+        let r_res = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "osr-loop-fn", [jolt.vm.value.JVal.fixnum(200i64)], false)
+        assert r_res.as_fixnum() == 40_804i64
+        assert jit.stats.native_steps > sp_steps0
+        assert jit.stats.sp_opt_header_handoffs == 0u64
+        assert opt.stats.loop_entries == 0u64
+        assert promo.stats.promote_concurrent_skips >= 1u64
+
+        // Abort the simulated other-fiber resolve so normal promotion can proceed at gen == 2.
+        assert abort_stale_resolve(mut promo, loop_key, 999u64, 1u64)
+        assert entry_state_of(promo, loop_key) is .Cold
+
+        // 3. Ready state -> Sparkplug hands off at natural loop header into Opt Tier 2!
+        let r_ready1 = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "osr-loop-fn", [jolt.vm.value.JVal.fixnum(600i64)], false)
+        let r_ready2 = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "osr-loop-fn", [jolt.vm.value.JVal.fixnum(600i64)], false)
+        assert r_ready1.as_fixnum() == 362_404i64
+        assert r_ready2.as_fixnum() == 362_404i64
+        assert opt.owned_protos[pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+        assert opt.stats.loop_entries >= 1u64
+        assert jit.stats.sp_opt_header_handoffs >= 1u64
+        assert entry_state_of(promo, loop_key) is .Ready { gen: 2u64, .. }
+
+        // 4. Epoch invalidation (`osr-bias` 5 -> 11 with unchanged protos.len()) -> retires stale loop unit,
+        // re-promotes at monotonic gen >= 3, and hands off at loop header with UPDATED result!
+        let plen_before = vm.protos.len()
+        jolt.vm.var_ns.set_var_root(mut vm.env, vid_bias, jolt.vm.value.JVal.fixnum(11i64))
+        assert vm.protos.len() == plen_before
+        let handoffs_before_inv = jit.stats.sp_opt_header_handoffs
+        let loop_entries_before_inv = opt.stats.loop_entries
+
+        let r_inv1 = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "osr-loop-fn", [jolt.vm.value.JVal.fixnum(600i64)], false)
+        let r_inv2 = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "osr-loop-fn", [jolt.vm.value.JVal.fixnum(600i64)], false)
+        // sum_{i=0}^{599} (2*i + 11) + 4 = 599*600 + 6600 + 4 = 359400 + 6604 = 366004
+        assert r_inv1.as_fixnum() == 366_004i64
+        assert r_inv2.as_fixnum() == 366_004i64
+        assert jit.stats.sp_opt_header_handoffs > handoffs_before_inv
+        assert opt.stats.loop_entries > loop_entries_before_inv
+        assert gen_of(promo, loop_key) >= 3u64
+
+        // 5. Failed state on loop header -> retires entry and falls back cleanly to Sparkplug without re-entering Opt!
+        jolt.vm.var_ns.set_var_root(mut vm.env, vid_bias, jolt.vm.value.JVal.fixnum(13i64))
+        sync_epoch_invalidations(mut promo, mut opt, mut vm)
+        vm.opt_sync_entries.clear()
+        let ep_fail = EpochStamp.from_vm(vm)
+        if !(entry_state_of(promo, fn_key) is .Failed { epochs: e, .. } && e == ep_fail) {
+            invalidate_ready_entry(mut promo, pid, fn_epc)
+            if begin_resolve(mut promo, fn_key, 888u64, ep_fail) is .Acquired { gen: fg } {
+                assert fail_resolve(mut promo, fn_key, 888u64, fg, .Rejected(.PrescreenFailed), ep_fail, 10u64)
+            }
+        }
+        let .Acquired { gen: lg } = begin_resolve(mut promo, loop_key, 888u64, ep_fail) else {
+            assert false
+            return
+        }
+        assert fail_resolve(mut promo, loop_key, 888u64, lg, .CacheLoadFailed, ep_fail, 10u64)
+        assert entry_state_of(promo, loop_key) is .Failed { .. }
+        let le_before_fail = opt.stats.loop_entries
+        let sp_before_fail = jit.stats.native_steps
+        let r_fail_fb = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "osr-loop-fn", [jolt.vm.value.JVal.fixnum(100i64)], false)
+        // sum_{i=0}^{99} (2*i + 13) + 4 = 99*100 + 1300 + 4 = 11204
+        assert r_fail_fb.as_fixnum() == 11_204i64
+        assert opt.stats.loop_entries == le_before_fail
+        assert jit.stats.native_steps > sp_before_fail
+        assert entry_state_of(promo, loop_key) is .Failed { .. }
+    } } }
+}

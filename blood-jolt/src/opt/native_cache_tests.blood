@@ -1,0 +1,1905 @@
+namespace jolt.opt.native_cache
+
+// Comprehensive unit & cross-VM integration tests for #19b:
+// - Cross-VM reordered-ID restore (`proto_id`, `var_id`, `type_id`, `KeywordId`,
+//   `StringId`, `ObjId`, `unit_id`, `const_pool` slot, `call_table` slot all shifted)
+// - Forced deoptimization after restore recovering rebound heap constants
+//   (Keyword / String / Long64), VirtualRecord, and VirtualClosure across GC
+// - Lazy promotion restore (`PromotionManager` + `handle_promote_request_cached`)
+//   and x86-64 / ARM64 lazy promotion enablement
+// - Fallback safety (stale var, stale protocol, stale bytecode, incompatible
+//   arch/CPU/ABI/version header, corrupt/truncated `.jnc1`, unrelated files untouched,
+//   unrepresentable runtime objects skipped safely)
+// - Cross-arch x86-64 & ARM64 relocation emission & patch verification for all 4
+//   `RelocKind`s (runs unconditionally on both macOS ARM64 and Linux x86-64).
+
+priv fn assert_msg(cond: bool, msg: str) {
+    if !cond {
+        dbg(msg.clone())
+        assert false
+    }
+}
+
+priv fn host_opt_supported() -> bool {
+    let target = jolt.jit.host.detect_target()
+    ((target.arch is .Arm64) || (target.arch is .X86_64)) && target.is_supported()
+}
+
+priv fn boot_vm() -> (jolt.vm.eval.Vm, jolt.rt.core_natives.RuntimeHost) {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    (move vm, move rt)
+}
+
+priv fn eval_clj(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    src: str
+) -> jolt.vm.value.JVal {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => v
+        .Err(e) => {
+            let msg = jolt.vm.eval.throwable_message(vm.heap, e)
+            assert_msg(false, "eval_clj threw: $msg")
+            jolt.vm.value.JVal.nil()
+        }
+    }
+}
+
+priv fn pr_str_val(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    v: jolt.vm.value.JVal
+) -> str {
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "pr-str", [v]) {
+        .Ok(sv) => {
+            if sv.is_string() {
+                vm.heap.intern.strings.entries[sv.as_string_id().to_u64()].text.clone()
+            } else {
+                "<non-string>"
+            }
+        }
+        .Err(e) => "<err:${jolt.vm.eval.throwable_message(vm.heap, e)}>"
+    }
+}
+
+priv fn find_closure_proto(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> u32 {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        assert_msg(false, "var not found: $ns_name/$var_name")
+        return jolt.vm.value.NO_ID
+    }
+    let fv = vm.env.vars[vid.to_u64()].root
+    assert_msg(fv.is_obj(), "var $ns_name/$var_name is not obj")
+    match vm.heap.objs[fv.as_obj_id().to_u64()].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => {
+            assert_msg(false, "var $ns_name/$var_name is not closure")
+            jolt.vm.value.NO_ID
+        }
+    }
+}
+
+priv fn gc_with_opt_roots(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    opt: jolt.opt.runtime.OptEngine
+) {
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+    jolt.opt.runtime.push_opt_roots(mut vm, opt)
+    let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+priv fn run_var_with_opt(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    args: [jolt.vm.value.JVal],
+    quantum: u64
+) -> jolt.vm.value.JVal needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        assert_msg(false, "var not found: $ns_name/$var_name")
+        return jolt.vm.value.JVal.nil()
+    }
+    let fn_val = vm.env.vars[vid.to_u64()].root
+    let oid = fn_val.as_obj_id().to_u64()
+    let proto_id = match vm.heap.objs[oid].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => {
+            assert_msg(false, "not a closure: $ns_name/$var_name")
+            return jolt.vm.value.JVal.nil()
+        }
+    }
+    let proto = vm.protos[proto_id.to_u64()]
+    let entry_pc: u32 = 0u32
+    let found_arity = false
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if !ar.is_variadic && ar.param_count.to_u64() == args.len() {
+            entry_pc = ar.entry_pc
+            found_arity = true
+            break
+        }
+    }
+    assert found_arity
+
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, fn_val)
+    for a in args {
+        jolt.vm.heap.push_root(mut vm.heap, a)
+    }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(proto.max_regs.to_u64() + args.len())
+    for a in args {
+        regs.push(a)
+    }
+    while regs.len() < proto.max_regs.to_u64() {
+        regs.push(jolt.vm.value.JVal.nil())
+    }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: fn_val
+        pc: entry_pc
+        base: 0u32
+        ret_reg: 0u16
+        argc: args.len().to_u16()
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    let prev_cur = vm.cur_fiber_slot
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    let jit_engine = jolt.jit.runtime.JitEngine.new()
+    defer jit_engine.destroy()
+    let owned_snap: Vec<u8> = if opt.enabled { opt.owned_protos.clone() } else { [] }
+    let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
+    let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
+    let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+        mut jit_engine,
+        mut vm,
+        owned_snap.view_of(),
+        entry_keys_snap.view_of(),
+        entry_units_snap.view_of(),
+        entry_kinds_snap.view_of(),
+        false
+    ) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+            let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, quantum, ri.step)
+            let packed = match out {
+                .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                .Preempt { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+            }
+            .Return(packed)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let rm = jolt.vm.heap.root_mark(vm2.heap)
+            jolt.opt.runtime.push_opt_roots(mut vm2, opt)
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            jolt.vm.heap.pop_roots(mut vm2.heap, rm)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            let rm = jolt.vm.heap.root_mark(vm2.heap)
+            let rooted = opt.enabled && !opt.gc_roots.is_empty()
+            if rooted {
+                jolt.opt.runtime.push_opt_roots(mut vm2, opt)
+            }
+            let hs = jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+            if rooted {
+                jolt.vm.heap.pop_roots(mut vm2.heap, rm)
+            }
+            move hs
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+
+    let res = match vm.fibers[su].state {
+        .Done => vm.fibers[su].result
+        .Dead => {
+            let msg = jolt.vm.eval.throwable_message(vm.heap, vm.fibers[su].error)
+            assert_msg(false, "run_var_with_opt threw: $msg")
+            jolt.vm.value.JVal.nil()
+        }
+        _ => {
+            assert_msg(false, "run_var_with_opt did not terminate")
+            jolt.vm.value.JVal.nil()
+        }
+    }
+    vm.cur_fiber_slot = prev_cur
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    res
+}
+
+priv fn count_jnc1_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).unwrap_or([])
+    let n: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].name.ends_with(".jnc1") {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn first_jnc1_path(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).unwrap_or([])
+    for i in 0u64..entries.len() {
+        if entries[i].name.ends_with(".jnc1") {
+            return .Some(std.path.join(dir, entries[i].name))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. Cross-VM reordered-ID restore + forced deoptimization + GC survival
+// ---------------------------------------------------------------------------
+
+test "opt_ncache_cross_vm_reordered_ids_restore_deopt_and_gc" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_xvm_")?
+        let cache_dir = std.path.join(tmp.path(), "jnc_cache")
+
+        let target_src = """
+            (ns ncache.app)
+            (defprotocol Scalable (scale-pt [this dx]))
+            (defrecord Pt [x y]
+              Scalable
+              (scale-pt [this dx] (+ (* (:x this) 2) (:y this) dx)))
+            (def pt-inst (->Pt 3 4))
+            (def factor 3)
+            (defn helper-step [a b]
+              (loop [k 0 acc a]
+                (if (< k 4)
+                  (recur (+ k 1) (+ acc (* b factor)))
+                  acc)))
+            (defn compute-consts [n x]
+              (let [s (loop [i 0 acc 0]
+                        (if (< i n)
+                          (recur (+ i 1) (helper-step acc i))
+                          acc))
+                    m (Math/sin x)]
+                (if (> (+ s m) 100.0)
+                  :cache-hit-kw
+                  "cache-small-str")))
+            (defn return-big-long [n]
+              (let [s (loop [i 0 acc 0]
+                        (if (< i n)
+                          (recur (+ i 1) (+ acc i))
+                          acc))]
+                (if (> s 10)
+                  200000000000000
+                  -200000000000000)))
+            (defn proto-sum [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (scale-pt pt-inst i)))
+                  acc)))
+            (defn deopt-recover [n trigger]
+              (let [pt (->Pt (+ n 10) (+ n 20))
+                    f (fn [z] (+ z n))
+                    g f
+                    s (loop [i 0 acc 0]
+                        (if (< i n)
+                          (recur (+ i 1) (+ acc (:x pt) (:y pt) (f i)))
+                          acc))
+                    m {:left/x n :right/x s :a nil :b 2 :c n :d false :e :ok :f s :g "sample" :h true}
+                    alias m]
+                (if (= trigger 0)
+                  (:right/x m)
+                  (try [(identical? f g) :deopt-kw "deopt-str" 250000000000000 (:x pt) (:y pt) (f 7) s
+                        (identical? m alias) (:left/x m) (:right/x alias) m]
+                       (catch Exception _ nil)))))
+        """
+
+        // ---- VM A: Cold compile & populate persistent JNC1 cache (BEFORE running interpreter, matching real `jolt compile`) ----
+        let (vm_a, rt_a) = boot_vm()
+        let first_a = vm_a.protos.len().to_u32()
+        let _ = eval_clj(mut vm_a, mut rt_a, target_src)
+
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(first_a)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_a) = jolt.opt.runtime.OptEngine.new(opts_a) else {
+            assert_msg(false, "OptEngine.new failed on VM A")
+            let _ = try tmp.close()
+            return
+        }
+        defer opt_a.destroy()
+
+        let comp_a = jolt.opt.runtime.compile_all_reachable_cached(mut opt_a, mut vm_a)
+        assert_msg(comp_a.is_ok(), "VM A compile_all_reachable_cached failed")
+        assert_msg(opt_a.stats.ncache_writes >= 4u64, "expected >=4 cached writes, got ${opt_a.stats.ncache_writes}")
+        assert_msg(count_jnc1_files(cache_dir) >= 4u64, "expected >=4 .jnc1 files on disk")
+        assert_msg(opt_a.const_pool_len >= 1u64, "expected non-empty const_pool in VM A")
+
+        // Capture Tier 0 interpreter ground truth after VM A compile (so compile doesn't depend on pre-warmed ICs).
+        let r_consts_hi = jolt.rt.core_natives.eval_var_call(mut vm_a, mut rt_a, "ncache.app", "compute-consts", [jolt.vm.value.JVal.fixnum(20i64), jolt.vm.value.JVal.from_inline_f64_bits((0.5f64).to_bits())]).unwrap_or(jolt.vm.value.JVal.nil())
+        let exp_consts_hi = pr_str_val(mut vm_a, mut rt_a, r_consts_hi)
+        let r_consts_lo = jolt.rt.core_natives.eval_var_call(mut vm_a, mut rt_a, "ncache.app", "compute-consts", [jolt.vm.value.JVal.fixnum(1i64), jolt.vm.value.JVal.from_inline_f64_bits((0.0f64).to_bits())]).unwrap_or(jolt.vm.value.JVal.nil())
+        let exp_consts_lo = pr_str_val(mut vm_a, mut rt_a, r_consts_lo)
+        let r_big = jolt.rt.core_natives.eval_var_call(mut vm_a, mut rt_a, "ncache.app", "return-big-long", [jolt.vm.value.JVal.fixnum(10i64)]).unwrap_or(jolt.vm.value.JVal.nil())
+        let exp_big = pr_str_val(mut vm_a, mut rt_a, r_big)
+        let r_proto = jolt.rt.core_natives.eval_var_call(mut vm_a, mut rt_a, "ncache.app", "proto-sum", [jolt.vm.value.JVal.fixnum(10i64)]).unwrap_or(jolt.vm.value.JVal.nil())
+        let exp_proto = pr_str_val(mut vm_a, mut rt_a, r_proto)
+        let r_deopt_ok = jolt.rt.core_natives.eval_var_call(mut vm_a, mut rt_a, "ncache.app", "deopt-recover", [jolt.vm.value.JVal.fixnum(12i64), jolt.vm.value.JVal.fixnum(0i64)]).unwrap_or(jolt.vm.value.JVal.nil())
+        let exp_deopt_ok = pr_str_val(mut vm_a, mut rt_a, r_deopt_ok)
+        let r_deopt_bail = jolt.rt.core_natives.eval_var_call(mut vm_a, mut rt_a, "ncache.app", "deopt-recover", [jolt.vm.value.JVal.fixnum(12i64), jolt.vm.value.JVal.fixnum(1i64)]).unwrap_or(jolt.vm.value.JVal.nil())
+        let exp_deopt_bail = pr_str_val(mut vm_a, mut rt_a, r_deopt_bail)
+        assert_msg(exp_consts_hi == ":cache-hit-kw", "exp_consts_hi=$exp_consts_hi")
+        assert_msg(exp_consts_lo == "\"cache-small-str\"", "exp_consts_lo=$exp_consts_lo")
+        assert_msg(exp_big == "200000000000000", "exp_big=$exp_big")
+        assert_msg(exp_deopt_bail.contains("[true :deopt-kw \"deopt-str\" 250000000000000 22 32 19"), "exp_deopt_bail=$exp_deopt_bail")
+
+        let pid_a_consts = find_closure_proto(vm_a, "ncache.app", "compute-consts")
+        let pid_a_deopt = find_closure_proto(vm_a, "ncache.app", "deopt-recover")
+        let vid_a_factor = jolt.vm.var_ns.find_var(vm_a.env, "ncache.app", "factor") ?? 0u32
+
+        // Sanity-check VM A native execution.
+        let va1 = run_var_with_opt(mut opt_a, mut vm_a, mut rt_a, "ncache.app", "compute-consts", [jolt.vm.value.JVal.fixnum(20i64), jolt.vm.value.JVal.from_inline_f64_bits((0.5f64).to_bits())], 100000u64)
+        assert_msg(pr_str_val(mut vm_a, mut rt_a, va1) == exp_consts_hi, "VM A consts hi mismatch")
+
+        // ---- VM B: Reorder ALL IDs (namespaces, vars, keywords, strings, records, protos, objects, unit_ids, const_pool, call_table) ----
+        let (vm_b, rt_b) = boot_vm()
+        let first_b_all = vm_b.protos.len().to_u32()
+        // Define unrelated noise FIRST so every single ID is shifted relative to VM A!
+        let noise_src = """
+            (ns ncache.noise1)
+            (defrecord NoiseA [u v w])
+            (defrecord NoiseB [p q])
+            (defprotocol NoiseP (np [this]))
+            (extend-type NoiseA NoiseP (np [this] (+ (:u this) (:v this))))
+            (def nvar-1 :noise-kw-1)
+            (def nvar-2 :noise-kw-2)
+            (def nvar-3 "noise-str-1")
+            (def nvar-4 "noise-str-2")
+            (def nvar-5 999999999999999)
+            (defn noise-helper [x] (+ x 7))
+            (defn noise-loop [n]
+              (loop [i 0 a 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ a (noise-helper i)))
+                  (if (> a 5) :noise-kw-3 "noise-str-3"))))
+            (ns ncache.noise2)
+            (def extra-1 111)
+            (def extra-2 222)
+            (defn extra-fn [x] (* x 2))
+        """
+        let _ = eval_clj(mut vm_b, mut rt_b, noise_src)
+
+        // Pre-compile the noise functions in VM B's OptEngine BEFORE loading ncache.app,
+        // shifting unit_id, call_table slots, AND const_pool slots to > 0!
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(first_b_all)
+        opts_b.native_cache_dir = .None
+        let .Ok(opt_b) = jolt.opt.runtime.OptEngine.new(opts_b) else {
+            assert_msg(false, "OptEngine.new failed on VM B")
+            let _ = try tmp.close()
+            return
+        }
+        defer opt_b.destroy()
+        assert_msg(jolt.opt.runtime.compile_new_protos(mut opt_b, vm_b).is_ok(), "VM B noise compile failed")
+        let unit_id_shift_b = opt_b.next_unit_id
+        let const_pool_shift_b = opt_b.const_pool_len
+        assert_msg(unit_id_shift_b >= 1u32, "expected VM B unit_id shifted >= 1, got $unit_id_shift_b")
+        assert_msg(const_pool_shift_b >= 1u64, "expected VM B const_pool shifted >= 1, got $const_pool_shift_b")
+
+        // Now load the exact target code into VM B and enable the persistent cache!
+        let _ = eval_clj(mut vm_b, mut rt_b, target_src)
+        let pid_b_consts = find_closure_proto(vm_b, "ncache.app", "compute-consts")
+        let pid_b_deopt = find_closure_proto(vm_b, "ncache.app", "deopt-recover")
+        let vid_b_factor = jolt.vm.var_ns.find_var(vm_b.env, "ncache.app", "factor") ?? 0u32
+
+        // Prove every process-local ID truly shifted in VM B!
+        assert_msg(pid_b_consts > pid_a_consts, "expected shifted proto_id: B=$pid_b_consts vs A=$pid_a_consts")
+        assert_msg(pid_b_deopt > pid_a_deopt, "expected shifted deopt proto_id: B=$pid_b_deopt vs A=$pid_a_deopt")
+        assert_msg(vid_b_factor > vid_a_factor, "expected shifted var_id: B=$vid_b_factor vs A=$vid_a_factor")
+
+        opt_b.opts.native_cache_dir = .Some(cache_dir.clone())
+        let ssa_lifts_before = opt_b.stats.opt_ssa_lifts
+        let pid_b_helper = find_closure_proto(vm_b, "ncache.app", "helper-step")
+        let pid_b_big = find_closure_proto(vm_b, "ncache.app", "return-big-long")
+        let pid_b_proto = find_closure_proto(vm_b, "ncache.app", "proto-sum")
+        let target_pids: Vec<(str, u32, u16)> = [
+            ("helper-step", pid_b_helper, 2u16)
+            ("compute-consts", pid_b_consts, 2u16)
+            ("return-big-long", pid_b_big, 1u16)
+            ("proto-sum", pid_b_proto, 1u16)
+            ("deopt-recover", pid_b_deopt, 2u16)
+        ]
+        for ti in 0u64..target_pids.len() {
+            let (tname, tpid, targc) = target_pids[ti]
+            let tepc = vm_b.protos[tpid.to_u64()].arities[0].entry_pc
+            let req = jolt.opt.runtime.RegionRequest {
+                proto_id: tpid
+                entry_pc: tepc
+                arity_idx: 0u16
+                param_count: targc
+                kind: .Function
+            }
+            let out = jolt.opt.runtime.compile_region_cached(mut opt_b, mut vm_b, req, false)
+            match out {
+                .Compiled { uidx, .. } => {
+                    assert_msg(opt_b.units[uidx.to_u64()].restored_from_cache, "expected $tname (pid=$tpid) restored_from_cache=true")
+                }
+                .AlreadyCompiled { uidx, .. } => {
+                    assert_msg(opt_b.units[uidx.to_u64()].restored_from_cache, "expected already-compiled $tname restored_from_cache=true")
+                }
+                .Rejected { code } => assert_msg(false, "expected $tname restored from cache, got Rejected($code)")
+            }
+        }
+        assert_msg(opt_b.stats.ncache_hits >= 4u64, "expected >=4 cache hits in VM B, got ${opt_b.stats.ncache_hits}")
+        let recovered_map = false
+        for u in opt_b.units {
+            if u.proto_id != pid_b_deopt { continue }
+            for rec in u.exit_recs {
+                if rec.kind is .VirtualMap { recovered_map = true }
+            }
+        }
+        assert_msg(recovered_map, "expected VirtualMap recovery after cache restore")
+        assert_msg(opt_b.stats.opt_ssa_lifts == ssa_lifts_before, "expected 0 new SSA lifts on cache restore, got ${opt_b.stats.opt_ssa_lifts - ssa_lifts_before}")
+        assert_msg(opt_b.stats.ncache_bytes > 0u64, "expected ncache_bytes > 0")
+        assert_msg(opt_b.next_unit_id > unit_id_shift_b, "expected restored units allocated at shifted unit_ids")
+        assert_msg(!opt_b.gc_roots.is_empty(), "expected rebound heap Long64 rooted in opt_b.gc_roots")
+
+        // Force full GC (with OptEngine roots) BEFORE running restored native code!
+        // Also allocate garbage first so GC sweeps aggressively (keeping opt_b rooted during allocation).
+        let rm_pre = jolt.vm.heap.root_mark(vm_b.heap)
+        jolt.opt.runtime.push_opt_roots(mut vm_b, opt_b)
+        let _ = eval_clj(mut vm_b, mut rt_b, "(dotimes [_ 80] (vec (range 32)))")
+        let _ = jolt.rt.core_natives.gc_collect(mut vm_b, mut rt_b)
+        jolt.vm.heap.pop_roots(mut vm_b.heap, rm_pre)
+
+        // Execute restored native units in VM B:
+        let vb_hi = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.app", "compute-consts", [jolt.vm.value.JVal.fixnum(20i64), jolt.vm.value.JVal.from_inline_f64_bits((0.5f64).to_bits())], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, vb_hi) == exp_consts_hi, "VM B consts hi mismatch: got ${pr_str_val(mut vm_b, mut rt_b, vb_hi)}")
+        let vb_lo = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.app", "compute-consts", [jolt.vm.value.JVal.fixnum(1i64), jolt.vm.value.JVal.from_inline_f64_bits((0.0f64).to_bits())], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, vb_lo) == exp_consts_lo, "VM B consts lo mismatch: got ${pr_str_val(mut vm_b, mut rt_b, vb_lo)}")
+        let vb_big = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.app", "return-big-long", [jolt.vm.value.JVal.fixnum(10i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, vb_big) == exp_big, "VM B big long mismatch: got ${pr_str_val(mut vm_b, mut rt_b, vb_big)}")
+        let vb_proto = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.app", "proto-sum", [jolt.vm.value.JVal.fixnum(10i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, vb_proto) == exp_proto, "VM B proto-sum mismatch: got ${pr_str_val(mut vm_b, mut rt_b, vb_proto)}")
+        let vb_ok = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.app", "deopt-recover", [jolt.vm.value.JVal.fixnum(12i64), jolt.vm.value.JVal.fixnum(0i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, vb_ok) == exp_deopt_ok, "VM B deopt ok path mismatch")
+        assert_msg(opt_b.stats.exits_ok >= 4u64, "expected exits_ok >= 4, got ${opt_b.stats.exits_ok}")
+
+        // Trigger FORCED DEOPTIMIZATION after restore + GC!
+        let deopt_before = opt_b.stats.exits_deopt
+        let vb_bail = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.app", "deopt-recover", [jolt.vm.value.JVal.fixnum(12i64), jolt.vm.value.JVal.fixnum(1i64)], 100000u64)
+        let got_bail = pr_str_val(mut vm_b, mut rt_b, vb_bail)
+        assert_msg(opt_b.stats.exits_deopt > deopt_before, "expected exits_deopt increment on forced deopt")
+        assert_msg(got_bail == exp_deopt_bail, "VM B forced deopt mismatch:\n  got: $got_bail\n  exp: $exp_deopt_bail")
+
+        // Second aggressive GC + re-execution proves restored constants survive repeated GC cycles!
+        gc_with_opt_roots(mut vm_b, mut rt_b, opt_b)
+        let vb_big2 = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.app", "return-big-long", [jolt.vm.value.JVal.fixnum(10i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, vb_big2) == exp_big, "VM B post-GC2 big long mismatch")
+        let vb_bail2 = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.app", "deopt-recover", [jolt.vm.value.JVal.fixnum(12i64), jolt.vm.value.JVal.fixnum(1i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, vb_bail2) == exp_deopt_bail, "VM B post-GC2 forced deopt mismatch")
+
+        tmp.close()?
+    }
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lazy promotion restore via handle_promote_request_cached + x86-64 support
+// ---------------------------------------------------------------------------
+
+test "opt_ncache_lazy_promotion_restore_and_host_enablement" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_lazy_")?
+        let cache_dir = std.path.join(tmp.path(), "lazy_jnc")
+        let src = """
+            (ns ncache.lazy)
+            (defn sum-loop [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (* i 2)))
+                  acc)))
+        """
+
+        // VM A: lazy promotion compiles and writes .jnc1
+        let (vm_a, rt_a) = boot_vm()
+        let first_a = vm_a.protos.len().to_u32()
+        let _ = eval_clj(mut vm_a, mut rt_a, src)
+        let pid_a = find_closure_proto(vm_a, "ncache.lazy", "sum-loop")
+        let epc_a = vm_a.protos[pid_a.to_u64()].arities[0].entry_pc
+
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(first_a)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let mgr_a = jolt.opt.promotion.PromotionManager.new(first_a, 64u64, opts_a)
+        assert_msg(mgr_a.enabled && mgr_a.host_supported, "expected PromotionManager enabled on supported ARM64/x86-64 host")
+        let opt_a = jolt.opt.runtime.OptEngine.disabled()
+        defer opt_a.destroy()
+
+        let pr_a = jolt.opt.promotion.handle_promote_request_cached(mut mgr_a, mut opt_a, mut vm_a, pid_a, epc_a, 1u32, 0u64)
+        assert_msg(pr_a == jolt.opt.promotion.PROMOTE_RESULT_PROMOTED, "VM A lazy promote expected COMPILED, got $pr_a")
+        assert_msg(opt_a.enabled && opt_a.lazy_inited, "VM A OptEngine must lazily materialize")
+        assert_msg(opt_a.stats.ncache_writes >= 1u64, "VM A lazy promote expected ncache_writes >= 1")
+
+        // VM B (with shifted proto_ids): lazy promotion restores directly from JNC1 with 0 SSA lifts!
+        let (vm_b, rt_b) = boot_vm()
+        let first_b = vm_b.protos.len().to_u32()
+        let _ = eval_clj(mut vm_b, mut rt_b, "(ns ncache.pad) (defn p1 [x] (+ x 1)) (defn p2 [x] (+ x 2))")
+        let _ = eval_clj(mut vm_b, mut rt_b, src)
+        let pid_b = find_closure_proto(vm_b, "ncache.lazy", "sum-loop")
+        assert_msg(pid_b > pid_a, "expected shifted proto_id in VM B")
+        let epc_b = vm_b.protos[pid_b.to_u64()].arities[0].entry_pc
+
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(first_b)
+        opts_b.native_cache_dir = .Some(cache_dir)
+        let mgr_b = jolt.opt.promotion.PromotionManager.new(first_b, 64u64, opts_b)
+        let opt_b = jolt.opt.runtime.OptEngine.disabled()
+        defer opt_b.destroy()
+
+        let pr_b = jolt.opt.promotion.handle_promote_request_cached(mut mgr_b, mut opt_b, mut vm_b, pid_b, epc_b, 1u32, 0u64)
+        assert_msg(pr_b == jolt.opt.promotion.PROMOTE_RESULT_PROMOTED, "VM B lazy restore expected COMPILED, got $pr_b")
+        assert_msg(opt_b.enabled && opt_b.lazy_inited, "VM B OptEngine must lazily materialize on cache hit")
+        assert_msg(opt_b.stats.ncache_hits >= 1u64, "VM B lazy restore expected ncache_hits >= 1")
+        assert_msg(opt_b.stats.opt_ssa_lifts == 0u64, "VM B lazy restore expected 0 SSA lifts, got ${opt_b.stats.opt_ssa_lifts}")
+
+        let vb = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.lazy", "sum-loop", [jolt.vm.value.JVal.fixnum(100i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, vb) == "9900", "VM B lazy restored sum-loop(100) mismatch")
+        assert_msg(opt_b.stats.exits_ok >= 1u64, "expected native execution exits_ok >= 1")
+
+        tmp.close()?
+    }
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fallback safety: stale var/protocol/source, incompatible headers,
+//    corrupt/truncated files, non-clobbering, and unrepresentable objects
+// ---------------------------------------------------------------------------
+
+test "opt_ncache_fallback_stale_incompatible_corrupt_and_unrepresentable" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_fb_")?
+
+        // 3a. Stale var root -> cache miss + safe fallback to compile with new var value.
+        let var_cache = std.path.join(tmp.path(), "var_cache")
+        let var_src_a = """
+            (ns ncache.varfb)
+            (def scale 2)
+            (defn scaled-sum [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (* i scale)))
+                  acc)))
+        """
+        let var_src_b = """
+            (ns ncache.varfb)
+            (def scale 5)
+            (defn scaled-sum [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (* i scale)))
+                  acc)))
+        """
+        let (vm_va, rt_va) = boot_vm()
+        let fa = vm_va.protos.len().to_u32()
+        let _ = eval_clj(mut vm_va, mut rt_va, var_src_a)
+        let opts_va = jolt.opt.runtime.OptCompileOpts.default_opts(fa)
+        opts_va.native_cache_dir = .Some(var_cache.clone())
+        let .Ok(opt_va) = jolt.opt.runtime.OptEngine.new(opts_va) else { assert false; let _ = try tmp.close(); return }
+        defer opt_va.destroy()
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_va, mut vm_va).is_ok()
+        assert_msg(opt_va.stats.ncache_writes >= 1u64, "3a expected write")
+
+        let (vm_vb, rt_vb) = boot_vm()
+        let fb = vm_vb.protos.len().to_u32()
+        let _ = eval_clj(mut vm_vb, mut rt_vb, var_src_b)
+        let opts_vb = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_vb.native_cache_dir = .Some(var_cache)
+        let .Ok(opt_vb) = jolt.opt.runtime.OptEngine.new(opts_vb) else { assert false; let _ = try tmp.close(); return }
+        defer opt_vb.destroy()
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_vb, mut vm_vb).is_ok()
+        assert_msg(opt_vb.stats.ncache_hits == 0u64, "3a stale var must NOT hit cache")
+        assert_msg(opt_vb.stats.ncache_misses >= 1u64, "3a stale var must record cache miss")
+        let rv_b = run_var_with_opt(mut opt_vb, mut vm_vb, mut rt_vb, "ncache.varfb", "scaled-sum", [jolt.vm.value.JVal.fixnum(10i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_vb, mut rt_vb, rv_b) == "225", "3a stale var fallback result mismatch: got ${pr_str_val(mut vm_vb, mut rt_vb, rv_b)}")
+
+        // 3b. Stale protocol extension -> cache miss + safe fallback.
+        let proto_cache = std.path.join(tmp.path(), "proto_cache")
+        let proto_src_a = """
+            (ns ncache.protofb)
+            (defprotocol POp (pop-val [this dx]))
+            (defrecord Box [v]
+              POp
+              (pop-val [this dx] (+ (:v this) dx 1)))
+            (def box-inst (->Box 10))
+            (defn sum-boxes [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (pop-val box-inst i)))
+                  acc)))
+        """
+        let proto_src_b = """
+            (ns ncache.protofb)
+            (defprotocol POp (pop-val [this dx]))
+            (defrecord Box [v]
+              POp
+              (pop-val [this dx] (+ (:v this) dx 100)))
+            (def box-inst (->Box 10))
+            (defn sum-boxes [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (pop-val box-inst i)))
+                  acc)))
+        """
+        let (vm_pa, rt_pa) = boot_vm()
+        let fpa = vm_pa.protos.len().to_u32()
+        let _ = eval_clj(mut vm_pa, mut rt_pa, proto_src_a)
+        let pid_sum_boxes_a = find_closure_proto(vm_pa, "ncache.protofb", "sum-boxes")
+        let epc_sum_boxes_a = vm_pa.protos[pid_sum_boxes_a.to_u64()].arities[0].entry_pc
+        let opts_pa = jolt.opt.runtime.OptCompileOpts.default_opts(fpa)
+        opts_pa.native_cache_dir = .Some(proto_cache.clone())
+        let .Ok(opt_pa) = jolt.opt.runtime.OptEngine.new(opts_pa) else { assert false; let _ = try tmp.close(); return }
+        defer opt_pa.destroy()
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_pa, mut vm_pa).is_ok()
+        assert_msg(opt_pa.entry_map.get_view(jolt.opt.runtime.entry_key(pid_sum_boxes_a, epc_sum_boxes_a)).is_some(), "3b sum-boxes must compile in VM A")
+        assert_msg(opt_pa.stats.ncache_writes >= 1u64, "3b expected write")
+
+        let (vm_pb, rt_pb) = boot_vm()
+        let fpb = vm_pb.protos.len().to_u32()
+        let _ = eval_clj(mut vm_pb, mut rt_pb, proto_src_b)
+        let pid_sum_boxes_b = find_closure_proto(vm_pb, "ncache.protofb", "sum-boxes")
+        let epc_sum_boxes_b = vm_pb.protos[pid_sum_boxes_b.to_u64()].arities[0].entry_pc
+        let opts_pb = jolt.opt.runtime.OptCompileOpts.default_opts(fpb)
+        opts_pb.native_cache_dir = .Some(proto_cache.clone())
+        let .Ok(opt_pb) = jolt.opt.runtime.OptEngine.new(opts_pb) else { assert false; let _ = try tmp.close(); return }
+        defer opt_pb.destroy()
+        let stale_proto_res = try_restore_cached_unit(
+            mut opt_pb,
+            mut vm_pb,
+            proto_cache,
+            pid_sum_boxes_b,
+            epc_sum_boxes_b,
+            .Function,
+            0u16,
+            jolt.opt.ir.generic_sig_bits(1u16),
+            false
+        )
+        assert_msg(stale_proto_res.is_none(), "3b sum-boxes with stale protocol impl must NOT restore from cache")
+        assert_msg(opt_pb.stats.ncache_misses >= 1u64, "3b stale protocol impl must record ncache miss")
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_pb, mut vm_pb).is_ok()
+        let rp_b = run_var_with_opt(mut opt_pb, mut vm_pb, mut rt_pb, "ncache.protofb", "sum-boxes", [jolt.vm.value.JVal.fixnum(5i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_pb, mut rt_pb, rp_b) == "560", "3b stale protocol fallback mismatch: got ${pr_str_val(mut vm_pb, mut rt_pb, rp_b)}")
+
+        // 3c. Stale source/bytecode -> cache miss + safe fallback.
+        let src_cache = std.path.join(tmp.path(), "src_cache")
+        let src_v1 = "(ns ncache.srcfb) (defn f [n] (loop [i 0 a 0] (if (< i n) (recur (+ i 1) (+ a i)) a)))"
+        let src_v2 = "(ns ncache.srcfb) (defn f [n] (loop [i 0 a 0] (if (< i n) (recur (+ i 1) (+ a (* i 3))) a)))"
+        let (vm_sa, rt_sa) = boot_vm()
+        let fsa = vm_sa.protos.len().to_u32()
+        let _ = eval_clj(mut vm_sa, mut rt_sa, src_v1)
+        let opts_sa = jolt.opt.runtime.OptCompileOpts.default_opts(fsa)
+        opts_sa.native_cache_dir = .Some(src_cache.clone())
+        let .Ok(opt_sa) = jolt.opt.runtime.OptEngine.new(opts_sa) else { assert false; let _ = try tmp.close(); return }
+        defer opt_sa.destroy()
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_sa, mut vm_sa).is_ok()
+
+        let (vm_sb, rt_sb) = boot_vm()
+        let fsb = vm_sb.protos.len().to_u32()
+        let _ = eval_clj(mut vm_sb, mut rt_sb, src_v2)
+        let opts_sb = jolt.opt.runtime.OptCompileOpts.default_opts(fsb)
+        opts_sb.native_cache_dir = .Some(src_cache.clone())
+        let .Ok(opt_sb) = jolt.opt.runtime.OptEngine.new(opts_sb) else { assert false; let _ = try tmp.close(); return }
+        defer opt_sb.destroy()
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_sb, mut vm_sb).is_ok()
+        assert_msg(opt_sb.stats.ncache_hits == 0u64, "3c changed bytecode must NOT hit cache")
+        let rs_b = run_var_with_opt(mut opt_sb, mut vm_sb, mut rt_sb, "ncache.srcfb", "f", [jolt.vm.value.JVal.fixnum(10i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_sb, mut rt_sb, rs_b) == "135", "3c changed source fallback mismatch")
+
+        // 3d. Incompatible headers (target arch, CPU features, compiler/JBC/heap/host ABI versions)
+        //     + corrupt/truncated .jnc1 files + unrelated files untouched!
+        let corrupt_cache = std.path.join(tmp.path(), "corrupt_cache")
+        let (vm_ca, rt_ca) = boot_vm()
+        let fca = vm_ca.protos.len().to_u32()
+        let _ = eval_clj(mut vm_ca, mut rt_ca, src_v1)
+        let opts_ca = jolt.opt.runtime.OptCompileOpts.default_opts(fca)
+        opts_ca.native_cache_dir = .Some(corrupt_cache.clone())
+        let .Ok(opt_ca) = jolt.opt.runtime.OptEngine.new(opts_ca) else { assert false; let _ = try tmp.close(); return }
+        defer opt_ca.destroy()
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_ca, mut vm_ca).is_ok()
+        let .Some(jnc_path) = first_jnc1_path(corrupt_cache) else {
+            assert_msg(false, "3d expected a .jnc1 file")
+            let _ = try tmp.close()
+            return
+        }
+        let orig_bytes = (try std.sys.Fs.read(jnc_path)).unwrap_or([])
+        assert_msg(orig_bytes.len() > 64u64, "3d expected valid .jnc1 bytes")
+
+        // Unrelated file in cache dir must NEVER be touched or deleted.
+        let keep_path = std.path.join(corrupt_cache, "keep.txt")
+        let _ = try std.sys.write_text(keep_path, "do-not-clobber")
+
+        // Inspect + decode original artifact and verify every compatibility axis rejection via validate_native_unit_compat!
+        let .Ok(insp_orig) = jolt.opt.native_format.inspect_native_unit(orig_bytes.view_of()) else {
+            assert_msg(false, "3d inspect_native_unit failed")
+            let _ = try tmp.close()
+            return
+        }
+        let .Ok(decoded_orig) = jolt.opt.native_format.decode_native_unit(orig_bytes.view_of(), .None) else {
+            assert_msg(false, "3d decode_native_unit(None) failed")
+            let _ = try tmp.close()
+            return
+        }
+        let target_now = jolt.jit.host.detect_target()
+        let .Some(base_compat) = host_compat_spec(target_now.arch, .None) else {
+            assert_msg(false, "3d host_compat_spec returned None")
+            let _ = try tmp.close()
+            return
+        }
+        let other_arch = if base_compat.target_arch == jolt.opt.native_format.ARCH_ARM64 {
+            jolt.opt.native_format.ARCH_X86_64
+        } else {
+            jolt.opt.native_format.ARCH_ARM64
+        }
+        let bad_specs: Vec<jolt.opt.native_format.NativeCompatSpec> = [
+            jolt.opt.native_format.NativeCompatSpec {
+                target_arch: other_arch
+                available_cpu_features: base_compat.available_cpu_features
+                compiler_version: base_compat.compiler_version
+                abi_version: base_compat.abi_version
+                jbc_version: base_compat.jbc_version
+                heap_schema_version: base_compat.heap_schema_version
+                host_abi_version: base_compat.host_abi_version
+                expected_source: .None
+            }
+            jolt.opt.native_format.NativeCompatSpec {
+                target_arch: base_compat.target_arch
+                available_cpu_features: 0u64
+                compiler_version: base_compat.compiler_version
+                abi_version: base_compat.abi_version
+                jbc_version: base_compat.jbc_version
+                heap_schema_version: base_compat.heap_schema_version
+                host_abi_version: base_compat.host_abi_version
+                expected_source: .None
+            }
+            jolt.opt.native_format.NativeCompatSpec {
+                target_arch: base_compat.target_arch
+                available_cpu_features: base_compat.available_cpu_features
+                compiler_version: base_compat.compiler_version + 1u32
+                abi_version: base_compat.abi_version
+                jbc_version: base_compat.jbc_version
+                heap_schema_version: base_compat.heap_schema_version
+                host_abi_version: base_compat.host_abi_version
+                expected_source: .None
+            }
+            jolt.opt.native_format.NativeCompatSpec {
+                target_arch: base_compat.target_arch
+                available_cpu_features: base_compat.available_cpu_features
+                compiler_version: base_compat.compiler_version
+                abi_version: base_compat.abi_version + 1u32
+                jbc_version: base_compat.jbc_version
+                heap_schema_version: base_compat.heap_schema_version
+                host_abi_version: base_compat.host_abi_version
+                expected_source: .None
+            }
+            jolt.opt.native_format.NativeCompatSpec {
+                target_arch: base_compat.target_arch
+                available_cpu_features: base_compat.available_cpu_features
+                compiler_version: base_compat.compiler_version
+                abi_version: base_compat.abi_version
+                jbc_version: base_compat.jbc_version + 1u32
+                heap_schema_version: base_compat.heap_schema_version
+                host_abi_version: base_compat.host_abi_version
+                expected_source: .None
+            }
+            jolt.opt.native_format.NativeCompatSpec {
+                target_arch: base_compat.target_arch
+                available_cpu_features: base_compat.available_cpu_features
+                compiler_version: base_compat.compiler_version
+                abi_version: base_compat.abi_version
+                jbc_version: base_compat.jbc_version
+                heap_schema_version: base_compat.heap_schema_version + 1u32
+                host_abi_version: base_compat.host_abi_version
+                expected_source: .None
+            }
+            jolt.opt.native_format.NativeCompatSpec {
+                target_arch: base_compat.target_arch
+                available_cpu_features: base_compat.available_cpu_features
+                compiler_version: base_compat.compiler_version
+                abi_version: base_compat.abi_version
+                jbc_version: base_compat.jbc_version
+                heap_schema_version: base_compat.heap_schema_version
+                host_abi_version: base_compat.host_abi_version + 1u32
+                expected_source: .None
+            }
+        ]
+        for bi in 0u64..bad_specs.len() {
+            let vres = jolt.opt.native_format.validate_native_unit_compat(insp_orig.header, insp_orig.source, bad_specs[bi])
+            match vres {
+                .Ok(()) => assert_msg(false, "3d bad_specs[$bi] unexpectedly accepted")
+                .Err(e) => assert_msg(jolt.opt.native_format.is_incompatible_or_stale_error(e), "3d bad_specs[$bi] not classified stale/incompatible")
+            }
+        }
+
+        // Write an incompatible-arch JNC1 file at the exact cache key path and verify live restore falls back cleanly.
+        let mut_unit = decoded_orig.clone()
+        mut_unit.target_arch = other_arch
+        mut_unit.cpu_features_mask = if other_arch == jolt.opt.native_format.ARCH_ARM64 {
+            CPU_FEAT_ARM64_BASE
+        } else {
+            CPU_FEAT_X64_SSE41
+        }
+        mut_unit.code = [0u8, 0u8, 0u8, 0u8]
+        mut_unit.meta.outer_entry_off = 0u32
+        mut_unit.meta.internal_entry_off = 0u32
+        mut_unit.relocs = []
+        mut_unit.flags = jolt.opt.native_format.FLAG_PIC
+        let .Ok(incompat_bytes) = jolt.opt.native_format.encode_native_unit(mut_unit) else {
+            assert_msg(false, "3d encode incompat unit failed")
+            let _ = try tmp.close()
+            return
+        }
+        let _ = try std.sys.Fs.write_atomic(jnc_path, incompat_bytes.view_of())
+        let (vm_ic, rt_ic) = boot_vm()
+        let fic = vm_ic.protos.len().to_u32()
+        let _ = eval_clj(mut vm_ic, mut rt_ic, src_v1)
+        let opts_ic = jolt.opt.runtime.OptCompileOpts.default_opts(fic)
+        opts_ic.native_cache_dir = .Some(corrupt_cache.clone())
+        let .Ok(opt_ic) = jolt.opt.runtime.OptEngine.new(opts_ic) else { assert false; let _ = try tmp.close(); return }
+        defer opt_ic.destroy()
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_ic, mut vm_ic).is_ok()
+        assert_msg(opt_ic.stats.ncache_hits == 0u64, "3d incompatible arch must NOT hit cache")
+        let ric = run_var_with_opt(mut opt_ic, mut vm_ic, mut rt_ic, "ncache.srcfb", "f", [jolt.vm.value.JVal.fixnum(10i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_ic, mut rt_ic, ric) == "45", "3d incompat fallback result mismatch")
+
+        // Truncated .jnc1 file (16 bytes) -> safe fallback without touching keep.txt.
+        let trunc = orig_bytes.slice(0u64, 16u64)
+        let _ = try std.sys.Fs.write_atomic(jnc_path, trunc.view_of())
+        let (vm_tr, rt_tr) = boot_vm()
+        let ftr = vm_tr.protos.len().to_u32()
+        let _ = eval_clj(mut vm_tr, mut rt_tr, src_v1)
+        let opts_tr = jolt.opt.runtime.OptCompileOpts.default_opts(ftr)
+        opts_tr.native_cache_dir = .Some(corrupt_cache.clone())
+        let .Ok(opt_tr) = jolt.opt.runtime.OptEngine.new(opts_tr) else { assert false; let _ = try tmp.close(); return }
+        defer opt_tr.destroy()
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_tr, mut vm_tr).is_ok()
+        assert_msg(opt_tr.stats.ncache_hits == 0u64, "3d truncated file must NOT hit cache")
+        let rtr = run_var_with_opt(mut opt_tr, mut vm_tr, mut rt_tr, "ncache.srcfb", "f", [jolt.vm.value.JVal.fixnum(10i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_tr, mut rt_tr, rtr) == "45", "3d truncated fallback result mismatch")
+
+        // Bit-flipped payload in .jnc1 -> integrity check rejects, falls back safely.
+        let flipped = orig_bytes.clone()
+        let flip_idx = flipped.len() / 2u64
+        flipped[flip_idx] = flipped[flip_idx] ^ 0xFFu8
+        let _ = try std.sys.Fs.write_atomic(jnc_path, flipped.view_of())
+        let (vm_fl, rt_fl) = boot_vm()
+        let ffl = vm_fl.protos.len().to_u32()
+        let _ = eval_clj(mut vm_fl, mut rt_fl, src_v1)
+        let opts_fl = jolt.opt.runtime.OptCompileOpts.default_opts(ffl)
+        opts_fl.native_cache_dir = .Some(corrupt_cache.clone())
+        let .Ok(opt_fl) = jolt.opt.runtime.OptEngine.new(opts_fl) else { assert false; let _ = try tmp.close(); return }
+        defer opt_fl.destroy()
+        assert jolt.opt.runtime.compile_all_reachable_cached(mut opt_fl, mut vm_fl).is_ok()
+        assert_msg(opt_fl.stats.ncache_hits == 0u64, "3d corrupted payload must NOT hit cache")
+        let rfl = run_var_with_opt(mut opt_fl, mut vm_fl, mut rt_fl, "ncache.srcfb", "f", [jolt.vm.value.JVal.fixnum(10i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_fl, mut rt_fl, rfl) == "45", "3d corrupted fallback result mismatch")
+
+        // Verify unrelated file keep.txt was never modified or removed!
+        let kept_opt: Option<str> = try std.sys.Fs.read_text(keep_path)
+        assert_msg(kept_opt == .Some("do-not-clobber"), "3d unrelated file keep.txt was clobbered!")
+
+        // 3e. Unrepresentable runtime object (Atom / anonymous closure constant) -> build_native_artifact returns .None!
+        let atom_val = eval_clj(mut vm_ca, mut rt_ca, "(atom 42)")
+        assert_msg(atom_val.is_obj(), "3e expected heap atom")
+        assert_msg(!opt_ca.units.is_empty(), "3e expected compiled unit")
+        let bad_pool: Vec<u64> = [atom_val.word]
+        let bad_code: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+        let bad_relocs: Vec<jolt.opt.native_format.RelocEntry> = []
+        let skip_res = build_native_artifact(
+            mut opt_ca,
+            vm_ca,
+            opt_ca.units[0],
+            bad_code.view_of(),
+            0u32,
+            0u32,
+            bad_pool.view_of(),
+            bad_relocs.view_of()
+        )
+        assert_msg(skip_res.is_none(), "3e build_native_artifact must skip unrepresentable Atom constant safely")
+
+        let anon_fn_val = eval_clj(mut vm_ca, mut rt_ca, "(let [k 9] (fn [x] (+ x k)))")
+        let bad_pool2: Vec<u64> = [anon_fn_val.word]
+        let skip_res2 = build_native_artifact(
+            mut opt_ca,
+            vm_ca,
+            opt_ca.units[0],
+            bad_code.view_of(),
+            0u32,
+            0u32,
+            bad_pool2.view_of(),
+            bad_relocs.view_of()
+        )
+        assert_msg(skip_res2.is_none(), "3e build_native_artifact must skip unrepresentable anonymous closure safely")
+
+        tmp.close()?
+    }
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cross-arch x86-64 & ARM64 relocation emission & patch verification
+//    (runs unconditionally on BOTH macOS ARM64 and Linux x86-64)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+@overflow(wrap)
+priv fn decode_arm64_u32_pair(b: [u8], off: u64) -> u32 {
+    let w0 = read_u32_le(b, off)
+    let w1 = read_u32_le(b, off + 4u64)
+    let lo = (w0 >> 5u32) & 0xFFFFu32
+    let hi = (w1 >> 5u32) & 0xFFFFu32
+    lo | (hi << 16u32)
+}
+
+@overflow(wrap)
+priv fn decode_arm64_u64_quad(b: [u8], off: u64) -> u64 {
+    let p0 = ((read_u32_le(b, off) >> 5u32) & 0xFFFFu32).to_u64()
+    let p1 = ((read_u32_le(b, off + 4u64) >> 5u32) & 0xFFFFu32).to_u64()
+    let p2 = ((read_u32_le(b, off + 8u64) >> 5u32) & 0xFFFFu32).to_u64()
+    let p3 = ((read_u32_le(b, off + 12u64) >> 5u32) & 0xFFFFu32).to_u64()
+    p0 | (p1 << 16u64) | (p2 << 32u64) | (p3 << 48u64)
+}
+
+priv fn decode_x64_mov_ri32_imm(b: [u8], off: u64) -> u32 {
+    if b[off] == 0x41u8 {
+        read_u32_le(b, off + 2u64)
+    } else {
+        read_u32_le(b, off + 1u64)
+    }
+}
+
+priv fn decode_x64_mov_ri64_imm(b: [u8], off: u64) -> u64 {
+    read_u64_le(b, off + 2u64)
+}
+
+test "opt_ncache_x64_and_arm64_reloc_patch_verification" {
+    // Compile a real Clojure function exercising all 4 RelocKinds through BOTH
+    // the ARM64 and x86-64 codegen pipelines and verify exact patching + error rejections.
+    let (vm, rt) = boot_vm()
+    let _ = eval_clj(mut vm, mut rt, """
+        (ns ncache.reloc)
+        (defn callee-work [n]
+          (loop [i 0 acc n]
+            (if (< i 5)
+              (recur (+ i 1) (+ acc i))
+              acc)))
+        (defn all-relocs [n x]
+          (let [c (callee-work n)
+                m (Math/sin x)]
+            (if (> (+ c m) 0.0)
+              :reloc-kw-a
+              :reloc-kw-b)))
+    """)
+    let pid = find_closure_proto(vm, "ncache.reloc", "all-relocs")
+    let proto = vm.protos[pid.to_u64()]
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let .Ok(lifted) = jolt.opt.ssa.lift_function(proto, 0u16, vm.protos.view_of()) else {
+        assert_msg(false, "lift_function failed for all-relocs")
+        return
+    }
+    let opt_cfg = jolt.opt.optimize.OptConfig.default_cfg()
+    opt_cfg.max_inline_nodes = 0u32
+    let pt = jolt.opt.optimize.OptPassTimings.empty()
+    let .Ok(g_opt) = jolt.opt.optimize.optimize_graph_with_inliner(m, vm, move lifted, opt_cfg, mut pt) { _p, _a => .None } else {
+        assert_msg(false, "optimize_graph_with_inliner failed")
+        return
+    }
+
+    // ---- x86-64 emission + patch_x64_relocs ----
+    let lir_x64 = match jolt.opt.lir.lower_to_lir_x64(g_opt) {
+        .Ok(l) => move l
+        .Err(msg) => {
+            assert_msg(false, "lower_to_lir_x64 failed: $msg")
+            return
+        }
+    }
+    let .Ok(alloc_x64) = jolt.opt.regalloc.allocate_registers(lir_x64) else {
+        assert_msg(false, "regalloc x64 failed")
+        return
+    }
+    assert_msg(jolt.opt.alloc_check.verify_allocation(alloc_x64).is_ok(), "alloc_check x64 failed")
+    let .Ok(em_x64) = jolt.opt.x64_emit.emit_x64(alloc_x64) else {
+        assert_msg(false, "emit_x64 failed")
+        return
+    }
+
+    let x64_cp: u64 = 0u64
+    let x64_ct: u64 = 0u64
+    let x64_mt: u64 = 0u64
+    let x64_ud_raw: u64 = 0u64
+    let x64_ud_off: u64 = 0u64
+    let x64_ud_meta: u64 = 0u64
+    for i in 0u64..em_x64.relocs.len() {
+        let r = em_x64.relocs[i]
+        match r.kind {
+            .ConstPoolSlot => x64_cp += 1u64
+            .CallTableSlot => x64_ct += 1u64
+            .MathTableSlot => x64_mt += 1u64
+            .UnitDescSlot => {
+                if r.addend == jolt.opt.arm64_emit.UNIT_DESC_ADDEND_RAW { x64_ud_raw += 1u64 }
+                else if r.addend == jolt.opt.arm64_emit.UNIT_DESC_ADDEND_DESC_OFF { x64_ud_off += 1u64 }
+                else if (r.addend.to_u64() >> 62u64) == 1u64 { x64_ud_meta += 1u64 }
+            }
+        }
+    }
+    assert_msg(x64_cp >= 1u64, "x64 missing ConstPoolSlot reloc")
+    assert_msg(x64_ct >= 1u64, "x64 missing CallTableSlot reloc")
+    assert_msg(x64_mt >= 1u64, "x64 missing MathTableSlot reloc")
+    assert_msg(x64_ud_raw >= 1u64 && x64_ud_off >= 1u64 && x64_ud_meta >= 1u64, "x64 missing UnitDescSlot reloc kinds (raw=$x64_ud_raw off=$x64_ud_off meta=$x64_ud_meta)")
+
+    let cp_slots: Vec<u32> = []
+    for i in 0u64..em_x64.const_pool_words.len() {
+        cp_slots.push((100u64 + i * 7u64).to_u32())
+    }
+    let ct_slots: Vec<u32> = [33u32, 44u32, 55u32, 66u32]
+    let shifted_uid: u32 = 0x12345u32
+    let patched_x64 = em_x64.code.clone()
+    let px = jolt.opt.x64_emit.patch_x64_relocs(mut patched_x64, em_x64.relocs.view_of(), cp_slots.view_of(), ct_slots.view_of(), shifted_uid)
+    assert_msg(px.is_ok(), "patch_x64_relocs failed on real emitted code")
+
+    for i in 0u64..em_x64.relocs.len() {
+        let r = em_x64.relocs[i]
+        let off = r.code_off.to_u64()
+        match r.kind {
+            .ConstPoolSlot => {
+                let got = decode_x64_mov_ri32_imm(patched_x64.view_of(), off)
+                let exp = cp_slots[r.symbol_idx.to_u64()] * 8u32
+                assert_msg(got == exp, "x64 ConstPoolSlot patched mismatch: got=$got exp=$exp")
+            }
+            .CallTableSlot => {
+                let got = decode_x64_mov_ri32_imm(patched_x64.view_of(), off)
+                let exp = ct_slots[r.symbol_idx.to_u64()] * 8u32
+                assert_msg(got == exp, "x64 CallTableSlot patched mismatch: got=$got exp=$exp")
+            }
+            .MathTableSlot => {
+                let got = decode_x64_mov_ri32_imm(patched_x64.view_of(), off)
+                let exp = r.symbol_idx * 8u32
+                assert_msg(got == exp, "x64 MathTableSlot patched mismatch: got=$got exp=$exp")
+            }
+            .UnitDescSlot => {
+                let got = decode_x64_mov_ri64_imm(patched_x64.view_of(), off)
+                let .Ok(exp) = jolt.opt.arm64_emit.resolve_unit_desc_patch_value(shifted_uid, r.addend) else {
+                    assert false
+                    return
+                }
+                assert_msg(got == exp, "x64 UnitDescSlot patched mismatch: got=$got exp=$exp")
+            }
+        }
+    }
+
+    // Negative x86-64 patch_x64_relocs checks (5B mov_ri32 support + opcode/bounds/index/addend rejections).
+    let syn_x64: Vec<u8> = [0xB8u8, 0u8, 0u8, 0u8, 0u8, 0x90u8]
+    let r_5b = [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .ConstPoolSlot, symbol_idx: 0u32, addend: 0i64 }]
+    assert_msg(jolt.opt.x64_emit.patch_x64_relocs(mut syn_x64, r_5b, [9u32], [], 1u32).is_ok(), "x64 5B mov_ri32 should patch")
+    assert_msg(read_u32_le(syn_x64.view_of(), 1u64) == 72u32, "x64 5B mov_ri32 patched value mismatch")
+
+    let bad_op_x64: Vec<u8> = [0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8]
+    assert_msg(jolt.opt.x64_emit.patch_x64_relocs(mut bad_op_x64, [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .ConstPoolSlot, symbol_idx: 0u32, addend: 0i64 }], [1u32], [], 1u32).is_err(), "x64 NOP opcode must fail")
+    assert_msg(jolt.opt.x64_emit.patch_x64_relocs(mut bad_op_x64, [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .UnitDescSlot, symbol_idx: 0u32, addend: 0i64 }], [], [], 1u32).is_err(), "x64 NOP mov_ri64 must fail")
+    let trunc_x64: Vec<u8> = [0x41u8, 0xBBu8, 0u8]
+    assert_msg(jolt.opt.x64_emit.patch_x64_relocs(mut trunc_x64, [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .CallTableSlot, symbol_idx: 0u32, addend: 0i64 }], [], [2u32], 1u32).is_err(), "x64 truncated 6B mov_ri32 must fail")
+    let ok_x64_buf: Vec<u8> = [0x41u8, 0xBBu8, 0u8, 0u8, 0u8, 0u8, 0x49u8, 0xBAu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert_msg(jolt.opt.x64_emit.patch_x64_relocs(mut ok_x64_buf, [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .ConstPoolSlot, symbol_idx: 5u32, addend: 0i64 }], [1u32], [], 1u32).is_err(), "x64 OOB ConstPoolSlot idx must fail")
+    assert_msg(jolt.opt.x64_emit.patch_x64_relocs(mut ok_x64_buf, [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .CallTableSlot, symbol_idx: 0u32, addend: 1i64 }], [], [1u32], 1u32).is_err(), "x64 non-zero slot addend must fail")
+    assert_msg(jolt.opt.x64_emit.patch_x64_relocs(mut ok_x64_buf, [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .MathTableSlot, symbol_idx: jolt.opt.math.MATH_TABLE_SLOTS.to_u32(), addend: 0i64 }], [], [], 1u32).is_err(), "x64 OOB MathTableSlot must fail")
+    assert_msg(jolt.opt.x64_emit.patch_x64_relocs(mut ok_x64_buf, [jolt.opt.native_format.RelocEntry { code_off: 6u32, kind: .UnitDescSlot, symbol_idx: 1u32, addend: 0i64 }], [], [], 1u32).is_err(), "x64 non-zero UnitDescSlot sym_idx must fail")
+    assert_msg(jolt.opt.x64_emit.patch_x64_relocs(mut ok_x64_buf, [jolt.opt.native_format.RelocEntry { code_off: 6u32, kind: .UnitDescSlot, symbol_idx: 0u32, addend: 99i64 }], [], [], 1u32).is_err(), "x64 bad UnitDescSlot addend must fail")
+
+    // ---- ARM64 emission + patch_arm64_relocs ----
+    let .Ok(lir_a64) = jolt.opt.lir.lower_to_lir_arm64(g_opt) else {
+        assert_msg(false, "lower_to_lir (arm64) failed")
+        return
+    }
+    let .Ok(alloc_a64) = jolt.opt.regalloc.allocate_registers(lir_a64) else {
+        assert_msg(false, "regalloc arm64 failed")
+        return
+    }
+    assert_msg(jolt.opt.alloc_check.verify_allocation(alloc_a64).is_ok(), "alloc_check arm64 failed")
+    let .Ok(em_a64) = jolt.opt.arm64_emit.emit_arm64(alloc_a64) else {
+        assert_msg(false, "emit_arm64 failed")
+        return
+    }
+
+    let a64_cp: u64 = 0u64
+    let a64_ct: u64 = 0u64
+    let a64_mt: u64 = 0u64
+    let a64_ud_raw: u64 = 0u64
+    let a64_ud_off: u64 = 0u64
+    let a64_ud_meta: u64 = 0u64
+    for i in 0u64..em_a64.relocs.len() {
+        let r = em_a64.relocs[i]
+        match r.kind {
+            .ConstPoolSlot => a64_cp += 1u64
+            .CallTableSlot => a64_ct += 1u64
+            .MathTableSlot => a64_mt += 1u64
+            .UnitDescSlot => {
+                if r.addend == jolt.opt.arm64_emit.UNIT_DESC_ADDEND_RAW { a64_ud_raw += 1u64 }
+                else if r.addend == jolt.opt.arm64_emit.UNIT_DESC_ADDEND_DESC_OFF { a64_ud_off += 1u64 }
+                else if (r.addend.to_u64() >> 62u64) == 1u64 { a64_ud_meta += 1u64 }
+            }
+        }
+    }
+    assert_msg(a64_cp >= 1u64, "arm64 missing ConstPoolSlot reloc")
+    assert_msg(a64_ct >= 1u64, "arm64 missing CallTableSlot reloc")
+    assert_msg(a64_mt >= 1u64, "arm64 missing MathTableSlot reloc")
+    assert_msg(a64_ud_raw >= 1u64 && a64_ud_off >= 1u64 && a64_ud_meta >= 1u64, "arm64 missing UnitDescSlot reloc kinds")
+
+    let cp_slots_a: Vec<u32> = []
+    for i in 0u64..em_a64.const_pool_words.len() {
+        cp_slots_a.push((200u64 + i * 5u64).to_u32())
+    }
+    let patched_a64 = em_a64.code.clone()
+    let pa = jolt.opt.arm64_emit.patch_arm64_relocs(mut patched_a64, em_a64.relocs.view_of(), cp_slots_a.view_of(), ct_slots.view_of(), shifted_uid)
+    assert_msg(pa.is_ok(), "patch_arm64_relocs failed on real emitted code")
+
+    for i in 0u64..em_a64.relocs.len() {
+        let r = em_a64.relocs[i]
+        let off = r.code_off.to_u64()
+        match r.kind {
+            .ConstPoolSlot => {
+                let got = decode_arm64_u32_pair(patched_a64.view_of(), off)
+                let exp = cp_slots_a[r.symbol_idx.to_u64()] * 8u32
+                assert_msg(got == exp, "arm64 ConstPoolSlot mismatch: got=$got exp=$exp")
+            }
+            .CallTableSlot => {
+                let got = decode_arm64_u32_pair(patched_a64.view_of(), off)
+                let exp = ct_slots[r.symbol_idx.to_u64()] * 8u32
+                assert_msg(got == exp, "arm64 CallTableSlot mismatch: got=$got exp=$exp")
+            }
+            .MathTableSlot => {
+                let got = decode_arm64_u32_pair(patched_a64.view_of(), off)
+                let exp = r.symbol_idx * 8u32
+                assert_msg(got == exp, "arm64 MathTableSlot mismatch: got=$got exp=$exp")
+            }
+            .UnitDescSlot => {
+                let got = decode_arm64_u64_quad(patched_a64.view_of(), off)
+                let .Ok(exp) = jolt.opt.arm64_emit.resolve_unit_desc_patch_value(shifted_uid, r.addend) else {
+                    assert false
+                    return
+                }
+                assert_msg(got == exp, "arm64 UnitDescSlot mismatch: got=$got exp=$exp")
+            }
+        }
+    }
+
+    // Negative ARM64 patch_arm64_relocs checks (alignment, opcode, mismatched rd, reserved rd=18/31, OOB).
+    let unaligned_a64: Vec<u8> = [0u8, 0u8, 0u8]
+    assert_msg(jolt.opt.arm64_emit.patch_arm64_relocs(mut unaligned_a64, [], [], [], 1u32).is_err(), "arm64 unaligned code len must fail")
+    let nop_a64: Vec<u8> = [0x1Fu8, 0x20u8, 0x03u8, 0xD5u8, 0x1Fu8, 0x20u8, 0x03u8, 0xD5u8, 0x1Fu8, 0x20u8, 0x03u8, 0xD5u8, 0x1Fu8, 0x20u8, 0x03u8, 0xD5u8]
+    assert_msg(jolt.opt.arm64_emit.patch_arm64_relocs(mut nop_a64, [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .ConstPoolSlot, symbol_idx: 0u32, addend: 0i64 }], [1u32], [], 1u32).is_err(), "arm64 NOP opcode must fail")
+    assert_msg(jolt.opt.arm64_emit.patch_arm64_relocs(mut nop_a64, [jolt.opt.native_format.RelocEntry { code_off: 2u32, kind: .ConstPoolSlot, symbol_idx: 0u32, addend: 0i64 }], [1u32], [], 1u32).is_err(), "arm64 unaligned off must fail")
+    assert_msg(jolt.opt.arm64_emit.patch_arm64_relocs(mut nop_a64, [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .UnitDescSlot, symbol_idx: 0u32, addend: 0i64 }], [], [], 1u32).is_err(), "arm64 NOP quad must fail")
+    // Reserved rd=18 (x18) in movz+movk pair must be rejected!
+    let x18_a64: Vec<u8> = [0x12u8, 0x00u8, 0x80u8, 0xD2u8, 0x12u8, 0x00u8, 0xA0u8, 0xF2u8]
+    assert_msg(jolt.opt.arm64_emit.patch_arm64_relocs(mut x18_a64, [jolt.opt.native_format.RelocEntry { code_off: 0u32, kind: .ConstPoolSlot, symbol_idx: 0u32, addend: 0i64 }], [1u32], [], 1u32).is_err(), "arm64 reserved x18 must fail")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Round 1 review regressions (S1, S2, S4, S5, S6, S7, S8)
+// ---------------------------------------------------------------------------
+
+test "opt_ncache_distinguishes_same_body_source_closures_with_different_entry_guards" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_siblings_")?
+        let (vm, rt) = boot_vm()
+        let first = vm.protos.len().to_u32()
+        let body = """
+            (fn __kt_impl_G1 [r]
+              (loop [i 0 acc 0]
+                (if (< i 5000)
+                  (recur (inc i) (+ acc (if (:value r) (:value r) 0)))
+                  acc)))
+            """
+        let _ = eval_clj(mut vm, mut rt, "(ns ncache.twins) (def original $body)")
+        let orig = find_closure_proto(vm, "ncache.twins", "original")
+        let epc = vm.protos[orig.to_u64()].arities[0].entry_pc
+        let .Some(kw) = vm.heap.intern.keywords.lookup_literal("value") else { assert false; let _ = try tmp.close(); return }
+        vm.load_state.katamari_proto_kw_hints.insert(orig, [jolt.vm.load_state.EntryKwHint { param_idx: 0u16, kw_id: kw }])
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first)
+        opts.native_cache_dir = .Some(tmp.path().clone())
+        let .Ok(writer) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; let _ = try tmp.close(); return }
+        defer writer.destroy()
+        let req = jolt.opt.runtime.RegionRequest { proto_id: orig, entry_pc: epc, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        assert jolt.opt.runtime.compile_region_cached(mut writer, mut vm, req, false) is .Compiled { .. }
+        assert writer.stats.katamari_kw_guards > 0 && writer.stats.ncache_writes == 1
+
+        // Append an identical body after the first index was constructed.
+        let _ = eval_clj(mut vm, mut rt, "(ns ncache.twins) (def replacement $body)")
+        let other = find_closure_proto(vm, "ncache.twins", "replacement")
+        let .Some(a) = extract_proto_ref(mut writer, vm, orig) else { assert false; let _ = try tmp.close(); return }
+        let .Some(b) = extract_proto_ref(mut writer, vm, other) else { assert false; let _ = try tmp.close(); return }
+        assert a.proto_bytecode_hash == b.proto_bytecode_hash && a.proto_idx != b.proto_idx
+        assert resolve_proto_ref(mut writer, vm, a) == .Some(orig)
+        assert resolve_proto_ref(mut writer, vm, b) == .Some(other)
+        let expected = jolt.opt.native_format.SymbolicLiteral.ProtoRef {
+            ns: a.ns_name.clone(), proto_idx: a.proto_idx, bytecode_hash: a.proto_bytecode_hash
+        }
+        for name in ["original", "replacement"] {
+            let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "ncache.twins", name) else { assert false; let _ = try tmp.close(); return }
+            let root = vm.env.vars[vid.to_u64()].root
+            assert live_val_matches_expected_literal(mut writer, vm, root, expected) == (name == "original")
+        }
+
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(first)
+        let .Ok(reader) = jolt.opt.runtime.OptEngine.new(opts_b) else { assert false; let _ = try tmp.close(); return }
+        defer reader.destroy()
+        let sig = jolt.opt.ir.generic_sig_bits(1u16)
+        assert try_restore_cached_unit(mut reader, mut vm, tmp.path(), other, epc, .Function, 0u16, sig, false).is_none()
+        assert try_restore_cached_unit(mut reader, mut vm, tmp.path(), orig, epc, .Function, 0u16, sig, false).is_some()
+        assert reader.stats.ncache_hits == 1
+
+        // Model an import replacing a slot without changing the table size.
+        vm.protos[orig.to_u64()].ns_name = "ncache.reloaded"
+        vm.invalidate_proto_caches()
+        assert resolve_proto_ref(mut writer, vm, b).is_none()
+        let .Some(fresh) = extract_proto_ref(mut writer, vm, other) else { assert false; let _ = try tmp.close(); return }
+        assert fresh.proto_idx != b.proto_idx && resolve_proto_ref(mut writer, vm, fresh) == .Some(other)
+        tmp.close()?
+    }
+    } }
+}
+
+test "opt_ncache_s1_vmreg_expected_type_guard" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_s1_")?
+        let cache_dir = std.path.join(tmp.path(), "s1_cache")
+        let src_a = """
+            (ns ncache.s1)
+            (defprotocol Tag (tag-val [this]))
+            (defrecord A [a]
+              Tag
+              (tag-val [_] 111))
+            (defn call-tag [r]
+              (let [s (loop [i 0 acc 0]
+                        (if (< i 5)
+                          (recur (+ i 1) (+ acc i))
+                          acc))]
+                (+ s (tag-val r))))
+        """
+        let src_b = """
+            (ns ncache.s1)
+            (defprotocol Tag (tag-val [this]))
+            (defrecord A [a]
+              Tag
+              (tag-val [_] 111))
+            (defn call-tag [r]
+              (let [s (loop [i 0 acc 0]
+                        (if (< i 5)
+                          (recur (+ i 1) (+ acc i))
+                          acc))]
+                (+ s (tag-val r))))
+            (defrecord B [b]
+              Tag
+              (tag-val [_] 222))
+        """
+
+        // VM A: monomorphic protocol call (impl reads NO record fields) and cache.
+        let (vm_a, rt_a) = boot_vm()
+        let fa = vm_a.protos.len().to_u32()
+        let _ = eval_clj(mut vm_a, mut rt_a, src_a)
+        let _ = eval_clj(mut vm_a, mut rt_a, "(ncache.s1/call-tag (ncache.s1/->A 1))")
+        let pid_a = find_closure_proto(vm_a, "ncache.s1", "call-tag")
+        let epc_a = vm_a.protos[pid_a.to_u64()].arities[0].entry_pc
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(fa)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_a) = jolt.opt.runtime.OptEngine.new(opts_a) else { assert false; let _ = try tmp.close(); return }
+        defer opt_a.destroy()
+        let req_a = jolt.opt.runtime.RegionRequest { proto_id: pid_a, entry_pc: epc_a, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        let out_a = jolt.opt.runtime.compile_region_cached(mut opt_a, mut vm_a, req_a, false)
+        assert_msg(out_a is .Compiled { .. }, "s1 expected call-tag compiled on VM A, got $out_a")
+        assert_msg(opt_a.stats.ncache_writes >= 1u64, "s1 expected ncache_writes >= 1")
+        let saw_vmreg_guard_a = false
+        for ui in 0u64..opt_a.units.len() {
+            if opt_a.units[ui].proto_id == pid_a {
+                for bi in 0u64..opt_a.units[ui].entry_binds.len() {
+                    let b = opt_a.units[ui].entry_binds[bi]
+                    if (b.kind is .VmReg) && b.expected_type_id != jolt.opt.ir.NO_ID {
+                        saw_vmreg_guard_a = true
+                    }
+                }
+            }
+        }
+        assert_msg(saw_vmreg_guard_a, "s1 expected VmReg entry bind with expected_type_id on VM A")
+
+        // VM B: shift type_id with noise, restore from cache, check both A and B receivers!
+        let (vm_b, rt_b) = boot_vm()
+        let fb = vm_b.protos.len().to_u32()
+        let _ = eval_clj(mut vm_b, mut rt_b, "(ns ncache.s1noise) (defrecord Pad1 [p]) (defrecord Pad2 [q])")
+        let _ = eval_clj(mut vm_b, mut rt_b, src_b)
+        let pid_b = find_closure_proto(vm_b, "ncache.s1", "call-tag")
+        let epc_b = vm_b.protos[pid_b.to_u64()].arities[0].entry_pc
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_b.native_cache_dir = .Some(cache_dir)
+        let .Ok(opt_b) = jolt.opt.runtime.OptEngine.new(opts_b) else { assert false; let _ = try tmp.close(); return }
+        defer opt_b.destroy()
+        let req_b = jolt.opt.runtime.RegionRequest { proto_id: pid_b, entry_pc: epc_b, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        let out_b = jolt.opt.runtime.compile_region_cached(mut opt_b, mut vm_b, req_b, false)
+        assert_msg(out_b is .Compiled { .. }, "s1 expected call-tag restored on VM B")
+        assert_msg(opt_b.stats.ncache_hits >= 1u64, "s1 expected cache hit on VM B")
+        let .Some(tid_a_in_b) = resolve_type_ref(vm_b, jolt.opt.native_format.SymbolicTypeRef { ns_name: "ncache.s1", type_name: "A" }) else {
+            assert_msg(false, "s1 type A missing in VM B")
+            let _ = try tmp.close()
+            return
+        }
+        let saw_vmreg_guard_b = false
+        for ui in 0u64..opt_b.units.len() {
+            if opt_b.units[ui].proto_id == pid_b {
+                for bi in 0u64..opt_b.units[ui].entry_binds.len() {
+                    let b = opt_b.units[ui].entry_binds[bi]
+                    if (b.kind is .VmReg) && b.expected_type_id == tid_a_in_b {
+                        saw_vmreg_guard_b = true
+                    }
+                }
+            }
+        }
+        assert_msg(saw_vmreg_guard_b, "s1 restored VmReg must preserve resolved expected_type_id for A")
+
+        let inst_a = eval_clj(mut vm_b, mut rt_b, "(ncache.s1/->A 1)")
+        let inst_b = eval_clj(mut vm_b, mut rt_b, "(ncache.s1/->B 2)")
+        let ra = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.s1", "call-tag", [inst_a], 100000u64)
+        let rb = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.s1", "call-tag", [inst_b], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, ra) == "121", "s1 receiver A mismatch: got ${pr_str_val(mut vm_b, mut rt_b, ra)}")
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, rb) == "232", "s1 receiver B mismatch: got ${pr_str_val(mut vm_b, mut rt_b, rb)}")
+
+        tmp.close()?
+    }
+    } }
+}
+
+test "opt_ncache_s2_shape_dep_field_layout_mismatch" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_s2_")?
+        let cache_dir = std.path.join(tmp.path(), "s2_cache")
+        let src_a = """
+            (ns ncache.s2)
+            (defrecord R [x y])
+            (defn read-x [r]
+              (let [s (loop [i 0 acc 0]
+                        (if (< i 5)
+                          (recur (+ i 1) (+ acc i))
+                          acc))]
+                (+ s (.-x r))))
+        """
+        let src_b = """
+            (ns ncache.s2)
+            (defrecord R [y x])
+            (defn read-x [r]
+              (let [s (loop [i 0 acc 0]
+                        (if (< i 5)
+                          (recur (+ i 1) (+ acc i))
+                          acc))]
+                (+ s (.-x r))))
+        """
+
+        // VM A: warm .-x on R([x y]) and cache.
+        let (vm_a, rt_a) = boot_vm()
+        let fa = vm_a.protos.len().to_u32()
+        let _ = eval_clj(mut vm_a, mut rt_a, src_a)
+        let _ = eval_clj(mut vm_a, mut rt_a, "(ncache.s2/read-x (ncache.s2/->R 10 99))")
+        let pid_a = find_closure_proto(vm_a, "ncache.s2", "read-x")
+        let epc_a = vm_a.protos[pid_a.to_u64()].arities[0].entry_pc
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(fa)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_a) = jolt.opt.runtime.OptEngine.new(opts_a) else { assert false; let _ = try tmp.close(); return }
+        defer opt_a.destroy()
+        let req_a = jolt.opt.runtime.RegionRequest { proto_id: pid_a, entry_pc: epc_a, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        let out_a = jolt.opt.runtime.compile_region_cached(mut opt_a, mut vm_a, req_a, false)
+        assert_msg(out_a is .Compiled { .. }, "s2 expected read-x compiled on VM A")
+        assert_msg(opt_a.stats.ncache_writes >= 1u64, "s2 expected ncache_writes >= 1")
+        let has_shape_dep = false
+        for ui in 0u64..opt_a.units.len() {
+            if opt_a.units[ui].proto_id == pid_a && opt_a.units[ui].has_shape_dep {
+                has_shape_dep = true
+            }
+        }
+        assert_msg(has_shape_dep, "s2 expected ShapeDep on read-x unit")
+
+        // VM B: define R([y x]) with swapped field order -> must MISS cache and return real x!
+        let (vm_b, rt_b) = boot_vm()
+        let fb = vm_b.protos.len().to_u32()
+        let _ = eval_clj(mut vm_b, mut rt_b, src_b)
+        let _ = eval_clj(mut vm_b, mut rt_b, "(ncache.s2/read-x (ncache.s2/->R 99 10))")
+        let pid_b = find_closure_proto(vm_b, "ncache.s2", "read-x")
+        let epc_b = vm_b.protos[pid_b.to_u64()].arities[0].entry_pc
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_b.native_cache_dir = .Some(cache_dir)
+        let .Ok(opt_b) = jolt.opt.runtime.OptEngine.new(opts_b) else { assert false; let _ = try tmp.close(); return }
+        defer opt_b.destroy()
+        let req_b = jolt.opt.runtime.RegionRequest { proto_id: pid_b, entry_pc: epc_b, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        let _ = jolt.opt.runtime.compile_region_cached(mut opt_b, mut vm_b, req_b, false)
+        assert_msg(opt_b.stats.ncache_hits == 0u64, "s2 reordered record fields must MISS cache")
+        assert_msg(opt_b.stats.ncache_misses >= 1u64, "s2 reordered record fields must record miss")
+        let inst_b = eval_clj(mut vm_b, mut rt_b, "(ncache.s2/->R 99 10)")
+        let rb = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.s2", "read-x", [inst_b], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, rb) == "20", "s2 read-x must return 10+10=20, got ${pr_str_val(mut vm_b, mut rt_b, rb)}")
+
+        tmp.close()?
+    }
+    } }
+}
+
+test "opt_ncache_s4_var_root_identity_on_deopt" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_s4_")?
+        let cache_dir = std.path.join(tmp.path(), "s4_cache")
+        let src = """
+            (ns ncache.s4)
+            (def global-str "shared-identity-string")
+            (def global-long 9000000000000000000)
+            (defn check-ident [n trigger]
+              (let [s global-str
+                    l global-long
+                    acc (loop [i 0 a 0]
+                          (if (< i n)
+                            (recur (+ i 1) (+ a i))
+                            a))]
+                (if (= trigger 0)
+                  acc
+                  (try [(identical? global-str s) (identical? global-long l) acc]
+                       (catch Exception _ nil)))))
+        """
+
+        let (vm_a, rt_a) = boot_vm()
+        let fa = vm_a.protos.len().to_u32()
+        let _ = eval_clj(mut vm_a, mut rt_a, src)
+        let pid_a = find_closure_proto(vm_a, "ncache.s4", "check-ident")
+        let epc_a = vm_a.protos[pid_a.to_u64()].arities[0].entry_pc
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(fa)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_a) = jolt.opt.runtime.OptEngine.new(opts_a) else { assert false; let _ = try tmp.close(); return }
+        defer opt_a.destroy()
+        let req_a = jolt.opt.runtime.RegionRequest { proto_id: pid_a, entry_pc: epc_a, arity_idx: 0u16, param_count: 2u16, kind: .Function }
+        assert_msg(jolt.opt.runtime.compile_region_cached(mut opt_a, mut vm_a, req_a, false) is .Compiled { .. }, "s4 VM A compile failed")
+        assert_msg(opt_a.stats.ncache_writes >= 1u64, "s4 expected write")
+
+        let (vm_b, rt_b) = boot_vm()
+        let fb = vm_b.protos.len().to_u32()
+        let _ = eval_clj(mut vm_b, mut rt_b, "(ns ncache.s4pad) (def p 1)")
+        let _ = eval_clj(mut vm_b, mut rt_b, src)
+        let pid_b = find_closure_proto(vm_b, "ncache.s4", "check-ident")
+        let epc_b = vm_b.protos[pid_b.to_u64()].arities[0].entry_pc
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_b.native_cache_dir = .Some(cache_dir)
+        let .Ok(opt_b) = jolt.opt.runtime.OptEngine.new(opts_b) else { assert false; let _ = try tmp.close(); return }
+        defer opt_b.destroy()
+        let req_b = jolt.opt.runtime.RegionRequest { proto_id: pid_b, entry_pc: epc_b, arity_idx: 0u16, param_count: 2u16, kind: .Function }
+        assert_msg(jolt.opt.runtime.compile_region_cached(mut opt_b, mut vm_b, req_b, false) is .Compiled { .. }, "s4 VM B restore failed")
+        assert_msg(opt_b.stats.ncache_hits >= 1u64, "s4 expected cache hit on VM B")
+        assert_msg(opt_b.stats.opt_ssa_lifts == 0u64, "s4 expected 0 SSA lifts on VM B")
+
+        let ok_res = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.s4", "check-ident", [jolt.vm.value.JVal.fixnum(10i64), jolt.vm.value.JVal.fixnum(0i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, ok_res) == "45", "s4 ok path mismatch")
+        let deopt_before = opt_b.stats.exits_deopt
+        let bail_res = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.s4", "check-ident", [jolt.vm.value.JVal.fixnum(10i64), jolt.vm.value.JVal.fixnum(1i64)], 100000u64)
+        let got_bail = pr_str_val(mut vm_b, mut rt_b, bail_res)
+        assert_msg(opt_b.stats.exits_deopt > deopt_before, "s4 expected exits_deopt increment")
+        assert_msg(got_bail == "[true true 45]", "s4 deopt identity mismatch: got $got_bail")
+
+        // Ambiguous aliased Vars sharing the same string word must decline caching.
+        let alias_cache = std.path.join(tmp.path(), "s4_alias_cache")
+        let alias_src = """
+            (ns ncache.s4alias)
+            (def alias-a "aliased-identity-str")
+            (def alias-b alias-a)
+            (defn check-alias [n trigger]
+              (let [a alias-a
+                    b alias-b
+                    acc (loop [i 0 s 0]
+                          (if (< i n)
+                            (recur (+ i 1) (+ s i))
+                            s))]
+                (if (= trigger 0)
+                  acc
+                  (try [(identical? alias-a a) (identical? alias-b b) acc]
+                       (catch Exception _ nil)))))
+        """
+        let (vm_al, rt_al) = boot_vm()
+        let fal = vm_al.protos.len().to_u32()
+        let _ = eval_clj(mut vm_al, mut rt_al, alias_src)
+        let pid_al = find_closure_proto(vm_al, "ncache.s4alias", "check-alias")
+        let epc_al = vm_al.protos[pid_al.to_u64()].arities[0].entry_pc
+        let opts_al = jolt.opt.runtime.OptCompileOpts.default_opts(fal)
+        opts_al.native_cache_dir = .Some(alias_cache)
+        let .Ok(opt_al) = jolt.opt.runtime.OptEngine.new(opts_al) else { assert false; let _ = try tmp.close(); return }
+        defer opt_al.destroy()
+        let req_al = jolt.opt.runtime.RegionRequest { proto_id: pid_al, entry_pc: epc_al, arity_idx: 0u16, param_count: 2u16, kind: .Function }
+        assert_msg(jolt.opt.runtime.compile_region_cached(mut opt_al, mut vm_al, req_al, false) is .Compiled { .. }, "s4 alias compile failed")
+        assert_msg(opt_al.stats.ncache_writes == 0u64, "s4 ambiguous aliased Vars must decline caching")
+        let al_bail = run_var_with_opt(mut opt_al, mut vm_al, mut rt_al, "ncache.s4alias", "check-alias", [jolt.vm.value.JVal.fixnum(10i64), jolt.vm.value.JVal.fixnum(1i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_al, mut rt_al, al_bail) == "[true true 45]", "s4 alias deopt mismatch")
+
+        tmp.close()?
+    }
+    } }
+}
+
+test "opt_ncache_s5_reject_internal_only_root_restore" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_s5_")?
+        let cache_dir = std.path.join(tmp.path(), "s5_cache")
+        let src = """
+            (ns ncache.s5)
+            (defn inner-helper [x]
+              (loop [i 0 acc x]
+                (if (< i 3)
+                  (recur (+ i 1) (+ acc i))
+                  acc)))
+            (defn outer-caller [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (inner-helper i)))
+                  acc)))
+        """
+
+        let (vm_a, rt_a) = boot_vm()
+        let fa = vm_a.protos.len().to_u32()
+        let _ = eval_clj(mut vm_a, mut rt_a, src)
+        let pid_caller_a = find_closure_proto(vm_a, "ncache.s5", "outer-caller")
+        let pid_inner_a = find_closure_proto(vm_a, "ncache.s5", "inner-helper")
+        let epc_caller_a = vm_a.protos[pid_caller_a.to_u64()].arities[0].entry_pc
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(fa)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_a) = jolt.opt.runtime.OptEngine.new(opts_a) else { assert false; let _ = try tmp.close(); return }
+        defer opt_a.destroy()
+        let req_caller = jolt.opt.runtime.RegionRequest { proto_id: pid_caller_a, entry_pc: epc_caller_a, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        assert_msg(jolt.opt.runtime.compile_region_cached(mut opt_a, mut vm_a, req_caller, false) is .Compiled { .. }, "s5 outer-caller compile failed")
+        assert_msg(opt_a.stats.ncache_writes >= 2u64, "s5 expected caller+callee writes, got ${opt_a.stats.ncache_writes}")
+
+        let saw_internal_inner = false
+        for ui in 0u64..opt_a.units.len() {
+            if opt_a.units[ui].proto_id == pid_inner_a && !opt_a.units[ui].is_external_entry {
+                saw_internal_inner = true
+            }
+        }
+        assert_msg(saw_internal_inner, "s5 inner-helper must be compiled with is_external_entry=false when pulled in by caller")
+
+        // VM B: root restore for inner-helper must REJECT the internal-only cached artifact,
+        // recompile it as external, install in entry_map, and run natively.
+        let (vm_b, rt_b) = boot_vm()
+        let fb = vm_b.protos.len().to_u32()
+        let _ = eval_clj(mut vm_b, mut rt_b, src)
+        let pid_inner_b = find_closure_proto(vm_b, "ncache.s5", "inner-helper")
+        let epc_inner_b = vm_b.protos[pid_inner_b.to_u64()].arities[0].entry_pc
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_b.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_b) = jolt.opt.runtime.OptEngine.new(opts_b) else { assert false; let _ = try tmp.close(); return }
+        defer opt_b.destroy()
+        let req_inner = jolt.opt.runtime.RegionRequest { proto_id: pid_inner_b, entry_pc: epc_inner_b, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        let out_b = jolt.opt.runtime.compile_region_cached(mut opt_b, mut vm_b, req_inner, false)
+        assert_msg(out_b is .Compiled { .. }, "s5 inner-helper top-level promote should succeed via fallback compile")
+        assert_msg(opt_b.stats.ncache_hits == 0u64, "s5 internal-only artifact must NOT satisfy root restore")
+        assert_msg(opt_b.stats.ncache_misses >= 1u64, "s5 expected miss on internal-only artifact")
+        let ekey = jolt.opt.runtime.entry_key(pid_inner_b, epc_inner_b)
+        assert_msg(opt_b.entry_map.get_view(ekey).is_some(), "s5 recompiled inner-helper must be in entry_map")
+        let rb = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.s5", "inner-helper", [jolt.vm.value.JVal.fixnum(10i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, rb) == "13", "s5 inner-helper result mismatch")
+        assert_msg(opt_b.stats.exits_ok >= 1u64, "s5 inner-helper must execute natively")
+
+        tmp.close()?
+    }
+    } }
+}
+
+test "opt_ncache_s6_kw_ic_width_boundary_and_set_field_hash" {
+    // Part B: OP_SET_FIELD_IC literal field index hashing when vm.ics.get_field is empty.
+    let (vm_h, _rt_h) = boot_vm()
+    vm_h.ics.get_field.clear()
+    let mk_sf_proto: fn(u8) -> jolt.vm.bytecode.FnProto = { c_val: u8 =>
+        jolt.vm.bytecode.FnProto {
+            id: 0u32
+            name: "sf"
+            ns_name: "ncache.s6h"
+            arities: [jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }]
+            max_regs: 2u16
+            code: [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SET_FIELD_IC, 0u8, 1u8, c_val)
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ]
+            consts: []
+            upvalues: []
+            switches: []
+            handlers: []
+            line_table: []
+            call_count: 0u64
+            backedge_count: 0u64
+            jit_entry: 0u64
+            jit_disabled: false
+        }
+    }
+    let p_sf0 = mk_sf_proto(0u8)
+    let p_sf1 = mk_sf_proto(1u8)
+    assert_msg(proto_bytecode_hash(vm_h, p_sf0) != proto_bytecode_hash(vm_h, p_sf1), "s6 OP_SET_FIELD_IC c=0 and c=1 must hash differently even with empty get_field ICs")
+
+    // Part A: Keyword IC width boundary (narrow 1-word slot < 255 vs wide 3-word slot >= 260).
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_s6_")?
+        let cache_dir = std.path.join(tmp.path(), "s6_cache")
+        let src = """
+            (ns ncache.s6)
+            (defrecord S6Rec [val extra])
+            (defn kw-wide [r trigger]
+              (let [v (:val r)
+                    acc (loop [i 0 a 0]
+                          (if (< i 5)
+                            (recur (+ i 1) (+ a v i))
+                            a))]
+                (if (= trigger 0)
+                  acc
+                  (try (+ acc (:extra r))
+                       (catch Exception _ -1)))))
+        """
+
+        // VM A: narrow OP_GET_KEYWORD_IC (< 255 slots).
+        let (vm_a, rt_a) = boot_vm()
+        let fa = vm_a.protos.len().to_u32()
+        let _ = eval_clj(mut vm_a, mut rt_a, src)
+        let _ = eval_clj(mut vm_a, mut rt_a, "(ncache.s6/kw-wide (ncache.s6/->S6Rec 3 7) 0)")
+        let pid_a = find_closure_proto(vm_a, "ncache.s6", "kw-wide")
+        let .Ok(insns_a) = jolt.opt.decode.decode_proto(vm_a.protos[pid_a.to_u64()]) else { assert false; let _ = try tmp.close(); return }
+        let saw_narrow = false
+        for ii in 0u64..insns_a.len() {
+            if insns_a[ii].op == jolt.vm.bytecode.OP_GET_KEYWORD_IC && !insns_a[ii].is_wide {
+                saw_narrow = true
+            }
+        }
+        assert_msg(saw_narrow, "s6 VM A expected narrow OP_GET_KEYWORD_IC")
+        let epc_a = vm_a.protos[pid_a.to_u64()].arities[0].entry_pc
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(fa)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_a) = jolt.opt.runtime.OptEngine.new(opts_a) else { assert false; let _ = try tmp.close(); return }
+        defer opt_a.destroy()
+        let req_a = jolt.opt.runtime.RegionRequest { proto_id: pid_a, entry_pc: epc_a, arity_idx: 0u16, param_count: 2u16, kind: .Function }
+        assert_msg(jolt.opt.runtime.compile_region_cached(mut opt_a, mut vm_a, req_a, false) is .Compiled { .. }, "s6 VM A compile failed")
+        assert_msg(opt_a.stats.ncache_writes >= 1u64, "s6 expected write")
+
+        // VM B: pad 260 dummy keyword IC slots so kw-wide emits wide 3-word OP_GET_KEYWORD_IC.
+        let (vm_b, rt_b) = boot_vm()
+        let fb = vm_b.protos.len().to_u32()
+        for _ in 0u64..260u64 {
+            vm_b.ics.get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: 0u32, type_id: jolt.opt.ir.NO_ID, field_idx: 0u16 })
+        }
+        let _ = eval_clj(mut vm_b, mut rt_b, src)
+        let _ = eval_clj(mut vm_b, mut rt_b, "(ncache.s6/kw-wide (ncache.s6/->S6Rec 3 7) 0)")
+        let pid_b = find_closure_proto(vm_b, "ncache.s6", "kw-wide")
+        let .Ok(insns_b) = jolt.opt.decode.decode_proto(vm_b.protos[pid_b.to_u64()]) else { assert false; let _ = try tmp.close(); return }
+        let saw_wide = false
+        for ii in 0u64..insns_b.len() {
+            if insns_b[ii].op == jolt.vm.bytecode.OP_GET_KEYWORD_IC && insns_b[ii].is_wide {
+                saw_wide = true
+            }
+        }
+        assert_msg(saw_wide, "s6 VM B expected wide 3-word OP_GET_KEYWORD_IC across 255->256 boundary")
+        let epc_b = vm_b.protos[pid_b.to_u64()].arities[0].entry_pc
+        let opts_b = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_b.native_cache_dir = .Some(cache_dir)
+        let .Ok(opt_b) = jolt.opt.runtime.OptEngine.new(opts_b) else { assert false; let _ = try tmp.close(); return }
+        defer opt_b.destroy()
+        let req_b = jolt.opt.runtime.RegionRequest { proto_id: pid_b, entry_pc: epc_b, arity_idx: 0u16, param_count: 2u16, kind: .Function }
+        assert_msg(jolt.opt.runtime.compile_region_cached(mut opt_b, mut vm_b, req_b, false) is .Compiled { .. }, "s6 VM B restore failed")
+        assert_msg(opt_b.stats.ncache_hits >= 1u64, "s6 expected cache HIT across narrow/wide keyword IC boundary")
+        assert_msg(opt_b.stats.opt_ssa_lifts == 0u64, "s6 expected 0 SSA lifts on wide restore")
+
+        let inst_b = eval_clj(mut vm_b, mut rt_b, "(ncache.s6/->S6Rec 3 7)")
+        let r_ok = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.s6", "kw-wide", [inst_b, jolt.vm.value.JVal.fixnum(0i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, r_ok) == "25", "s6 ok path mismatch: got ${pr_str_val(mut vm_b, mut rt_b, r_ok)}")
+        let deopt_before = opt_b.stats.exits_deopt
+        let r_bail = run_var_with_opt(mut opt_b, mut vm_b, mut rt_b, "ncache.s6", "kw-wide", [inst_b, jolt.vm.value.JVal.fixnum(1i64)], 100000u64)
+        assert_msg(opt_b.stats.exits_deopt > deopt_before, "s6 expected exits_deopt increment")
+        assert_msg(pr_str_val(mut vm_b, mut rt_b, r_bail) == "32", "s6 deopt resume mismatch: got ${pr_str_val(mut vm_b, mut rt_b, r_bail)}")
+
+        tmp.close()?
+    }
+    } }
+}
+
+test "opt_ncache_s7_and_s8_atomic_staging_and_budget" {
+    if !host_opt_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_ncache_s78_")?
+        let cache_dir = std.path.join(tmp.path(), "s78_cache")
+        let src = """
+            (ns ncache.s78)
+            (defn h1 [x]
+              (loop [i 0 acc x]
+                (if (< i 3)
+                  (recur (+ i 1) (+ acc i))
+                  acc)))
+            (defn h2 [x]
+              (loop [i 0 acc x]
+                (if (< i 4)
+                  (recur (+ i 1) (+ acc (* i 2)))
+                  acc)))
+            (defn caller [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (h1 i) (h2 i)))
+                  acc)))
+        """
+
+        let (vm_a, rt_a) = boot_vm()
+        let fa = vm_a.protos.len().to_u32()
+        let _ = eval_clj(mut vm_a, mut rt_a, src)
+        let pid_caller_a = find_closure_proto(vm_a, "ncache.s78", "caller")
+        let pid_h2_a = find_closure_proto(vm_a, "ncache.s78", "h2")
+        let epc_caller_a = vm_a.protos[pid_caller_a.to_u64()].arities[0].entry_pc
+        let opts_a = jolt.opt.runtime.OptCompileOpts.default_opts(fa)
+        opts_a.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_a) = jolt.opt.runtime.OptEngine.new(opts_a) else { assert false; let _ = try tmp.close(); return }
+        defer opt_a.destroy()
+        let req_caller_a = jolt.opt.runtime.RegionRequest { proto_id: pid_caller_a, entry_pc: epc_caller_a, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        assert_msg(jolt.opt.runtime.compile_region_cached(mut opt_a, mut vm_a, req_caller_a, false) is .Compiled { .. }, "s78 caller compile failed")
+        assert_msg(count_jnc1_files(cache_dir) >= 3u64, "s78 expected caller + h1 + h2 cached")
+
+        // S8: with intact cache, max_regions=1 rejects restoring caller+h1+h2; max_regions=0 rejects before probing disk.
+        let (vm_b, rt_b) = boot_vm()
+        let fb = vm_b.protos.len().to_u32()
+        let _ = eval_clj(mut vm_b, mut rt_b, src)
+        let pid_caller_b = find_closure_proto(vm_b, "ncache.s78", "caller")
+        let pid_h1_b = find_closure_proto(vm_b, "ncache.s78", "h1")
+        let epc_caller_b = vm_b.protos[pid_caller_b.to_u64()].arities[0].entry_pc
+        let epc_h1_b = vm_b.protos[pid_h1_b.to_u64()].arities[0].entry_pc
+
+        let opts_b8 = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_b8.native_cache_dir = .Some(cache_dir.clone())
+        opts_b8.max_regions = 1u32
+        let .Ok(opt_b8) = jolt.opt.runtime.OptEngine.new(opts_b8) else { assert false; let _ = try tmp.close(); return }
+        defer opt_b8.destroy()
+        let r8 = try_restore_cached_unit(mut opt_b8, mut vm_b, cache_dir, pid_caller_b, epc_caller_b, .Function, 0u16, jolt.opt.ir.generic_sig_bits(1u16), false)
+        assert_msg(r8.is_none(), "s8 max_regions=1 must reject restoring caller+callees")
+        assert_msg(opt_b8.units.is_empty(), "s8 rejected restore must leave opt.units empty")
+        assert_msg(opt_b8.stats.compiled_regions == 0u64, "s8 rejected restore must leave compiled_regions=0")
+
+        opt_b8.opts.max_regions = 0u32
+        let req_h1_b = jolt.opt.runtime.RegionRequest { proto_id: pid_h1_b, entry_pc: epc_h1_b, arity_idx: 0u16, param_count: 1u16, kind: .Function }
+        let out_b0 = jolt.opt.runtime.compile_region_cached(mut opt_b8, mut vm_b, req_h1_b, false)
+        assert_msg(out_b0 is .Rejected { code: .BudgetExhausted }, "s8 max_regions=0 must return BudgetExhausted")
+
+        // S7 (midway pool exhaustion): intact cache for caller+h1+h2, constrain CodePool so the
+        // first unit fits and a subsequent unit fails -> zero leaked units or CodePool bytes/chunks.
+        let max_unit_len: u64 = 0u64
+        let sum_unit_len: u64 = 0u64
+        for ui in 0u64..opt_a.units.len() {
+            let ulen = opt_a.units[ui].code_bytes
+            if ulen > max_unit_len {
+                max_unit_len = ulen
+            }
+            sum_unit_len += ulen
+        }
+        let .Some(max_unit_aligned) = jolt.jit.host.checked_align_up(max_unit_len, jolt.jit.host.CODE_SLICE_ALIGN) else {
+            assert_msg(false, "s7 align max_unit_len overflow")
+            let _ = try tmp.close()
+            return
+        }
+        let rem_space = max_unit_aligned + 32u64
+        assert_msg(max_unit_len > 32u64 && sum_unit_len > rem_space, "s7 expected sum_unit_len($sum_unit_len) > rem_space($rem_space)")
+
+        let opts_b_cap = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_b_cap.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_b_cap) = jolt.opt.runtime.OptEngine.new(opts_b_cap) else { assert false; let _ = try tmp.close(); return }
+        defer opt_b_cap.destroy()
+        let .Some(pool_cap) = std.mem.replace(mut opt_b_cap.pool, .None) else { assert false; let _ = try tmp.close(); return }
+        if pool_cap.target.os is .MacOs {
+            let filler_len = jolt.jit.host.DEFAULT_ARENA_CHUNK_SIZE - rem_space
+            let filler: Vec<u8> = Vec.filled(filler_len, 0u8)
+            let (faddr, _fcid) = pool_cap.publish_code_with_chunk(filler.view_of())
+            assert_msg(faddr != 0u64, "s7 filler publish failed")
+            pool_cap.budget_bytes = pool_cap.stats().reserved_bytes
+        } else if pool_cap.target.os is .Linux {
+            let ps = pool_cap.page_size_bytes()
+            let .Some(first_want) = jolt.jit.host.checked_align_up(max_unit_len, ps) else {
+                assert_msg(false, "s7 linux align first_want overflow")
+                opt_b_cap.pool = .Some(move pool_cap)
+                let _ = try tmp.close()
+                return
+            }
+            pool_cap.budget_bytes = pool_cap.stats().reserved_bytes + first_want
+        }
+        let st_cap_before = pool_cap.stats()
+        opt_b_cap.pool = .Some(move pool_cap)
+        let cap_units_before = opt_b_cap.units.len()
+        let r_cap = try_restore_cached_unit(mut opt_b_cap, mut vm_b, cache_dir, pid_caller_b, epc_caller_b, .Function, 0u16, jolt.opt.ir.generic_sig_bits(1u16), false)
+        assert_msg(r_cap.is_none(), "s7 midway pool exhaustion must fail")
+        let st_cap_after = if opt_b_cap.pool is .Some(p) { p.stats() } else { jolt.jit.host.CodePoolStats.empty() }
+        assert_msg(opt_b_cap.units.len() == cap_units_before, "s7 midway pool exhaustion leaked opt.units")
+        assert_msg(st_cap_after.reserved_bytes == st_cap_before.reserved_bytes, "s7 midway pool exhaustion leaked reserved_bytes: ${st_cap_after.reserved_bytes} vs ${st_cap_before.reserved_bytes}")
+        assert_msg(st_cap_after.committed_bytes == st_cap_before.committed_bytes, "s7 midway pool exhaustion leaked committed_bytes: ${st_cap_after.committed_bytes} vs ${st_cap_before.committed_bytes}")
+        assert_msg(st_cap_after.emitted_bytes == st_cap_before.emitted_bytes, "s7 midway pool exhaustion leaked emitted_bytes: ${st_cap_after.emitted_bytes} vs ${st_cap_before.emitted_bytes}")
+        assert_msg(st_cap_after.chunk_count == st_cap_before.chunk_count, "s7 midway pool exhaustion leaked chunk_count: ${st_cap_after.chunk_count} vs ${st_cap_before.chunk_count}")
+
+        // S7 (missing callee): delete every .jnc1 file produced for h2 (leaving caller & h1 valid) and retry 5 times -> zero unit or CodePool leaks!
+        let target_now = jolt.jit.host.detect_target()
+        let .Some(compat_now) = host_compat_spec(target_now.arch, .None) else { assert false; let _ = try tmp.close(); return }
+        let removed_h2: u64 = 0u64
+        for ui in 0u64..opt_a.units.len() {
+            let u = opt_a.units[ui]
+            if u.proto_id == pid_h2_a {
+                if build_source_identity(mut opt_a, vm_a, u.proto_id, u.entry_pc, u.exit_pc) is .Some(h2_src) {
+                    let h2_key = compute_region_cache_key(compat_now, h2_src, u.kind, u.arity_idx, u.sig_bits)
+                    let h2_path = cache_file_path(cache_dir, h2_key)
+                    if (try std.sys.Fs.remove(h2_path)).is_ok() {
+                        removed_h2 += 1u64
+                    }
+                }
+            }
+        }
+        assert_msg(removed_h2 >= 1u64, "s7 expected at least 1 h2 .jnc1 file removed")
+
+        let opts_b7 = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_b7.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_b7) = jolt.opt.runtime.OptEngine.new(opts_b7) else { assert false; let _ = try tmp.close(); return }
+        defer opt_b7.destroy()
+        let units_before = opt_b7.units.len()
+        let (emitted_before, committed_before) = if opt_b7.pool is .Some(p) {
+            let st = p.stats()
+            (st.emitted_bytes, st.committed_bytes)
+        } else {
+            (0u64, 0u64)
+        }
+        for _ in 0u64..5u64 {
+            let r7 = try_restore_cached_unit(mut opt_b7, mut vm_b, cache_dir, pid_caller_b, epc_caller_b, .Function, 0u16, jolt.opt.ir.generic_sig_bits(1u16), false)
+            assert_msg(r7.is_none(), "s7 partial restore missing h2 must fail")
+        }
+        let (emitted_after, committed_after) = if opt_b7.pool is .Some(p) {
+            let st = p.stats()
+            (st.emitted_bytes, st.committed_bytes)
+        } else {
+            (0u64, 0u64)
+        }
+        assert_msg(opt_b7.units.len() == units_before, "s7 repeated partial restore must not leak opt.units entries")
+        assert_msg(emitted_after == emitted_before, "s7 repeated partial restore must not leak CodePool emitted_bytes: $emitted_after vs $emitted_before")
+        assert_msg(committed_after == committed_before, "s7 repeated partial restore must not leak CodePool committed_bytes: $committed_after vs $committed_before")
+
+        tmp.close()?
+    }
+    } }
+}

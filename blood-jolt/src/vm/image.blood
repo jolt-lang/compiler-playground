@@ -6,7 +6,7 @@ namespace jolt.vm.image
 //   [0..4]   magic                : "JIMG" (4 bytes)
 //   [4..8]   format_version       : u32 = 1
 //   [8..12]  value_layout_version : u32 = 1
-//   [12..16] opcode_version       : u32 = 1
+//   [12..16] opcode_version       : u32 = 2
 //   [16..20] heap_schema_version  : u32 = 9
 //   [20..24] host_abi_version     : u32 = 3
 //   [24..32] build_fingerprint    : u64
@@ -20,7 +20,9 @@ namespace jolt.vm.image
 
 pub const FORMAT_VERSION: u32 = 1
 pub const VALUE_LAYOUT_VERSION: u32 = 1
-pub const OPCODE_VERSION: u32 = 1
+// Version 2 requires deferred map recovery on multi-shot capture. An
+// older reader would ignore the recovery marker and lose object identity.
+pub const OPCODE_VERSION: u32 = 2
 // Version 6 allows a queue to share the front VecSeq across pops. Earlier
 // readers assume its index always names the first unread queue element.
 // Version 7 stores a ChunkedSeq's backing vector by reference. Loading an
@@ -29,7 +31,8 @@ pub const OPCODE_VERSION: u32 = 1
 // domains. Mutable objects keep their own mutability after thawing.
 // Version 9 retains the compiler's original function identities separately
 // from the current, possibly redefined, Var roots.
-pub const HEAP_SCHEMA_VERSION: u32 = 9
+// Version 12 stores StringSeq indices in UTF-16 code units.
+pub const HEAP_SCHEMA_VERSION: u32 = 12
 // Version 2 passes relocatable JVals to multimethod host calls.
 // Version 3 reserves prototype 8 for lazy nth and moves the shared thunk
 // to 9. The VM calls these fixed slots directly after restoring an image.
@@ -1344,11 +1347,12 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 push_jval(mut out, cause)
                 push_jval(mut out, stack_trace)
             }
-            .RegexObj { pattern, compiled_id } => {
+            .RegexObj { pattern, compiled_id, flags } => {
                 out.push_byte(OBJ_REGEX)
                 out.push_u32_le(slot.gen)
                 push_str(mut out, pattern)
                 out.push_u32_le(compiled_id)
+                out.push_u64_le(flags.to_u64())
             }
             .SchemePair { car, cdr } => {
                 out.push_byte(OBJ_SCHEME_PAIR)
@@ -1641,11 +1645,13 @@ priv fn decode_strings(sec: [u8]) -> Result<jolt.vm.intern.StringPool, str> {
             if cp_len.to_u64() > text.len() {
                 return .Err("invalid string cp_len $cp_len > byte len ${text.len()} at slot $i")
             }
+            let utf16_len = jolt.vm.intern.utf16_len_of_str(text)
             entries.push(jolt.vm.intern.StringEntry {
                 alive: true
                 gen
                 text: move text
                 cp_len
+                utf16_len
                 java_hash
                 hasheq
             })
@@ -1657,6 +1663,7 @@ priv fn decode_strings(sec: [u8]) -> Result<jolt.vm.intern.StringPool, str> {
                 gen
                 text: ""
                 cp_len: 0
+                utf16_len: 0
                 java_hash: 0
                 hasheq: 0
             })
@@ -2598,7 +2605,8 @@ priv fn decode_one_heap_obj(
         OBJ_REGEX => {
             let pattern = read_str(sec, mut at, "RegexObj.pattern")?
             let compiled_id = read_u32(sec, mut at, "RegexObj.compiled_id")?
-            .Ok(.RegexObj { pattern: move pattern, compiled_id })
+            let flags = read_i64(sec, mut at, "RegexObj.flags")?
+            .Ok(.RegexObj { pattern: move pattern, compiled_id, flags })
         }
         OBJ_SCHEME_PAIR => {
             if sec.len() - at < 16 {
@@ -2946,6 +2954,7 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
             exclusions: move exclusions
             meta
             name_val
+            object_val: jolt.vm.value.JVal.nil()
         })
     }
 
@@ -3030,6 +3039,7 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
         ns_var_id
         var_mirror_gen: 2u64
         dirty_vars: []
+        warn_on_reflection_set_count: 0u64
     }
     .Ok((move env, preempt_quantum))
 }
@@ -3147,7 +3157,13 @@ priv fn validate_hamt_node_id(node_id: u32, nodes: [jolt.vm.heap.HamtNodeSlot], 
     .Ok(())
 }
 
-priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, proto_idx: u64) -> Result<(), str> {
+pub fn rewrite_code_host_calls_counted(
+    mut code: Vec<u32>,
+    host_remap: Map<u32, u32>,
+    proto_idx: u64
+) -> Result<(u64, u64), str> {
+    let total_sites: u64 = 0
+    let rewritten_sites: u64 = 0
     let pc: u64 = 0
     while pc < code.len() {
         let word = code[pc]
@@ -3157,6 +3173,7 @@ priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, p
             return .Err("truncated wide instruction in proto[$proto_idx] at pc=$pc")
         }
         if op == jolt.vm.bytecode.OP_CALL_HOST {
+            total_sites += 1u64
             let a = jolt.vm.bytecode.dec_a(word)
             let old_id = jolt.vm.bytecode.dec_b(word).to_u32()
             let c = jolt.vm.bytecode.dec_c(word)
@@ -3167,10 +3184,14 @@ priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, p
             if new_id > 255u32 {
                 return .Err("remapped host fn id $new_id exceeds 8-bit OP_CALL_HOST operand in proto[$proto_idx]")
             }
-            code[pc] = jolt.vm.bytecode.enc_abc(op, a, new_id.to_u8(), c)
+            if new_id != old_id {
+                code[pc] = jolt.vm.bytecode.enc_abc(op, a, new_id.to_u8(), c)
+                rewritten_sites += 1u64
+            }
         } else if op == jolt.vm.bytecode.OP_WIDE_REG {
             let inner_op = jolt.vm.bytecode.dec_a(word)
             if inner_op == jolt.vm.bytecode.OP_CALL_HOST {
+                total_sites += 1u64
                 let w1 = code[pc + 1]
                 let wa = jolt.vm.bytecode.dec_u16_hi(w1)
                 let old_id = jolt.vm.bytecode.dec_u16_lo(w1).to_u32()
@@ -3181,12 +3202,15 @@ priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, p
                 if new_id > 65535u32 {
                     return .Err("remapped host fn id $new_id exceeds 16-bit wide OP_CALL_HOST operand in proto[$proto_idx]")
                 }
-                code[pc + 1] = jolt.vm.bytecode.enc_u16_pair(wa, new_id.to_u16())
+                if new_id != old_id {
+                    code[pc + 1] = jolt.vm.bytecode.enc_u16_pair(wa, new_id.to_u16())
+                    rewritten_sites += 1u64
+                }
             }
         }
         pc += step
     }
-    .Ok(())
+    .Ok((total_sites, rewritten_sites))
 }
 
 priv fn validate_and_remap_heap_objs(
@@ -3713,7 +3737,7 @@ priv fn remap_one_heap_obj(
             let rst = validate_and_remap_val_fast(stack_trace, str_entries, obj_alive, bounds, host_remap, "Throwable.stack_trace")?
             .Ok(.Throwable { class_id, message: rmsg, data: rd, cause: rc, stack_trace: rst })
         }
-        .RegexObj { pattern, compiled_id } => .Ok(.RegexObj { pattern: move pattern, compiled_id })
+        .RegexObj { pattern, compiled_id, flags } => .Ok(.RegexObj { pattern: move pattern, compiled_id, flags })
         .SchemePair { car, cdr } => {
             let rcar = validate_and_remap_val_fast(car, str_entries, obj_alive, bounds, host_remap, "SchemePair.car")?
             let rcdr = validate_and_remap_val_fast(cdr, str_entries, obj_alive, bounds, host_remap, "SchemePair.cdr")?
@@ -3956,6 +3980,8 @@ priv fn thaw_vm_inner(
     let hamt_slab_cap = hamt_entry_slab.len()
 
     let heap = jolt.vm.heap.Heap {
+        obj_arrays: jolt.vm.heap.ObjectArrays { slots: [], free: [] }
+        nio: jolt.rt.jvm_nio_util.NioStorage.new()
         objs: move hm.objs
         free_objs: move hm.free_objs
         live_objs: hm.live_objs
@@ -4039,11 +4065,13 @@ priv fn thaw_vm_inner(
         code_ids: jolt.vm.shared_world.CodeIds.new(), published_vars: 0u64, published_mm_ver: 0u64, published_proto_ver: 0u64
         released_objs: [], released_strs: []
         parked_promises: []
+        promoted_juc_waits: []
         canonical_hashes: Map.new()
         local_to_shared: Map.new()
         shared_to_local: Map.new()
         local_str_to_shared: Map.new()
         shared_str_to_local: Map.new()
+        net_touched: false
     }
 
     let bounds = TableBounds {
@@ -4146,8 +4174,9 @@ priv fn thaw_vm_inner(
                 has_finally: h.has_finally
             }
         }
-        rewrite_code_host_calls(mut protos[i].code, host_remap, i)?
+        let _ = rewrite_code_host_calls_counted(mut protos[i].code, host_remap, i)?
         jolt.vm.bytecode.verify_proto(protos[i])?
+        protos[i].verified_in_vm = true
     }
 
     if dp.boot_proto_id.to_u64() >= bounds.proto_len

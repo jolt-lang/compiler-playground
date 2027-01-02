@@ -1,0 +1,1164 @@
+namespace jolt.comp.once
+
+// Bytecode backward-liveness pass for ^:once functions (including lazy-seq thunks).
+//
+// Clears each non-primitive captured upvalue in Closure.upvalues via OP_SET_UPVAL
+// at its last use on every execution path (direct OP_GET_UPVAL or nested closure
+// OP_MAKE_CLOSURE), and clears dead register slots via OP_LOAD_NIL so GC can
+// collect consumed heads while the thunk is still executing.
+
+const NO_IDX: u32 = 0xffff_ffffu32
+const NO_PC: u32 = 0xffff_ffffu32
+
+const HMODE_TRY: u8 = 0u8
+const HMODE_CATCH: u8 = 1u8
+const HMODE_FINALLY: u8 = 2u8
+
+@derive(Copy, Eq)
+priv struct HandlerFrame {
+    h_idx: u16
+    mode: u8
+}
+
+@derive(Copy)
+priv struct DecodedOp {
+    pc: u32
+    word_len: u8
+    op: u8
+    is_wide_jump: bool
+    a: u16
+    b: u16
+    c: u16
+    bx: u32
+    jump_target_pc: u32
+}
+
+@derive(Copy)
+priv struct JumpFixup {
+    new_pc: u32
+    op: u8
+    is_wide_jump: bool
+    a: u16
+    b: u16
+    old_target_pc: u32
+}
+
+priv fn decode_wide_jump_op(cond: u8) -> u8 {
+    match cond {
+        jolt.vm.bytecode.WIDE_JUMP_UNCOND => jolt.vm.bytecode.OP_JUMP
+        jolt.vm.bytecode.WIDE_JUMP_IF_FALSY => jolt.vm.bytecode.OP_JUMP_IF_FALSY
+        jolt.vm.bytecode.WIDE_JUMP_IF_TRUTHY => jolt.vm.bytecode.OP_JUMP_IF_TRUTHY
+        jolt.vm.bytecode.WIDE_JUMP_IF_NIL => jolt.vm.bytecode.OP_JUMP_IF_NIL
+        _ => jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL
+    }
+}
+
+priv fn decode_wide_arg_op(kind: u8) -> u8 {
+    match kind {
+        jolt.vm.bytecode.WIDE_ARG_CALL => jolt.vm.bytecode.OP_CALL
+        jolt.vm.bytecode.WIDE_ARG_TAIL_CALL => jolt.vm.bytecode.OP_TAIL_CALL
+        jolt.vm.bytecode.WIDE_ARG_APPLY => jolt.vm.bytecode.OP_APPLY
+        jolt.vm.bytecode.WIDE_ARG_RECUR => jolt.vm.bytecode.OP_RECUR
+        jolt.vm.bytecode.WIDE_ARG_MAKE_VEC => jolt.vm.bytecode.OP_MAKE_VEC
+        jolt.vm.bytecode.WIDE_ARG_MAKE_MAP => jolt.vm.bytecode.OP_MAKE_MAP
+        jolt.vm.bytecode.WIDE_ARG_MAKE_SET => jolt.vm.bytecode.OP_MAKE_SET
+        _ => jolt.vm.bytecode.OP_MAKE_LIST
+    }
+}
+
+priv fn resolve_rel_target(pc: u64, off: i64, code_len: u64) -> u32 {
+    let tgt = pc.to_i64() + 1i64 + off
+    if tgt < 0i64 || tgt.to_u64() > code_len {
+        NO_PC
+    } else {
+        tgt.to_u32()
+    }
+}
+
+priv fn decode_stream(code: [u32]) -> (Vec<DecodedOp>, Vec<u32>, bool) {
+    let code_len = code.len()
+    let pc_to_idx: Vec<u32> = Vec.filled(code_len + 1u64, NO_IDX)
+    let insns: Vec<DecodedOp> = Vec.with_capacity(code_len)
+    let pc: u64 = 0u64
+    while pc < code_len {
+        let idx = insns.len().to_u32()
+        pc_to_idx[pc] = idx
+        let w0 = code[pc]
+        let raw_op = jolt.vm.bytecode.dec_op(w0)
+        if raw_op == jolt.vm.bytecode.OP_WIDE_CONST {
+            if pc + 2u64 > code_len {
+                return (move insns, move pc_to_idx, false)
+            }
+            let dst = jolt.vm.bytecode.enc_wide_reg_dst(w0)
+            let cidx = code[pc + 1u64]
+            insns.push(DecodedOp {
+                pc: pc.to_u32()
+                word_len: 2u8
+                op: jolt.vm.bytecode.OP_LOAD_CONST
+                is_wide_jump: false
+                a: dst
+                b: 0u16
+                c: 0u16
+                bx: cidx
+                jump_target_pc: NO_PC
+            })
+            pc += 2u64
+        } else if raw_op == jolt.vm.bytecode.OP_WIDE_JUMP {
+            if pc + 2u64 > code_len {
+                return (move insns, move pc_to_idx, false)
+            }
+            let cond = jolt.vm.bytecode.dec_a(w0)
+            let test_r = jolt.vm.bytecode.enc_wide_ret_reg(w0)
+            let tgt = code[pc + 1u64]
+            if tgt.to_u64() > code_len {
+                return (move insns, move pc_to_idx, false)
+            }
+            insns.push(DecodedOp {
+                pc: pc.to_u32()
+                word_len: 2u8
+                op: decode_wide_jump_op(cond)
+                is_wide_jump: true
+                a: test_r
+                b: 0u16
+                c: 0u16
+                bx: 0u32
+                jump_target_pc: tgt
+            })
+            pc += 2u64
+        } else if raw_op == jolt.vm.bytecode.OP_WIDE_ARG {
+            if pc + 2u64 > code_len {
+                return (move insns, move pc_to_idx, false)
+            }
+            let kind = jolt.vm.bytecode.dec_a(w0)
+            let ret_r = jolt.vm.bytecode.enc_wide_ret_reg(w0)
+            let w1 = code[pc + 1u64]
+            let base_r = jolt.vm.bytecode.dec_u16_hi(w1)
+            let argc = jolt.vm.bytecode.dec_u16_lo(w1)
+            let op = decode_wide_arg_op(kind)
+            let (a, b, c) = if op == jolt.vm.bytecode.OP_RECUR {
+                (base_r, argc, ret_r)
+            } else {
+                (ret_r, base_r, argc)
+            }
+            insns.push(DecodedOp {
+                pc: pc.to_u32()
+                word_len: 2u8
+                op
+                is_wide_jump: false
+                a
+                b
+                c
+                bx: 0u32
+                jump_target_pc: NO_PC
+            })
+            pc += 2u64
+        } else if raw_op == jolt.vm.bytecode.OP_WIDE_REG {
+            if pc + 3u64 > code_len {
+                return (move insns, move pc_to_idx, false)
+            }
+            let inner = jolt.vm.bytecode.dec_a(w0)
+            let w1 = code[pc + 1u64]
+            let w2 = code[pc + 2u64]
+            let a = jolt.vm.bytecode.dec_u16_hi(w1)
+            let b = jolt.vm.bytecode.dec_u16_lo(w1)
+            insns.push(DecodedOp {
+                pc: pc.to_u32()
+                word_len: 3u8
+                op: inner
+                is_wide_jump: false
+                a
+                b
+                c: (w2 & 0xffffu32).to_u16()
+                bx: w2
+                jump_target_pc: NO_PC
+            })
+            pc += 3u64
+        } else {
+            let a = jolt.vm.bytecode.dec_a(w0).to_u16()
+            let b = jolt.vm.bytecode.dec_b(w0).to_u16()
+            let c = jolt.vm.bytecode.dec_c(w0).to_u16()
+            let bx = jolt.vm.bytecode.dec_bx(w0).to_u32()
+            let jtgt = if raw_op >= jolt.vm.bytecode.OP_JUMP && raw_op <= jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL {
+                let sbx = jolt.vm.bytecode.dec_sbx(w0).to_i64()
+                let t = resolve_rel_target(pc, sbx, code_len)
+                if t == NO_PC {
+                    return (move insns, move pc_to_idx, false)
+                }
+                t
+            } else if raw_op == jolt.vm.bytecode.OP_JUMP_IF_LT || raw_op == jolt.vm.bytecode.OP_JUMP_IF_EQ {
+                let s8 = jolt.vm.bytecode.dec_c(w0).to_i8().to_i64()
+                let t = resolve_rel_target(pc, s8, code_len)
+                if t == NO_PC {
+                    return (move insns, move pc_to_idx, false)
+                }
+                t
+            } else {
+                NO_PC
+            }
+            insns.push(DecodedOp {
+                pc: pc.to_u32()
+                word_len: 1u8
+                op: raw_op
+                is_wide_jump: false
+                a
+                b
+                c
+                bx
+                jump_target_pc: jtgt
+            })
+            pc += 1u64
+        }
+    }
+    pc_to_idx[code_len] = insns.len().to_u32()
+    (move insns, move pc_to_idx, true)
+}
+
+priv fn push_unique_u32(mut v: Vec<u32>, x: u32) {
+    if !v.contains(x) {
+        v.push(x)
+    }
+}
+
+priv fn push_unique_u16(mut v: Vec<u16>, x: u16) {
+    if !v.contains(x) {
+        v.push(x)
+    }
+}
+
+priv fn stacks_equal(a: [HandlerFrame], b: [HandlerFrame]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clone_stack(s: [HandlerFrame]) -> Vec<HandlerFrame> {
+    let out: Vec<HandlerFrame> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push(s[i])
+    }
+    out
+}
+
+priv fn enqueue_stack(
+    idx: u32,
+    move st: Vec<HandlerFrame>,
+    n_insns: u64,
+    mut stacks: Vec<Vec<Vec<HandlerFrame>>>,
+    mut work: Vec<(u32, u32)>
+) {
+    let iu = idx.to_u64()
+    if iu >= n_insns {
+        return
+    }
+    for s in 0..stacks[iu].len() {
+        if stacks_equal(stacks[iu][s].view_of(), st.view_of()) {
+            return
+        }
+    }
+    let sid = stacks[iu].len().to_u32()
+    stacks[iu].push(move st)
+    work.push((idx, sid))
+}
+
+priv fn add_unwind_edges(
+    idx: u32,
+    st: [HandlerFrame],
+    handlers: [jolt.vm.bytecode.HandlerSpec],
+    pc_to_idx: [u32],
+    n_insns: u64,
+    mut exc_succs: Vec<Vec<u32>>,
+    mut stacks: Vec<Vec<Vec<HandlerFrame>>>,
+    mut work: Vec<(u32, u32)>
+) {
+    let iu = idx.to_u64()
+    let k = st.len()
+    while k > 0 {
+        k -= 1
+        let hf = st[k]
+        let hu = hf.h_idx.to_u64()
+        if hu >= handlers.len() {
+            continue
+        }
+        let h = handlers[hu]
+        if hf.mode == HMODE_TRY && h.has_catch {
+            let ci = pc_to_idx[h.catch_pc.to_u64()]
+            if ci != NO_IDX && ci.to_u64() < n_insns {
+                push_unique_u32(mut exc_succs[iu], ci)
+                let cst = clone_stack(st[0..k])
+                cst.push(HandlerFrame { h_idx: hf.h_idx, mode: HMODE_CATCH })
+                enqueue_stack(ci, move cst, n_insns, mut stacks, mut work)
+            }
+        }
+        if (hf.mode == HMODE_TRY || hf.mode == HMODE_CATCH) && h.has_finally {
+            let fi = pc_to_idx[h.finally_pc.to_u64()]
+            if fi != NO_IDX && fi.to_u64() < n_insns {
+                push_unique_u32(mut exc_succs[iu], fi)
+                let fst = clone_stack(st[0..k])
+                fst.push(HandlerFrame { h_idx: hf.h_idx, mode: HMODE_FINALLY })
+                enqueue_stack(fi, move fst, n_insns, mut stacks, mut work)
+            }
+            // A finally block runs before unwinding further out; its OP_END_FINALLY
+            // propagates to enclosing handlers below k.
+            break
+        }
+    }
+}
+
+priv fn bs_set(mut bits: Vec<u64>, base: u64, idx: u64, limit: u64) {
+    if idx >= limit {
+        return
+    }
+    bits[base + (idx >> 6u64)] |= 1u64 << (idx & 63u64)
+}
+
+priv fn bs_clear(mut bits: Vec<u64>, base: u64, idx: u64, limit: u64) {
+    if idx >= limit {
+        return
+    }
+    bits[base + (idx >> 6u64)] &= (1u64 << (idx & 63u64)) ^ std.u64.MAX
+}
+
+priv fn bs_get(bits: [u64], base: u64, idx: u64, limit: u64) -> bool {
+    if idx >= limit {
+        return false
+    }
+    (bits[base + (idx >> 6u64)] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+priv fn bs_set_range(mut bits: Vec<u64>, base: u64, start: u64, count: u64, limit: u64) {
+    for off in 0..count {
+        bs_set(mut bits, base, start + off, limit)
+    }
+}
+
+priv fn bs_clear_range(mut bits: Vec<u64>, base: u64, start: u64, count: u64, limit: u64) {
+    for off in 0..count {
+        bs_clear(mut bits, base, start + off, limit)
+    }
+}
+
+priv fn kill_reg_defs(ins: DecodedOp, mut bits: Vec<u64>, base: u64, n_regs: u64) {
+    let a = ins.a.to_u64()
+    match ins.op {
+        jolt.vm.bytecode.OP_LOAD_NIL
+        | jolt.vm.bytecode.OP_LOAD_TRUE
+        | jolt.vm.bytecode.OP_LOAD_FALSE
+        | jolt.vm.bytecode.OP_LOAD_FIXNUM
+        | jolt.vm.bytecode.OP_LOAD_CONST
+        | jolt.vm.bytecode.OP_MOVE
+        | jolt.vm.bytecode.OP_GET_VAR
+        | jolt.vm.bytecode.OP_GET_VAR_IC
+        | jolt.vm.bytecode.OP_GET_UPVAL
+        | jolt.vm.bytecode.OP_MAKE_CLOSURE
+        | jolt.vm.bytecode.OP_MAKE_MUT_CELL
+        | jolt.vm.bytecode.OP_LOAD_MUT_CELL
+        | jolt.vm.bytecode.OP_ADD | jolt.vm.bytecode.OP_SUB | jolt.vm.bytecode.OP_MUL
+        | jolt.vm.bytecode.OP_DIV | jolt.vm.bytecode.OP_QUOT | jolt.vm.bytecode.OP_REM | jolt.vm.bytecode.OP_MOD
+        | jolt.vm.bytecode.OP_ADD_PROMOTE | jolt.vm.bytecode.OP_SUB_PROMOTE | jolt.vm.bytecode.OP_MUL_PROMOTE
+        | jolt.vm.bytecode.OP_UNCHECKED_ADD | jolt.vm.bytecode.OP_UNCHECKED_SUB | jolt.vm.bytecode.OP_UNCHECKED_MUL
+        | jolt.vm.bytecode.OP_INC | jolt.vm.bytecode.OP_DEC | jolt.vm.bytecode.OP_NEG
+        | jolt.vm.bytecode.OP_BIT_AND | jolt.vm.bytecode.OP_BIT_OR | jolt.vm.bytecode.OP_BIT_XOR | jolt.vm.bytecode.OP_BIT_NOT
+        | jolt.vm.bytecode.OP_BIT_SHL | jolt.vm.bytecode.OP_BIT_SHR | jolt.vm.bytecode.OP_BIT_USHR
+        | jolt.vm.bytecode.OP_EQ | jolt.vm.bytecode.OP_IDENTICAL | jolt.vm.bytecode.OP_NUM_EQ
+        | jolt.vm.bytecode.OP_LT | jolt.vm.bytecode.OP_LE | jolt.vm.bytecode.OP_GT | jolt.vm.bytecode.OP_GE
+        | jolt.vm.bytecode.OP_CALL | jolt.vm.bytecode.OP_CALL_DIRECT_IC | jolt.vm.bytecode.OP_APPLY
+        | jolt.vm.bytecode.OP_PROTOCOL_CALL_IC | jolt.vm.bytecode.OP_CALL_HOST
+        | jolt.vm.bytecode.OP_NEW_INSTANCE | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC
+        | jolt.vm.bytecode.OP_MAKE_VEC | jolt.vm.bytecode.OP_MAKE_MAP | jolt.vm.bytecode.OP_MAKE_SET | jolt.vm.bytecode.OP_MAKE_LIST
+        | jolt.vm.bytecode.OP_COUNT | jolt.vm.bytecode.OP_NTH | jolt.vm.bytecode.OP_NTH_DEFAULT
+        | jolt.vm.bytecode.OP_GET | jolt.vm.bytecode.OP_GET_DEFAULT | jolt.vm.bytecode.OP_GET_KEYWORD_IC
+        | jolt.vm.bytecode.OP_ASSOC | jolt.vm.bytecode.OP_CONJ
+        | jolt.vm.bytecode.OP_FIRST | jolt.vm.bytecode.OP_NEXT | jolt.vm.bytecode.OP_REST | jolt.vm.bytecode.OP_SEQ
+        | jolt.vm.bytecode.OP_GET_FIELD_IC | jolt.vm.bytecode.OP_NEW_RECORD | jolt.vm.bytecode.OP_NEW_DEFTYPE
+        | jolt.vm.bytecode.OP_INSTANCE_OF | jolt.vm.bytecode.OP_DEREF
+        | jolt.vm.bytecode.OP_CALL_CC_ONESHOT | jolt.vm.bytecode.OP_CALL_CC_MULTISHOT => {
+            bs_clear(mut bits, base, a, n_regs)
+        }
+        jolt.vm.bytecode.OP_TAIL_CALL => {
+            // ExternalHost tail callees write result to r0 and fall through to OP_RETURN r0.
+            bs_clear(mut bits, base, 0u64, n_regs)
+        }
+        jolt.vm.bytecode.OP_RECUR => {
+            bs_clear_range(mut bits, base, 0u64, ins.b.to_u64(), n_regs)
+        }
+        _ => ()
+    }
+}
+
+priv fn add_reg_uses(
+    ins: DecodedOp,
+    protos: [jolt.vm.bytecode.FnProto],
+    uv_loc_regs: [u16],
+    mut bits: Vec<u64>,
+    base: u64,
+    n_regs: u64
+) {
+    let a = ins.a.to_u64()
+    let b = ins.b.to_u64()
+    let c = ins.c.to_u64()
+    if ins.op == jolt.vm.bytecode.OP_GET_UPVAL {
+        let u = ins.bx.to_u64()
+        if u < uv_loc_regs.len() && uv_loc_regs[u] != 0xffffu16 {
+            bs_set(mut bits, base, uv_loc_regs[u].to_u64(), n_regs)
+        }
+        return
+    }
+    match ins.op {
+        jolt.vm.bytecode.OP_MOVE
+        | jolt.vm.bytecode.OP_INC | jolt.vm.bytecode.OP_DEC | jolt.vm.bytecode.OP_NEG | jolt.vm.bytecode.OP_BIT_NOT
+        | jolt.vm.bytecode.OP_COUNT | jolt.vm.bytecode.OP_FIRST | jolt.vm.bytecode.OP_NEXT | jolt.vm.bytecode.OP_REST
+        | jolt.vm.bytecode.OP_SEQ | jolt.vm.bytecode.OP_DEREF
+        | jolt.vm.bytecode.OP_MAKE_MUT_CELL | jolt.vm.bytecode.OP_LOAD_MUT_CELL
+        | jolt.vm.bytecode.OP_GET_KEYWORD_IC | jolt.vm.bytecode.OP_GET_FIELD_IC
+        | jolt.vm.bytecode.OP_CALL_CC_ONESHOT | jolt.vm.bytecode.OP_CALL_CC_MULTISHOT => {
+            bs_set(mut bits, base, b, n_regs)
+        }
+        jolt.vm.bytecode.OP_SET_VAR | jolt.vm.bytecode.OP_DEF_VAR | jolt.vm.bytecode.OP_DEF_ONCE
+        | jolt.vm.bytecode.OP_SET_UPVAL | jolt.vm.bytecode.OP_RETURN | jolt.vm.bytecode.OP_THROW
+        | jolt.vm.bytecode.OP_JUMP_IF_FALSY | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY
+        | jolt.vm.bytecode.OP_JUMP_IF_NIL | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL
+        | jolt.vm.bytecode.OP_SWITCH_TABLE => {
+            bs_set(mut bits, base, a, n_regs)
+        }
+        jolt.vm.bytecode.OP_STORE_MUT_CELL | jolt.vm.bytecode.OP_SET_FIELD_IC
+        | jolt.vm.bytecode.OP_JUMP_IF_LT | jolt.vm.bytecode.OP_JUMP_IF_EQ => {
+            bs_set(mut bits, base, a, n_regs)
+            bs_set(mut bits, base, b, n_regs)
+        }
+        jolt.vm.bytecode.OP_ADD | jolt.vm.bytecode.OP_SUB | jolt.vm.bytecode.OP_MUL
+        | jolt.vm.bytecode.OP_DIV | jolt.vm.bytecode.OP_QUOT | jolt.vm.bytecode.OP_REM | jolt.vm.bytecode.OP_MOD
+        | jolt.vm.bytecode.OP_ADD_PROMOTE | jolt.vm.bytecode.OP_SUB_PROMOTE | jolt.vm.bytecode.OP_MUL_PROMOTE
+        | jolt.vm.bytecode.OP_UNCHECKED_ADD | jolt.vm.bytecode.OP_UNCHECKED_SUB | jolt.vm.bytecode.OP_UNCHECKED_MUL
+        | jolt.vm.bytecode.OP_BIT_AND | jolt.vm.bytecode.OP_BIT_OR | jolt.vm.bytecode.OP_BIT_XOR
+        | jolt.vm.bytecode.OP_BIT_SHL | jolt.vm.bytecode.OP_BIT_SHR | jolt.vm.bytecode.OP_BIT_USHR
+        | jolt.vm.bytecode.OP_EQ | jolt.vm.bytecode.OP_IDENTICAL | jolt.vm.bytecode.OP_NUM_EQ
+        | jolt.vm.bytecode.OP_LT | jolt.vm.bytecode.OP_LE | jolt.vm.bytecode.OP_GT | jolt.vm.bytecode.OP_GE
+        | jolt.vm.bytecode.OP_NTH | jolt.vm.bytecode.OP_GET | jolt.vm.bytecode.OP_CONJ
+        | jolt.vm.bytecode.OP_INSTANCE_OF => {
+            bs_set(mut bits, base, b, n_regs)
+            bs_set(mut bits, base, c, n_regs)
+        }
+        jolt.vm.bytecode.OP_NTH_DEFAULT | jolt.vm.bytecode.OP_GET_DEFAULT | jolt.vm.bytecode.OP_ASSOC => {
+            bs_set(mut bits, base, b, n_regs)
+            bs_set(mut bits, base, c, n_regs)
+            bs_set(mut bits, base, c + 1u64, n_regs)
+        }
+        jolt.vm.bytecode.OP_CALL | jolt.vm.bytecode.OP_TAIL_CALL | jolt.vm.bytecode.OP_APPLY => {
+            bs_set_range(mut bits, base, b, c + 1u64, n_regs)
+        }
+        jolt.vm.bytecode.OP_CALL_DIRECT_IC | jolt.vm.bytecode.OP_PROTOCOL_CALL_IC
+        | jolt.vm.bytecode.OP_CALL_HOST | jolt.vm.bytecode.OP_NEW_INSTANCE
+        | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC
+        | jolt.vm.bytecode.OP_NEW_RECORD | jolt.vm.bytecode.OP_NEW_DEFTYPE => {
+            bs_set_range(mut bits, base, a + 1u64, c, n_regs)
+        }
+        jolt.vm.bytecode.OP_RECUR => {
+            bs_set_range(mut bits, base, a, b, n_regs)
+        }
+        jolt.vm.bytecode.OP_MAKE_VEC | jolt.vm.bytecode.OP_MAKE_SET | jolt.vm.bytecode.OP_MAKE_LIST => {
+            bs_set_range(mut bits, base, b, c, n_regs)
+        }
+        jolt.vm.bytecode.OP_MAKE_MAP => {
+            bs_set_range(mut bits, base, b, c * 2u64, n_regs)
+        }
+        jolt.vm.bytecode.OP_PUSH_BINDING => {
+            bs_set_range(mut bits, base, a, b * 2u64, n_regs)
+        }
+        jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+            let cid = ins.bx.to_u64()
+            if cid < protos.len() {
+                for spec in protos[cid].upvalues {
+                    if spec.is_local {
+                        bs_set(mut bits, base, spec.index.to_u64(), n_regs)
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn add_uv_uses(
+    ins: DecodedOp,
+    protos: [jolt.vm.bytecode.FnProto],
+    mut bits: Vec<u64>,
+    base: u64,
+    n_upvals: u64
+) {
+    if ins.op == jolt.vm.bytecode.OP_GET_UPVAL {
+        bs_set(mut bits, base, ins.bx.to_u64(), n_upvals)
+    } else if ins.op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+        let cid = ins.bx.to_u64()
+        if cid < protos.len() {
+            for spec in protos[cid].upvalues {
+                if !spec.is_local {
+                    bs_set(mut bits, base, spec.index.to_u64(), n_upvals)
+                }
+            }
+        }
+    }
+}
+
+priv fn can_post_clear_regs(op: u8) -> bool {
+    match op {
+        jolt.vm.bytecode.OP_RETURN
+        | jolt.vm.bytecode.OP_TAIL_CALL
+        | jolt.vm.bytecode.OP_THROW
+        | jolt.vm.bytecode.OP_RECUR
+        | jolt.vm.bytecode.OP_JUMP
+        | jolt.vm.bytecode.OP_JUMP_IF_FALSY
+        | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY
+        | jolt.vm.bytecode.OP_JUMP_IF_NIL
+        | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL
+        | jolt.vm.bytecode.OP_JUMP_IF_LT
+        | jolt.vm.bytecode.OP_JUMP_IF_EQ
+        | jolt.vm.bytecode.OP_SWITCH_TABLE
+        | jolt.vm.bytecode.OP_POP_HANDLER
+        | jolt.vm.bytecode.OP_END_FINALLY => false
+        _ => true
+    }
+}
+
+priv fn collect_post_dead_regs(
+    ins: DecodedOp,
+    protos: [jolt.vm.bytecode.FnProto],
+    uv_loc_regs: [u16],
+    reg_out: [u64],
+    out_base: u64,
+    n_regs: u64,
+    mut dst: Vec<u16>
+) {
+    // Check all registers read by this instruction.
+    let touched: Vec<u64> = Vec.filled((n_regs + 63u64) >> 6u64, 0u64)
+    add_reg_uses(ins, protos, uv_loc_regs, mut touched, 0u64, n_regs)
+    // Also check destination register (except immediate-only loads which cannot pin heap objects).
+    let a = ins.a.to_u64()
+    match ins.op {
+        jolt.vm.bytecode.OP_LOAD_NIL
+        | jolt.vm.bytecode.OP_LOAD_TRUE
+        | jolt.vm.bytecode.OP_LOAD_FALSE
+        | jolt.vm.bytecode.OP_LOAD_FIXNUM
+        | jolt.vm.bytecode.OP_SET_VAR
+        | jolt.vm.bytecode.OP_DEF_VAR
+        | jolt.vm.bytecode.OP_DEF_ONCE
+        | jolt.vm.bytecode.OP_SET_UPVAL
+        | jolt.vm.bytecode.OP_STORE_MUT_CELL
+        | jolt.vm.bytecode.OP_SET_FIELD_IC
+        | jolt.vm.bytecode.OP_PUSH_HANDLER
+        | jolt.vm.bytecode.OP_PUSH_BINDING
+        | jolt.vm.bytecode.OP_POP_BINDINGS
+        | jolt.vm.bytecode.OP_PUSH_MASK
+        | jolt.vm.bytecode.OP_POP_MASK
+        | jolt.vm.bytecode.OP_NOP => ()
+        _ => bs_set(mut touched, 0u64, a, n_regs)
+    }
+    for r in 0u64..n_regs {
+        if bs_get(touched.view_of(), 0u64, r, n_regs) && !bs_get(reg_out, out_base, r, n_regs) {
+            push_unique_u16(mut dst, r.to_u16())
+        }
+    }
+}
+
+priv fn emit_load_nil_into(mut code: Vec<u32>, reg: u16) {
+    if reg <= 255u16 {
+        code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, reg.to_u8(), 0u8, 0u8))
+    } else {
+        jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_LOAD_NIL, 0u8, reg, 0u16, 0u32)
+    }
+}
+
+priv fn emit_move_into(mut code: Vec<u32>, dst: u16, src: u16) {
+    if dst == src {
+        return
+    }
+    if dst <= 255u16 && src <= 255u16 {
+        code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, dst.to_u8(), src.to_u8(), 0u8))
+    } else {
+        jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_MOVE, 0u8, dst, src, 0u32)
+    }
+}
+
+priv fn emit_get_upval_into(mut code: Vec<u32>, dst: u16, uv_idx: u16) {
+    if dst <= 255u16 {
+        code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, dst.to_u8(), uv_idx))
+    } else {
+        jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_GET_UPVAL, 0u8, dst, 0u16, uv_idx.to_u32())
+    }
+}
+
+priv fn emit_set_upval_into(mut code: Vec<u32>, nil_reg: u16, uv_idx: u16) {
+    if nil_reg <= 255u16 {
+        code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SET_UPVAL, nil_reg.to_u8(), uv_idx))
+    } else {
+        jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_SET_UPVAL, 0u8, nil_reg, 0u16, uv_idx.to_u32())
+    }
+}
+
+// Rewrites a ^:once function's bytecode in place with last-use OP_SET_UPVAL
+// capture clears and dead-register OP_LOAD_NIL clears.
+// Returns true if rewriting caused a narrow jump offset overflow (caller should
+// recompile with force_wide_jumps = true).
+pub fn apply_once_clearing(
+    mut code: Vec<u32>,
+    mut arities: Vec<jolt.vm.bytecode.FnArity>,
+    mut switches: Vec<jolt.vm.bytecode.SwitchTableEntry>,
+    mut handlers: Vec<jolt.vm.bytecode.HandlerSpec>,
+    mut max_regs: u16,
+    upvalues: [jolt.vm.bytecode.UpvalueSpec],
+    upval_no_clear: [bool],
+    mut protos: Vec<jolt.vm.bytecode.FnProto>
+) -> bool {
+    let n_upvals = upvalues.len()
+    if code.is_empty() || n_upvals == 0u64 {
+        return false
+    }
+    let (insns, pc_to_idx, ok) = decode_stream(code.view_of())
+    if !ok || insns.is_empty() {
+        return false
+    }
+    let n_insns = insns.len()
+
+    // 1. Forward handler-stack propagation & CFG construction.
+    let norm_succs: Vec<Vec<u32>> = Vec.with_capacity(n_insns)
+    let exc_succs: Vec<Vec<u32>> = Vec.with_capacity(n_insns)
+    let stacks: Vec<Vec<Vec<HandlerFrame>>> = Vec.with_capacity(n_insns)
+    let is_arity_entry: Vec<bool> = Vec.filled(n_insns, false)
+    let catch_exc_reg: Vec<Option<u16>> = Vec.filled(n_insns, .None)
+    for _ in 0..n_insns {
+        norm_succs.push([])
+        exc_succs.push([])
+        stacks.push([])
+    }
+    for h in handlers {
+        if h.has_catch && h.catch_pc.to_u64() < pc_to_idx.len() {
+            let ci = pc_to_idx[h.catch_pc.to_u64()]
+            if ci != NO_IDX && ci.to_u64() < n_insns {
+                catch_exc_reg[ci.to_u64()] = .Some(h.exc_reg)
+            }
+        }
+    }
+    let finally_rets: Vec<Vec<u32>> = Vec.with_capacity(handlers.len())
+    let end_finally_sites: Vec<Vec<u32>> = Vec.with_capacity(handlers.len())
+    for _ in 0..handlers.len() {
+        finally_rets.push([])
+        end_finally_sites.push([])
+    }
+
+    let work: Vec<(u32, u32)> = []
+    for ai in 0..arities.len() {
+        let epc = arities[ai].entry_pc.to_u64()
+        if epc < pc_to_idx.len() {
+            let ei = pc_to_idx[epc]
+            if ei != NO_IDX && ei.to_u64() < n_insns {
+                is_arity_entry[ei.to_u64()] = true
+                enqueue_stack(ei, [], n_insns, mut stacks, mut work)
+            }
+        }
+    }
+
+    while !work.is_empty() {
+        let (idx, sid) = work.pop() ?? (0u32, 0u32)
+        let iu = idx.to_u64()
+        let ins = insns[iu]
+        let st = clone_stack(stacks[iu][sid.to_u64()].view_of())
+
+        if !st.is_empty() {
+            add_unwind_edges(idx, st.view_of(), handlers.view_of(), pc_to_idx.view_of(), n_insns, mut exc_succs, mut stacks, mut work)
+        }
+
+        match ins.op {
+            jolt.vm.bytecode.OP_PUSH_HANDLER => {
+                let next_i = idx + 1u32
+                let st2 = clone_stack(st.view_of())
+                st2.push(HandlerFrame { h_idx: ins.bx.to_u16(), mode: HMODE_TRY })
+                if next_i.to_u64() < n_insns {
+                    push_unique_u32(mut norm_succs[iu], next_i)
+                    enqueue_stack(next_i, move st2, n_insns, mut stacks, mut work)
+                }
+            }
+            jolt.vm.bytecode.OP_POP_HANDLER => {
+                let next_i = idx + 1u32
+                if !st.is_empty() {
+                    let top_idx = st.len() - 1
+                    let hf = st[top_idx]
+                    let st_below = clone_stack(st[0..top_idx])
+                    let hu = hf.h_idx.to_u64()
+                    if hu < handlers.len() && hf.mode != HMODE_FINALLY && handlers[hu].has_finally {
+                        let fi = pc_to_idx[handlers[hu].finally_pc.to_u64()]
+                        if fi != NO_IDX && fi.to_u64() < n_insns {
+                            push_unique_u32(mut norm_succs[iu], fi)
+                            let fst = clone_stack(st_below.view_of())
+                            fst.push(HandlerFrame { h_idx: hf.h_idx, mode: HMODE_FINALLY })
+                            enqueue_stack(fi, move fst, n_insns, mut stacks, mut work)
+                        }
+                        if next_i.to_u64() < n_insns {
+                            push_unique_u32(mut finally_rets[hu], next_i)
+                            enqueue_stack(next_i, move st_below, n_insns, mut stacks, mut work)
+                        }
+                    } else if next_i.to_u64() < n_insns {
+                        push_unique_u32(mut norm_succs[iu], next_i)
+                        enqueue_stack(next_i, move st_below, n_insns, mut stacks, mut work)
+                    }
+                } else if next_i.to_u64() < n_insns {
+                    push_unique_u32(mut norm_succs[iu], next_i)
+                    enqueue_stack(next_i, move st, n_insns, mut stacks, mut work)
+                }
+            }
+            jolt.vm.bytecode.OP_END_FINALLY => {
+                if !st.is_empty() {
+                    let top_idx = st.len() - 1
+                    let hf = st[top_idx]
+                    if hf.mode == HMODE_FINALLY && hf.h_idx.to_u64() < handlers.len() {
+                        push_unique_u32(mut end_finally_sites[hf.h_idx.to_u64()], idx)
+                        let st_below = clone_stack(st[0..top_idx])
+                        if !st_below.is_empty() {
+                            add_unwind_edges(idx, st_below.view_of(), handlers.view_of(), pc_to_idx.view_of(), n_insns, mut exc_succs, mut stacks, mut work)
+                        }
+                    }
+                }
+            }
+            jolt.vm.bytecode.OP_RETURN | jolt.vm.bytecode.OP_THROW => ()
+            jolt.vm.bytecode.OP_JUMP => {
+                if ins.jump_target_pc != NO_PC {
+                    let ti = pc_to_idx[ins.jump_target_pc.to_u64()]
+                    if ti != NO_IDX && ti.to_u64() < n_insns {
+                        push_unique_u32(mut norm_succs[iu], ti)
+                        enqueue_stack(ti, move st, n_insns, mut stacks, mut work)
+                    }
+                }
+            }
+            jolt.vm.bytecode.OP_JUMP_IF_FALSY
+            | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY
+            | jolt.vm.bytecode.OP_JUMP_IF_NIL
+            | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL
+            | jolt.vm.bytecode.OP_JUMP_IF_LT
+            | jolt.vm.bytecode.OP_JUMP_IF_EQ => {
+                let next_i = idx + 1u32
+                if next_i.to_u64() < n_insns {
+                    push_unique_u32(mut norm_succs[iu], next_i)
+                    enqueue_stack(next_i, clone_stack(st.view_of()), n_insns, mut stacks, mut work)
+                }
+                if ins.jump_target_pc != NO_PC {
+                    let ti = pc_to_idx[ins.jump_target_pc.to_u64()]
+                    if ti != NO_IDX && ti.to_u64() < n_insns {
+                        push_unique_u32(mut norm_succs[iu], ti)
+                        enqueue_stack(ti, move st, n_insns, mut stacks, mut work)
+                    }
+                }
+            }
+            jolt.vm.bytecode.OP_SWITCH_TABLE => {
+                let swu = ins.bx.to_u64()
+                if swu < switches.len() {
+                    let sw = switches[swu]
+                    let di = pc_to_idx[sw.default_pc.to_u64()]
+                    if di != NO_IDX && di.to_u64() < n_insns {
+                        push_unique_u32(mut norm_succs[iu], di)
+                        enqueue_stack(di, clone_stack(st.view_of()), n_insns, mut stacks, mut work)
+                    }
+                    for tpc in sw.targets {
+                        let ti = pc_to_idx[tpc.to_u64()]
+                        if ti != NO_IDX && ti.to_u64() < n_insns {
+                            push_unique_u32(mut norm_succs[iu], ti)
+                            enqueue_stack(ti, clone_stack(st.view_of()), n_insns, mut stacks, mut work)
+                        }
+                    }
+                }
+            }
+            jolt.vm.bytecode.OP_RECUR => {
+                let au = ins.c.to_u64()
+                if au < arities.len() {
+                    let epc = arities[au].entry_pc.to_u64()
+                    let ei = pc_to_idx[epc]
+                    if ei != NO_IDX && ei.to_u64() < n_insns {
+                        push_unique_u32(mut norm_succs[iu], ei)
+                        enqueue_stack(ei, move st, n_insns, mut stacks, mut work)
+                    }
+                }
+            }
+            _ => {
+                let next_i = idx + 1u32
+                if next_i.to_u64() < n_insns {
+                    push_unique_u32(mut norm_succs[iu], next_i)
+                    enqueue_stack(next_i, move st, n_insns, mut stacks, mut work)
+                }
+            }
+        }
+    }
+
+    for hu in 0..handlers.len() {
+        for ef in end_finally_sites[hu] {
+            for ret_i in finally_rets[hu] {
+                push_unique_u32(mut norm_succs[ef.to_u64()], ret_i)
+            }
+        }
+    }
+
+    // 2. Backward liveness fixpoint for upvalues.
+    let uv_words = (n_upvals + 63u64) >> 6u64
+    let uv_in: Vec<u64> = Vec.filled(n_insns * uv_words, 0u64)
+    let uv_out: Vec<u64> = Vec.filled(n_insns * uv_words, 0u64)
+    let tmp_uv: Vec<u64> = Vec.filled(uv_words, 0u64)
+
+    let uv_changed = true
+    while uv_changed {
+        uv_changed = false
+        let i = n_insns
+        while i > 0 {
+            i -= 1
+            if stacks[i].is_empty() {
+                continue
+            }
+            let ubase = i * uv_words
+            for w in 0..uv_words { tmp_uv[w] = 0u64 }
+            for s in norm_succs[i] {
+                let sb = s.to_u64() * uv_words
+                for w in 0..uv_words { tmp_uv[w] |= uv_in[sb + w] }
+            }
+            for s in exc_succs[i] {
+                let sb = s.to_u64() * uv_words
+                for w in 0..uv_words { tmp_uv[w] |= uv_in[sb + w] }
+            }
+            for w in 0..uv_words {
+                if uv_out[ubase + w] != tmp_uv[w] {
+                    uv_out[ubase + w] = tmp_uv[w]
+                    uv_changed = true
+                }
+            }
+            add_uv_uses(insns[i], protos, mut tmp_uv, 0u64, n_upvals)
+            for w in 0..uv_words {
+                if uv_in[ubase + w] != tmp_uv[w] {
+                    uv_in[ubase + w] = tmp_uv[w]
+                    uv_changed = true
+                }
+            }
+        }
+    }
+
+    // 2b. Identify last-use upvalue clears and allocate entry-local registers for
+    // cleared upvalues read via OP_GET_UPVAL. Reading clearable captures into stack
+    // locals on entry ensures a multishot continuation captured before a branch
+    // replays with the captured values intact while Closure.upvalues still clears
+    // on the first pass (matching once.clj).
+    let post_uv_clears: Vec<Vec<u16>> = Vec.with_capacity(n_insns)
+    for _ in 0..n_insns {
+        post_uv_clears.push([])
+    }
+    let uv_is_cleared: Vec<bool> = Vec.filled(n_upvals, false)
+    let any_uv_clear = false
+
+    for i in 0..n_insns {
+        if stacks[i].is_empty() {
+            continue
+        }
+        let ins = insns[i]
+        let ubase = i * uv_words
+        if ins.op == jolt.vm.bytecode.OP_GET_UPVAL {
+            let u = ins.bx.to_u64()
+            if u < n_upvals {
+                let no_clear = u < upval_no_clear.len() && upval_no_clear[u]
+                if !no_clear && !bs_get(uv_out.view_of(), ubase, u, n_upvals) {
+                    push_unique_u16(mut post_uv_clears[i], u.to_u16())
+                    uv_is_cleared[u] = true
+                    any_uv_clear = true
+                }
+            }
+        } else if ins.op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+            let cid = ins.bx.to_u64()
+            if cid < protos.len() {
+                for spec in protos[cid].upvalues {
+                    if !spec.is_local {
+                        let u = spec.index.to_u64()
+                        let no_clear = u < upval_no_clear.len() && upval_no_clear[u]
+                        if u < n_upvals && !no_clear && !bs_get(uv_out.view_of(), ubase, u, n_upvals) {
+                            push_unique_u16(mut post_uv_clears[i], u.to_u16())
+                            uv_is_cleared[u] = true
+                            any_uv_clear = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let uv_loc_regs: Vec<u16> = Vec.filled(n_upvals, 0xffffu16)
+    let next_reg = max_regs
+    for u in 0u64..n_upvals {
+        if uv_is_cleared[u] {
+            uv_loc_regs[u] = next_reg
+            next_reg += 1u16
+        }
+    }
+    let n_regs_live = next_reg.to_u64()
+
+    // Rewrite nested closures that capture cleared upvalues directly (!is_local)
+    // to capture the entry-loaded local register instead, so multishot
+    // continuation replay keeps captured values intact after Closure.upvalues clears.
+    for i in 0..n_insns {
+        if stacks[i].is_empty() {
+            continue
+        }
+        let ins = insns[i]
+        if ins.op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+            let cid = ins.bx.to_u64()
+            if cid < protos.len() {
+                for si in 0..protos[cid].upvalues.len() {
+                    let spec = protos[cid].upvalues[si]
+                    if !spec.is_local {
+                        let u = spec.index.to_u64()
+                        if u < n_upvals && uv_loc_regs[u] != 0xffffu16 {
+                            protos[cid].upvalues[si] = jolt.vm.bytecode.UpvalueSpec {
+                                is_local: true
+                                index: uv_loc_regs[u]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2c. Backward liveness fixpoint for registers (including entry-loaded capture locals).
+    let reg_words = if n_regs_live == 0u64 { 1u64 } else { (n_regs_live + 63u64) >> 6u64 }
+    let reg_in: Vec<u64> = Vec.filled(n_insns * reg_words, 0u64)
+    let reg_out: Vec<u64> = Vec.filled(n_insns * reg_words, 0u64)
+    let tmp_reg_norm: Vec<u64> = Vec.filled(reg_words, 0u64)
+    let tmp_reg_exc: Vec<u64> = Vec.filled(reg_words, 0u64)
+
+    let reg_changed = true
+    while reg_changed {
+        reg_changed = false
+        let i = n_insns
+        while i > 0 {
+            i -= 1
+            if stacks[i].is_empty() {
+                continue
+            }
+            let rbase = i * reg_words
+            for w in 0..reg_words {
+                tmp_reg_norm[w] = 0u64
+                tmp_reg_exc[w] = 0u64
+            }
+            for s in norm_succs[i] {
+                let sb = s.to_u64() * reg_words
+                for w in 0..reg_words { tmp_reg_norm[w] |= reg_in[sb + w] }
+            }
+            for s in exc_succs[i] {
+                let su = s.to_u64()
+                let sb = su * reg_words
+                let exc_opt = catch_exc_reg[su]
+                for w in 0..reg_words {
+                    let word = reg_in[sb + w]
+                    if exc_opt is .Some(er) {
+                        let eru = er.to_u64()
+                        if (eru >> 6u64) == w {
+                            word &= (1u64 << (eru & 63u64)) ^ std.u64.MAX
+                        }
+                    }
+                    tmp_reg_exc[w] |= word
+                }
+            }
+            for w in 0..reg_words {
+                let ro = tmp_reg_norm[w] | tmp_reg_exc[w]
+                if reg_out[rbase + w] != ro {
+                    reg_out[rbase + w] = ro
+                    reg_changed = true
+                }
+            }
+            kill_reg_defs(insns[i], mut tmp_reg_norm, 0u64, n_regs_live)
+            for w in 0..reg_words { tmp_reg_norm[w] |= tmp_reg_exc[w] }
+            add_reg_uses(insns[i], protos.view_of(), uv_loc_regs.view_of(), mut tmp_reg_norm, 0u64, n_regs_live)
+            for w in 0..reg_words {
+                if reg_in[rbase + w] != tmp_reg_norm[w] {
+                    reg_in[rbase + w] = tmp_reg_norm[w]
+                    reg_changed = true
+                }
+            }
+        }
+    }
+
+    // 3. Collect dead-register clears.
+    let post_reg_clears: Vec<Vec<u16>> = Vec.with_capacity(n_insns)
+    let pre_reg_clears: Vec<Vec<u16>> = Vec.with_capacity(n_insns)
+    for _ in 0..n_insns {
+        post_reg_clears.push([])
+        pre_reg_clears.push([])
+    }
+
+    let any_reg_clear = false
+
+    for i in 0..n_insns {
+        if stacks[i].is_empty() {
+            continue
+        }
+        let ins = insns[i]
+        let rbase = i * reg_words
+
+        // Post-instruction dead register clears for fallthrough instructions.
+        if can_post_clear_regs(ins.op) {
+            let before_len = post_reg_clears[i].len()
+            collect_post_dead_regs(ins, protos.view_of(), uv_loc_regs.view_of(), reg_out.view_of(), rbase, n_regs_live, mut post_reg_clears[i])
+            if post_reg_clears[i].len() > before_len {
+                any_reg_clear = true
+            }
+        }
+
+        // Edge-death register clears on branch/switch/handler transitions.
+        let is_edge_src = !can_post_clear_regs(ins.op) && ins.op != jolt.vm.bytecode.OP_RETURN && ins.op != jolt.vm.bytecode.OP_TAIL_CALL
+        if is_edge_src {
+            for s in norm_succs[i] {
+                let su = s.to_u64()
+                if su < n_insns && insns[su].op != jolt.vm.bytecode.OP_RETURN {
+                    let sb = su * reg_words
+                    for r in 0u64..n_regs_live {
+                        if (bs_get(reg_in.view_of(), rbase, r, n_regs_live) || bs_get(reg_out.view_of(), rbase, r, n_regs_live))
+                            && !bs_get(reg_in.view_of(), sb, r, n_regs_live)
+                        {
+                            push_unique_u16(mut pre_reg_clears[su], r.to_u16())
+                            any_reg_clear = true
+                        }
+                    }
+                }
+            }
+        }
+        for s in exc_succs[i] {
+            let su = s.to_u64()
+            if su < n_insns && insns[su].op != jolt.vm.bytecode.OP_RETURN {
+                let sb = su * reg_words
+                for r in 0u64..n_regs_live {
+                    if bs_get(reg_in.view_of(), rbase, r, n_regs_live)
+                        && !bs_get(reg_in.view_of(), sb, r, n_regs_live)
+                    {
+                        push_unique_u16(mut pre_reg_clears[su], r.to_u16())
+                        any_reg_clear = true
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_uv_clear && !any_reg_clear {
+        return false
+    }
+
+    max_regs = next_reg
+    let clear_nil_reg = max_regs
+    if any_uv_clear {
+        max_regs = max_regs + 1u16
+    }
+
+    // 4. Rewrite bytecode stream & record PC map + jump fixups.
+    let new_code: Vec<u32> = Vec.with_capacity(code.len() + n_insns)
+    let old_to_new_pc: Vec<u32> = Vec.filled(code.len() + 1u64, 0u32)
+    let fixups: Vec<JumpFixup> = []
+
+    for i in 0..n_insns {
+        let ins = insns[i]
+        old_to_new_pc[ins.pc.to_u64()] = new_code.len().to_u32()
+        if is_arity_entry[i] {
+            if any_uv_clear {
+                emit_load_nil_into(mut new_code, clear_nil_reg)
+            }
+            let rbase = i * reg_words
+            for u in 0u64..n_upvals {
+                let lreg = uv_loc_regs[u]
+                if lreg != 0xffffu16 && bs_get(reg_in.view_of(), rbase, lreg.to_u64(), n_regs_live) {
+                    emit_get_upval_into(mut new_code, lreg, u.to_u16())
+                }
+            }
+        }
+        for r in pre_reg_clears[i] {
+            emit_load_nil_into(mut new_code, r)
+        }
+        let ins_new_pc = new_code.len().to_u32()
+        if ins.op == jolt.vm.bytecode.OP_GET_UPVAL && ins.bx.to_u64() < n_upvals && uv_loc_regs[ins.bx.to_u64()] != 0xffffu16 {
+            emit_move_into(mut new_code, ins.a, uv_loc_regs[ins.bx.to_u64()])
+        } else {
+            let base_pc = ins.pc.to_u64()
+            for w in 0u64..ins.word_len.to_u64() {
+                new_code.push(code[base_pc + w])
+            }
+        }
+        if ins.jump_target_pc != NO_PC {
+            fixups.push(JumpFixup {
+                new_pc: ins_new_pc
+                op: ins.op
+                is_wide_jump: ins.is_wide_jump
+                a: ins.a
+                b: ins.b
+                old_target_pc: ins.jump_target_pc
+            })
+        }
+        for u in post_uv_clears[i] {
+            emit_set_upval_into(mut new_code, clear_nil_reg, u)
+        }
+        for r in post_reg_clears[i] {
+            emit_load_nil_into(mut new_code, r)
+        }
+    }
+    old_to_new_pc[code.len()] = new_code.len().to_u32()
+
+    // 5. Patch jumps, arities, handlers, switches.
+    for fx in fixups {
+        let new_tgt = old_to_new_pc[fx.old_target_pc.to_u64()]
+        if fx.is_wide_jump {
+            new_code[fx.new_pc.to_u64() + 1u64] = new_tgt
+        } else if fx.op == jolt.vm.bytecode.OP_JUMP_IF_LT || fx.op == jolt.vm.bytecode.OP_JUMP_IF_EQ {
+            let diff = new_tgt.to_i64() - (fx.new_pc.to_i64() + 1i64)
+            if diff < -128i64 || diff > 127i64 {
+                return true
+            }
+            new_code[fx.new_pc.to_u64()] = jolt.vm.bytecode.enc_abc(fx.op, fx.a.to_u8(), fx.b.to_u8(), diff.to_i8().to_u8())
+        } else {
+            let diff = new_tgt.to_i64() - (fx.new_pc.to_i64() + 1i64)
+            if diff < -32768i64 || diff > 32767i64 {
+                return true
+            }
+            new_code[fx.new_pc.to_u64()] = jolt.vm.bytecode.enc_asbx(fx.op, fx.a.to_u8(), diff.to_i16())
+        }
+    }
+
+    for ai in 0..arities.len() {
+        let ar = arities[ai]
+        let new_epc = old_to_new_pc[ar.entry_pc.to_u64()]
+        let new_mr = if ar.max_regs < max_regs { max_regs } else { ar.max_regs }
+        arities[ai] = jolt.vm.bytecode.FnArity {
+            param_count: ar.param_count
+            is_variadic: ar.is_variadic
+            entry_pc: new_epc
+            max_regs: new_mr
+        }
+    }
+
+    for hi in 0..handlers.len() {
+        let h = handlers[hi]
+        let new_cpc = if h.has_catch { old_to_new_pc[h.catch_pc.to_u64()] } else { h.catch_pc }
+        let new_fpc = if h.has_finally { old_to_new_pc[h.finally_pc.to_u64()] } else { h.finally_pc }
+        handlers[hi] = jolt.vm.bytecode.HandlerSpec {
+            catch_class: h.catch_class
+            catch_pc: new_cpc
+            finally_pc: new_fpc
+            exc_reg: h.exc_reg
+            has_catch: h.has_catch
+            has_finally: h.has_finally
+        }
+    }
+
+    for si in 0..switches.len() {
+        switches[si].default_pc = old_to_new_pc[switches[si].default_pc.to_u64()]
+        for ti in 0..switches[si].targets.len() {
+            switches[si].targets[ti] = old_to_new_pc[switches[si].targets[ti].to_u64()]
+        }
+        for di in 0..switches[si].dense_targets.len() {
+            switches[si].dense_targets[di] = old_to_new_pc[switches[si].dense_targets[di].to_u64()]
+        }
+    }
+
+    code = move new_code
+    false
+}

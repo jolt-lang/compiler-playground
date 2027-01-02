@@ -1,0 +1,439 @@
+namespace jolt.comp.tests_bundle
+
+// Unit tests for JBL1 v1 indexed bundle container (`jolt.comp.bundle`).
+// Covers container layout validation, overflow/overlap/truncation rejection,
+// independent chunk checksum corruption, file generation consistency,
+// bounded positional reads, instrumentation counters, and stdlib inventory.
+
+priv fn pjoin(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn write_bytes_checked(path: str, data: Vec<u8>) needs { std.sys.Fs } {
+    std.sys.Fs.write(path, data) catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+@overflow(wrap)
+priv fn set_u32_le(mut bytes: Vec<u8>, off: u64, v: u32) {
+    bytes[off] = (v & 0xffu32).to_u8()
+    bytes[off + 1] = ((v >> 8u32) & 0xffu32).to_u8()
+    bytes[off + 2] = ((v >> 16u32) & 0xffu32).to_u8()
+    bytes[off + 3] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn set_u64_le(mut bytes: Vec<u8>, off: u64, v: u64) {
+    set_u32_le(mut bytes, off, (v & 0xffff_ffffu64).to_u32())
+    set_u32_le(mut bytes, off + 4, (v >> 32u64).to_u32())
+}
+
+priv fn recompute_header_checksum(mut bytes: Vec<u8>) {
+    let chk = jolt.vm.image.fnv1a_64(bytes.view_of()[0..72])
+    set_u64_le(mut bytes, 72, chk)
+}
+
+priv fn encode_dummy_jbc1(ns_name: str, val_num: i64, src_text: str) -> (Vec<u8>, u64) {
+    let vm = jolt.vm.eval.Vm.new()
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let _nid = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, ns_name, "v")
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.fixnum(val_num))
+    let spec = jolt.comp.cache.CachedNsSpec {
+        name: ns_name.clone()
+        doc: .None
+        r#requires: []
+        refer_clojure_excludes: []
+        refer_clojure_renames: Map.new()
+        imports: []
+        has_defmacro: false
+        has_top_level_require: false
+        form_count: 2
+    }
+    let pid = jolt.comp.compiler.compile_form_to_proto_with(
+        mut vm,
+        ns_name,
+        jolt.vm.value.JVal.fixnum(val_num),
+        "__bundle_test_init__"
+    ) { mut _vm2, _hid, _args => .Ok(jolt.vm.value.JVal.nil()) }
+    let .Ok(entry_pid) = move pid else {
+        assert false
+        return ([], 0u64)
+    }
+    let src_bytes: [u8] = src_text
+    let src_hash = jolt.comp.cache.hash_source_bytes(src_bytes)
+    let enc = jolt.comp.cache.encode_cached_ns(
+        vm,
+        spec,
+        [entry_pid],
+        [vid],
+        src_hash,
+        0u64
+    )
+    match move enc {
+        .Ok(bytes) => (move bytes, src_hash)
+        .Err(_) => {
+            assert false
+            ([], 0u64)
+        }
+    }
+}
+
+priv fn make_sample_items() -> Vec<jolt.comp.bundle.BundleBuildItem> {
+    let s_alpha = "(ns b.alpha)\n(def v 11)\n"
+    let s_beta = "(ns b.beta)\n(def v 22)\n"
+    let s_gamma = "(ns b.gamma)\n(def v 33)\n"
+    let (a_bytes, a_hash) = encode_dummy_jbc1("b.alpha", 11, s_alpha)
+    let (b_bytes, b_hash) = encode_dummy_jbc1("b.beta", 22, s_beta)
+    let (g_bytes, g_hash) = encode_dummy_jbc1("b.gamma", 33, s_gamma)
+    let u_src = "(ns b.uncacheable)\n(defprotocol P (m [this]))\n"
+    let u_bytes: [u8] = u_src
+    let u_hash = jolt.comp.cache.hash_source_bytes(u_bytes)
+    [
+        jolt.comp.bundle.BundleBuildItem {
+            ns_name: "b.gamma"
+            origin: .App
+            origin_path: "b/gamma.clj"
+            entry_flags: jolt.comp.bundle.ENTRY_FLAG_SEALED
+            source_hash: g_hash
+            source_fingerprint: g_hash ^ 0x1111u64
+            dep_macro_hash: 0u64
+            artifact_bytes: move g_bytes
+            summary_bytes: []
+            fallback_source: .Some(move s_gamma)
+        },
+        jolt.comp.bundle.BundleBuildItem {
+            ns_name: "b.alpha"
+            origin: .Stdlib
+            origin_path: "b/alpha.clj"
+            entry_flags: jolt.comp.bundle.ENTRY_FLAG_SEALED
+            source_hash: a_hash
+            source_fingerprint: a_hash ^ 0x2222u64
+            dep_macro_hash: 0u64
+            artifact_bytes: move a_bytes
+            summary_bytes: [1u8, 2u8, 3u8, 4u8]
+            fallback_source: .Some(move s_alpha)
+        },
+        jolt.comp.bundle.BundleBuildItem {
+            ns_name: "b.beta"
+            origin: .App
+            origin_path: "b/beta.clj"
+            entry_flags: jolt.comp.bundle.ENTRY_FLAG_SEALED
+            source_hash: b_hash
+            source_fingerprint: b_hash ^ 0x3333u64
+            dep_macro_hash: 0u64
+            artifact_bytes: move b_bytes
+            summary_bytes: []
+            fallback_source: .Some(move s_beta)
+        },
+        jolt.comp.bundle.BundleBuildItem {
+            ns_name: "b.uncacheable"
+            origin: .App
+            origin_path: "b/uncacheable.clj"
+            entry_flags: jolt.comp.bundle.ENTRY_FLAG_UNCACHEABLE
+            source_hash: u_hash
+            source_fingerprint: u_hash ^ 0x4444u64
+            dep_macro_hash: 0u64
+            artifact_bytes: []
+            summary_bytes: []
+            fallback_source: .Some(move u_src)
+        }
+    ]
+}
+
+test "jbl1_roundtrip_positional_reads_and_unused_chunks_unread" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jbl1_rt_")?
+        let path = pjoin(tmp.path(), "sample.jbl1")
+        let items = make_sample_items()
+        let flags = jolt.comp.bundle.BUNDLE_FLAG_APP | jolt.comp.bundle.BUNDLE_FLAG_SEALED
+        let wrote = jolt.comp.bundle.write_bundle(path, flags, items.view_of())
+        let .Ok(total_len) = move wrote else { assert false; return }
+        assert total_len > jolt.comp.bundle.BUNDLE_HEADER_SIZE
+
+        let opened = jolt.comp.bundle.BundleIndex.open(path)
+        let .Ok(idx) = move opened else { assert false; return }
+        assert idx.entries.len() == 4
+        assert idx.flags == flags
+        assert idx.stats.chunks_read == 0
+        assert idx.stats.chunk_bytes_read == 0
+        assert idx.stats.fallback_reads == 0
+        assert idx.stats.index_bytes_read > jolt.comp.bundle.BUNDLE_HEADER_SIZE
+        assert idx.stats.index_bytes_read < total_len
+
+        // Entries are canonically sorted by namespace name.
+        assert idx.entries[0].ns_name == "b.alpha"
+        assert idx.entries[1].ns_name == "b.beta"
+        assert idx.entries[2].ns_name == "b.gamma"
+        assert idx.entries[3].ns_name == "b.uncacheable"
+
+        // Verify reserved summary range preserved on b.alpha.
+        let .Some(ea) = idx.lookup_entry("b.alpha") else { assert false; return }
+        assert ea.origin == .Stdlib
+        assert ea.origin_path == "b/alpha.clj"
+        assert ea.artifact_len > 0
+        assert ea.summary_len == 4
+        assert ea.summary_offset > 0
+        assert ea.fallback_len > 0
+
+        // Verify uncacheable entry has no artifact and valid fallback range.
+        let .Some(eu) = idx.lookup_entry("b.uncacheable") else { assert false; return }
+        assert !eu.has_artifact()
+        assert eu.has_fallback()
+
+        // Read ONLY b.alpha: prove b.beta and b.gamma chunks remain unread!
+        let c_alpha = idx.read_chunk_stateless("b.alpha")
+        let .Ok((dec_a, a_bytes_len)) = move c_alpha else { assert false; return }
+        assert dec_a.ns_spec.name == "b.alpha"
+        assert a_bytes_len == ea.artifact_len
+        assert idx.stats.fallback_reads == 0
+
+        // Read fallback source of uncacheable entry and b.gamma via pinned BundleHandle.
+        let h_res = jolt.comp.bundle.BundleHandle.open(path)
+        let .Ok(h) = move h_res else { assert false; return }
+        let fb_res = h.read_fallback_source("b.uncacheable")
+        let .Ok(fb_src) = move fb_res else {
+            jolt.comp.bundle.BundleHandle.close(move h)
+            assert false
+            return
+        }
+        assert fb_src.contains("defprotocol P")
+        assert h.index.stats.fallback_reads == 1
+        assert h.index.stats.chunks_read == 0
+        let c_gamma = h.read_chunk_entry("b.gamma")
+        let .Ok((dec_g, g_bytes_len)) = move c_gamma else {
+            jolt.comp.bundle.BundleHandle.close(move h)
+            assert false
+            return
+        }
+        assert dec_g.ns_spec.name == "b.gamma"
+        assert h.index.stats.chunks_read == 1
+        assert h.index.stats.chunk_bytes_read == g_bytes_len
+        jolt.comp.bundle.BundleHandle.close(move h)
+
+        tmp.close()?
+    }
+}
+
+test "jbl1_rejects_bad_magic_versions_truncation_trailing_and_checksums" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jbl1_val_")?
+        let items = make_sample_items()
+        let enc_res = jolt.comp.bundle.encode_bundle(jolt.comp.bundle.BUNDLE_FLAG_APP, items.view_of())
+        let .Ok(valid_bytes) = move enc_res else { assert false; return }
+
+        // 1. Bad magic
+        let bad_magic = valid_bytes.clone()
+        bad_magic[0] = 'X'
+        let p1 = pjoin(tmp.path(), "bad_magic.jbl1")
+        write_bytes_checked(p1, bad_magic)
+        assert jolt.comp.bundle.BundleIndex.open(p1).is_err()
+
+        // 2. Corrupted header checksum
+        let bad_hchk = valid_bytes.clone()
+        bad_hchk[72] = bad_hchk[72] ^ 0x55u8
+        let p2 = pjoin(tmp.path(), "bad_hchk.jbl1")
+        write_bytes_checked(p2, bad_hchk)
+        assert jolt.comp.bundle.BundleIndex.open(p2).is_err()
+
+        // 3. Every version tuple field mismatch (bundle_fmt, cache_fmt, opcode, value, heap, abi)
+        let ver_offsets: [u64] = [4, 8, 12, 16, 20, 24]
+        for off in ver_offsets {
+            let bad_ver = valid_bytes.clone()
+            set_u32_le(mut bad_ver, off, 999u32)
+            recompute_header_checksum(mut bad_ver)
+            let pv = pjoin(tmp.path(), "bad_ver_$off.jbl1")
+            write_bytes_checked(pv, bad_ver)
+            assert jolt.comp.bundle.BundleIndex.open(pv).is_err()
+        }
+
+        // 4. Unknown header flags
+        let bad_flags = valid_bytes.clone()
+        set_u32_le(mut bad_flags, 28, 0x80u32)
+        recompute_header_checksum(mut bad_flags)
+        let p4 = pjoin(tmp.path(), "bad_flags.jbl1")
+        write_bytes_checked(p4, bad_flags)
+        assert jolt.comp.bundle.BundleIndex.open(p4).is_err()
+
+        // 5. Truncated header (< 80 bytes)
+        let short_hdr: Vec<u8> = valid_bytes.slice(0, 40)
+        let p5 = pjoin(tmp.path(), "short_hdr.jbl1")
+        write_bytes_checked(p5, short_hdr)
+        assert jolt.comp.bundle.BundleIndex.open(p5).is_err()
+
+        // 6. Truncated payload (file shorter than total_file_len)
+        let trunc: Vec<u8> = valid_bytes.slice(0, valid_bytes.len() - 5)
+        let p6 = pjoin(tmp.path(), "trunc.jbl1")
+        write_bytes_checked(p6, trunc)
+        assert jolt.comp.bundle.BundleIndex.open(p6).is_err()
+
+        // 7. Trailing garbage bytes appended
+        let trailing = valid_bytes.clone()
+        trailing.push(0x42u8)
+        let p7 = pjoin(tmp.path(), "trailing.jbl1")
+        write_bytes_checked(p7, trailing)
+        assert jolt.comp.bundle.BundleIndex.open(p7).is_err()
+
+        // 8. Corrupted index byte (index checksum mismatch)
+        let bad_idx = valid_bytes.clone()
+        bad_idx[jolt.comp.bundle.BUNDLE_HEADER_SIZE + 5] =
+            bad_idx[jolt.comp.bundle.BUNDLE_HEADER_SIZE + 5] ^ 0xffu8
+        let p8 = pjoin(tmp.path(), "bad_idx.jbl1")
+        write_bytes_checked(p8, bad_idx)
+        assert jolt.comp.bundle.BundleIndex.open(p8).is_err()
+
+        // 9. Overflowing index_offset + index_len in header
+        let ovf_idx = valid_bytes.clone()
+        set_u64_le(mut ovf_idx, 40, std.u64.MAX - 8u64)
+        set_u64_le(mut ovf_idx, 48, 32u64)
+        recompute_header_checksum(mut ovf_idx)
+        let p9 = pjoin(tmp.path(), "ovf_idx.jbl1")
+        write_bytes_checked(p9, ovf_idx)
+        assert jolt.comp.bundle.BundleIndex.open(p9).is_err()
+
+        // 10. Index overlaps header (index_offset = 16)
+        let overlap_hdr = valid_bytes.clone()
+        set_u64_le(mut overlap_hdr, 40, 16u64)
+        recompute_header_checksum(mut overlap_hdr)
+        let p10 = pjoin(tmp.path(), "overlap_hdr.jbl1")
+        write_bytes_checked(p10, overlap_hdr)
+        assert jolt.comp.bundle.BundleIndex.open(p10).is_err()
+
+        tmp.close()?
+    }
+}
+
+test "jbl1_rejects_entry_overflow_out_of_bounds_and_overlapping_chunks" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jbl1_ovl_")?
+        let items = make_sample_items()
+        let enc_res = jolt.comp.bundle.encode_bundle(jolt.comp.bundle.BUNDLE_FLAG_APP, items.view_of())
+        let .Ok(valid_bytes) = move enc_res else { assert false; return }
+
+        // Parse header to locate index section bytes.
+        let p_ok = pjoin(tmp.path(), "ok.jbl1")
+        write_bytes_checked(p_ok, valid_bytes)
+        let .Ok(idx) = jolt.comp.bundle.BundleIndex.open(p_ok) else { assert false; return }
+        let e0 = idx.entries[0]
+        let e1 = idx.entries[1]
+
+        // Locate entry 0's artifact_offset field inside the index:
+        // Header (80) + ns_name (4 + len) + origin (1) + origin_path (4 + len)
+        // + entry_flags (4) + source_hash (8) + source_fp (8) + dep_macro_hash (8)
+        let e0_art_off_pos = jolt.comp.bundle.BUNDLE_HEADER_SIZE
+            + 4 + e0.ns_name.len() + 1 + 4 + e0.origin_path.len() + 4 + 24
+
+        // 1. Entry artifact range arithmetic overflow (offset = u64::MAX - 4, len = 16)
+        let mut_ovf = valid_bytes.clone()
+        set_u64_le(mut mut_ovf, e0_art_off_pos, std.u64.MAX - 4u64)
+        set_u64_le(mut mut_ovf, e0_art_off_pos + 8, 16u64)
+        let idx_len = idx.stats.index_bytes_read - jolt.comp.bundle.BUNDLE_HEADER_SIZE
+        let new_ichk = jolt.vm.image.fnv1a_64(
+            mut_ovf.view_of()[jolt.comp.bundle.BUNDLE_HEADER_SIZE..(jolt.comp.bundle.BUNDLE_HEADER_SIZE + idx_len)]
+        )
+        set_u64_le(mut mut_ovf, 56, new_ichk)
+        recompute_header_checksum(mut mut_ovf)
+        let p_ovf = pjoin(tmp.path(), "entry_ovf.jbl1")
+        write_bytes_checked(p_ovf, mut_ovf)
+        assert jolt.comp.bundle.BundleIndex.open(p_ovf).is_err()
+
+        // 2. Entry 0 artifact range overlapping entry 1 artifact range!
+        let mut_ovl = valid_bytes.clone()
+        // Extend entry 0's artifact_len by 4 bytes so it overlaps entry 1's start.
+        set_u64_le(mut mut_ovl, e0_art_off_pos + 8, e0.artifact_len + 4u64)
+        let new_ichk2 = jolt.vm.image.fnv1a_64(
+            mut_ovl.view_of()[jolt.comp.bundle.BUNDLE_HEADER_SIZE..(jolt.comp.bundle.BUNDLE_HEADER_SIZE + idx_len)]
+        )
+        set_u64_le(mut mut_ovl, 56, new_ichk2)
+        recompute_header_checksum(mut mut_ovl)
+        let p_ovl = pjoin(tmp.path(), "entry_ovl.jbl1")
+        write_bytes_checked(p_ovl, mut_ovl)
+        let ovl_res = jolt.comp.bundle.BundleIndex.open(p_ovl)
+        assert ovl_res.is_err()
+        assert e1.artifact_offset == e0.artifact_offset + e0.artifact_len
+
+        // 3. Bounded positional read helper rejects overflow & out-of-bounds directly.
+        match try std.sys.Fs.open(p_ok, .Read) {
+            .Ok(fd) => {
+                let r_ovf = jolt.comp.bundle.read_bounded_at(fd, std.u64.MAX - 2u64, 10u64, valid_bytes.len())
+                assert r_ovf.is_err()
+                let r_oob = jolt.comp.bundle.read_bounded_at(fd, valid_bytes.len() - 2u64, 10u64, valid_bytes.len())
+                assert r_oob.is_err()
+                let r_ok = jolt.comp.bundle.read_bounded_at(fd, 0u64, 4u64, valid_bytes.len())
+                assert r_ok == .Ok(['J', 'B', 'L', '1'])
+                std.sys.Fs.close_quiet(move fd)
+            }
+            .Err(_) => assert false
+        }
+
+        tmp.close()?
+    }
+}
+
+test "jbl1_independent_chunk_checksum_and_generation_consistency" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("jbl1_chk_")?
+        let items = make_sample_items()
+        let enc_res = jolt.comp.bundle.encode_bundle(jolt.comp.bundle.BUNDLE_FLAG_APP, items.view_of())
+        let .Ok(mut_bytes) = move enc_res else { assert false; return }
+
+        let p = pjoin(tmp.path(), "corrupt_beta.jbl1")
+        write_bytes_checked(p, mut_bytes)
+        let .Ok(idx0) = jolt.comp.bundle.BundleIndex.open(p) else { assert false; return }
+        let .Some(eb) = idx0.lookup_entry("b.beta") else { assert false; return }
+
+        // Flip 1 byte strictly inside b.beta's JBC1 chunk payload BEFORE reopening.
+        mut_bytes[eb.artifact_offset + eb.artifact_len - 1] =
+            mut_bytes[eb.artifact_offset + eb.artifact_len - 1] ^ 0xffu8
+        write_bytes_checked(p, mut_bytes)
+
+        // Open succeeds without reading chunk payloads.
+        let .Ok(h) = jolt.comp.bundle.BundleHandle.open(p) else { assert false; return }
+        assert h.index.stats.chunks_read == 0
+
+        // Uncorrupted sibling b.alpha still validates and decodes cleanly!
+        let .Ok((a_dec, _)) = h.read_chunk_entry("b.alpha") else {
+            jolt.comp.bundle.BundleHandle.close(move h)
+            assert false
+            return
+        }
+        assert a_dec.ns_spec.name == "b.alpha"
+        assert h.index.stats.chunks_read == 1
+        assert h.index.stats.chunk_checksum_failures == 0
+
+        // Corrupted b.beta chunk is independently rejected!
+        let b_res = h.read_chunk_entry("b.beta")
+        assert b_res.is_err()
+        assert h.index.stats.chunks_read == 2
+        assert h.index.stats.chunk_checksum_failures == 1
+
+        // b.beta's independent fallback source is STILL valid!
+        let .Ok(fb_b) = h.read_fallback_source("b.beta") else {
+            jolt.comp.bundle.BundleHandle.close(move h)
+            assert false
+            return
+        }
+        assert fb_b.contains("(def v 22)")
+        jolt.comp.bundle.BundleHandle.close(move h)
+
+        // Replacing/truncating the bundle file after open invalidates file generation!
+        let .Ok(idx) = jolt.comp.bundle.BundleIndex.open(p) else { assert false; return }
+        write_bytes_checked(p, [1u8, 2u8, 3u8])
+        assert idx.read_chunk_stateless("b.gamma").is_err()
+
+        tmp.close()?
+    }
+}
+
+test "jbl1_embedded_stdlib_inventory_resolves_all_entries" {
+    let inv = jolt.comp.bundle.embedded_stdlib_inventory()
+    assert inv.len() >= 100
+    for i in 0..inv.len() {
+        let (ns_name, rel_path) = inv[i]
+        assert !ns_name.is_empty()
+        assert !rel_path.is_empty()
+        assert jolt.comp.embedded_stdlib.lookup_embedded_resource(rel_path).is_some()
+        assert jolt.comp.embedded_stdlib.find_embedded_ns_path(ns_name).is_some()
+    }
+}

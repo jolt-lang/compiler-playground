@@ -205,6 +205,24 @@ pub fn Captures.set(mut env: Captures, i: u64, x: jolt.vm.value.JVal) {
     }
 }
 
+// The caller checks that the slot is live and either refreshes its
+// native mirror directly or marks it dirty. A miss leaves it unchanged.
+pub fn store_capture(mut heap: Heap, cou: u64, idx: u64, val: jolt.vm.value.JVal) -> bool {
+    let old = std.mem.replace(mut heap.objs[cou].obj, .Free)
+    let ok = false
+    heap.objs[cou].obj = match move old {
+        .Closure { proto_id: cpid, upvalues, meta } => {
+            if idx < upvalues.len() {
+                upvalues.set(idx, val)
+                ok = true
+            }
+            .Closure { proto_id: cpid, upvalues: move upvalues, meta }
+        }
+        other => move other
+    }
+    ok
+}
+
 pub enum HeapObj {
     Free
 
@@ -413,7 +431,7 @@ pub enum HeapObj {
         ext_map: jolt.vm.value.JVal
         meta: jolt.vm.value.JVal
     }
-    RegexObj { pattern: str, compiled_id: u32 }
+    RegexObj { pattern: str, compiled_id: u32, flags: i64 }
     SchemeVec { items: Vec<jolt.vm.value.JVal> }
     SchemeProc { name: str, proc_id: u32 }
 }
@@ -434,6 +452,7 @@ pub struct ArenaFrame {
     pub dirty_outer_mark: u64
     pub arena_id: u64
     pub obj_mark: u64
+    pub array_mark: u64
     pub str_mark: u64
     pub vec_mark: u64
     pub hamt_mark: u64
@@ -446,8 +465,8 @@ pub struct ArenaFrame {
     pub payload_bytes_mark: u64
     pub str_alloc_bytes_mark: u64
     pub owner_fiber_id: u64
+    pub task_scratch: bool
     pub committed: bool
-    pub has_external_alloc: bool
     pub start_ns: u64
 }
 
@@ -535,14 +554,68 @@ priv fn FreeSlots.take(mut slots: FreeSlots) -> u32 {
     id
 }
 
+// Object arrays contain domain-local references. Keep their backing vectors
+// beside the heap slots so arena promotion and GC can both follow the edges.
+pub const JVM_KIND_OBJ_ARRAY: u32 = 25
+
+pub struct ObjectArrays {
+    pub slots: Vec<Vec<jolt.vm.value.JVal>>
+    pub free: Vec<u32>
+}
+
+pub fn alloc_obj_array_slot(mut heap: Heap, move data: Vec<jolt.vm.value.JVal>) -> u32 {
+    // Inside an arena the whole suffix can be dropped at once.
+    if heap.arena_depth == 0 && (try heap.obj_arrays.free.pop()) is .Ok(id) {
+        heap.obj_arrays.slots[id.to_u64()] = move data
+        return id
+    }
+    let id = heap.obj_arrays.slots.len().to_u32()
+    heap.obj_arrays.slots.push(move data)
+    id
+}
+
+@derive(Copy)
+pub enum PromotedJucKind {
+    Latch
+    Semaphore(i32)
+    BlockingQueueTake
+    BlockingQueuePut(jolt.vm.shared_world.SharedVal)
+    ReentrantLock { owner_tid: u64, restore_holds: i32, waiter_id: u64 }
+    Condition { waiter_id: u64 }
+    CyclicBarrier { wait_gen: u64, arrival_idx: i32 }
+}
+
+pub struct PromotedJucWait {
+    pub recv: jolt.vm.value.JVal
+    pub payload: jolt.vm.value.JVal
+    pub cell_id: u64
+    pub waiter: jolt.vm.stack.FiberWaiter
+    pub kind: PromotedJucKind
+}
+
+// Interpreter cursor into a persistent vector. No borrowed slice or
+// object reference survives a callback. Slab growth preserves offsets.
+@derive(Copy)
+pub struct VectorWindow {
+    pub oid: u32
+    pub first: u32
+    pub limit: u32
+    pub offset: u64
+    pub generation: u64
+    pub edits: u64
+}
+
 pub struct Heap {
     pub objs: Vec<HeapSlot>
     pub free_objs: FreeSlots
     pub live_objs: u64
     pub obj_alive_bits: Vec<u64>
     pub obj_marked_bits: Vec<u64>
+    pub obj_arrays: ObjectArrays
+    pub nio: jolt.rt.jvm_nio_util.NioStorage
 
     pub vec_nodes: Vec<VecNodeSlot>
+    pub vector_window: Option<VectorWindow> = .None
     pub free_vec_nodes: FreeSlots
     pub live_vec_nodes: u64
     pub vec_alive_bits: Vec<u64>
@@ -633,11 +706,13 @@ pub struct Heap {
     pub released_objs: Vec<u64>
     pub released_strs: Vec<u64>
     pub parked_promises: Vec<(u64, u64)>
+    pub promoted_juc_waits: Vec<PromotedJucWait>
     pub canonical_hashes: Map<u64, i32>
     pub local_to_shared: Map<u64, u64>
     pub shared_to_local: Map<u64, u32>
     pub local_str_to_shared: Map<u64, u64>
     pub shared_str_to_local: Map<u64, u32>
+    pub net_touched: bool
 }
 
 pub fn Heap.new() -> Heap {
@@ -647,6 +722,8 @@ pub fn Heap.new() -> Heap {
         live_objs: 0
         obj_alive_bits: []
         obj_marked_bits: []
+        obj_arrays: ObjectArrays { slots: [], free: [] }
+        nio: jolt.rt.jvm_nio_util.NioStorage.new()
         vec_nodes: []
         free_vec_nodes: FreeSlots.new()
         live_vec_nodes: 0
@@ -721,11 +798,13 @@ pub fn Heap.new() -> Heap {
         code_ids: jolt.vm.shared_world.CodeIds.new(), published_vars: 0u64, published_mm_ver: 0u64, published_proto_ver: 0u64
         released_objs: [], released_strs: []
         parked_promises: []
+        promoted_juc_waits: []
         canonical_hashes: Map.new()
         local_to_shared: Map.new()
         shared_to_local: Map.new()
         local_str_to_shared: Map.new()
         shared_str_to_local: Map.new()
+        net_touched: false
     }
     let nil_v = jolt.vm.value.JVal.nil()
     let empty_vec = alloc_obj(mut h, .Vector {
@@ -945,26 +1024,24 @@ pub fn owned_payload_bytes(obj: HeapObj) -> u64 {
     words * 8u64
 }
 
+@inline(always)
 pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
     let payload = owned_payload_bytes(obj)
     if payload != 0u64 {
         heap.payload_bytes_since_gc += payload
         heap.alloc_bytes_since_gc += payload
     }
-    let init_flags = if heap.arena_depth > 0u32 {
+    // External payloads cannot be rewound or relocated by arena promotion.
+    // Commit at the first such allocation so the rest of the request can
+    // reuse swept slots instead of appending until arena exit.
+    if heap.arena_depth > 0 {
         match obj {
-            .JvmObj { .. } | .ChannelHandle { .. } | .Protocol(_) | .Multimethod(_) | .Future(_) => {
-                if !heap.arena_frames.is_empty() {
-                    let top = heap.arena_frames.len() - 1
-                    heap.arena_frames[top].has_external_alloc = true
-                }
-            }
+            .JvmObj { kind, .. } if kind == JVM_KIND_OBJ_ARRAY => ()
+            .JvmObj { .. } | .ChannelHandle { .. } | .Protocol(_) | .Multimethod(_) | .Future(_) => jolt.vm.arena.arena_commit_all(mut heap)
             _ => ()
         }
-        SLOT_FLAG_ARENA
-    } else {
-        SLOT_FLAG_NONE
     }
+    let init_flags = if heap.arena_depth > 0 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
     let id = if heap.arena_depth == 0u32 && heap.free_objs.first < heap.free_objs.limit {
         let reused = heap.free_objs.take()
         if heap.tx_recording {
@@ -999,12 +1076,25 @@ pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
     id
 }
 
-pub fn alloc_obj_id(mut heap: Heap, move obj: HeapObj) -> u32 {
+@inline(always)
+priv fn tracked_id(mut heap: Heap, move obj: HeapObj) -> u32 {
     let id = alloc_obj_id_no_dirty(mut heap, move obj)
     if heap.mirror_tracking {
         heap.dirty_objs.push(id)
     }
     id
+}
+
+pub fn alloc_obj_id(mut heap: Heap, move obj: HeapObj) -> u32 {
+    tracked_id(mut heap, move obj)
+}
+
+// At known sequence-node sites, fold away the payload and arena-kind
+// switches. Use the same free list, generation and dirty tracking as
+// every other allocation.
+@inline(always)
+pub fn alloc_node(mut heap: Heap, move obj: HeapObj) -> jolt.vm.value.JVal {
+    jolt.vm.value.JVal.obj_id(tracked_id(mut heap, move obj))
 }
 
 pub fn alloc_obj(mut heap: Heap, move obj: HeapObj) -> jolt.vm.value.JVal {
@@ -1230,6 +1320,7 @@ pub fn alloc_jval_slice_empty() -> u32 {
     0u32
 }
 
+@inline(always)
 pub fn alloc_jval_slice_1(mut heap: Heap, v0: jolt.vm.value.JVal) -> u32 {
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 1u64
@@ -1241,6 +1332,7 @@ pub fn alloc_jval_slice_1(mut heap: Heap, v0: jolt.vm.value.JVal) -> u32 {
     base.to_u32()
 }
 
+@inline(always)
 pub fn alloc_jval_slice_2(mut heap: Heap, v0: jolt.vm.value.JVal, v1: jolt.vm.value.JVal) -> u32 {
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 2u64
@@ -1340,6 +1432,7 @@ pub fn alloc_jval_slice_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
 // Persistent tails are immutable. At the end of the slab we can append
 // directly and keep the old vector's shorter view of the same prefix.
 // An arena mark must never split a range, so copy normally in arenas.
+@inline(always)
 pub fn alloc_jval_slice_copy_push(
     mut heap: Heap,
     src_off: u32,
@@ -1893,6 +1986,11 @@ pub const ARENA_GC_SOFT_CAP_BYTES: u64 = 32u64 * 1024u64 * 1024u64
 priv fn should_gc_in_arena(heap: Heap) -> bool {
     for base in heap.arena_frames {
         if base.committed { continue }
+        // A worker task may serve many requests. Once it retains array
+        // buffers, respect the normal collection budget between explicit
+        // request arenas instead of accumulating an entire arena cap.
+        if base.task_scratch && heap.arena_depth == 1 && heap.obj_arrays.slots.len() > base.array_mark
+            && gc_threshold_reached(heap) { return true }
         let arena_objs = if heap.objs.len() >= base.obj_mark { heap.objs.len() - base.obj_mark } else { 0u64 }
         let arena_obj_bytes = if heap.alloc_bytes_since_gc >= base.alloc_bytes_mark {
             heap.alloc_bytes_since_gc - base.alloc_bytes_mark

@@ -216,7 +216,8 @@ priv fn build_lift_cfg(
             if i + 1u64 < n {
                 is_leader[i + 1u64] = true
             }
-        } else if jolt.opt.decode.is_fallthrough_terminator(insn.op) {
+        } else if jolt.opt.decode.is_fallthrough_terminator(insn.op)
+            || insn.op == jolt.vm.bytecode.OP_PUSH_HANDLER {
             if i + 1u64 < n {
                 is_leader[i + 1u64] = true
             }
@@ -417,6 +418,7 @@ priv fn apply_insn_may_def(insn: jolt.opt.decode.DecodedInsn, mut defs: Vec<u64>
 priv fn apply_insn_liveness_bwd(
     insn: jolt.opt.decode.DecodedInsn,
     may_def_before: [u64],
+    protos: [jolt.vm.bytecode.FnProto],
     mut live: Vec<u64>,
     mut def_acc: Vec<u64>,
     record_def: bool
@@ -537,9 +539,19 @@ priv fn apply_insn_liveness_bwd(
             bs_set_range(mut live, a, b * 2u64)
         }
         jolt.vm.bytecode.OP_MAKE_CLOSURE => {
-            // Child proto upvalue specs live outside single FnProto; keep every
-            // potentially-defined local register live conservatively.
-            let _ = bs_or_into(mut live, may_def_before)
+            if insn.bx.to_u64() < protos.len() {
+                let child = protos[insn.bx.to_u64()]
+                for ui in 0u64..child.upvalues.len() {
+                    let spec = child.upvalues[ui]
+                    if spec.is_local {
+                        bs_set(mut live, spec.index.to_u64())
+                    }
+                }
+            } else {
+                // Unknown child proto (no proto table provided or out-of-bounds):
+                // keep potentially-defined local registers live conservatively.
+                let _ = bs_or_into(mut live, may_def_before)
+            }
         }
         _ => ()
     }
@@ -548,9 +560,13 @@ priv fn apply_insn_liveness_bwd(
 priv fn compute_may_def_and_liveness(
     insns: [jolt.opt.decode.DecodedInsn],
     blocks: [LiftCfgBlock],
+    proto: jolt.vm.bytecode.FnProto,
+    pc_to_idx: Map<u32, u32>,
+    insn_to_blk: [u32],
     entry_blks: [u32],
     entry_param_counts: [u16],
-    max_regs: u64
+    max_regs: u64,
+    protos: [jolt.vm.bytecode.FnProto]
 ) -> (Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<Vec<u64>>) {
     let nb = blocks.len()
     let words = if max_regs == 0u64 { 1u64 } else { (max_regs + 63u64) / 64u64 }
@@ -585,6 +601,33 @@ priv fn compute_may_def_and_liveness(
                     changed = true
                 }
             }
+            let last_insn = insns[e_i - 1u64]
+            if last_insn.op == jolt.vm.bytecode.OP_PUSH_HANDLER {
+                let h_idx = last_insn.bx.to_u64()
+                if h_idx < proto.handlers.len() {
+                    let h = proto.handlers[h_idx]
+                    if h.has_catch {
+                        if pc_to_idx.lookup(h.catch_pc) is .Some(cidx) {
+                            let cblk = insn_to_blk[cidx.to_u64()].to_u64()
+                            let catch_md = clone_u64s(may_def_out[bi])
+                            if h.exc_reg.to_u64() < max_regs {
+                                bs_set(mut catch_md, h.exc_reg.to_u64())
+                            }
+                            if bs_or_into(mut may_def_in[cblk], catch_md) {
+                                changed = true
+                            }
+                        }
+                    }
+                    if h.has_finally {
+                        if pc_to_idx.lookup(h.finally_pc) is .Some(fidx) {
+                            let fblk = insn_to_blk[fidx.to_u64()].to_u64()
+                            if bs_or_into(mut may_def_in[fblk], may_def_out[bi]) {
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -615,7 +658,7 @@ priv fn compute_may_def_and_liveness(
         let k = len
         while k > 0u64 {
             k -= 1u64
-            apply_insn_liveness_bwd(insns[s_i + k], md_before[k], mut use_acc, mut def_acc, true)
+            apply_insn_liveness_bwd(insns[s_i + k], md_before[k], protos, mut use_acc, mut def_acc, true)
         }
         blk_use[bi] = move use_acc
         blk_def[bi] = move def_acc
@@ -632,6 +675,31 @@ priv fn compute_may_def_and_liveness(
             for si in 0u64..blocks[bi].succs.len() {
                 let s = blocks[bi].succs[si].to_u64()
                 let _ = bs_or_into(mut new_out, live_in[s])
+            }
+            let last_insn = insns[blocks[bi].end_i.to_u64() - 1u64]
+            if last_insn.op == jolt.vm.bytecode.OP_PUSH_HANDLER {
+                let h_idx = last_insn.bx.to_u64()
+                if h_idx < proto.handlers.len() {
+                    let h = proto.handlers[h_idx]
+                    if h.has_catch {
+                        if pc_to_idx.lookup(h.catch_pc) is .Some(cidx) {
+                            let cblk = insn_to_blk[cidx.to_u64()].to_u64()
+                            let clive = clone_u64s(live_in[cblk])
+                            if h.exc_reg.to_u64() < max_regs {
+                                bs_clear(mut clive, h.exc_reg.to_u64())
+                            }
+                            let _ = bs_or_into(mut new_out, clive)
+                        }
+                    }
+                    if h.has_finally {
+                        if pc_to_idx.lookup(h.finally_pc) is .Some(fidx) {
+                            let fblk = insn_to_blk[fidx.to_u64()].to_u64()
+                            let _ = bs_or_into(mut new_out, live_in[fblk])
+                        }
+                    }
+                } else {
+                    let _ = bs_or_into(mut new_out, may_def_out[bi])
+                }
             }
             let new_in = make_zero_u64s(words)
             for w in 0u64..words {
@@ -654,7 +722,8 @@ priv fn compute_block_insn_states(
     insns: [jolt.opt.decode.DecodedInsn],
     blk: LiftCfgBlock,
     may_def_in_b: [u64],
-    live_out_b: [u64]
+    live_out_b: [u64],
+    protos: [jolt.vm.bytecode.FnProto]
 ) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
     let s_i = blk.start_i.to_u64()
     let e_i = blk.end_i.to_u64()
@@ -675,7 +744,7 @@ priv fn compute_block_insn_states(
     let k = len
     while k > 0u64 {
         k -= 1u64
-        apply_insn_liveness_bwd(insns[s_i + k], md_before[k], mut cur_live, mut dummy_def, false)
+        apply_insn_liveness_bwd(insns[s_i + k], md_before[k], protos, mut cur_live, mut dummy_def, false)
         live_before[k] = clone_u64s(cur_live)
     }
     (move live_before, move md_before)
@@ -1074,6 +1143,17 @@ priv fn eliminate_trivial_phis(mut b: SsaBuilder) {
     }
 }
 
+priv fn call_snap_flags(word_len: u32, is_tail: bool) -> u8 {
+    let f: u8 = if is_tail { jolt.opt.ir.SNAP_FLAG_TAIL_CALL } else { 0u8 }
+    if word_len == 2u32 {
+        f | jolt.opt.ir.SNAP_FLAG_INSN_LEN_2
+    } else if word_len == 3u32 {
+        f | jolt.opt.ir.SNAP_FLAG_INSN_LEN_3
+    } else {
+        f
+    }
+}
+
 priv fn build_snapshot(
     mut b: SsaBuilder,
     blk: u32,
@@ -1280,11 +1360,11 @@ priv fn emit_bail(
 priv fn emit_non_term_insn(
     mut b: SsaBuilder,
     proto: jolt.vm.bytecode.FnProto,
+    protos: [jolt.vm.bytecode.FnProto],
     blk: u32,
     insn: jolt.opt.decode.DecodedInsn,
     completed_steps: u32,
-    live_regs: [u16],
-    may_def_regs: [u16]
+    live_regs: [u16]
 ) -> Result<bool, str> {
     let op = insn.op
     let no_id = jolt.opt.ir.NO_ID
@@ -1369,6 +1449,10 @@ priv fn emit_non_term_insn(
             .Ok(false)
         }
         jolt.vm.bytecode.OP_GET_UPVAL => {
+            if insn.bx.to_u64() >= proto.upvalues.len() {
+                emit_bail(mut b, blk, insn.pc, completed_steps, live_regs, op)
+                return .Ok(true)
+            }
             let (oidx, sidx) = build_snapshot(mut b, blk, insn.pc, completed_steps, live_regs, deopt_reason, insn.a)
             let n = jolt.opt.ir.Node { op: .GetUpval, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: no_id, b: no_id, aux: insn.bx }
             let id = emit_body(mut b, blk, n, jolt.opt.ir.Fact.top(), oidx, sidx)
@@ -1376,12 +1460,47 @@ priv fn emit_non_term_insn(
             .Ok(false)
         }
         jolt.vm.bytecode.OP_MAKE_CLOSURE => {
-            let caps: Vec<u32> = Vec.with_capacity(may_def_regs.len())
-            for i in 0u64..may_def_regs.len() {
-                caps.push(read_var(mut b, may_def_regs[i], blk))
+            if insn.bx.to_u64() >= protos.len() {
+                emit_bail(mut b, blk, insn.pc, completed_steps, live_regs, op)
+                return .Ok(true)
+            }
+            let child = protos[insn.bx.to_u64()]
+            let up_len = child.upvalues.len()
+            for i in 0u64..up_len {
+                let spec = child.upvalues[i]
+                if spec.is_local {
+                    if spec.index.to_u64() >= b.max_regs {
+                        emit_bail(mut b, blk, insn.pc, completed_steps, live_regs, op)
+                        return .Ok(true)
+                    }
+                } else {
+                    if spec.index.to_u64() >= proto.upvalues.len() {
+                        emit_bail(mut b, blk, insn.pc, completed_steps, live_regs, op)
+                        return .Ok(true)
+                    }
+                }
+            }
+            let (oidx, sidx) = build_snapshot(mut b, blk, insn.pc, completed_steps, live_regs, deopt_reason, insn.a)
+            let caps: Vec<u32> = Vec.with_capacity(up_len)
+            for i in 0u64..up_len {
+                let spec = child.upvalues[i]
+                if spec.is_local {
+                    caps.push(read_var(mut b, spec.index, blk))
+                } else {
+                    // Transitive capture through the enclosing closure's upvalue `spec.index`.
+                    let un = jolt.opt.ir.Node {
+                        op: .GetUpval
+                        rep: .JVal
+                        flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL
+                        a: no_id
+                        b: no_id
+                        aux: spec.index.to_u32()
+                    }
+                    let uid = emit_body(mut b, blk, un, jolt.opt.ir.Fact.top(), oidx, sidx)
+                    caps.push(uid)
+                }
             }
             let (op_start, op_cnt) = add_builder_operands(mut b, caps)
-            let (oidx, sidx) = build_snapshot(mut b, blk, insn.pc, completed_steps, live_regs, deopt_reason, insn.a)
             let n = jolt.opt.ir.Node {
                 op: .MakeClosure
                 rep: .JVal
@@ -1390,7 +1509,15 @@ priv fn emit_non_term_insn(
                 b: op_cnt
                 aux: insn.bx
             }
-            let id = emit_body(mut b, blk, n, jolt.opt.ir.Fact.top(), oidx, sidx)
+            let cl_fact = jolt.opt.ir.Fact {
+                tag: .Closure
+                shape_id: no_id
+                range: jolt.opt.ir.IntRange.unknown()
+                known_const: false
+                const_bits: 0u64
+                non_nil: true
+            }
+            let id = emit_body(mut b, blk, n, cl_fact, oidx, sidx)
             write_var(mut b, insn.a, blk, id)
             .Ok(false)
         }
@@ -1476,6 +1603,7 @@ priv fn emit_non_term_insn(
             }
             let (op_start, op_cnt) = add_builder_operands(mut b, vals)
             let (oidx, sidx) = build_snapshot(mut b, blk, insn.pc, completed_steps, live_regs, deopt_reason, insn.a)
+            b.snapshots[sidx.to_u64()].flags = call_snap_flags(insn.word_len, false)
             let irop: jolt.opt.ir.Opcode = if op == jolt.vm.bytecode.OP_CALL { .Call } else { .Apply }
             let n = jolt.opt.ir.Node {
                 op: irop
@@ -1507,6 +1635,9 @@ priv fn emit_non_term_insn(
             }
             let (op_start, op_cnt) = add_builder_operands(mut b, vals)
             let (oidx, sidx) = build_snapshot(mut b, blk, insn.pc, completed_steps, live_regs, deopt_reason, insn.a)
+            if op == jolt.vm.bytecode.OP_CALL_DIRECT_IC || op == jolt.vm.bytecode.OP_PROTOCOL_CALL_IC {
+                b.snapshots[sidx.to_u64()].flags = call_snap_flags(insn.word_len, false)
+            }
             let irop: jolt.opt.ir.Opcode = match op {
                 jolt.vm.bytecode.OP_CALL_DIRECT_IC => .CallDirectIc
                 jolt.vm.bytecode.OP_PROTOCOL_CALL_IC => .ProtocolCallIc
@@ -2112,6 +2243,7 @@ priv fn remap_node(
 priv fn fill_cfg_block(
     mut b: SsaBuilder,
     proto: jolt.vm.bytecode.FnProto,
+    protos: [jolt.vm.bytecode.FnProto],
     insns: [jolt.opt.decode.DecodedInsn],
     cfg_blocks: [LiftCfgBlock],
     cfg_bi: u32,
@@ -2134,7 +2266,7 @@ priv fn fill_cfg_block(
     let s_i = cfg_blk.start_i.to_u64()
     let e_i = cfg_blk.end_i.to_u64()
     let block_steps = (e_i - s_i).to_u32()
-    let (live_before, md_before) = compute_block_insn_states(insns, cfg_blk, may_def_in_b, live_out_b)
+    let (live_before, md_before) = compute_block_insn_states(insns, cfg_blk, may_def_in_b, live_out_b, protos)
     let exits_out = exit_pcs_seen.clone()
 
     let last_i = e_i - 1u64
@@ -2151,8 +2283,7 @@ priv fn fill_cfg_block(
         let local_k = ii - s_i
         let completed = local_k.to_u32()
         let live_regs = bs_and_to_sorted_regs(live_before[local_k], md_before[local_k], b.max_regs)
-        let md_regs = bs_to_sorted_regs(md_before[local_k], b.max_regs)
-        let bailed = emit_non_term_insn(mut b, proto, b_blk, insns[ii], completed, live_regs, md_regs)?
+        let bailed = emit_non_term_insn(mut b, proto, protos, b_blk, insns[ii], completed, live_regs)?
         if bailed {
             b.blocks[b_blk.to_u64()].filled = true
             return .Ok(move exits_out)
@@ -2179,7 +2310,20 @@ priv fn fill_cfg_block(
                 may_def_in_all,
                 mut exits_out
             )
+            // A guard moved to a loop preheader must resume before the first
+            // header instruction, with the values after all initializers.
             emit_jump_term(mut b, b_blk, tgt)
+            if in_region[next_cfg.to_u64()] {
+                for pred in cfg_blocks[next_cfg.to_u64()].preds {
+                    if pred < next_cfg { continue }
+                    let live = bs_and_to_sorted_regs(live_in_all[next_cfg.to_u64()], may_def_in_all[next_cfg.to_u64()], b.max_regs)
+                    let (oi, si) = build_snapshot(mut b, b_blk, insns[e_i].pc, block_steps, live, jolt.opt.abi.EXIT_DEOPT.to_u8(), 0xFFFFu16)
+                    let jump = b.blocks[b_blk.to_u64()].term_id.to_u64()
+                    b.node_origin[jump] = oi
+                    b.node_snapshot[jump] = si
+                    break
+                }
+            }
         } else {
             emit_bail(mut b, b_blk, last_insn.pc, last_completed, last_live, last_insn.op)
         }
@@ -2203,6 +2347,7 @@ priv fn fill_cfg_block(
             }
             let (op_start, op_cnt) = add_builder_operands(mut b, vals)
             let (oidx, sidx) = build_snapshot(mut b, b_blk, last_insn.pc, last_completed, last_live, jolt.opt.abi.EXIT_DEOPT.to_u8(), 0xFFFFu16)
+            b.snapshots[sidx.to_u64()].flags = call_snap_flags(last_insn.word_len, true)
             let tc = jolt.opt.ir.Node {
                 op: .TailCall
                 rep: .JVal
@@ -2213,7 +2358,7 @@ priv fn fill_cfg_block(
             }
             let tc_id = emit_body(mut b, b_blk, tc, jolt.opt.ir.Fact.top(), oidx, sidx)
             let ret = jolt.opt.ir.Node.mk(.Return, .Void, tc_id, no_id, no_id)
-            let _ = emit_term(mut b, b_blk, ret, jolt.opt.ir.Fact.top(), oidx, no_id)
+            let _ = emit_term(mut b, b_blk, ret, jolt.opt.ir.Fact.top(), oidx, sidx)
         }
         jolt.vm.bytecode.OP_THROW | jolt.vm.bytecode.OP_END_FINALLY => {
             emit_bail(mut b, b_blk, last_insn.pc, last_completed, last_live, op)
@@ -2538,7 +2683,11 @@ priv fn seal_all_remaining(mut b: SsaBuilder) {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-pub fn lift_function(proto: jolt.vm.bytecode.FnProto, arity_idx: u16) -> Result<jolt.opt.ir.Graph, str> {
+pub fn lift_function(
+    proto: jolt.vm.bytecode.FnProto,
+    arity_idx: u16,
+    protos: [jolt.vm.bytecode.FnProto]
+) -> Result<jolt.opt.ir.Graph, str> {
     if arity_idx.to_u64() >= proto.arities.len() {
         return .Err("lift_function: arity_idx $arity_idx out of bounds (${proto.arities.len()})")
     }
@@ -2565,9 +2714,13 @@ pub fn lift_function(proto: jolt.vm.bytecode.FnProto, arity_idx: u16) -> Result<
     let (may_def_in, _may_def_out, live_in, live_out) = compute_may_def_and_liveness(
         insns,
         cfg_blocks,
+        proto,
+        pc_to_idx,
+        insn_to_blk,
         [ar_entry_cfg],
         [ar.param_count],
-        proto.max_regs.to_u64()
+        proto.max_regs.to_u64(),
+        protos
     )
 
     let nb = cfg_blocks.len()
@@ -2603,6 +2756,7 @@ pub fn lift_function(proto: jolt.vm.bytecode.FnProto, arity_idx: u16) -> Result<
         exits_seen = fill_cfg_block(
             mut b,
             proto,
+            protos,
             insns,
             cfg_blocks,
             cbi,
@@ -2628,7 +2782,11 @@ pub fn lift_function(proto: jolt.vm.bytecode.FnProto, arity_idx: u16) -> Result<
     .Ok(move g)
 }
 
-pub fn lift_loop(proto: jolt.vm.bytecode.FnProto, header_pc: u32) -> Result<jolt.opt.ir.Graph, str> {
+pub fn lift_loop(
+    proto: jolt.vm.bytecode.FnProto,
+    header_pc: u32,
+    protos: [jolt.vm.bytecode.FnProto]
+) -> Result<jolt.opt.ir.Graph, str> {
     if proto.arities.is_empty() {
         return .Err("lift_loop: proto has no arities")
     }
@@ -2659,8 +2817,24 @@ pub fn lift_loop(proto: jolt.vm.bytecode.FnProto, header_pc: u32) -> Result<jolt
     for i in 0u64..insns.len() {
         let insn = insns[i]
         if body_pc_set.contains(insn.pc) {
-            if is_unsupported_in_opt(insn.op) || insn.op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+            if is_unsupported_in_opt(insn.op) || insn.op == jolt.vm.bytecode.OP_GET_UPVAL {
                 return .Err("lift_loop: unsupported opcode ${insn.op} at pc ${insn.pc} inside loop")
+            }
+            if insn.op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+                let cid = insn.bx.to_u64()
+                if cid >= protos.len() {
+                    return .Err("lift_loop: OP_MAKE_CLOSURE child proto $cid out of bounds at pc ${insn.pc}")
+                }
+                let child = protos[cid]
+                if jolt.opt.decode.proto_has_mutable_upval_ops(child, protos) {
+                    return .Err("lift_loop: mutable closure capture at pc ${insn.pc} inside loop")
+                }
+                for ui in 0u64..child.upvalues.len() {
+                    let spec = child.upvalues[ui]
+                    if !spec.is_local || spec.index.to_u64() >= proto.max_regs.to_u64() {
+                        return .Err("lift_loop: invalid loop closure capture at pc ${insn.pc}")
+                    }
+                }
             }
         }
     }
@@ -2699,9 +2873,13 @@ pub fn lift_loop(proto: jolt.vm.bytecode.FnProto, header_pc: u32) -> Result<jolt
     let (may_def_in, _may_def_out, live_in, live_out) = compute_may_def_and_liveness(
         insns,
         cfg_blocks,
+        proto,
+        pc_to_idx,
+        insn_to_blk,
         entry_blks,
         entry_pcnts,
-        proto.max_regs.to_u64()
+        proto.max_regs.to_u64(),
+        protos
     )
 
     // Determine RPO restricted to blocks inside the loop.
@@ -2769,6 +2947,7 @@ pub fn lift_loop(proto: jolt.vm.bytecode.FnProto, header_pc: u32) -> Result<jolt
         exits_seen = fill_cfg_block(
             mut b,
             proto,
+            protos,
             insns,
             cfg_blocks,
             cbi,

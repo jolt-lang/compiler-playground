@@ -21,8 +21,8 @@
 
 (def usage
   "Usage: bb benchmarks/blood-gate.bb quick|full|stress [options]
-  quick   45 cases and representative 20k profiles
-  full    45 cases, all 16 profiles at 20k, 10k reloads and watch stream
+  quick   49 cases and representative 20k profiles
+  full    49 cases, all 16 profiles at 20k, 10k reloads and watch stream
   stress  all profiles, reloads and streams at 50k/seed 7 and 200k/seed 13
 
   --suite micro|profile|reload|watch|guards

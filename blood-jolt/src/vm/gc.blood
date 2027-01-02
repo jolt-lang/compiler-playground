@@ -189,6 +189,7 @@ pub fn mark_root(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal
 pub struct ProtoRoots {
     pub enabled: bool
     prefix: u64
+    pub wrapper_candidates: Vec<u32>
     atoms: Vec<u32>
     methods: Option<MethodRoots>
     objects: Vec<u64>
@@ -200,7 +201,7 @@ pub struct ProtoRoots {
 
 pub fn ProtoRoots.new() -> ProtoRoots {
     ProtoRoots {
-        enabled: false, prefix: 0, atoms: [], methods: .None,
+        enabled: false, prefix: 0, wrapper_candidates: [], atoms: [], methods: .None,
         objects: [], strings: [], anchors: [], graph: .None, storage: StableStorage.new()
     }
 }
@@ -247,6 +248,7 @@ priv fn reset_graph(mut roots: ProtoRoots) {
 
 pub fn ProtoRoots.invalidate(mut roots: ProtoRoots) {
     roots.prefix = 0
+    roots.wrapper_candidates.clear()
     roots.methods = .None
     roots.atoms.clear()
     roots.objects.clear()
@@ -266,11 +268,19 @@ priv fn mark_root_bits(
     }
 }
 
+// Only this prefix has an index of possible protocol wrappers. The
+// optimizer checks the live descriptor and scans newly appended code.
+pub fn indexed_prefix(roots: ProtoRoots, total: u64) -> u64 {
+    if roots.enabled && roots.prefix <= total { roots.prefix } else { 0 }
+}
+
 priv fn scan_protos(
     mut objects: Vec<u64>, mut strings: Vec<u64>, heap: jolt.vm.heap.Heap,
-    protos: [jolt.vm.bytecode.FnProto]
+    protos: [jolt.vm.bytecode.FnProto], start: u64, index: bool, mut candidates: Vec<u32>
 ) {
-    for proto in protos {
+    for pi in start..protos.len() {
+        let proto = protos[pi]
+        if index && jolt.vm.protocol.may_be_wrapper(proto) { candidates.push(pi.to_u32()) }
         for v in proto.consts { mark_root_bits(mut objects, mut strings, heap, v) }
         for sw in proto.switches {
             for key in sw.keys { mark_root_bits(mut objects, mut strings, heap, key) }
@@ -286,7 +296,7 @@ pub fn mark_protos(
     mut roots: ProtoRoots
 ) {
     if !roots.enabled {
-        scan_protos(mut gc.obj_marked_bits, mut gc.str_marked_bits, heap, protos)
+        scan_protos(mut gc.obj_marked_bits, mut gc.str_marked_bits, heap, protos, 0, false, mut roots.wrapper_candidates)
         return
     }
     if roots.prefix > protos.len() { roots.invalidate() }
@@ -295,7 +305,7 @@ pub fn mark_protos(
         reset_graph(mut roots)
         jolt.vm.intern.bits_ensure_words(mut roots.objects, heap.objs.len())
         jolt.vm.intern.bits_ensure_words(mut roots.strings, heap.intern.strings.entries.len())
-        scan_protos(mut roots.objects, mut roots.strings, heap, protos[roots.prefix..protos.len()])
+        scan_protos(mut roots.objects, mut roots.strings, heap, protos, roots.prefix, true, mut roots.wrapper_candidates)
         roots.prefix = protos.len()
         roots.atoms.clear()
         for wi in 0..roots.objects.len() {
@@ -613,6 +623,39 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
     let _ = trace_heap_edges(mut gc, heap, obj_id)
 }
 
+// Strings and objects have the highest valid tags. If even the bitwise OR
+// of four words is smaller than the string tag, none can be a reference.
+// A larger result only means the group needs the normal checks.
+@inline(always)
+@overflow(wrap)
+priv fn mark_object_array(mut gc: GcState, heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) {
+    if items.is_empty() { return }
+    let first = 0u64
+    if items[0].word >> 48 >= jolt.vm.value.TAG16_STR {
+        // Mark a repeated prefix once. Use raw identity, never value equality.
+        let word = items[0].word
+        while first + 4 < items.len() {
+            let diff = (items[first + 1].word ^ word) | (items[first + 2].word ^ word)
+                | (items[first + 3].word ^ word) | (items[first + 4].word ^ word)
+            if diff != 0u64 { break }
+            first += 4
+        }
+        while first + 1 < items.len() && items[first + 1].word == word { first += 1 }
+    } else {
+        while first + 4 <= items.len() {
+            let bits = items[first].word | items[first + 1].word | items[first + 2].word | items[first + 3].word
+            if bits >> 48 >= jolt.vm.value.TAG16_STR { break }
+            first += 4
+        }
+    }
+    for i in first..items.len() {
+        let v = items[i]
+        // Different entries and rows can still share a referent.
+        if v.is_obj() && is_obj_marked(gc, v.as_obj_id().to_u64()) { continue }
+        mark_value(mut gc, heap, v)
+    }
+}
+
 // Trace the ordinary heap edges once. A true result tells the VM to follow
 // additional scheduler, continuation or host edges for this same object.
 @inline(always)
@@ -625,6 +668,9 @@ pub fn trace_heap_edges(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) -
         .Free | .Long64(_) | .RawDouble { .. } | .BigInt(_) | .EscapeToken { .. }
         | .RegexObj { .. } | .SchemeProc { .. } => ()
 
+        .JvmObj { kind, payload_idx, .. } if kind == jolt.vm.heap.JVM_KIND_OBJ_ARRAY => {
+            mark_object_array(mut gc, heap, heap.obj_arrays.slots[payload_idx.to_u64()])
+        }
         .MultiShotCont { .. } | .FiberHandle { .. } | .ChannelHandle { .. }
         | .JvmObj { .. } => return true
 
@@ -956,7 +1002,7 @@ priv fn recycle_environment(mut obj: jolt.vm.heap.HeapObj, mut pool: Vec<Vec<jol
 @inline(never)
 priv fn release_special(
     mut obj: jolt.vm.heap.HeapObj, mut pool: Vec<Vec<jolt.vm.value.JVal>>,
-    mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
+    mut arrays: jolt.vm.heap.ObjectArrays, mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
     mut dead_out: SweepDeadList, i: u64,
     old_gen: u32, has_jvm_ids: bool, collect_dead: bool
 ) {
@@ -965,7 +1011,10 @@ priv fn release_special(
             if has_jvm_ids {
                 let _ = jvm_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
             }
-            if collect_dead {
+            if kind == jolt.vm.heap.JVM_KIND_OBJ_ARRAY {
+                let _ = std.mem.take(mut arrays.slots[payload_idx.to_u64()])
+                arrays.free.push(payload_idx)
+            } else if collect_dead {
                 dead_out.dead_jvm_objs.push((kind, payload_idx))
             }
         }
@@ -996,7 +1045,7 @@ priv fn release_special(
 priv fn clear_slot(
     mut slot: jolt.vm.heap.HeapSlot,
     mut pool: Vec<Vec<jolt.vm.value.JVal>>,
-    mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
+    mut arrays: jolt.vm.heap.ObjectArrays, mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
     mut dead_out: SweepDeadList, i: u64,
     old_gen: u32, has_jvm_ids: bool, collect_dead: bool
 ) {
@@ -1010,7 +1059,7 @@ priv fn clear_slot(
     match slot.obj {
         .JvmObj { .. } | .Throwable { .. } | .DeftypeInstance { .. }
         | .Closure { upvalues: .Many(_), .. } => {
-            release_special(mut slot.obj, mut pool, mut jvm_ids, mut dead_out,
+            release_special(mut slot.obj, mut pool, mut arrays, mut jvm_ids, mut dead_out,
                 i, old_gen, has_jvm_ids, collect_dead)
         }
         _ => slot.obj = .Free
@@ -1024,14 +1073,44 @@ priv fn clear_slot(
 @overflow(wrap)
 priv fn clear_untracked_run(
     mut slots: [jolt.vm.heap.HeapSlot], mut pool: Vec<Vec<jolt.vm.value.JVal>>,
-    mut ids: Map<u64, jolt.vm.heap.JvmValIdentity>, mut dead_out: SweepDeadList,
+    mut arrays: jolt.vm.heap.ObjectArrays, mut ids: Map<u64, jolt.vm.heap.JvmValIdentity>, mut dead_out: SweepDeadList,
     begin: u64, end: u64, collect_dead: bool
 ) {
     let i = end
     while i > begin {
         i -= 1
         let gen = slots[i].gen
-        clear_slot(mut slots[i], mut pool, mut ids, mut dead_out, i, gen, false, collect_dead)
+        clear_slot(mut slots[i], mut pool, mut arrays, mut ids, mut dead_out, i, gen, false, collect_dead)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clear_hamt_run(mut slots: [jolt.vm.heap.HamtNodeSlot], begin: u64, end: u64) {
+    let i = end
+    while i > begin {
+        i -= 1
+        slots[i].alive = false
+        slots[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
+        slots[i].local_rc = jolt.vm.heap.RC_UNPROVED
+        slots[i].gen += 1u32
+        slots[i].edit_id = 0
+        slots[i].kind = .Free
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clear_vec_run(mut slots: [jolt.vm.heap.VecNodeSlot], begin: u64, end: u64) {
+    let i = end
+    while i > begin {
+        i -= 1
+        slots[i].alive = false
+        slots[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
+        slots[i].local_rc = jolt.vm.heap.RC_UNPROVED
+        slots[i].gen += 1u32
+        slots[i].edit_id = 0
+        slots[i].kind = .Free
     }
 }
 
@@ -1093,7 +1172,7 @@ priv fn sweep(
                 while rest != 0 {
                     let (first, count) = dead_run(rest)
                     let end = base + first + count
-                    clear_untracked_run(mut heap.objs, mut heap.free_jval_vecs, mut heap.jvm_val_ids,
+                    clear_untracked_run(mut heap.objs, mut heap.free_jval_vecs, mut heap.obj_arrays, mut heap.jvm_val_ids,
                         mut dead_out, base + first, end, collect_dead)
                     heap.free_objs.push_run((base + first).to_u32(), end.to_u32())
                     heap.live_objs -= count
@@ -1112,7 +1191,7 @@ priv fn sweep(
                 alive_w ^= mask
                 if i < heap.objs.len() && heap.objs[i].alive {
                     let old_gen = heap.objs[i].gen
-                    clear_slot(mut heap.objs[i], mut heap.free_jval_vecs, mut heap.jvm_val_ids,
+                    clear_slot(mut heap.objs[i], mut heap.free_jval_vecs, mut heap.obj_arrays, mut heap.jvm_val_ids,
                         mut dead_out, i, old_gen, has_jvm_ids, collect_dead)
                     if has_ref_versions { let _ = heap.local_ref_versions.remove(i.to_u32()) }
                     if has_edit_toks {
@@ -1163,6 +1242,7 @@ priv fn sweep(
                     heap.intern.strings.entries[i].gen = old_sgen + 1u32
                     heap.intern.strings.entries[i].text = ""
                     heap.intern.strings.entries[i].cp_len = 0
+                    heap.intern.strings.entries[i].utf16_len = 0
                     heap.intern.strings.entries[i].java_hash = 0
                     heap.intern.strings.entries[i].hasheq = 0
                     if has_str_hashes {
@@ -1204,16 +1284,7 @@ priv fn sweep(
             while rest != 0 {
                 let (first, count) = dead_run(rest)
                 let end = base + first + count
-                let i = end
-                while i > base + first {
-                    i -= 1
-                    heap.vec_nodes[i].alive = false
-                    heap.vec_nodes[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
-                    heap.vec_nodes[i].local_rc = jolt.vm.heap.RC_UNPROVED
-                    heap.vec_nodes[i].gen += 1u32
-                    heap.vec_nodes[i].edit_id = 0
-                    heap.vec_nodes[i].kind = .Free
-                }
+                clear_vec_run(mut heap.vec_nodes, base + first, end)
                 heap.free_vec_nodes.push_run((base + first).to_u32(), end.to_u32())
                 heap.live_vec_nodes -= count
                 freed_vec_nodes += count
@@ -1249,16 +1320,7 @@ priv fn sweep(
             while rest != 0 {
                 let (first, count) = dead_run(rest)
                 let end = base + first + count
-                let i = end
-                while i > base + first {
-                    i -= 1
-                    heap.hamt_nodes[i].alive = false
-                    heap.hamt_nodes[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
-                    heap.hamt_nodes[i].local_rc = jolt.vm.heap.RC_UNPROVED
-                    heap.hamt_nodes[i].gen += 1u32
-                    heap.hamt_nodes[i].edit_id = 0
-                    heap.hamt_nodes[i].kind = .Free
-                }
+                clear_hamt_run(mut heap.hamt_nodes, base + first, end)
                 heap.free_hamt_nodes.push_run((base + first).to_u32(), end.to_u32())
                 heap.live_hamt_nodes -= count
                 freed_hamt_nodes += count

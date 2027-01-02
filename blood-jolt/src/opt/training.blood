@@ -1,0 +1,1814 @@
+namespace jolt.opt.training
+
+// Standalone bounded "JTR1" v1 PGO training profile codec, pure live-VM
+// hot-region collector, multi-run merger, deterministic ranker/selector,
+// and atomic file persistence (Epic #11, workstream #21-train).
+//
+// Fixed 64-byte aligned little-endian header:
+//   [0..4]   magic            : "JTR1" (4 bytes)
+//   [4..8]   format_version   : u32 = TRAINING_FORMAT_VERSION (1)
+//   [8..12]  flags            : u32 (subset of KNOWN_FLAGS_MASK)
+//   [12..16] record_count     : u32 (<= MAX_TRAINING_RECORDS)
+//   [16..20] run_count        : u32
+//   [20..24] reserved0        : u32 (must be 0; aligns u64 fields to 8B)
+//   [24..32] min_threshold    : u64
+//   [32..40] total_file_len   : u64 (== 64 + payload.len(), <= MAX_TRAINING_FILE_BYTES)
+//   [40..48] payload_checksum : u64 (FNV-1a 64-bit over bytes[64..total_file_len])
+//   [48..56] reserved1        : u64 (must be 0)
+//   [56..64] header_checksum  : u64 (FNV-1a 64-bit over bytes[0..56])
+//
+// Payload (bytes[64..total_file_len]) contains `record_count` packed
+// symbolic `HotRegionRecord` entries (no heap state, no raw ObjId/proto_id):
+//   ns_name             : u32_le len + UTF-8 bytes (non-empty, <= MAX_STRING_LEN)
+//   proto_name          : u32_le len + UTF-8 bytes (<= MAX_STRING_LEN)
+//   proto_index         : u32_le
+//   entry_pc            : u32_le
+//   kind                : u8 (0 = Function, 1 = NaturalLoop)
+//   arity_idx           : u16_le
+//   param_count         : u16_le
+//   proto_bytecode_hash : u64_le (FNV-1a 64-bit over little-endian proto.code bytes)
+//   call_count          : u64_le
+//   backedge_count      : u64_le
+//   total_weight        : u64_le (saturating_add(call_count, backedge_count))
+//
+// Strict integrity-first decoding validates header length, magic,
+// header_checksum, reserved bytes, unknown flags, file length / bounds,
+// and payload_checksum BEFORE checking `format_version`.
+//
+// Public API layout (Blood 0.0.26 `unwired_export` discipline):
+//   Production entrypoints called by `jolt_cli.blood` (`write_training_profile_file`,
+//   `read_training_profile_file`, `collect_training_profile_from_vm`,
+//   `merge_training_profiles`, `select_precompile_targets`,
+//   `match_training_targets_to_vm`, `format_training_error`,
+//   `format_training_summary`) live here. Raw in-memory byte codec test wrappers
+//   (`encode_training_profile`, `decode_training_profile`) stay in
+//   `training_tests.blood` (same namespace).
+
+// ---------------------------------------------------------------------------
+// Container constants & bounds
+// ---------------------------------------------------------------------------
+
+pub const TRAINING_FORMAT_VERSION: u32 = 1u32
+pub const TRAINING_HEADER_SIZE: u64 = 64u64
+
+pub const FLAG_NONE: u32 = 0u32
+pub const FLAG_MERGED: u32 = 1u32
+pub const FLAG_CANONICAL: u32 = 2u32
+pub const KNOWN_FLAGS_MASK: u32 = 3u32
+
+// Bounded limits defending against allocation bombs
+pub const MAX_TRAINING_FILE_BYTES: u64 = 16_777_216u64
+pub const MAX_TRAINING_RECORDS: u64 = 65_536u64
+pub const MAX_STRING_LEN: u64 = 65_536u64
+
+priv const MAX_TRAINING_PAYLOAD_BYTES: u64 = 16_777_152u64 // MAX_TRAINING_FILE_BYTES - TRAINING_HEADER_SIZE
+// Minimum encoded bytes per HotRegionRecord:
+// 4+1 (non-empty ns_name) + 4 (proto_name) + 4 + 4 + 1 + 2 + 2 + 8 + 8 + 8 + 8 = 54 bytes
+priv const MIN_RECORD_BYTES: u64 = 54u64
+
+priv const REGION_KIND_TAG_FUNCTION: u8 = 0u8
+priv const REGION_KIND_TAG_NATURAL_LOOP: u8 = 1u8
+
+// ---------------------------------------------------------------------------
+// Public symbolic training profile types & error enum
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct HotRegionRecord {
+    pub ns_name: str
+    pub proto_name: str
+    pub proto_index: u32
+    pub entry_pc: u32
+    pub kind: jolt.opt.ir.OptRegionKind
+    pub arity_idx: u16
+    pub param_count: u16
+    pub proto_bytecode_hash: u64
+    pub call_count: u64
+    pub backedge_count: u64
+    pub total_weight: u64
+}
+
+@derive(Eq, Show)
+pub struct TrainingProfile {
+    pub flags: u32
+    pub run_count: u32
+    pub min_threshold: u64
+    pub records: Vec<HotRegionRecord>
+}
+
+@derive(Copy, Eq, Show)
+pub struct MatchedRegionTarget {
+    pub proto_id: u32
+    pub entry_pc: u32
+    pub arity_idx: u16
+    pub param_count: u16
+    pub kind: jolt.opt.ir.OptRegionKind
+    pub total_weight: u64
+}
+
+@derive(Eq, Show)
+pub enum TrainingError {
+    // Container / integrity corruption errors (checked BEFORE format_version)
+    TruncatedHeader { actual: u64, expected: u64 }
+    BadMagic
+    HeaderChecksumMismatch { expected: u64, actual: u64 }
+    NonZeroReservedHeader
+    UnknownHeaderFlags { flags: u32 }
+    FileTooLarge { actual: u64, limit: u64 }
+    TruncatedPayload { actual: u64, expected: u64 }
+    TrailingBytes { actual: u64, expected: u64 }
+    PayloadChecksumMismatch { expected: u64, actual: u64 }
+
+    // Compatibility error (checked AFTER integrity checks)
+    UnsupportedFormatVersion { found: u32, expected: u32 }
+
+    // Payload structural & semantic validation errors
+    TooManyRecords { count: u64, limit: u64 }
+    TrailingPayloadBytes { remaining: u64 }
+    CorruptPayload { detail: str }
+    InvalidRegionKind { tag: u8 }
+    EmptyNamespaceName { index: u64 }
+    InconsistentWeight { index: u64, call_count: u64, backedge_count: u64, total_weight: u64 }
+    DuplicateRecord { index: u64, ns_name: str, proto_name: str, entry_pc: u32 }
+    InvalidEncodeInput { detail: str }
+
+    // File I/O errors
+    IoError { path: str, kind_label: str, detail: str }
+}
+
+// ---------------------------------------------------------------------------
+// Internal identity key, saturating & checked math, little-endian helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash)
+priv struct RecordIdentityKey {
+    ns_name: str
+    proto_name: str
+    proto_index: u32
+    entry_pc: u32
+    kind_tag: u8
+    arity_idx: u16
+    param_count: u16
+    proto_bytecode_hash: u64
+}
+
+priv fn region_kind_to_u8(k: jolt.opt.ir.OptRegionKind) -> u8 {
+    match k {
+        .Function => REGION_KIND_TAG_FUNCTION
+        .NaturalLoop => REGION_KIND_TAG_NATURAL_LOOP
+    }
+}
+
+priv fn region_kind_from_u8(tag: u8) -> Result<jolt.opt.ir.OptRegionKind, TrainingError> {
+    match tag {
+        REGION_KIND_TAG_FUNCTION => .Ok(.Function)
+        REGION_KIND_TAG_NATURAL_LOOP => .Ok(.NaturalLoop)
+        _ => .Err(.InvalidRegionKind { tag })
+    }
+}
+
+priv fn record_identity_key(rec: HotRegionRecord) -> RecordIdentityKey {
+    RecordIdentityKey {
+        ns_name: rec.ns_name.clone()
+        proto_name: rec.proto_name.clone()
+        proto_index: rec.proto_index
+        entry_pc: rec.entry_pc
+        kind_tag: region_kind_to_u8(rec.kind)
+        arity_idx: rec.arity_idx
+        param_count: rec.param_count
+        proto_bytecode_hash: rec.proto_bytecode_hash
+    }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn saturating_add_u32(a: u32, b: u32) -> u32 {
+    if b > std.u32.MAX - a {
+        std.u32.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn min_nonzero_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 {
+        b
+    } else if b == 0u64 {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+@overflow(wrap)
+priv fn le_u16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+priv fn le_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32)
+        | (data[at + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn le_u64(data: [u8], at: u64) -> u64 {
+    let lo = le_u32(data, at).to_u64()
+    let hi = le_u32(data, at + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+@overflow(wrap)
+priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_u32(h: u64, w: u32) -> u64 {
+    let x = fnv1a_byte(h, (w & 0xFFu32).to_u8())
+    x = fnv1a_byte(x, ((w >> 8u32) & 0xFFu32).to_u8())
+    x = fnv1a_byte(x, ((w >> 16u32) & 0xFFu32).to_u8())
+    fnv1a_byte(x, ((w >> 24u32) & 0xFFu32).to_u8())
+}
+
+@overflow(wrap)
+priv fn fnv1a_u64(h: u64, w: u64) -> u64 {
+    let x = fnv1a_u32(h, (w & 0xFFFF_FFFFu64).to_u32())
+    fnv1a_u32(x, (w >> 32u64).to_u32())
+}
+
+priv fn fnv1a_str(h: u64, s: str) -> u64 {
+    let x = fnv1a_u32(h, s.len().to_u32())
+    for i in 0u64..s.len() {
+        x = fnv1a_byte(x, s.byte(i))
+    }
+    x
+}
+
+priv fn hash_sym_var(h: u64, vm: jolt.vm.eval.Vm, vid: u32) -> u64 {
+    let vu = vid.to_u64()
+    if vu < vm.env.vars.len() {
+        let cell = vm.env.vars[vu]
+        let x = fnv1a_byte(h, 1u8)
+        x = fnv1a_str(x, cell.ns_name)
+        return fnv1a_str(x, cell.name)
+    }
+    fnv1a_u32(fnv1a_byte(h, 0u8), vid)
+}
+
+priv fn hash_sym_kw(h: u64, vm: jolt.vm.eval.Vm, kw_id: u32) -> u64 {
+    let ku = kw_id.to_u64()
+    if ku < vm.heap.intern.keywords.entries.len() {
+        let ke = vm.heap.intern.keywords.entries[ku]
+        return fnv1a_str(fnv1a_byte(h, 1u8), ke.full)
+    }
+    fnv1a_u32(fnv1a_byte(h, 0u8), kw_id)
+}
+
+priv fn hash_sym_type(h: u64, vm: jolt.vm.eval.Vm, tid: u32) -> u64 {
+    let tu = tid.to_u64()
+    if tu < vm.env.types.len() {
+        let td = vm.env.types[tu]
+        let x = fnv1a_byte(h, 1u8)
+        x = fnv1a_str(x, td.ns_name)
+        return fnv1a_str(x, td.name)
+    }
+    fnv1a_u32(fnv1a_byte(h, 0u8), tid)
+}
+
+priv fn hash_sym_host(h: u64, vm: jolt.vm.eval.Vm, hid: u32) -> u64 {
+    let hu = hid.to_u64()
+    if hu < vm.host_fns.len() {
+        return fnv1a_str(fnv1a_byte(h, 1u8), vm.host_fns[hu].name)
+    }
+    fnv1a_u32(fnv1a_byte(h, 0u8), hid)
+}
+
+priv fn hash_sym_protocol(h: u64, vm: jolt.vm.eval.Vm, proto_id: u32, method_idx: u16) -> u64 {
+    let pu = proto_id.to_u64()
+    if pu < vm.env.protocols.len() {
+        let ou = vm.env.protocols[pu].to_u64()
+        if ou < vm.heap.objs.len() && vm.heap.objs[ou].alive {
+            if vm.heap.objs[ou].obj is .Protocol(pb) {
+                let x = fnv1a_byte(h, 1u8)
+                x = fnv1a_str(x, pb.view().ns_name)
+                x = fnv1a_str(x, pb.view().name)
+                return fnv1a_u32(x, method_idx.to_u32())
+            }
+        }
+    }
+    fnv1a_u32(fnv1a_u32(fnv1a_byte(h, 0u8), proto_id), method_idx.to_u32())
+}
+
+priv fn hash_sym_jval(h: u64, vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal, depth: u32) -> Option<u64> {
+    if depth > 8u32 {
+        return .None
+    }
+    if v.is_keyword() {
+        return .Some(hash_sym_kw(fnv1a_byte(h, 1u8), vm, v.as_keyword_id()))
+    }
+    if v.is_class() {
+        let cid = v.as_class_id()
+        if cid >= jolt.vm.var_ns.CLASS_USER_BASE {
+            let tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
+            return .Some(hash_sym_type(fnv1a_byte(h, 21u8), vm, tid))
+        }
+        let cname = jolt.vm.var_ns.class_name(cid)
+        if !cname.is_empty() {
+            return .Some(fnv1a_str(fnv1a_byte(h, 2u8), cname))
+        }
+        return .Some(fnv1a_u32(fnv1a_byte(h, 20u8), cid))
+    }
+    if v.is_string() {
+        let sid = v.as_string_id()
+        if sid.to_u64() < vm.heap.intern.strings.entries.len() {
+            return .Some(fnv1a_str(fnv1a_byte(h, 3u8), jolt.vm.intern.get_str_view(vm.heap.intern.strings, sid)))
+        }
+        return .Some(fnv1a_u32(fnv1a_byte(h, 30u8), sid))
+    }
+    if v.is_var() {
+        return .Some(hash_sym_var(fnv1a_byte(h, 4u8), vm, v.as_var_id()))
+    }
+    if v.is_sym_spelling() {
+        let su = v.as_sym_spelling_id().to_u64()
+        if su < vm.heap.intern.sym_spellings.entries.len() {
+            return .Some(fnv1a_str(fnv1a_byte(h, 5u8), vm.heap.intern.sym_spellings.entries[su].full))
+        }
+        return .Some(fnv1a_u32(fnv1a_byte(h, 50u8), v.as_sym_spelling_id()))
+    }
+    if v.is_host_fn() {
+        return .Some(hash_sym_host(fnv1a_byte(h, 10u8), vm, v.as_host_fn_id()))
+    }
+    if v.is_obj() {
+        let ou = v.as_obj_id().to_u64()
+        if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive {
+            return .None
+        }
+        match vm.heap.objs[ou].obj {
+            .Long64(n) => return .Some(fnv1a_u64(fnv1a_byte(h, 6u8), n.to_u64()))
+            .RawDouble { bits, boxed } => {
+                let x = fnv1a_byte(fnv1a_byte(h, 7u8), if boxed { 1u8 } else { 0u8 })
+                return .Some(fnv1a_u64(x, bits))
+            }
+            .Symbol { spelling_id, meta } => {
+                let su = spelling_id.to_u64()
+                if su >= vm.heap.intern.sym_spellings.entries.len() {
+                    return .None
+                }
+                let x = fnv1a_str(fnv1a_byte(h, 8u8), vm.heap.intern.sym_spellings.entries[su].full)
+                return hash_sym_jval(x, vm, meta, depth + 1u32)
+            }
+            .BigInt(bi) => {
+                let x = fnv1a_byte(fnv1a_byte(h, 11u8), if bi.negative { 1u8 } else { 0u8 })
+                x = fnv1a_u32(x, bi.d.len().to_u32())
+                for li in 0u64..bi.d.len() {
+                    x = fnv1a_u32(x, bi.d[li].to_u32())
+                }
+                return .Some(x)
+            }
+            .Ratio { num, den } => {
+                let .Some(xn) = hash_sym_jval(fnv1a_byte(h, 12u8), vm, num, depth + 1u32) else {
+                    return .None
+                }
+                return hash_sym_jval(xn, vm, den, depth + 1u32)
+            }
+            .BigDecimal { unscaled, scale } => {
+                let .Some(xu) = hash_sym_jval(fnv1a_byte(h, 13u8), vm, unscaled, depth + 1u32) else {
+                    return .None
+                }
+                return .Some(fnv1a_u32(xu, scale.to_u32()))
+            }
+            .RegexObj { pattern, .. } => {
+                return .Some(fnv1a_str(fnv1a_byte(h, 14u8), pattern))
+            }
+            .EmptyList { meta } => {
+                return hash_sym_jval(fnv1a_byte(h, 15u8), vm, meta, depth + 1u32)
+            }
+            .Vector { meta, count, shift, root, tail_off, tail_len, .. } => {
+                let base = tail_off.to_u64()
+                let cnt = tail_len.to_u64()
+                if shift != 0u8 || root != jolt.vm.value.NO_ID || count != tail_len.to_u32()
+                    || base > vm.heap.jval_slab.len() || cnt > vm.heap.jval_slab.len() - base {
+                    return .None
+                }
+                let .Some(xm) = hash_sym_jval(fnv1a_byte(h, 16u8), vm, meta, depth + 1u32) else {
+                    return .None
+                }
+                let x = fnv1a_u32(xm, count)
+                x = fnv1a_u32(x, tail_len.to_u32())
+                for vi in 0u64..cnt {
+                    let ew = vm.heap.jval_slab[base + vi]
+                    let .Some(nx) = hash_sym_jval(x, vm, jolt.vm.value.JVal { word: ew }, depth + 1u32) else {
+                        return .None
+                    }
+                    x = nx
+                }
+                return .Some(x)
+            }
+            .ArrayMap { meta, off, len, .. } => {
+                let base = off.to_u64()
+                let cnt = len.to_u64()
+                if cnt > std.u64.MAX / 2u64
+                    || base > vm.heap.pair_slab.len() || cnt * 2u64 > vm.heap.pair_slab.len() - base {
+                    return .None
+                }
+                let .Some(xm) = hash_sym_jval(fnv1a_byte(h, 17u8), vm, meta, depth + 1u32) else {
+                    return .None
+                }
+                let x = fnv1a_u32(xm, len.to_u32())
+                for pi in 0u64..cnt {
+                    let kw = vm.heap.pair_slab[base + pi * 2u64]
+                    let vw = vm.heap.pair_slab[base + pi * 2u64 + 1u64]
+                    let .Some(xk) = hash_sym_jval(x, vm, jolt.vm.value.JVal { word: kw }, depth + 1u32) else {
+                        return .None
+                    }
+                    let .Some(xv) = hash_sym_jval(xk, vm, jolt.vm.value.JVal { word: vw }, depth + 1u32) else {
+                        return .None
+                    }
+                    x = xv
+                }
+                return .Some(x)
+            }
+            _ => return .None
+        }
+    }
+    // Inline IEEE 754 f64 (Double), Float32, Fixnum, Nil, Bool, Char, Sentinel:
+    // all have canonical value-only bit representations in `v.word`.
+    .Some(fnv1a_u64(fnv1a_byte(h, 0u8), v.word))
+}
+
+priv fn hash_target_pc(h: u64, pc_to_ord: Map<u32, u32>, target_pc: u32) -> u64 {
+    if pc_to_ord.get_view(target_pc) is .Some(ord) {
+        return fnv1a_u32(fnv1a_byte(h, 1u8), ord)
+    }
+    fnv1a_u32(fnv1a_byte(h, 0u8), target_pc)
+}
+
+priv fn hash_canonical_proto_bytecode(vm: jolt.vm.eval.Vm, pid: u32, depth: u32) -> Option<u64> {
+    let h: u64 = 14695981039346656037u64
+    let pu = pid.to_u64()
+    if pu >= vm.protos.len() {
+        return .None
+    }
+    let proto = vm.protos[pu]
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        return .None
+    }
+    let pc_to_ord: Map<u32, u32> = Map.with_capacity(insns.len())
+    for ii in 0u64..insns.len() {
+        pc_to_ord.insert(insns[ii].pc, ii.to_u32())
+    }
+    h = fnv1a_u32(h, insns.len().to_u32())
+    for ii in 0u64..insns.len() {
+        let ins = insns[ii]
+        match ins.op {
+            jolt.vm.bytecode.OP_LOAD_CONST => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                let ci = ins.bx.to_u64()
+                if ci >= proto.consts.len() {
+                    return .None
+                }
+                let .Some(nh) = hash_sym_jval(fnv1a_byte(h, 1u8), vm, proto.consts[ci], 0u32) else {
+                    return .None
+                }
+                h = nh
+            }
+            jolt.vm.bytecode.OP_JUMP | jolt.vm.bytecode.OP_JUMP_IF_FALSY
+            | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY | jolt.vm.bytecode.OP_JUMP_IF_NIL
+            | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                if jolt.opt.decode.branch_target_pc(ins) is .Some(dest) {
+                    h = hash_target_pc(h, pc_to_ord, dest)
+                } else {
+                    h = fnv1a_u64(fnv1a_byte(h, 0xFEu8), ins.sbx.to_u64())
+                }
+            }
+            jolt.vm.bytecode.OP_JUMP_IF_LT | jolt.vm.bytecode.OP_JUMP_IF_EQ => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.b.to_u32())
+                if jolt.opt.decode.branch_target_pc(ins) is .Some(dest) {
+                    h = hash_target_pc(h, pc_to_ord, dest)
+                } else {
+                    h = fnv1a_u64(fnv1a_byte(h, 0xFEu8), ins.sbx.to_u64())
+                }
+            }
+            jolt.vm.bytecode.OP_SWITCH_TABLE => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.bx)
+                let si = ins.bx.to_u64()
+                if si < proto.switches.len() {
+                    let sw = proto.switches[si]
+                    h = fnv1a_byte(h, 1u8)
+                    h = fnv1a_byte(h, if sw.is_int_dense { 1u8 } else { 0u8 })
+                    h = fnv1a_u64(h, sw.min_int.to_u64())
+                    h = fnv1a_u32(h, sw.keys.len().to_u32())
+                    for ki in 0u64..sw.keys.len() {
+                        let .Some(nh) = hash_sym_jval(h, vm, sw.keys[ki], 0u32) else {
+                            return .None
+                        }
+                        h = nh
+                    }
+                    h = hash_target_pc(h, pc_to_ord, sw.default_pc)
+                    h = fnv1a_u32(h, sw.targets.len().to_u32())
+                    for ti in 0u64..sw.targets.len() {
+                        h = hash_target_pc(h, pc_to_ord, sw.targets[ti])
+                    }
+                    h = fnv1a_u32(h, sw.dense_targets.len().to_u32())
+                    for di in 0u64..sw.dense_targets.len() {
+                        h = hash_target_pc(h, pc_to_ord, sw.dense_targets[di])
+                    }
+                } else {
+                    h = fnv1a_byte(h, 0u8)
+                }
+            }
+            jolt.vm.bytecode.OP_PUSH_HANDLER => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.bx)
+                let hi = ins.bx.to_u64()
+                if hi < proto.handlers.len() {
+                    let hs = proto.handlers[hi]
+                    h = fnv1a_byte(h, 1u8)
+                    h = fnv1a_u32(h, hs.exc_reg.to_u32())
+                    let .Some(nh) = hash_sym_jval(h, vm, hs.catch_class, 0u32) else {
+                        return .None
+                    }
+                    h = nh
+                    h = fnv1a_byte(h, if hs.has_catch { 1u8 } else { 0u8 })
+                    if hs.has_catch {
+                        h = hash_target_pc(h, pc_to_ord, hs.catch_pc)
+                    }
+                    h = fnv1a_byte(h, if hs.has_finally { 1u8 } else { 0u8 })
+                    if hs.has_finally {
+                        h = hash_target_pc(h, pc_to_ord, hs.finally_pc)
+                    }
+                } else {
+                    h = fnv1a_byte(h, 0u8)
+                }
+            }
+            jolt.vm.bytecode.OP_GET_VAR | jolt.vm.bytecode.OP_SET_VAR
+            | jolt.vm.bytecode.OP_DEF_VAR | jolt.vm.bytecode.OP_DEF_ONCE => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = hash_sym_var(h, vm, ins.bx)
+            }
+            jolt.vm.bytecode.OP_GET_VAR_IC => {
+                // Canonicalize IC slot to OP_GET_VAR + symbolic var name.
+                h = fnv1a_byte(h, jolt.vm.bytecode.OP_GET_VAR)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                let slot = ins.bx.to_u64()
+                if slot < vm.ics.get_var.len() {
+                    h = hash_sym_var(h, vm, vm.ics.get_var[slot].var_id)
+                } else {
+                    h = fnv1a_u32(fnv1a_byte(h, 0u8), ins.bx)
+                }
+            }
+            jolt.vm.bytecode.OP_CALL_DIRECT_IC => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.c.to_u32())
+                let slot = ins.b.to_u64()
+                if slot < vm.ics.call_direct.len() {
+                    h = hash_sym_var(h, vm, vm.ics.call_direct[slot].var_id)
+                } else {
+                    h = fnv1a_u32(fnv1a_byte(h, 0u8), ins.b.to_u32())
+                }
+            }
+            jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.b.to_u32())
+                let slot = ins.c.to_u64()
+                if slot < vm.ics.get_keyword.len() {
+                    h = hash_sym_kw(h, vm, vm.ics.get_keyword[slot].kw_id)
+                } else {
+                    h = fnv1a_byte(h, 0u8)
+                }
+            }
+            jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                let child_pid = ins.bx
+                let cpu = child_pid.to_u64()
+                if cpu < vm.protos.len() {
+                    let cp = vm.protos[cpu]
+                    h = fnv1a_byte(h, 1u8)
+                    h = fnv1a_str(h, cp.ns_name)
+                    h = fnv1a_str(h, cp.name)
+                    h = fnv1a_u32(h, cp.arities.len().to_u32())
+                    if depth >= 8u32 {
+                        return .None
+                    }
+                    let .Some(ch) = hash_canonical_proto_bytecode(vm, child_pid, depth + 1u32) else {
+                        return .None
+                    }
+                    h = fnv1a_u64(h, ch)
+                } else {
+                    h = fnv1a_u32(fnv1a_byte(h, 0u8), child_pid)
+                }
+            }
+            jolt.vm.bytecode.OP_CALL_HOST | jolt.vm.bytecode.OP_NEW_INSTANCE
+            | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.c.to_u32())
+                h = hash_sym_host(h, vm, ins.b.to_u32())
+            }
+            jolt.vm.bytecode.OP_SET_FIELD_IC => {
+                // C is a literal field index, not an IC table slot.
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.b.to_u32())
+                h = fnv1a_u32(h, ins.c.to_u32())
+            }
+            jolt.vm.bytecode.OP_GET_FIELD_IC => {
+                // Hash immutable symbolic field spelling when present (never mutable type_id/field_idx),
+                // otherwise preserve stable positional field index.
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.b.to_u32())
+                let slot = ins.c.to_u64()
+                let hashed_spelling = false
+                if slot < vm.ics.get_field.len() {
+                    let fni = vm.ics.get_field[slot].field_name_id
+                    if fni != jolt.vm.value.NO_ID && fni.to_u64() < vm.heap.intern.sym_spellings.entries.len() {
+                        h = fnv1a_str(fnv1a_byte(h, 1u8), vm.heap.intern.sym_spellings.entries[fni.to_u64()].name)
+                        hashed_spelling = true
+                    }
+                }
+                if !hashed_spelling {
+                    h = fnv1a_u32(fnv1a_byte(h, 2u8), ins.c.to_u32())
+                }
+            }
+            jolt.vm.bytecode.OP_PROTOCOL_CALL_IC => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.c.to_u32())
+                let slot = ins.b.to_u64()
+                if slot < vm.ics.protocol_call.len() {
+                    let ic = vm.ics.protocol_call[slot]
+                    h = hash_sym_protocol(h, vm, ic.proto_id, ic.method_idx)
+                } else {
+                    h = fnv1a_byte(h, 0u8)
+                }
+            }
+            jolt.vm.bytecode.OP_NEW_RECORD | jolt.vm.bytecode.OP_NEW_DEFTYPE => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.c.to_u32())
+                h = hash_sym_type(h, vm, ins.b.to_u32())
+            }
+            _ => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.b.to_u32())
+                h = fnv1a_u32(h, ins.c.to_u32())
+                h = fnv1a_u32(h, ins.bx)
+                h = fnv1a_u64(h, ins.sbx.to_u64())
+            }
+        }
+    }
+    .Some(h)
+}
+
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound"
+        .Denied => "Denied"
+        .Exists => "Exists"
+        .NotDir => "NotDir"
+        .IsDir => "IsDir"
+        .Invalid => "Invalid"
+        .NotEmpty => "NotEmpty"
+        .TimedOut => "TimedOut"
+        .BrokenPipe => "BrokenPipe"
+        .UnexpectedEof => "UnexpectedEof"
+        .WouldBlock => "WouldBlock"
+        .NotPermitted => "NotPermitted"
+        .Other { code } => "Other($code)"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental BoundedEncoder (checks limit before EVERY write)
+// ---------------------------------------------------------------------------
+
+priv struct BoundedEncoder {
+    buf: std.bytes.Bytes
+    limit: u64
+    len: u64
+}
+
+priv fn BoundedEncoder.new(limit: u64, initial_cap: u64) -> BoundedEncoder {
+    let cap = if initial_cap > limit { limit } else { initial_cap }
+    BoundedEncoder {
+        buf: std.bytes.Bytes.with_capacity(cap)
+        limit
+        len: 0u64
+    }
+}
+
+priv fn BoundedEncoder.ensure(enc: BoundedEncoder, add_len: u64) -> Result<(), TrainingError> {
+    let .Some(next) = checked_add_u64(enc.len, add_len) else {
+        return .Err(.FileTooLarge { actual: std.u64.MAX, limit: MAX_TRAINING_FILE_BYTES })
+    }
+    if next > enc.limit {
+        let actual = saturating_add_u64(TRAINING_HEADER_SIZE, next)
+        return .Err(.FileTooLarge { actual, limit: MAX_TRAINING_FILE_BYTES })
+    }
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_byte(mut enc: BoundedEncoder, v: u8) -> Result<(), TrainingError> {
+    enc.ensure(1u64)?
+    enc.buf.push_byte(v)
+    enc.len += 1u64
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_u16_le(mut enc: BoundedEncoder, v: u16) -> Result<(), TrainingError> {
+    enc.ensure(2u64)?
+    enc.buf.push_u16_le(v)
+    enc.len += 2u64
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_u32_le(mut enc: BoundedEncoder, v: u32) -> Result<(), TrainingError> {
+    enc.ensure(4u64)?
+    enc.buf.push_u32_le(v)
+    enc.len += 4u64
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_u64_le(mut enc: BoundedEncoder, v: u64) -> Result<(), TrainingError> {
+    enc.ensure(8u64)?
+    enc.buf.push_u64_le(v)
+    enc.len += 8u64
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_str(mut enc: BoundedEncoder, s: str, ctx: str) -> Result<(), TrainingError> {
+    if s.len() > MAX_STRING_LEN {
+        return .Err(.InvalidEncodeInput { detail: "$ctx exceeds MAX_STRING_LEN (${s.len()})" })
+    }
+    let .Some(add_len) = checked_add_u64(4u64, s.len()) else {
+        return .Err(.FileTooLarge { actual: std.u64.MAX, limit: MAX_TRAINING_FILE_BYTES })
+    }
+    enc.ensure(add_len)?
+    enc.buf.push_u32_le(s.len().to_u32())
+    enc.buf.push_str(s)
+    enc.len += add_len
+    .Ok(())
+}
+
+priv fn BoundedEncoder.into_vec(move enc: BoundedEncoder) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move enc.buf)
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked payload readers
+// ---------------------------------------------------------------------------
+
+priv fn read_u8(data: [u8], mut at: u64, ctx: str) -> Result<u8, TrainingError> {
+    if at >= data.len() {
+        return .Err(.CorruptPayload { detail: "truncated u8 in $ctx" })
+    }
+    let v = data[at]
+    at += 1u64
+    .Ok(v)
+}
+
+priv fn read_u16(data: [u8], mut at: u64, ctx: str) -> Result<u16, TrainingError> {
+    if at > data.len() || data.len() - at < 2u64 {
+        return .Err(.CorruptPayload { detail: "truncated u16 in $ctx" })
+    }
+    let v = le_u16(data, at)
+    at += 2u64
+    .Ok(v)
+}
+
+priv fn read_u32(data: [u8], mut at: u64, ctx: str) -> Result<u32, TrainingError> {
+    if at > data.len() || data.len() - at < 4u64 {
+        return .Err(.CorruptPayload { detail: "truncated u32 in $ctx" })
+    }
+    let v = le_u32(data, at)
+    at += 4u64
+    .Ok(v)
+}
+
+priv fn read_u64(data: [u8], mut at: u64, ctx: str) -> Result<u64, TrainingError> {
+    if at > data.len() || data.len() - at < 8u64 {
+        return .Err(.CorruptPayload { detail: "truncated u64 in $ctx" })
+    }
+    let v = le_u64(data, at)
+    at += 8u64
+    .Ok(v)
+}
+
+priv fn read_str(data: [u8], mut at: u64, ctx: str) -> Result<str, TrainingError> {
+    let n = read_u32(data, mut at, ctx)?.to_u64()
+    if n > MAX_STRING_LEN {
+        return .Err(.CorruptPayload { detail: "string length $n exceeds MAX_STRING_LEN in $ctx" })
+    }
+    if n > data.len() - at {
+        return .Err(.CorruptPayload { detail: "truncated string ($n bytes) in $ctx" })
+    }
+    let s = std.text.from_utf8_slice(data[at..(at + n)]) catch {
+        std.Malformed { .. } => return .Err(.CorruptPayload { detail: "invalid UTF-8 in $ctx" })
+    }
+    at += n
+    .Ok(move s)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical deterministic ranking
+// ---------------------------------------------------------------------------
+
+priv fn compare_hot_regions(a: HotRegionRecord, b: HotRegionRecord) -> Ordering {
+    if a.total_weight > b.total_weight {
+        return .Less
+    }
+    if a.total_weight < b.total_weight {
+        return .Greater
+    }
+    if a.ns_name < b.ns_name {
+        return .Less
+    }
+    if a.ns_name > b.ns_name {
+        return .Greater
+    }
+    if a.proto_name < b.proto_name {
+        return .Less
+    }
+    if a.proto_name > b.proto_name {
+        return .Greater
+    }
+    if a.proto_index < b.proto_index {
+        return .Less
+    }
+    if a.proto_index > b.proto_index {
+        return .Greater
+    }
+    if a.entry_pc < b.entry_pc {
+        return .Less
+    }
+    if a.entry_pc > b.entry_pc {
+        return .Greater
+    }
+    let ak = region_kind_to_u8(a.kind)
+    let bk = region_kind_to_u8(b.kind)
+    if ak < bk {
+        return .Less
+    }
+    if ak > bk {
+        return .Greater
+    }
+    if a.arity_idx < b.arity_idx {
+        return .Less
+    }
+    if a.arity_idx > b.arity_idx {
+        return .Greater
+    }
+    if a.param_count < b.param_count {
+        return .Less
+    }
+    if a.param_count > b.param_count {
+        return .Greater
+    }
+    if a.proto_bytecode_hash < b.proto_bytecode_hash {
+        return .Less
+    }
+    if a.proto_bytecode_hash > b.proto_bytecode_hash {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn sort_hot_regions_canonically(mut recs: Vec<HotRegionRecord>) {
+    recs.sort_by { a, b => compare_hot_regions(a, b) }
+}
+
+// ---------------------------------------------------------------------------
+// JTR1 v1 bounded encoder & integrity-first decoder
+// ---------------------------------------------------------------------------
+
+priv fn encode_training_profile_with_limit(
+    profile: TrainingProfile,
+    payload_limit: u64
+) -> Result<Vec<u8>, TrainingError> {
+    if (profile.flags & ~KNOWN_FLAGS_MASK) != 0u32 {
+        return .Err(.UnknownHeaderFlags { flags: profile.flags })
+    }
+    let n = profile.records.len()
+    if n > MAX_TRAINING_RECORDS {
+        return .Err(.TooManyRecords { count: n, limit: MAX_TRAINING_RECORDS })
+    }
+
+    let init_cap = if n <= 256u64 { n * 64u64 } else { 16_384u64 }
+    let enc = BoundedEncoder.new(payload_limit, init_cap)
+    let seen: Set<RecordIdentityKey> = Set.new()
+
+    for i in 0u64..n {
+        let rec = profile.records[i]
+        if rec.ns_name.is_empty() {
+            return .Err(.EmptyNamespaceName { index: i })
+        }
+        let expected_weight = saturating_add_u64(rec.call_count, rec.backedge_count)
+        if rec.total_weight != expected_weight {
+            return .Err(.InconsistentWeight {
+                index: i
+                call_count: rec.call_count
+                backedge_count: rec.backedge_count
+                total_weight: rec.total_weight
+            })
+        }
+        let key = record_identity_key(rec)
+        if !seen.insert(move key) {
+            return .Err(.DuplicateRecord {
+                index: i
+                ns_name: rec.ns_name.clone()
+                proto_name: rec.proto_name.clone()
+                entry_pc: rec.entry_pc
+            })
+        }
+
+        enc.push_str(rec.ns_name, "record[$i].ns_name")?
+        enc.push_str(rec.proto_name, "record[$i].proto_name")?
+        enc.push_u32_le(rec.proto_index)?
+        enc.push_u32_le(rec.entry_pc)?
+        enc.push_byte(region_kind_to_u8(rec.kind))?
+        enc.push_u16_le(rec.arity_idx)?
+        enc.push_u16_le(rec.param_count)?
+        enc.push_u64_le(rec.proto_bytecode_hash)?
+        enc.push_u64_le(rec.call_count)?
+        enc.push_u64_le(rec.backedge_count)?
+        enc.push_u64_le(rec.total_weight)?
+    }
+
+    let payload = enc.into_vec()
+    let .Some(total_file_len) = checked_add_u64(TRAINING_HEADER_SIZE, payload.len()) else {
+        return .Err(.FileTooLarge { actual: std.u64.MAX, limit: MAX_TRAINING_FILE_BYTES })
+    }
+    if total_file_len > MAX_TRAINING_FILE_BYTES {
+        return .Err(.FileTooLarge { actual: total_file_len, limit: MAX_TRAINING_FILE_BYTES })
+    }
+
+    let payload_checksum = jolt.vm.image.fnv1a_64(payload.view_of())
+
+    // Build 64-byte aligned little-endian header
+    let out = std.bytes.Bytes.with_capacity(total_file_len)
+    out.push_byte('J')
+    out.push_byte('T')
+    out.push_byte('R')
+    out.push_byte('1')
+    out.push_u32_le(TRAINING_FORMAT_VERSION)
+    out.push_u32_le(profile.flags)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(profile.run_count)
+    out.push_u32_le(0u32) // reserved0 [20..24]
+    out.push_u64_le(profile.min_threshold)
+    out.push_u64_le(total_file_len)
+    out.push_u64_le(payload_checksum)
+    out.push_u64_le(0u64) // reserved1 [48..56]
+    let header_checksum = jolt.vm.image.fnv1a_64(out.view_of())
+    out.push_u64_le(header_checksum)
+
+    out.push_bytes(payload.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn encode_training_profile_impl(profile: TrainingProfile) -> Result<Vec<u8>, TrainingError> {
+    encode_training_profile_with_limit(profile, MAX_TRAINING_PAYLOAD_BYTES)
+}
+
+priv fn decode_training_profile_impl(bytes: [u8]) -> Result<TrainingProfile, TrainingError> {
+    // 1. Strict integrity-first checks BEFORE inspecting format_version!
+    if bytes.len() < TRAINING_HEADER_SIZE {
+        return .Err(.TruncatedHeader { actual: bytes.len(), expected: TRAINING_HEADER_SIZE })
+    }
+    if bytes[0u64] != 'J' || bytes[1u64] != 'T' || bytes[2u64] != 'R' || bytes[3u64] != '1' {
+        return .Err(.BadMagic)
+    }
+
+    // Verify header_checksum over [0..56] BEFORE inspecting version, flags, or payload.
+    let stored_hdr_chk = le_u64(bytes, 56u64)
+    let actual_hdr_chk = jolt.vm.image.fnv1a_64(bytes[0u64..56u64])
+    if stored_hdr_chk != actual_hdr_chk {
+        return .Err(.HeaderChecksumMismatch { expected: stored_hdr_chk, actual: actual_hdr_chk })
+    }
+
+    let reserved0 = le_u32(bytes, 20u64)
+    let reserved1 = le_u64(bytes, 48u64)
+    if reserved0 != 0u32 || reserved1 != 0u64 {
+        return .Err(.NonZeroReservedHeader)
+    }
+
+    let format_version = le_u32(bytes, 4u64)
+    let flags = le_u32(bytes, 8u64)
+    let record_count = le_u32(bytes, 12u64)
+    let run_count = le_u32(bytes, 16u64)
+    let min_threshold = le_u64(bytes, 24u64)
+    let total_file_len = le_u64(bytes, 32u64)
+    let payload_checksum = le_u64(bytes, 40u64)
+
+    if (flags & ~KNOWN_FLAGS_MASK) != 0u32 {
+        return .Err(.UnknownHeaderFlags { flags })
+    }
+    if bytes.len() > MAX_TRAINING_FILE_BYTES {
+        return .Err(.FileTooLarge { actual: bytes.len(), limit: MAX_TRAINING_FILE_BYTES })
+    }
+    if total_file_len > MAX_TRAINING_FILE_BYTES {
+        return .Err(.FileTooLarge { actual: total_file_len, limit: MAX_TRAINING_FILE_BYTES })
+    }
+    if total_file_len < TRAINING_HEADER_SIZE {
+        return .Err(.TruncatedPayload { actual: total_file_len, expected: TRAINING_HEADER_SIZE })
+    }
+    if bytes.len() < total_file_len {
+        return .Err(.TruncatedPayload { actual: bytes.len(), expected: total_file_len })
+    }
+    if bytes.len() > total_file_len {
+        return .Err(.TrailingBytes { actual: bytes.len(), expected: total_file_len })
+    }
+
+    let payload = bytes[TRAINING_HEADER_SIZE..total_file_len]
+    let actual_payload_chk = jolt.vm.image.fnv1a_64(payload)
+    if actual_payload_chk != payload_checksum {
+        return .Err(.PayloadChecksumMismatch { expected: payload_checksum, actual: actual_payload_chk })
+    }
+
+    // 2. Version check strictly AFTER all container integrity checks succeed.
+    if format_version != TRAINING_FORMAT_VERSION {
+        return .Err(.UnsupportedFormatVersion { found: format_version, expected: TRAINING_FORMAT_VERSION })
+    }
+
+    // 3. Bounded payload decode defending against allocation bombs.
+    let n = record_count.to_u64()
+    if n > MAX_TRAINING_RECORDS {
+        return .Err(.TooManyRecords { count: n, limit: MAX_TRAINING_RECORDS })
+    }
+    if n > payload.len() / MIN_RECORD_BYTES {
+        return .Err(.CorruptPayload { detail: "record_count $n exceeds payload capacity (${payload.len()} bytes)" })
+    }
+
+    let records: Vec<HotRegionRecord> = Vec.with_capacity(n)
+    let seen: Set<RecordIdentityKey> = Set.new()
+    let at: u64 = 0u64
+
+    for i in 0u64..n {
+        let ns_name = read_str(payload, mut at, "record[$i].ns_name")?
+        if ns_name.is_empty() {
+            return .Err(.EmptyNamespaceName { index: i })
+        }
+        let proto_name = read_str(payload, mut at, "record[$i].proto_name")?
+        let proto_index = read_u32(payload, mut at, "record[$i].proto_index")?
+        let entry_pc = read_u32(payload, mut at, "record[$i].entry_pc")?
+        let kind_tag = read_u8(payload, mut at, "record[$i].kind")?
+        let kind = region_kind_from_u8(kind_tag)?
+        let arity_idx = read_u16(payload, mut at, "record[$i].arity_idx")?
+        let param_count = read_u16(payload, mut at, "record[$i].param_count")?
+        let proto_bytecode_hash = read_u64(payload, mut at, "record[$i].proto_bytecode_hash")?
+        let call_count = read_u64(payload, mut at, "record[$i].call_count")?
+        let backedge_count = read_u64(payload, mut at, "record[$i].backedge_count")?
+        let total_weight = read_u64(payload, mut at, "record[$i].total_weight")?
+
+        let expected_weight = saturating_add_u64(call_count, backedge_count)
+        if total_weight != expected_weight {
+            return .Err(.InconsistentWeight {
+                index: i
+                call_count
+                backedge_count
+                total_weight
+            })
+        }
+
+        let rec = HotRegionRecord {
+            ns_name
+            proto_name
+            proto_index
+            entry_pc
+            kind
+            arity_idx
+            param_count
+            proto_bytecode_hash
+            call_count
+            backedge_count
+            total_weight
+        }
+        let key = record_identity_key(rec)
+        if !seen.insert(move key) {
+            return .Err(.DuplicateRecord {
+                index: i
+                ns_name: rec.ns_name.clone()
+                proto_name: rec.proto_name.clone()
+                entry_pc: rec.entry_pc
+            })
+        }
+        records.push(move rec)
+    }
+
+    if at != payload.len() {
+        return .Err(.TrailingPayloadBytes { remaining: payload.len() - at })
+    }
+
+    .Ok(TrainingProfile {
+        flags
+        run_count
+        min_threshold
+        records
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Atomic file persistence & bounded file read
+// ---------------------------------------------------------------------------
+
+priv fn write_training_profile_file_impl(
+    path: str,
+    profile: TrainingProfile
+) -> Result<u64, TrainingError> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err(.IoError {
+            path: ""
+            kind_label: "Invalid"
+            detail: "training profile path is empty"
+        })
+    }
+
+    // Encode & validate all bytes in memory BEFORE touching the filesystem.
+    let bytes = encode_training_profile_impl(profile)?
+
+    if path.ends_with("/") {
+        return .Err(.IoError {
+            path: path.clone()
+            kind_label: "IsDir"
+            detail: "training profile target path ends with directory separator"
+        })
+    }
+    let exists = std.sys.Fs.exists(path) catch {
+        err => {
+            return .Err(.IoError {
+                path: err.path.clone()
+                kind_label: io_kind_label(err.kind)
+                detail: "failed to inspect training profile target path"
+            })
+        }
+    }
+    if exists {
+        let st = std.sys.Fs.stat(path) catch {
+            err => {
+                return .Err(.IoError {
+                    path: err.path.clone()
+                    kind_label: io_kind_label(err.kind)
+                    detail: "failed to stat training profile target path"
+                })
+            }
+        }
+        if st.kind is .Dir {
+            return .Err(.IoError {
+                path: path.clone()
+                kind_label: "IsDir"
+                detail: "training profile target path is a directory"
+            })
+        }
+    }
+
+    let n = bytes.len()
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        err => {
+            return .Err(.IoError {
+                path: err.path.clone()
+                kind_label: io_kind_label(err.kind)
+                detail: "atomic training profile write failed"
+            })
+        }
+    }
+    .Ok(n)
+}
+
+priv fn read_training_profile_file_impl(
+    path: str
+) -> Result<TrainingProfile, TrainingError> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err(.IoError {
+            path: ""
+            kind_label: "Invalid"
+            detail: "training profile path is empty"
+        })
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        err => {
+            return .Err(.IoError {
+                path: err.path.clone()
+                kind_label: io_kind_label(err.kind)
+                detail: "failed to stat training profile file"
+            })
+        }
+    }
+    if st.kind is .Dir {
+        return .Err(.IoError {
+            path: path.clone()
+            kind_label: "IsDir"
+            detail: "training profile path is a directory"
+        })
+    }
+    if st.len > MAX_TRAINING_FILE_BYTES {
+        return .Err(.FileTooLarge { actual: st.len, limit: MAX_TRAINING_FILE_BYTES })
+    }
+    let raw = std.sys.Fs.read_regular_bounded(path, MAX_TRAINING_FILE_BYTES) catch {
+        err => {
+            return .Err(.IoError {
+                path: err.path.clone()
+                kind_label: io_kind_label(err.kind)
+                detail: "failed to read training profile file"
+            })
+        }
+    }
+    decode_training_profile_impl(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Pure read-only live-VM hot-region collector (ZERO mutation of vm/heap/vars)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash)
+priv struct CanonicalProtoOrdinalKey {
+    ns_name: str
+    proto_name: str
+    proto_bytecode_hash: u64
+}
+
+priv fn resolve_proto_ns_name(
+    proto: jolt.vm.bytecode.FnProto,
+    pid: u32,
+    var_names: Map<u32, (str, str)>
+) -> str {
+    if !proto.ns_name.is_empty() {
+        proto.ns_name.clone()
+    } else if var_names.get_cloned(pid) is .Some(pair) {
+        pair.0
+    } else {
+        ""
+    }
+}
+
+priv fn resolve_proto_name(
+    proto: jolt.vm.bytecode.FnProto,
+    pid: u32,
+    var_names: Map<u32, (str, str)>
+) -> str {
+    if !proto.name.is_empty() && proto.name != "fn" {
+        proto.name.clone()
+    } else if var_names.get_cloned(pid) is .Some(pair) {
+        pair.1
+    } else {
+        proto.name.clone()
+    }
+}
+
+priv fn build_proto_var_names(vm: jolt.vm.eval.Vm) -> Map<u32, (str, str)> {
+    let out: Map<u32, (str, str)> = Map.new()
+    for i in 0u64..vm.env.vars.len() {
+        let cell = vm.env.vars[i]
+        if !cell.is_bound || cell.ns_name.is_empty() || cell.name.is_empty() {
+            continue
+        }
+        let root = cell.root
+        if !root.is_obj() {
+            continue
+        }
+        let ou = root.as_obj_id().to_u64()
+        if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive {
+            continue
+        }
+        if vm.heap.objs[ou].obj is .Closure { proto_id, .. } {
+            let pu = proto_id.to_u64()
+            if pu < vm.protos.len() {
+                let p_ns = vm.protos[pu].ns_name
+                if p_ns.is_empty() || p_ns == cell.ns_name {
+                    if !out.contains(proto_id) {
+                        out.insert(proto_id, (cell.ns_name.clone(), cell.name.clone()))
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn collect_training_profile_from_vm_impl(
+    vm: jolt.vm.eval.Vm,
+    first_user_proto_id: u32,
+    min_calls: u64,
+    min_backedges: u64
+) -> TrainingProfile {
+    let records: Vec<HotRegionRecord> = []
+    let seen: Set<RecordIdentityKey> = Set.new()
+    let canonical_ordinals: Map<CanonicalProtoOrdinalKey, u32> = Map.new()
+    let var_names = build_proto_var_names(vm)
+
+    let start_idx = first_user_proto_id.to_u64()
+    let total_protos = vm.protos.len()
+
+    if start_idx < total_protos {
+        for pu in start_idx..total_protos {
+            let proto = vm.protos[pu]
+            if proto.jit_disabled || proto.code.is_empty() || proto.arities.is_empty() {
+                continue
+            }
+            let pid = pu.to_u32()
+            let ns_name = resolve_proto_ns_name(proto, pid, var_names)
+            if ns_name.is_empty() {
+                continue
+            }
+            let proto_name = resolve_proto_name(proto, pid, var_names)
+            let .Some(proto_bytecode_hash) = hash_canonical_proto_bytecode(vm, pid, 0u32) else {
+                continue
+            }
+            let ord_key = CanonicalProtoOrdinalKey {
+                ns_name: ns_name.clone()
+                proto_name: proto_name.clone()
+                proto_bytecode_hash
+            }
+            let proto_index = canonical_ordinals.get_cloned(ord_key) ?? 0u32
+            canonical_ordinals.insert(move ord_key, saturating_add_u32(proto_index, 1u32))
+
+            let fn_hot = proto.call_count > 0u64 && proto.call_count >= min_calls
+            let loop_hot = proto.backedge_count > 0u64 && proto.backedge_count >= min_backedges
+            if !fn_hot && !loop_hot {
+                continue
+            }
+
+            let total_weight = saturating_add_u64(proto.call_count, proto.backedge_count)
+
+            if fn_hot {
+                for ai in 0u64..proto.arities.len() {
+                    let ar = proto.arities[ai]
+                    if ar.is_variadic {
+                        continue
+                    }
+                    let rec = HotRegionRecord {
+                        ns_name: ns_name.clone()
+                        proto_name: proto_name.clone()
+                        proto_index
+                        entry_pc: ar.entry_pc
+                        kind: .Function
+                        arity_idx: ai.to_u16()
+                        param_count: ar.param_count
+                        proto_bytecode_hash
+                        call_count: proto.call_count
+                        backedge_count: proto.backedge_count
+                        total_weight
+                    }
+                    let key = record_identity_key(rec)
+                    if seen.insert(move key) {
+                        records.push(move rec)
+                    }
+                }
+            }
+
+            if loop_hot && jolt.opt.decode.proto_has_possible_loop(proto) {
+                if jolt.opt.decode.decode_proto(proto) is .Ok(insns) {
+                    let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+                    for li in 0u64..loops.len() {
+                        let lp = loops[li]
+                        if !lp.is_reducible {
+                            continue
+                        }
+                        let rec = HotRegionRecord {
+                            ns_name: ns_name.clone()
+                            proto_name: proto_name.clone()
+                            proto_index
+                            entry_pc: lp.header_pc
+                            kind: .NaturalLoop
+                            arity_idx: 0u16
+                            param_count: 0u16
+                            proto_bytecode_hash
+                            call_count: proto.call_count
+                            backedge_count: proto.backedge_count
+                            total_weight
+                        }
+                        let key = record_identity_key(rec)
+                        if seen.insert(move key) {
+                            records.push(move rec)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sort_hot_regions_canonically(mut records)
+    if records.len() > MAX_TRAINING_RECORDS {
+        let capped: Vec<HotRegionRecord> = Vec.with_capacity(MAX_TRAINING_RECORDS)
+        for i in 0u64..MAX_TRAINING_RECORDS {
+            capped.push(records[i].clone())
+        }
+        records = move capped
+    }
+
+    TrainingProfile {
+        flags: FLAG_NONE
+        run_count: 1u32
+        min_threshold: min_nonzero_u64(min_calls, min_backedges)
+        records
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-run deterministic merge & budget-bounded precompile target selector
+// ---------------------------------------------------------------------------
+
+priv fn merge_training_profiles_impl(profiles: [TrainingProfile]) -> TrainingProfile {
+    let total_runs: u32 = 0u32
+    let min_threshold: u64 = 0u64
+    let merged_flags: u32 = FLAG_NONE
+
+    let index_by_key: Map<RecordIdentityKey, u64> = Map.new()
+    let combined: Vec<HotRegionRecord> = []
+
+    for pi in 0u64..profiles.len() {
+        let prof = profiles[pi]
+        total_runs = saturating_add_u32(total_runs, prof.run_count)
+        min_threshold = min_nonzero_u64(min_threshold, prof.min_threshold)
+        merged_flags |= prof.flags & KNOWN_FLAGS_MASK
+
+        for ri in 0u64..prof.records.len() {
+            let rec = prof.records[ri]
+            let key = record_identity_key(rec)
+            if index_by_key.get_cloned(key) is .Some(existing_idx) {
+                let cur = combined[existing_idx]
+                let new_calls = saturating_add_u64(cur.call_count, rec.call_count)
+                let new_backedges = saturating_add_u64(cur.backedge_count, rec.backedge_count)
+                let new_weight = saturating_add_u64(new_calls, new_backedges)
+                combined[existing_idx].call_count = new_calls
+                combined[existing_idx].backedge_count = new_backedges
+                combined[existing_idx].total_weight = new_weight
+            } else {
+                let idx = combined.len()
+                let norm_weight = saturating_add_u64(rec.call_count, rec.backedge_count)
+                index_by_key.insert(move key, idx)
+                combined.push(HotRegionRecord {
+                    ns_name: rec.ns_name.clone()
+                    proto_name: rec.proto_name.clone()
+                    proto_index: rec.proto_index
+                    entry_pc: rec.entry_pc
+                    kind: rec.kind
+                    arity_idx: rec.arity_idx
+                    param_count: rec.param_count
+                    proto_bytecode_hash: rec.proto_bytecode_hash
+                    call_count: rec.call_count
+                    backedge_count: rec.backedge_count
+                    total_weight: norm_weight
+                })
+            }
+        }
+    }
+
+    if profiles.len() > 1u64 {
+        merged_flags |= FLAG_MERGED
+    }
+
+    sort_hot_regions_canonically(mut combined)
+    if combined.len() > MAX_TRAINING_RECORDS {
+        let capped: Vec<HotRegionRecord> = Vec.with_capacity(MAX_TRAINING_RECORDS)
+        for i in 0u64..MAX_TRAINING_RECORDS {
+            capped.push(combined[i].clone())
+        }
+        combined = move capped
+    }
+
+    TrainingProfile {
+        flags: merged_flags
+        run_count: total_runs
+        min_threshold
+        records: combined
+    }
+}
+
+priv fn select_precompile_targets_impl(
+    profile: TrainingProfile,
+    max_regions: u64,
+    min_weight: u64
+) -> Vec<HotRegionRecord> {
+    if max_regions == 0u64 || profile.records.is_empty() {
+        return []
+    }
+
+    let eligible: Vec<HotRegionRecord> = []
+    for i in 0u64..profile.records.len() {
+        let rec = profile.records[i]
+        if rec.total_weight >= min_weight {
+            eligible.push(rec.clone())
+        }
+    }
+
+    sort_hot_regions_canonically(mut eligible)
+    if eligible.len() <= max_regions {
+        return eligible
+    }
+
+    let out: Vec<HotRegionRecord> = Vec.with_capacity(max_regions)
+    for i in 0u64..max_regions {
+        out.push(eligible[i].clone())
+    }
+    out
+}
+
+@derive(Eq, Hash)
+priv struct ProtoMatchKey {
+    ns_name: str
+    proto_name: str
+    proto_index: u32
+    proto_bytecode_hash: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MatchedDedupeKey {
+    proto_id: u32
+    entry_pc: u32
+    kind_tag: u8
+}
+
+priv fn match_training_targets_to_vm_impl(
+    vm: jolt.vm.eval.Vm,
+    first_user_proto_id: u32,
+    targets: [HotRegionRecord]
+) -> Vec<MatchedRegionTarget> {
+    if targets.is_empty() {
+        return []
+    }
+    let start_idx = first_user_proto_id.to_u64()
+    let total_protos = vm.protos.len()
+    if start_idx >= total_protos {
+        return []
+    }
+
+    let wanted_ns: Set<str> = Set.new()
+    for i in 0u64..targets.len() {
+        if !targets[i].ns_name.is_empty() {
+            let _ = wanted_ns.insert(targets[i].ns_name.clone())
+        }
+    }
+    if wanted_ns.is_empty() {
+        return []
+    }
+
+    let var_names = build_proto_var_names(vm)
+    let canonical_ordinals: Map<CanonicalProtoOrdinalKey, u32> = Map.new()
+    let by_key: Map<ProtoMatchKey, Vec<u32>> = Map.new()
+
+    for pu in start_idx..total_protos {
+        let proto = vm.protos[pu]
+        if proto.jit_disabled || proto.code.is_empty() || proto.arities.is_empty() {
+            continue
+        }
+        let pid = pu.to_u32()
+        let ns_name = resolve_proto_ns_name(proto, pid, var_names)
+        if ns_name.is_empty() || !wanted_ns.contains(ns_name) {
+            continue
+        }
+        let proto_name = resolve_proto_name(proto, pid, var_names)
+        let .Some(proto_bytecode_hash) = hash_canonical_proto_bytecode(vm, pid, 0u32) else {
+            continue
+        }
+        let ord_key = CanonicalProtoOrdinalKey {
+            ns_name: ns_name.clone()
+            proto_name: proto_name.clone()
+            proto_bytecode_hash
+        }
+        let proto_index = canonical_ordinals.get_cloned(ord_key) ?? 0u32
+        canonical_ordinals.insert(move ord_key, saturating_add_u32(proto_index, 1u32))
+
+        let mk = ProtoMatchKey {
+            ns_name: move ns_name
+            proto_name: move proto_name
+            proto_index
+            proto_bytecode_hash
+        }
+        if by_key.get_cloned(mk) is .Some(existing) {
+            existing.push(pid)
+            by_key.insert(move mk, move existing)
+        } else {
+            by_key.insert(move mk, [pid])
+        }
+    }
+
+    let matched: Vec<MatchedRegionTarget> = []
+    let seen: Set<MatchedDedupeKey> = Set.new()
+    let loop_headers_cache: Map<u32, Vec<u32>> = Map.new()
+
+    for ti in 0u64..targets.len() {
+        let rec = targets[ti]
+        let mk = ProtoMatchKey {
+            ns_name: rec.ns_name.clone()
+            proto_name: rec.proto_name.clone()
+            proto_index: rec.proto_index
+            proto_bytecode_hash: rec.proto_bytecode_hash
+        }
+        let .Some(cands) = by_key.get_view(mk) else {
+            continue
+        }
+        for ci in 0u64..cands.len() {
+            let pid = cands[ci]
+            let proto = vm.protos[pid.to_u64()]
+            match rec.kind {
+                .Function => {
+                    let ai = rec.arity_idx.to_u64()
+                    if ai >= proto.arities.len() {
+                        continue
+                    }
+                    let ar = proto.arities[ai]
+                    if ar.is_variadic || ar.param_count != rec.param_count || ar.entry_pc != rec.entry_pc {
+                        continue
+                    }
+                    let dk = MatchedDedupeKey {
+                        proto_id: pid
+                        entry_pc: ar.entry_pc
+                        kind_tag: REGION_KIND_TAG_FUNCTION
+                    }
+                    if seen.insert(dk) {
+                        matched.push(MatchedRegionTarget {
+                            proto_id: pid
+                            entry_pc: ar.entry_pc
+                            arity_idx: rec.arity_idx
+                            param_count: ar.param_count
+                            kind: .Function
+                            total_weight: rec.total_weight
+                        })
+                    }
+                    break
+                }
+                .NaturalLoop => {
+                    if rec.arity_idx != 0u16 {
+                        continue
+                    }
+                    if !loop_headers_cache.contains(pid) {
+                        let hdrs: Vec<u32> = []
+                        if jolt.opt.decode.proto_has_possible_loop(proto) {
+                            if jolt.opt.decode.decode_proto(proto) is .Ok(insns) {
+                                let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+                                for li in 0u64..loops.len() {
+                                    if loops[li].is_reducible {
+                                        hdrs.push(loops[li].header_pc)
+                                    }
+                                }
+                            }
+                        }
+                        loop_headers_cache.insert(pid, move hdrs)
+                    }
+                    let has_hdr = if loop_headers_cache.get_view(pid) is .Some(hdrs) {
+                        for hi in 0u64..hdrs.len() {
+                            if hdrs[hi] == rec.entry_pc {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if !has_hdr {
+                        continue
+                    }
+                    let dk = MatchedDedupeKey {
+                        proto_id: pid
+                        entry_pc: rec.entry_pc
+                        kind_tag: REGION_KIND_TAG_NATURAL_LOOP
+                    }
+                    if seen.insert(dk) {
+                        matched.push(MatchedRegionTarget {
+                            proto_id: pid
+                            entry_pc: rec.entry_pc
+                            arity_idx: 0u16
+                            param_count: 0u16
+                            kind: .NaturalLoop
+                            total_weight: rec.total_weight
+                        })
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    move matched
+}
+
+// ---------------------------------------------------------------------------
+// Error & summary formatting
+// ---------------------------------------------------------------------------
+
+priv fn format_training_error_impl(err: TrainingError) -> str {
+    match err {
+        .TruncatedHeader { actual, expected } => "JTR1 truncated header ($actual < $expected bytes)"
+        .BadMagic => "JTR1 invalid magic bytes (expected JTR1)"
+        .HeaderChecksumMismatch { expected, actual } => "JTR1 header checksum mismatch (stored=$expected actual=$actual)"
+        .NonZeroReservedHeader => "JTR1 non-zero reserved header bytes"
+        .UnknownHeaderFlags { flags } => "JTR1 unknown header flags $flags"
+        .FileTooLarge { actual, limit } => "JTR1 file size $actual exceeds limit $limit"
+        .TruncatedPayload { actual, expected } => "JTR1 truncated payload ($actual < $expected bytes)"
+        .TrailingBytes { actual, expected } => "JTR1 trailing bytes ($actual > $expected bytes)"
+        .PayloadChecksumMismatch { expected, actual } => "JTR1 payload checksum mismatch (stored=$expected actual=$actual)"
+        .UnsupportedFormatVersion { found, expected } => "JTR1 unsupported format_version $found (expected $expected)"
+        .TooManyRecords { count, limit } => "JTR1 record_count $count exceeds limit $limit"
+        .TrailingPayloadBytes { remaining } => "JTR1 payload has $remaining unconsumed trailing bytes"
+        .CorruptPayload { detail } => "JTR1 corrupt payload: $detail"
+        .InvalidRegionKind { tag } => "JTR1 invalid OptRegionKind tag $tag"
+        .EmptyNamespaceName { index } => "JTR1 record[$index] has empty ns_name"
+        .InconsistentWeight { index, call_count, backedge_count, total_weight } =>
+            "JTR1 record[$index] inconsistent total_weight $total_weight (call_count=$call_count backedge_count=$backedge_count)"
+        .DuplicateRecord { index, ns_name, proto_name, entry_pc } =>
+            "JTR1 duplicate symbolic record at index $index ($ns_name/$proto_name pc=$entry_pc)"
+        .InvalidEncodeInput { detail } => "JTR1 invalid encode input: $detail"
+        .IoError { path, kind_label, detail } => "JTR1 I/O error ($kind_label) on '$path': $detail"
+    }
+}
+
+priv fn format_training_summary_impl(profile: TrainingProfile) -> str {
+    let fn_count: u64 = 0u64
+    let loop_count: u64 = 0u64
+    let total_weight_sum: u64 = 0u64
+    for i in 0u64..profile.records.len() {
+        let rec = profile.records[i]
+        match rec.kind {
+            .Function => fn_count += 1u64
+            .NaturalLoop => loop_count += 1u64
+        }
+        total_weight_sum = saturating_add_u64(total_weight_sum, rec.total_weight)
+    }
+    "JTR1 training profile: runs=${profile.run_count} records=${profile.records.len()} (functions=$fn_count loops=$loop_count) min_threshold=${profile.min_threshold} total_weight=$total_weight_sum flags=${profile.flags}"
+}
+
+// ---------------------------------------------------------------------------
+// Production Public API (wired by `jolt_cli.blood`)
+// ---------------------------------------------------------------------------
+
+pub fn write_training_profile_file(
+    path: str,
+    profile: TrainingProfile
+) -> Result<u64, TrainingError> needs { std.sys.Fs } {
+    write_training_profile_file_impl(path, profile)
+}
+
+pub fn read_training_profile_file(
+    path: str
+) -> Result<TrainingProfile, TrainingError> needs { std.sys.Fs } {
+    read_training_profile_file_impl(path)
+}
+
+pub fn collect_training_profile_from_vm(
+    vm: jolt.vm.eval.Vm,
+    first_user_proto_id: u32,
+    min_calls: u64,
+    min_backedges: u64
+) -> TrainingProfile {
+    collect_training_profile_from_vm_impl(vm, first_user_proto_id, min_calls, min_backedges)
+}
+
+pub fn merge_training_profiles(profiles: [TrainingProfile]) -> TrainingProfile {
+    merge_training_profiles_impl(profiles)
+}
+
+pub fn select_precompile_targets(
+    profile: TrainingProfile,
+    max_regions: u64,
+    min_weight: u64
+) -> Vec<HotRegionRecord> {
+    select_precompile_targets_impl(profile, max_regions, min_weight)
+}
+
+pub fn match_training_targets_to_vm(
+    vm: jolt.vm.eval.Vm,
+    first_user_proto_id: u32,
+    targets: [HotRegionRecord]
+) -> Vec<MatchedRegionTarget> {
+    match_training_targets_to_vm_impl(vm, first_user_proto_id, targets)
+}
+
+pub fn format_training_error(err: TrainingError) -> str {
+    format_training_error_impl(err)
+}
+
+pub fn format_training_summary(profile: TrainingProfile) -> str {
+    format_training_summary_impl(profile)
+}

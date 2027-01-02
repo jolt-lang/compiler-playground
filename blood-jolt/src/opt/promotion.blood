@@ -1,0 +1,1086 @@
+namespace jolt.opt.promotion
+
+// ABCL-style on-demand native entry materialization state machine, single-flight
+// ownership (concurrent first use & reentrant loading), epoch-drift rollback,
+// monotonic generation tracking, and promotion telemetry for Blood Jolt.
+
+pub const DEFAULT_TIER2_THRESHOLD: u64 = 1024u64
+
+pub const PROMOTE_FLAG_BACKEDGE: u64 = 1u64
+pub const PROMOTE_FLAG_CALL: u64 = 2u64
+
+pub const PROMOTE_RESULT_NONE: u64 = 0u64
+pub const PROMOTE_RESULT_PROMOTED: u64 = 1u64
+pub const PROMOTE_RESULT_SETTLED_REJECTED: u64 = 2u64
+pub const PROMOTE_RESULT_SETTLED_PROTO_REJECTED: u64 = 4u64
+pub const PROMOTE_RESULT_DEFERRED_RESOLVING: u64 = 8u64
+pub const PROMOTE_RESULT_STALE_ABORT: u64 = 16u64
+
+pub const HOST_OWNER_FIBER: u64 = 0u64
+
+@derive(Copy, Eq, Show)
+pub struct RegionKey {
+    pub proto_id: u32
+    pub entry_pc: u32
+    pub kind: jolt.opt.ir.OptRegionKind
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct RegionMapKey {
+    proto_id: u32
+    entry_pc: u32
+    is_loop: bool
+}
+
+priv fn to_map_key(k: RegionKey) -> RegionMapKey {
+    RegionMapKey {
+        proto_id: k.proto_id
+        entry_pc: k.entry_pc
+        is_loop: k.kind is .NaturalLoop
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EpochStamp {
+    pub proto_cache_epoch: u64
+    pub var_epoch: u64
+    pub proto_epoch: u64
+}
+
+pub fn EpochStamp.from_vm(vm: jolt.vm.eval.Vm) -> EpochStamp {
+    EpochStamp {
+        proto_cache_epoch: vm.proto_cache_epoch
+        var_epoch: vm.env.var_epoch
+        proto_epoch: vm.env.protocol_epoch
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FailReason {
+    Rejected(jolt.opt.runtime.RegionRejectCode)
+    EpochDrift
+    CacheLoadFailed
+    PublishFailed
+    BailoutRetired
+    UnsupportedHost
+}
+
+@derive(Copy, Eq, Show)
+pub enum EntryState {
+    Cold
+    Resolving { owner_fiber: u64, gen: u64, epochs: EpochStamp }
+    Ready { uidx: u32, entry_pc: u32, kind: jolt.opt.ir.OptRegionKind, gen: u64 }
+    Failed { reason: FailReason, epochs: EpochStamp }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResolveClaim {
+    Acquired { gen: u64 }
+    AlreadyReady { uidx: u32, entry_pc: u32, kind: jolt.opt.ir.OptRegionKind, gen: u64 }
+    InFlightOther { owner_fiber: u64, gen: u64 }
+    ReentrantSameFiber { owner_fiber: u64, gen: u64 }
+    AlreadyFailed { reason: FailReason, epochs: EpochStamp }
+    Disabled
+}
+
+@derive(Copy, Eq, Show)
+pub enum PublishOutcome {
+    Published { gen: u64 }
+    StaleEpochRolledBack { gen: u64 }
+    NotOwnerOrStaleGen
+}
+
+@derive(Copy, Eq, Show)
+pub enum PromotionState {
+    Cold
+    Resolving { owner_fiber: u64, gen: u64, epochs: EpochStamp }
+    Ready { uidx: u32, entry_pc: u32, kind: jolt.opt.ir.OptRegionKind, gen: u64 }
+    Rejected { proto_cache_epoch: u64, var_epoch: u64, proto_epoch: u64 }
+}
+
+@derive(Eq, Show)
+pub struct PromotionStats {
+    pub lazy_inited: bool
+    pub engine_init_ns: u64
+    pub promote_attempts: u64
+    pub promote_screen_ns: u64
+    pub promote_compile_ns: u64
+    pub promote_compiled: u64
+    pub promote_rejected: u64
+    pub promote_already_rejected_skips: u64
+    pub promote_concurrent_skips: u64 = 0u64
+    pub promote_reentrant_skips: u64 = 0u64
+    pub promote_stale_rollbacks: u64 = 0u64
+    pub promote_cache_hits: u64 = 0u64
+    pub promote_cache_misses: u64 = 0u64
+    pub region_compile_ns: Vec<u64>
+}
+
+pub fn PromotionStats.empty() -> PromotionStats {
+    PromotionStats {
+        lazy_inited: false
+        engine_init_ns: 0u64
+        promote_attempts: 0u64
+        promote_screen_ns: 0u64
+        promote_compile_ns: 0u64
+        promote_compiled: 0u64
+        promote_rejected: 0u64
+        promote_already_rejected_skips: 0u64
+        promote_concurrent_skips: 0u64
+        promote_reentrant_skips: 0u64
+        promote_stale_rollbacks: 0u64
+        promote_cache_hits: 0u64
+        promote_cache_misses: 0u64
+        region_compile_ns: []
+    }
+}
+
+pub fn median_region_compile_ns(stats: PromotionStats) -> u64 {
+    let n = stats.region_compile_ns.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let sorted: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        sorted.push(stats.region_compile_ns[i])
+    }
+    sorted.sort()
+    let mid = n / 2u64
+    if (n & 1u64) == 1u64 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1u64] + sorted[mid]) / 2u64
+    }
+}
+
+pub fn format_promotion_stats(s: PromotionStats) -> str {
+    let inited: u64 = if s.lazy_inited { 1u64 } else { 0u64 }
+    let med = median_region_compile_ns(s)
+    "opt promote: opt_lazy_inited=$inited opt_engine_init_ns=${s.engine_init_ns} promote_attempts=${s.promote_attempts} promote_compiled=${s.promote_compiled} promote_rejected=${s.promote_rejected} promote_already_rejected_skips=${s.promote_already_rejected_skips} promote_screen_ns=${s.promote_screen_ns} promote_compile_ns=${s.promote_compile_ns} promote_median_region_ns=$med promote_concurrent_skips=${s.promote_concurrent_skips} promote_reentrant_skips=${s.promote_reentrant_skips} promote_stale_rollbacks=${s.promote_stale_rollbacks} promote_cache_hits=${s.promote_cache_hits} promote_cache_misses=${s.promote_cache_misses}"
+}
+
+pub struct PromotionManager {
+    pub enabled: bool
+    pub host_supported: bool
+    pub first_user_proto_id: u32
+    pub threshold: u64
+    pub opts: jolt.opt.runtime.OptCompileOpts
+    priv entries: Map<RegionMapKey, EntryState>
+    priv entry_gens: Map<RegionMapKey, u64>
+    priv published_gens: Map<RegionMapKey, u64>
+    pub stats: PromotionStats
+    pub last_proto_cache_epoch: u64
+}
+
+pub fn PromotionManager.disabled() -> PromotionManager {
+    PromotionManager {
+        enabled: false
+        host_supported: false
+        first_user_proto_id: 0u32
+        threshold: DEFAULT_TIER2_THRESHOLD
+        opts: jolt.opt.runtime.OptCompileOpts.default_opts(0u32)
+        entries: Map.new()
+        entry_gens: Map.new()
+        published_gens: Map.new()
+        stats: PromotionStats.empty()
+        last_proto_cache_epoch: 0u64
+    }
+}
+
+pub fn PromotionManager.new(
+    first_user_proto_id: u32,
+    threshold: u64,
+    opts: jolt.opt.runtime.OptCompileOpts
+) -> PromotionManager {
+    let target = jolt.jit.host.detect_target()
+    let host_supported = ((target.arch is .Arm64) || (target.arch is .X86_64)) && target.is_supported()
+    let eff_threshold = if threshold < 1u64 { 1u64 } else { threshold }
+    let eff_opts = opts.clone()
+    eff_opts.first_user_proto_id = first_user_proto_id
+    PromotionManager {
+        enabled: host_supported
+        host_supported
+        first_user_proto_id
+        threshold: eff_threshold
+        opts: eff_opts
+        entries: Map.new()
+        entry_gens: Map.new()
+        published_gens: Map.new()
+        stats: PromotionStats.empty()
+        last_proto_cache_epoch: 0u64
+    }
+}
+
+pub fn current_fiber_id(vm: jolt.vm.eval.Vm) -> u64 {
+    let slot = vm.cur_fiber_slot
+    if slot != jolt.vm.value.NO_ID {
+        let su = slot.to_u64()
+        if su < vm.fibers.len() && vm.fibers[su].alive {
+            return vm.fibers[su].id
+        }
+    }
+    HOST_OWNER_FIBER
+}
+
+pub fn entry_state_of(mgr: PromotionManager, key: RegionKey) -> EntryState {
+    mgr.entries.get_cloned(to_map_key(key)) ?? .Cold
+}
+
+pub fn state_of(mgr: PromotionManager, key: RegionKey) -> PromotionState {
+    match entry_state_of(mgr, key) {
+        .Cold => .Cold
+        .Resolving { owner_fiber, gen, epochs } => .Resolving { owner_fiber, gen, epochs }
+        .Ready { uidx, entry_pc, kind, gen } => .Ready { uidx, entry_pc, kind, gen }
+        .Failed { epochs, .. } => .Rejected {
+            proto_cache_epoch: epochs.proto_cache_epoch
+            var_epoch: epochs.var_epoch
+            proto_epoch: epochs.proto_epoch
+        }
+    }
+}
+
+pub fn gen_of(mgr: PromotionManager, key: RegionKey) -> u64 {
+    mgr.entry_gens.get_cloned(to_map_key(key)) ?? 0u64
+}
+
+pub fn published_gen_of(mgr: PromotionManager, key: RegionKey) -> u64 {
+    mgr.published_gens.get_cloned(to_map_key(key)) ?? 0u64
+}
+
+pub fn can_consider(mgr: PromotionManager, key: RegionKey, epochs: EpochStamp) -> bool {
+    if !mgr.enabled || !mgr.host_supported || key.proto_id < mgr.first_user_proto_id {
+        return false
+    }
+    match state_of(mgr, key) {
+        .Cold => true
+        .Resolving { .. } | .Ready { .. } => false
+        .Rejected { proto_cache_epoch, var_epoch, proto_epoch } => {
+            proto_cache_epoch != epochs.proto_cache_epoch
+                || var_epoch != epochs.var_epoch
+                || proto_epoch != epochs.proto_epoch
+        }
+    }
+}
+
+/// Attempt to claim single-flight `Resolving` ownership for `key` on `owner_fiber`.
+/// Transitions `Cold` or epoch-stale `Failed` -> `Resolving { owner_fiber, gen, epochs }`
+/// with a strictly monotonic `gen`. Concurrent fibers receive `InFlightOther`;
+/// same-fiber reentrant calls receive `ReentrantSameFiber`.
+pub fn begin_resolve(
+    mut mgr: PromotionManager,
+    key: RegionKey,
+    owner_fiber: u64,
+    epochs: EpochStamp
+) -> ResolveClaim {
+    if !mgr.enabled || !mgr.host_supported || key.proto_id < mgr.first_user_proto_id {
+        return .Disabled
+    }
+    let mk = to_map_key(key)
+    match entry_state_of(mgr, key) {
+        .Cold => {
+            let next_gen = gen_of(mgr, key) + 1u64
+            mgr.entry_gens.insert(mk, next_gen)
+            mgr.entries.insert(mk, .Resolving { owner_fiber, gen: next_gen, epochs })
+            mgr.stats.promote_attempts += 1u64
+            .Acquired { gen: next_gen }
+        }
+        .Failed { reason, epochs: fail_epochs } => {
+            if fail_epochs != epochs {
+                let next_gen = gen_of(mgr, key) + 1u64
+                mgr.entry_gens.insert(mk, next_gen)
+                mgr.entries.insert(mk, .Resolving { owner_fiber, gen: next_gen, epochs })
+                mgr.stats.promote_attempts += 1u64
+                .Acquired { gen: next_gen }
+            } else {
+                mgr.stats.promote_already_rejected_skips += 1u64
+                .AlreadyFailed { reason, epochs: fail_epochs }
+            }
+        }
+        .Resolving { owner_fiber: cur_owner, gen: cur_gen, .. } => {
+            if cur_owner == owner_fiber {
+                mgr.stats.promote_reentrant_skips += 1u64
+                .ReentrantSameFiber { owner_fiber: cur_owner, gen: cur_gen }
+            } else {
+                mgr.stats.promote_concurrent_skips += 1u64
+                .InFlightOther { owner_fiber: cur_owner, gen: cur_gen }
+            }
+        }
+        .Ready { uidx, entry_pc, kind, gen } => {
+            .AlreadyReady { uidx, entry_pc, kind, gen }
+        }
+    }
+}
+
+priv fn commit_ready_impl(
+    mut mgr: PromotionManager,
+    key: RegionKey,
+    owner_fiber: u64,
+    expected_gen: u64,
+    uidx: u32,
+    entry_pc: u32,
+    kind: jolt.opt.ir.OptRegionKind,
+    cur_epochs: EpochStamp,
+    compile_ns: u64,
+    record_compile_stats: bool
+) -> PublishOutcome {
+    let mk = to_map_key(key)
+    let start_epochs = match entry_state_of(mgr, key) {
+        .Resolving { owner_fiber: cur_owner, gen: cur_gen, epochs } => {
+            if cur_owner != owner_fiber || cur_gen != expected_gen {
+                return .NotOwnerOrStaleGen
+            }
+            epochs
+        }
+        _ => return .NotOwnerOrStaleGen
+    }
+    if published_gen_of(mgr, key) >= expected_gen {
+        return .NotOwnerOrStaleGen
+    }
+    if start_epochs != cur_epochs {
+        let _ = mgr.entries.remove(mk)
+        mgr.stats.promote_stale_rollbacks += 1u64
+        return .StaleEpochRolledBack { gen: expected_gen }
+    }
+    let st: EntryState = .Ready { uidx, entry_pc, kind, gen: expected_gen }
+    mgr.entries.insert(mk, st)
+    mgr.published_gens.insert(mk, expected_gen)
+    if record_compile_stats {
+        mgr.stats.promote_compiled += 1u64
+        mgr.stats.promote_compile_ns += compile_ns
+        mgr.stats.region_compile_ns.push(compile_ns)
+    }
+    .Published { gen: expected_gen }
+}
+
+/// Commit a resolved native entry to `Ready` at most once for `(owner_fiber, expected_gen)`.
+/// Detects epoch drift between `begin_resolve` and publication, resetting cleanly to `Cold`
+/// (with monotonic `gen` preserved) instead of publishing stale code.
+pub fn commit_ready(
+    mut mgr: PromotionManager,
+    key: RegionKey,
+    owner_fiber: u64,
+    expected_gen: u64,
+    uidx: u32,
+    entry_pc: u32,
+    kind: jolt.opt.ir.OptRegionKind,
+    cur_epochs: EpochStamp,
+    compile_ns: u64
+) -> PublishOutcome {
+    commit_ready_impl(mut mgr, key, owner_fiber, expected_gen, uidx, entry_pc, kind, cur_epochs, compile_ns, true)
+}
+
+/// Transition an in-flight `Resolving` entry to `Failed { reason, epochs }`.
+/// If epochs drifted while resolving, resets cleanly to `Cold` so a later trigger can retry
+/// immediately against the new generation.
+pub fn fail_resolve(
+    mut mgr: PromotionManager,
+    key: RegionKey,
+    owner_fiber: u64,
+    expected_gen: u64,
+    reason: FailReason,
+    cur_epochs: EpochStamp,
+    screen_ns: u64
+) -> bool {
+    let mk = to_map_key(key)
+    let start_epochs = match entry_state_of(mgr, key) {
+        .Resolving { owner_fiber: cur_owner, gen: cur_gen, epochs } => {
+            if cur_owner != owner_fiber || cur_gen != expected_gen {
+                return false
+            }
+            epochs
+        }
+        _ => return false
+    }
+    if start_epochs != cur_epochs {
+        let _ = mgr.entries.remove(mk)
+        mgr.stats.promote_stale_rollbacks += 1u64
+        mgr.stats.promote_screen_ns += screen_ns
+        return true
+    }
+    mgr.entries.insert(mk, .Failed { reason, epochs: start_epochs })
+    mgr.stats.promote_rejected += 1u64
+    mgr.stats.promote_screen_ns += screen_ns
+    true
+}
+
+/// Abort an in-flight `Resolving` claim after detecting mid-resolution epoch drift,
+/// resetting cleanly to `Cold` while preserving the monotonic generation counter.
+pub fn abort_stale_resolve(
+    mut mgr: PromotionManager,
+    key: RegionKey,
+    owner_fiber: u64,
+    expected_gen: u64
+) -> bool {
+    let mk = to_map_key(key)
+    match entry_state_of(mgr, key) {
+        .Resolving { owner_fiber: cur_owner, gen: cur_gen, .. } => {
+            if cur_owner != owner_fiber || cur_gen != expected_gen {
+                return false
+            }
+            let _ = mgr.entries.remove(mk)
+            mgr.stats.promote_stale_rollbacks += 1u64
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn clear_all_ready_states(mut mgr: PromotionManager) {
+    if mgr.entries.is_empty() {
+        return
+    }
+    let to_clear: Vec<RegionMapKey> = []
+    let keys = mgr.entries.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if (mgr.entries.get_cloned(k) ?? .Cold) is .Ready { .. } {
+            to_clear.push(k)
+        }
+    }
+    for i in 0u64..to_clear.len() {
+        let _ = mgr.entries.remove(to_clear[i])
+    }
+}
+
+/// Invalidate any `Ready` entries matching `(proto_id, entry_pc)`, resetting them to `Cold`
+/// while preserving monotonic generation counters and never clobbering active `Resolving` owners.
+pub fn invalidate_ready_entry(mut mgr: PromotionManager, proto_id: u32, entry_pc: u32) {
+    if mgr.entries.is_empty() {
+        return
+    }
+    let to_clear: Vec<RegionMapKey> = []
+    let keys = mgr.entries.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k.proto_id == proto_id {
+            if (mgr.entries.get_cloned(k) ?? .Cold) is .Ready { entry_pc: ready_pc, .. } {
+                if k.entry_pc == entry_pc || ready_pc == entry_pc {
+                    to_clear.push(k)
+                }
+            }
+        }
+    }
+    for i in 0u64..to_clear.len() {
+        let _ = mgr.entries.remove(to_clear[i])
+    }
+}
+
+priv fn reject_ready_for_entry(mut mgr: PromotionManager, proto_id: u32, entry_pc: u32, epochs: EpochStamp) {
+    if mgr.entries.is_empty() {
+        return
+    }
+    let to_reject: Vec<RegionMapKey> = []
+    let keys = mgr.entries.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k.proto_id == proto_id {
+            if (mgr.entries.get_cloned(k) ?? .Cold) is .Ready { entry_pc: ready_pc, .. } {
+                if k.entry_pc == entry_pc || ready_pc == entry_pc {
+                    to_reject.push(k)
+                }
+            }
+        }
+    }
+    for i in 0u64..to_reject.len() {
+        mgr.entries.insert(to_reject[i], .Failed {
+            reason: .BailoutRetired
+            epochs
+        })
+    }
+}
+
+/// Update promotion state after `try_enter_opt_hinted` retires a unit or invalidates all units.
+pub fn on_unit_retired(
+    mut mgr: PromotionManager,
+    opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    entry_pc: u32
+) {
+    if !mgr.enabled {
+        return
+    }
+    if opt.last_enter_invalidated_all {
+        clear_all_ready_states(mut mgr)
+        mgr.last_proto_cache_epoch = vm.proto_cache_epoch
+        return
+    }
+    if opt.last_retire_reason == jolt.opt.runtime.RETIRE_REASON_BAILOUT_OR_UNSAFE {
+        let epochs = EpochStamp.from_vm(vm)
+        reject_ready_for_entry(mut mgr, proto_id, entry_pc, epochs)
+    } else {
+        invalidate_ready_entry(mut mgr, proto_id, entry_pc)
+    }
+}
+
+/// Synchronize epoch invalidations (`proto_cache_epoch`, `var_epoch`, `protocol_epoch`)
+/// into both `OptEngine` and `PromotionManager`, pushing retirement entries to
+/// `vm.opt_sync_entries` even when `vm.protos.len()` is unchanged.
+pub fn sync_epoch_invalidations(
+    mut mgr: PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm
+) needs { std.Unsafe } {
+    if mgr.enabled && mgr.last_proto_cache_epoch != 0u64 && mgr.last_proto_cache_epoch != vm.proto_cache_epoch {
+        clear_all_ready_states(mut mgr)
+        mgr.last_proto_cache_epoch = vm.proto_cache_epoch
+    }
+    if !opt.enabled {
+        return
+    }
+    let retired = jolt.opt.runtime.invalidate_stale_units_for_epochs(mut opt, vm)
+    for i in 0u64..retired.len() {
+        let ent = retired[i]
+        if ent.2 == jolt.opt.runtime.OPT_ENTRY_KIND_CLEAR_ALL {
+            clear_all_ready_states(mut mgr)
+            mgr.last_proto_cache_epoch = vm.proto_cache_epoch
+        } else if ent.2 == jolt.opt.runtime.OPT_ENTRY_KIND_RETIRE {
+            let pid = (ent.0 >> 32u64).to_u32()
+            let epc = (ent.0 & 0xFFFF_FFFFu64).to_u32()
+            invalidate_ready_entry(mut mgr, pid, epc)
+        }
+        vm.opt_sync_entries.push(ent)
+    }
+}
+
+priv fn collect_arity_reachable_pcs(
+    insns: [jolt.opt.decode.DecodedInsn],
+    proto: jolt.vm.bytecode.FnProto,
+    start_pc: u32
+) -> Set<u32> {
+    let pc_to_idx: Map<u32, u64> = Map.new()
+    for i in 0u64..insns.len() {
+        pc_to_idx.insert(insns[i].pc, i)
+    }
+    let reach: Set<u32> = Set.new()
+    let work: Vec<u32> = []
+    if pc_to_idx.contains(start_pc) {
+        let _ = reach.insert(start_pc)
+        work.push(start_pc)
+    }
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let pc = work[wi]
+        wi += 1u64
+        let .Some(idx) = pc_to_idx.lookup(pc) else {
+            continue
+        }
+        let insn = insns[idx]
+        if jolt.opt.decode.branch_target_pc(insn) is .Some(tpc) {
+            if pc_to_idx.contains(tpc) && reach.insert(tpc) {
+                work.push(tpc)
+            }
+        } else if insn.op == jolt.vm.bytecode.OP_SWITCH_TABLE {
+            if insn.bx.to_u64() < proto.switches.len() {
+                let sw = proto.switches[insn.bx.to_u64()]
+                if pc_to_idx.contains(sw.default_pc) && reach.insert(sw.default_pc) {
+                    work.push(sw.default_pc)
+                }
+                for k in 0u64..sw.targets.len() {
+                    let tp = sw.targets[k]
+                    if pc_to_idx.contains(tp) && reach.insert(tp) {
+                        work.push(tp)
+                    }
+                }
+                for k in 0u64..sw.dense_targets.len() {
+                    let tp = sw.dense_targets[k]
+                    if pc_to_idx.contains(tp) && reach.insert(tp) {
+                        work.push(tp)
+                    }
+                }
+            }
+        } else if insn.op == jolt.vm.bytecode.OP_RECUR {
+            if insn.c.to_u64() < proto.arities.len() {
+                let tp = proto.arities[insn.c.to_u64()].entry_pc
+                if pc_to_idx.contains(tp) && reach.insert(tp) {
+                    work.push(tp)
+                }
+            }
+        } else if insn.op == jolt.vm.bytecode.OP_PUSH_HANDLER {
+            if insn.bx.to_u64() < proto.handlers.len() {
+                let h = proto.handlers[insn.bx.to_u64()]
+                if h.has_catch && pc_to_idx.contains(h.catch_pc) && reach.insert(h.catch_pc) {
+                    work.push(h.catch_pc)
+                }
+                if h.has_finally && pc_to_idx.contains(h.finally_pc) && reach.insert(h.finally_pc) {
+                    work.push(h.finally_pc)
+                }
+            }
+        }
+        if !jolt.opt.decode.is_fallthrough_terminator(insn.op) && idx + 1u64 < insns.len() {
+            let npc = insns[idx + 1u64].pc
+            if reach.insert(npc) {
+                work.push(npc)
+            }
+        }
+    }
+    reach
+}
+
+priv fn resolve_loop_header(proto: jolt.vm.bytecode.FnProto, cur_pc: u32) -> Option<(u32, bool)> {
+    if !jolt.opt.decode.proto_has_possible_loop(proto) {
+        return .None
+    }
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        return .None
+    }
+    let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+    for li in 0u64..loops.len() {
+        if loops[li].header_pc == cur_pc {
+            return .Some((cur_pc, loops[li].blocked()))
+        }
+    }
+    let best_idx: u64 = 0
+    let best_len: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let found = false
+    for li in 0u64..loops.len() {
+        let lp = loops[li]
+        if lp.body_pcs.contains(cur_pc) && lp.body_pcs.len() < best_len {
+            best_idx = li
+            best_len = lp.body_pcs.len()
+            found = true
+        }
+    }
+    if found { .Some((loops[best_idx].header_pc, loops[best_idx].blocked())) } else { .None }
+}
+
+priv fn find_matching_fixed_arity(
+    proto: jolt.vm.bytecode.FnProto,
+    cur_pc: u32,
+    argc: u32
+) -> Option<(u16, u32, u16)> {
+    if argc != jolt.vm.value.NO_ID {
+        let want = argc.to_u16()
+        for ai in 0u64..proto.arities.len() {
+            let ar = proto.arities[ai]
+            if !ar.is_variadic && ar.param_count == want {
+                return .Some((ai.to_u16(), ar.entry_pc, ar.param_count))
+            }
+        }
+        return .None
+    }
+    let best: Option<(u16, u32, u16)> = .None
+    let best_pc: u32 = 0u32
+    let has_best = false
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if ar.entry_pc <= cur_pc && (!has_best || ar.entry_pc >= best_pc) {
+            has_best = true
+            best_pc = ar.entry_pc
+            if !ar.is_variadic {
+                best = .Some((ai.to_u16(), ar.entry_pc, ar.param_count))
+            } else {
+                best = .None
+            }
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq, Show)
+priv enum RegionAttemptResult {
+    Published { key: u64, uidx: u32, kind_u8: u8 }
+    AlreadyReady
+    DeferredResolving
+    RolledBackStaleEpoch
+    RejectedOrFailed
+}
+
+priv fn try_materialize_one_region_with(
+    mut mgr: PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    req: jolt.opt.runtime.RegionRequest,
+    loop_blocked: bool,
+    owner_fiber: u64,
+    start_epochs: EpochStamp,
+    compile_fn: (mut PromotionManager, mut jolt.opt.runtime.OptEngine, mut jolt.vm.eval.Vm, jolt.opt.runtime.RegionRequest, EpochStamp) -> jolt.opt.runtime.RegionCompileOutcome
+) -> RegionAttemptResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    // Both loop callers already resolved the natural header. Use that
+    // key for ownership, waiting fibers, and the negative cache.
+    let key = RegionKey { proto_id: req.proto_id, entry_pc: req.entry_pc, kind: req.kind }
+    let gen = match begin_resolve(mut mgr, key, owner_fiber, start_epochs) {
+        .Acquired { gen } => gen
+        .AlreadyReady { .. } => return .AlreadyReady
+        .InFlightOther { .. } | .ReentrantSameFiber { .. } => return .DeferredResolving
+        .AlreadyFailed { .. } | .Disabled => return .RejectedOrFailed
+    }
+
+    if jolt.opt.runtime.sync_proto_cache_epoch(mut opt, vm.proto_cache_epoch) {
+        vm.opt_sync_entries.push((0u64, 0u32, jolt.opt.runtime.OPT_ENTRY_KIND_CLEAR_ALL))
+    }
+    // Keep native cache probing and any existing Ready/Resolving state
+    // ahead of this shortcut. The loop walk already found the same
+    // structural blocker the compiler would reject after decoding again.
+    if loop_blocked && mgr.opts.native_cache_dir.is_none() {
+        opt.stats.skipped_regions += 1
+        let _ = fail_resolve(mut mgr, key, owner_fiber, gen, .Rejected(.PrescreenFailed), start_epochs, 0)
+        return .RejectedOrFailed
+    }
+    let snap = jolt.opt.runtime.snapshot_opt_publish(opt)
+    let ncache_hits_before = opt.stats.ncache_hits
+    let ncache_misses_before = opt.stats.ncache_misses
+    opt.opts = mgr.opts.clone()
+    let init_before = opt.engine_init_ns
+    let prev_eg_active = opt.epoch_guard_active
+    let prev_eg_pce = opt.epoch_guard_pce
+    let prev_eg_ve = opt.epoch_guard_ve
+    let prev_eg_pe = opt.epoch_guard_pe
+    opt.epoch_guard_active = true
+    opt.epoch_guard_pce = start_epochs.proto_cache_epoch
+    opt.epoch_guard_ve = start_epochs.var_epoch
+    opt.epoch_guard_pe = start_epochs.proto_epoch
+    let t0 = std.perf.now_ns()
+    let res = compile_fn(mut mgr, mut opt, mut vm, req, start_epochs)
+    let total_dt = std.perf.now_ns() - t0
+    opt.epoch_guard_active = prev_eg_active
+    opt.epoch_guard_pce = prev_eg_pce
+    opt.epoch_guard_ve = prev_eg_ve
+    opt.epoch_guard_pe = prev_eg_pe
+
+    let init_dt = if opt.engine_init_ns >= init_before { opt.engine_init_ns - init_before } else { 0u64 }
+    let region_dt = if total_dt > init_dt { total_dt - init_dt } else { 0u64 }
+    mgr.stats.lazy_inited = opt.lazy_inited
+    mgr.stats.engine_init_ns = opt.engine_init_ns
+    if opt.stats.ncache_hits > ncache_hits_before {
+        mgr.stats.promote_cache_hits += (opt.stats.ncache_hits - ncache_hits_before)
+    }
+    if opt.stats.ncache_misses > ncache_misses_before {
+        mgr.stats.promote_cache_misses += (opt.stats.ncache_misses - ncache_misses_before)
+    }
+
+    let end_epochs = EpochStamp.from_vm(vm)
+    match res {
+        .Compiled { uidx, entry_pc, kind, .. } => {
+            match commit_ready(mut mgr, key, owner_fiber, gen, uidx, entry_pc, kind, end_epochs, region_dt) {
+                .Published { .. } => {
+                    let kind_u8: u8 = if kind is .Function {
+                        jolt.opt.runtime.OPT_ENTRY_KIND_FN
+                    } else {
+                        jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+                    }
+                    .Published {
+                        key: jolt.opt.runtime.entry_key(req.proto_id, entry_pc)
+                        uidx
+                        kind_u8
+                    }
+                }
+                .StaleEpochRolledBack { .. } | .NotOwnerOrStaleGen => {
+                    jolt.opt.runtime.rollback_opt_publish(mut opt, snap)
+                    .RolledBackStaleEpoch
+                }
+            }
+        }
+        .AlreadyCompiled { uidx, entry_pc, kind } => {
+            if end_epochs != start_epochs {
+                let _ = abort_stale_resolve(mut mgr, key, owner_fiber, gen)
+                return .RolledBackStaleEpoch
+            }
+            match commit_ready_impl(mut mgr, key, owner_fiber, gen, uidx, entry_pc, kind, end_epochs, 0u64, false) {
+                .Published { .. } => {
+                    let kind_u8: u8 = if kind is .Function {
+                        jolt.opt.runtime.OPT_ENTRY_KIND_FN
+                    } else {
+                        jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+                    }
+                    .Published {
+                        key: jolt.opt.runtime.entry_key(req.proto_id, entry_pc)
+                        uidx
+                        kind_u8
+                    }
+                }
+                .StaleEpochRolledBack { .. } | .NotOwnerOrStaleGen => .RolledBackStaleEpoch
+            }
+        }
+        .Rejected { code } => {
+            jolt.opt.runtime.rollback_opt_publish(mut opt, snap)
+            if (code is .EpochDrift) || end_epochs != start_epochs {
+                let _ = abort_stale_resolve(mut mgr, key, owner_fiber, gen)
+                return .RolledBackStaleEpoch
+            }
+            let _ = fail_resolve(mut mgr, key, owner_fiber, gen, .Rejected(code), end_epochs, region_dt)
+            .RejectedOrFailed
+        }
+    }
+}
+
+priv fn alias_loop_cur_pc(mut mgr: PromotionManager, cur_lkey: RegionKey, hdr_key: RegionKey) {
+    let hdr_st = entry_state_of(mgr, hdr_key)
+    match hdr_st {
+        .Ready { uidx, entry_pc, kind, gen } => {
+            let cmk = to_map_key(cur_lkey)
+            let prev_g = gen_of(mgr, cur_lkey)
+            let eff_g = if gen > prev_g { gen } else { prev_g }
+            mgr.entry_gens.insert(cmk, eff_g)
+            mgr.entries.insert(cmk, .Ready { uidx, entry_pc, kind, gen: eff_g })
+            mgr.published_gens.insert(cmk, eff_g)
+        }
+        .Failed { reason, epochs } => {
+            mgr.entries.insert(to_map_key(cur_lkey), .Failed { reason, epochs })
+        }
+        .Cold | .Resolving { .. } => ()
+    }
+}
+
+priv fn handle_promote_request_with(
+    mut mgr: PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    cur_pc: u32,
+    argc: u32,
+    promote_flags: u64,
+    compile_fn: (mut PromotionManager, mut jolt.opt.runtime.OptEngine, mut jolt.vm.eval.Vm, jolt.opt.runtime.RegionRequest, EpochStamp) -> jolt.opt.runtime.RegionCompileOutcome
+) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !mgr.enabled || !mgr.host_supported || proto_id < mgr.first_user_proto_id {
+        return PROMOTE_RESULT_NONE
+    }
+    let pu = proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return PROMOTE_RESULT_NONE
+    }
+    let proto = vm.protos[pu].clone()
+    if proto.jit_disabled || proto.code.is_empty() {
+        return PROMOTE_RESULT_NONE
+    }
+
+    if mgr.last_proto_cache_epoch != 0u64 && mgr.last_proto_cache_epoch != vm.proto_cache_epoch {
+        clear_all_ready_states(mut mgr)
+    }
+    if jolt.opt.runtime.sync_proto_cache_epoch(mut opt, vm.proto_cache_epoch) {
+        clear_all_ready_states(mut mgr)
+        vm.opt_sync_entries.push((0u64, 0u32, jolt.opt.runtime.OPT_ENTRY_KIND_CLEAR_ALL))
+    }
+    mgr.last_proto_cache_epoch = vm.proto_cache_epoch
+    let epochs = EpochStamp.from_vm(vm)
+    let owner_fiber = current_fiber_id(vm)
+
+    let published: Vec<(u64, u32, u8)> = []
+    let fn_compiled = false
+    let fn_entry_pc = jolt.opt.ir.NO_ID
+    let fn_deferred_resolving = false
+    let any_deferred_resolving = false
+    let any_stale_rollback = false
+    let matched_arity = find_matching_fixed_arity(proto, cur_pc, argc)
+
+    if matched_arity is .Some((ai, ar_entry_pc, ar_param_count)) {
+        let req = jolt.opt.runtime.RegionRequest {
+            proto_id
+            entry_pc: ar_entry_pc
+            arity_idx: ai
+            param_count: ar_param_count
+            kind: .Function
+        }
+        match try_materialize_one_region_with(mut mgr, mut opt, mut vm, req, false, owner_fiber, epochs, compile_fn) {
+            .Published { key, uidx, kind_u8 } => {
+                published.push((key, uidx, kind_u8))
+                fn_compiled = true
+                fn_entry_pc = ar_entry_pc
+            }
+            .AlreadyReady => {
+                fn_compiled = true
+                fn_entry_pc = ar_entry_pc
+            }
+            .DeferredResolving => {
+                fn_deferred_resolving = true
+                any_deferred_resolving = true
+            }
+            .RolledBackStaleEpoch => {
+                any_stale_rollback = true
+            }
+            .RejectedOrFailed => ()
+        }
+    }
+
+    let is_backedge = (promote_flags & PROMOTE_FLAG_BACKEDGE) != 0u64
+    let loop_compiled = false
+    let loop_already_ready = false
+    let tried_all_loops = false
+    if is_backedge && !fn_deferred_resolving && !any_stale_rollback && (!fn_compiled || cur_pc != fn_entry_pc) {
+        let at_arity_entry = matched_arity is .Some((_, epc, _)) && cur_pc == epc
+        if !at_arity_entry {
+            let cur_lkey = RegionKey { proto_id, entry_pc: cur_pc, kind: .NaturalLoop }
+            let cur_lst = entry_state_of(mgr, cur_lkey)
+            if cur_lst is .Ready { .. } {
+                loop_already_ready = true
+            } else if cur_lst is .Resolving { owner_fiber: cur_owner, .. } {
+                if cur_owner == owner_fiber {
+                    mgr.stats.promote_reentrant_skips += 1u64
+                } else {
+                    mgr.stats.promote_concurrent_skips += 1u64
+                }
+                any_deferred_resolving = true
+            } else if !can_consider(mgr, cur_lkey, epochs) {
+                if cur_lst is .Failed { .. } {
+                    mgr.stats.promote_already_rejected_skips += 1u64
+                }
+            } else if resolve_loop_header(proto, cur_pc) is .Some((hdr_pc, blocked)) {
+                let hdr_fn_ready = (fn_compiled && hdr_pc == fn_entry_pc)
+                    || (entry_state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .Function }) is .Ready { .. })
+                if hdr_fn_ready {
+                    loop_already_ready = true
+                } else {
+                    let hdr_key = RegionKey { proto_id, entry_pc: hdr_pc, kind: .NaturalLoop }
+                    let hdr_st = entry_state_of(mgr, hdr_key)
+                    if hdr_st is .Ready { .. } {
+                        if cur_pc != hdr_pc {
+                            alias_loop_cur_pc(mut mgr, cur_lkey, hdr_key)
+                        }
+                        loop_already_ready = true
+                    } else if hdr_st is .Resolving { owner_fiber: cur_owner, .. } {
+                        if cur_owner == owner_fiber {
+                            mgr.stats.promote_reentrant_skips += 1u64
+                        } else {
+                            mgr.stats.promote_concurrent_skips += 1u64
+                        }
+                        any_deferred_resolving = true
+                    } else if !can_consider(mgr, hdr_key, epochs) {
+                        if hdr_st is .Failed { .. } {
+                            mgr.stats.promote_already_rejected_skips += 1u64
+                            if cur_pc != hdr_pc {
+                                alias_loop_cur_pc(mut mgr, cur_lkey, hdr_key)
+                            }
+                        }
+                    } else {
+                        let lreq = jolt.opt.runtime.RegionRequest {
+                            proto_id
+                            entry_pc: hdr_pc
+                            arity_idx: 0u16
+                            param_count: 0u16
+                            kind: .NaturalLoop
+                        }
+                        match try_materialize_one_region_with(mut mgr, mut opt, mut vm, lreq, blocked, owner_fiber, epochs, compile_fn) {
+                            .Published { key, uidx, kind_u8 } => {
+                                published.push((key, uidx, kind_u8))
+                                loop_compiled = true
+                            }
+                            .AlreadyReady => {
+                                loop_already_ready = true
+                            }
+                            .DeferredResolving => {
+                                any_deferred_resolving = true
+                            }
+                            .RolledBackStaleEpoch => {
+                                any_stale_rollback = true
+                            }
+                            .RejectedOrFailed => ()
+                        }
+                        if cur_pc != hdr_pc {
+                            alias_loop_cur_pc(mut mgr, cur_lkey, hdr_key)
+                        }
+                    }
+                }
+            } else {
+                mgr.entries.insert(to_map_key(cur_lkey), .Failed {
+                    reason: .Rejected(.PrescreenFailed)
+                    epochs
+                })
+            }
+        } else if !fn_compiled && jolt.opt.decode.proto_has_possible_loop(proto) {
+            tried_all_loops = true
+            if jolt.opt.decode.decode_proto(proto) is .Ok(insns) {
+                let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+                let multi_arity = proto.arities.len() > 1u64
+                let reach: Set<u32> = if multi_arity {
+                    collect_arity_reachable_pcs(insns, proto, cur_pc)
+                } else {
+                    Set.new()
+                }
+                for li in 0u64..loops.len() {
+                    let hdr_pc = loops[li].header_pc
+                    if multi_arity && !reach.contains(hdr_pc) {
+                        continue
+                    }
+                    if entry_state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .Function }) is .Ready { .. } {
+                        loop_already_ready = true
+                        continue
+                    }
+                    let lreq = jolt.opt.runtime.RegionRequest {
+                        proto_id
+                        entry_pc: hdr_pc
+                        arity_idx: 0u16
+                        param_count: 0u16
+                        kind: .NaturalLoop
+                    }
+                    match try_materialize_one_region_with(mut mgr, mut opt, mut vm, lreq, loops[li].blocked(), owner_fiber, epochs, compile_fn) {
+                        .Published { key, uidx, kind_u8 } => {
+                            published.push((key, uidx, kind_u8))
+                            loop_compiled = true
+                        }
+                        .AlreadyReady => {
+                            loop_already_ready = true
+                        }
+                        .DeferredResolving => {
+                            any_deferred_resolving = true
+                        }
+                        .RolledBackStaleEpoch => {
+                            any_stale_rollback = true
+                        }
+                        .RejectedOrFailed => ()
+                    }
+                }
+            }
+        }
+    }
+
+    let defer_bits: u64 = (if any_deferred_resolving { PROMOTE_RESULT_DEFERRED_RESOLVING } else { 0u64 })
+        | (if any_stale_rollback { PROMOTE_RESULT_STALE_ABORT } else { 0u64 })
+
+    let settle_bits: u64 = if any_deferred_resolving || any_stale_rollback {
+        0u64
+    } else if !fn_compiled && !loop_compiled && !loop_already_ready {
+        if proto.arities.len() == 1u64 && (tried_all_loops || !jolt.opt.decode.proto_has_possible_loop(proto)) {
+            PROMOTE_RESULT_SETTLED_PROTO_REJECTED
+        } else {
+            PROMOTE_RESULT_SETTLED_REJECTED
+        }
+    } else if is_backedge && (!fn_compiled || cur_pc != fn_entry_pc) && !loop_compiled && !loop_already_ready {
+        PROMOTE_RESULT_SETTLED_REJECTED
+    } else if !fn_compiled && (loop_compiled || loop_already_ready) {
+        PROMOTE_RESULT_SETTLED_REJECTED
+    } else {
+        0u64
+    }
+
+    if !published.is_empty() {
+        for i in 0u64..published.len() {
+            vm.opt_sync_entries.push(published[i])
+        }
+        return PROMOTE_RESULT_PROMOTED | settle_bits | defer_bits
+    }
+
+    settle_bits | defer_bits
+}
+
+/// Handle a `DRIVER_EVENT_OPT_PROMOTE` trigger for `(proto_id, cur_pc, argc, promote_flags)`.
+/// Publishes any newly compiled regions into `vm.opt_sync_entries` and returns a bitmask of
+/// `PROMOTE_RESULT_*`.
+pub fn handle_promote_request(
+    mut mgr: PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    cur_pc: u32,
+    argc: u32,
+    promote_flags: u64
+) -> u64 needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
+    handle_promote_request_with(mut mgr, mut opt, mut vm, proto_id, cur_pc, argc, promote_flags) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
+        jolt.opt.runtime.compile_region(mut opt2, vm2, req2, true)
+    }
+}
+
+/// Native-cache-aware variant of `handle_promote_request`: probes the persistent JNC1
+/// cache before lifting/compiling hot regions and persists newly compiled regions.
+pub fn handle_promote_request_cached(
+    mut mgr: PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    cur_pc: u32,
+    argc: u32,
+    promote_flags: u64
+) -> u64 needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    handle_promote_request_with(mut mgr, mut opt, mut vm, proto_id, cur_pc, argc, promote_flags) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
+        jolt.opt.runtime.compile_region_cached(mut opt2, mut vm2, req2, true)
+    }
+}

@@ -1,0 +1,3353 @@
+namespace jolt.opt.native_cache
+
+// Relocatable persistent native code cache ("JNC1" v1) for Blood Jolt (#19b).
+//
+// Converts compiled Tier 2 regions into purely symbolic `NativeUnitArtifact`
+// containers (zero process-local ObjId / StringId / KeywordId / VarId /
+// TypeId / ProtoId / UnitId / CallTableSlot assumptions), writes them
+// atomically via `std.sys.Fs.write_atomic`, and restores them transactionally
+// across fresh processes or reordered VMs with full dependency validation,
+// literal rebinding + GC rooting, opcode-verified relocation patching, and
+// safe fallback on any mismatch or corruption.
+
+pub const CPU_FEAT_ARM64_BASE: u64 = 1u64
+pub const CPU_FEAT_X64_SSE41: u64 = 1u64 << 8u64
+
+priv const MAX_PROTO_HASH_DEPTH: u32 = 4u32
+priv const MAX_CACHE_RESTORE_DEPTH: u32 = 16u32
+priv const BUILTIN_CLASS_NS: str = "__jolt.builtin_class__"
+
+// ---------------------------------------------------------------------------
+// Host compatibility specification & cache key construction
+// ---------------------------------------------------------------------------
+
+priv fn arch_code_for(arch: jolt.jit.host.JitArch) -> Option<u32> {
+    match arch {
+        .Arm64 => .Some(jolt.opt.native_format.ARCH_ARM64)
+        .X86_64 => .Some(jolt.opt.native_format.ARCH_X86_64)
+        _ => .None
+    }
+}
+
+priv fn cpu_features_for_arch(target_arch: u32) -> u64 {
+    if target_arch == jolt.opt.native_format.ARCH_ARM64 {
+        CPU_FEAT_ARM64_BASE
+    } else if target_arch == jolt.opt.native_format.ARCH_X86_64 {
+        CPU_FEAT_X64_SSE41
+    } else {
+        0u64
+    }
+}
+
+pub fn host_compat_spec(
+    arch: jolt.jit.host.JitArch,
+    expected_source: Option<jolt.opt.native_format.SourceIdentity>
+) -> Option<jolt.opt.native_format.NativeCompatSpec> {
+    let .Some(target_arch) = arch_code_for(arch) else {
+        return .None
+    }
+    .Some(jolt.opt.native_format.NativeCompatSpec {
+        target_arch
+        available_cpu_features: cpu_features_for_arch(target_arch)
+        compiler_version: jolt.opt.native_format.NATIVE_COMPILER_VERSION
+        abi_version: jolt.opt.native_format.NATIVE_ABI_VERSION
+        jbc_version: jolt.comp.cache.CACHE_FORMAT_VERSION
+        heap_schema_version: jolt.vm.image.HEAP_SCHEMA_VERSION
+        host_abi_version: jolt.vm.image.HOST_ABI_VERSION
+        expected_source: expected_source.clone()
+    })
+}
+
+priv fn cache_file_path(cache_dir: str, key_hex: str) -> str {
+    std.path.join(cache_dir, "$key_hex.jnc1")
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic ID-independent symbolic proto hashing
+// ---------------------------------------------------------------------------
+
+priv fn push_len_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_str(s)
+}
+
+priv fn hash_jval_symbolic_into(
+    mut buf: std.bytes.Bytes,
+    vm: jolt.vm.eval.Vm,
+    v: jolt.vm.value.JVal,
+    depth: u32
+) {
+    if v.is_nil() {
+        buf.push_byte(1u8)
+        return
+    }
+    if v.is_bool() {
+        buf.push_byte(if v.as_bool() { 2u8 } else { 3u8 })
+        return
+    }
+    if v.is_fixnum() {
+        buf.push_byte(4u8)
+        buf.push_u64_le(v.as_fixnum().to_u64())
+        return
+    }
+    if v.is_inline_double() {
+        buf.push_byte(5u8)
+        buf.push_u64_le(v.word)
+        return
+    }
+    if v.is_float32() {
+        buf.push_byte(6u8)
+        buf.push_u32_le(v.as_float32_bits())
+        return
+    }
+    if v.is_char() {
+        buf.push_byte(7u8)
+        buf.push_u32_le(v.as_char())
+        return
+    }
+    if v.is_sentinel() {
+        buf.push_byte(8u8)
+        buf.push_u32_le(v.as_sentinel_code())
+        return
+    }
+    if v.is_keyword() {
+        buf.push_byte(9u8)
+        let id = v.as_keyword_id().to_u64()
+        if id < vm.heap.intern.keywords.entries.len() {
+            let kw = vm.heap.intern.keywords.entries[id]
+            push_len_str(mut buf, kw.ns ?? "")
+            push_len_str(mut buf, kw.name)
+        }
+        return
+    }
+    if v.is_sym_spelling() {
+        buf.push_byte(10u8)
+        let id = v.as_sym_spelling_id().to_u64()
+        if id < vm.heap.intern.sym_spellings.entries.len() {
+            let sp = vm.heap.intern.sym_spellings.entries[id]
+            push_len_str(mut buf, sp.ns ?? "")
+            push_len_str(mut buf, sp.name)
+        }
+        return
+    }
+    if v.is_string() {
+        buf.push_byte(11u8)
+        let id = v.as_string_id().to_u64()
+        if id < vm.heap.intern.strings.entries.len() && vm.heap.intern.strings.entries[id].alive {
+            push_len_str(mut buf, vm.heap.intern.strings.entries[id].text)
+        }
+        return
+    }
+    if v.is_var() {
+        buf.push_byte(12u8)
+        let vid = v.as_var_id().to_u64()
+        if vid < vm.env.vars.len() {
+            push_len_str(mut buf, vm.env.vars[vid].ns_name)
+            push_len_str(mut buf, vm.env.vars[vid].name)
+        }
+        return
+    }
+    if v.is_host_fn() {
+        buf.push_byte(13u8)
+        let hid = v.as_host_fn_id().to_u64()
+        if hid < vm.host_fns.len() {
+            push_len_str(mut buf, vm.host_fns[hid].name)
+        }
+        return
+    }
+    if v.is_class() {
+        buf.push_byte(14u8)
+        let cid = v.as_class_id()
+        if cid >= jolt.vm.var_ns.CLASS_USER_BASE {
+            let tid = (cid - jolt.vm.var_ns.CLASS_USER_BASE).to_u64()
+            if tid < vm.env.types.len() {
+                buf.push_byte(1u8)
+                push_len_str(mut buf, vm.env.types[tid].ns_name)
+                push_len_str(mut buf, vm.env.types[tid].name)
+                return
+            }
+        }
+        buf.push_byte(0u8)
+        buf.push_u32_le(cid)
+        return
+    }
+    if v.is_obj() {
+        buf.push_byte(15u8)
+        let oid = v.as_obj_id().to_u64()
+        if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive {
+            buf.push_byte(0u8)
+            return
+        }
+        match vm.heap.objs[oid].obj {
+            .Long64(n) => {
+                buf.push_byte(1u8)
+                buf.push_u64_le(n.to_u64())
+            }
+            .RawDouble { bits, boxed } => {
+                buf.push_byte(2u8)
+                buf.push_byte(if boxed { 1u8 } else { 0u8 })
+                buf.push_u64_le(bits)
+            }
+            .Symbol { spelling_id, meta } => {
+                buf.push_byte(3u8)
+                let su = spelling_id.to_u64()
+                if su < vm.heap.intern.sym_spellings.entries.len() {
+                    let sp = vm.heap.intern.sym_spellings.entries[su]
+                    push_len_str(mut buf, sp.ns ?? "")
+                    push_len_str(mut buf, sp.name)
+                }
+                if depth < MAX_PROTO_HASH_DEPTH {
+                    hash_jval_symbolic_into(mut buf, vm, meta, depth + 1u32)
+                }
+            }
+            .Closure { proto_id, upvalues, .. } => {
+                buf.push_byte(4u8)
+                buf.push_u32_le(upvalues.len().to_u32())
+                if depth < MAX_PROTO_HASH_DEPTH && proto_id.to_u64() < vm.protos.len() {
+                    let ch = compute_proto_bytecode_hash_depth(vm, vm.protos[proto_id.to_u64()], depth + 1u32)
+                    buf.push_u64_le(ch)
+                }
+            }
+            .Protocol(pb) => {
+                let pd = pb.view()
+                buf.push_byte(5u8)
+                push_len_str(mut buf, pd.ns_name)
+                push_len_str(mut buf, pd.name)
+                buf.push_u32_le(pd.method_names.len().to_u32())
+                for mi in 0u64..pd.method_names.len() {
+                    push_len_str(mut buf, pd.method_names[mi])
+                }
+            }
+            .Atom { val, .. } => {
+                buf.push_byte(6u8)
+                if depth < MAX_PROTO_HASH_DEPTH {
+                    hash_jval_symbolic_into(mut buf, vm, val, depth + 1u32)
+                }
+            }
+            .ArrayMap { off, len, .. } => {
+                buf.push_byte(7u8)
+                buf.push_byte(len)
+                if depth < MAX_PROTO_HASH_DEPTH {
+                    let base = off.to_u64()
+                    let cnt = len.to_u64()
+                    if base + cnt * 2u64 <= vm.heap.pair_slab.len() {
+                        for pi in 0u64..cnt {
+                            let kw = vm.heap.pair_slab[base + pi * 2u64]
+                            let vw = vm.heap.pair_slab[base + pi * 2u64 + 1u64]
+                            hash_jval_symbolic_into(mut buf, vm, jolt.vm.value.JVal { word: kw }, depth + 1u32)
+                            hash_jval_symbolic_into(mut buf, vm, jolt.vm.value.JVal { word: vw }, depth + 1u32)
+                        }
+                    }
+                }
+            }
+            .HashMap { count, .. } => {
+                buf.push_byte(8u8)
+                buf.push_u32_le(count)
+            }
+            .Vector { count, shift, root, tail_off, tail_len, .. } => {
+                buf.push_byte(9u8)
+                buf.push_u32_le(count)
+                if depth < MAX_PROTO_HASH_DEPTH && shift == 0u8 && root == jolt.vm.value.NO_ID {
+                    let base = tail_off.to_u64()
+                    let cnt = tail_len.to_u64()
+                    if base + cnt <= vm.heap.jval_slab.len() {
+                        for vi in 0u64..cnt {
+                            let ew = vm.heap.jval_slab[base + vi]
+                            hash_jval_symbolic_into(mut buf, vm, jolt.vm.value.JVal { word: ew }, depth + 1u32)
+                        }
+                    }
+                }
+            }
+            .RecordInstance { type_id, fields, .. } => {
+                buf.push_byte(10u8)
+                hash_type_id_symbolic(mut buf, vm, type_id)
+                buf.push_u32_le(fields.len().to_u32())
+                if depth < MAX_PROTO_HASH_DEPTH {
+                    for fi in 0u64..fields.len() {
+                        hash_jval_symbolic_into(mut buf, vm, fields[fi], depth + 1u32)
+                    }
+                }
+            }
+            _ => {
+                buf.push_byte(255u8)
+                buf.push_u64_le(v.word)
+            }
+        }
+        return
+    }
+    buf.push_byte(0u8)
+    buf.push_u64_le(v.word)
+}
+
+priv fn hash_var_id_symbolic(mut buf: std.bytes.Bytes, vm: jolt.vm.eval.Vm, var_id: u32) {
+    let vu = var_id.to_u64()
+    if vu < vm.env.vars.len() {
+        buf.push_byte(1u8)
+        push_len_str(mut buf, vm.env.vars[vu].ns_name)
+        push_len_str(mut buf, vm.env.vars[vu].name)
+    } else {
+        buf.push_byte(0u8)
+        buf.push_u32_le(var_id)
+    }
+}
+
+priv fn hash_type_id_symbolic(mut buf: std.bytes.Bytes, vm: jolt.vm.eval.Vm, type_id: u32) {
+    let tu = type_id.to_u64()
+    if tu < vm.env.types.len() {
+        buf.push_byte(1u8)
+        push_len_str(mut buf, vm.env.types[tu].ns_name)
+        push_len_str(mut buf, vm.env.types[tu].name)
+    } else {
+        buf.push_byte(0u8)
+        buf.push_u32_le(type_id)
+    }
+}
+
+priv fn proto_wrapper_symbolic_id(vm: jolt.vm.eval.Vm, proto: jolt.vm.bytecode.FnProto) -> Option<(str, str, str)> {
+    if !jolt.vm.protocol.may_be_wrapper(proto) { return .None }
+    let proto_map = proto.consts[0]
+    let mname_v = proto.consts[1]
+    let bi_atom_v = proto.consts[2]
+    let au = bi_atom_v.as_obj_id().to_u64()
+    if au >= vm.heap.objs.len() || !vm.heap.objs[au].alive || !(vm.heap.objs[au].obj is .Atom { .. }) {
+        return .None
+    }
+    let desc_atom = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
+    if desc_atom.word != bi_atom_v.word {
+        return .None
+    }
+    let method_protos = jolt.vm.protocol.field(vm.heap, proto_map, "method-protos")
+    let mname = vm.heap.intern.strings.entries[mname_v.as_string_id().to_u64()].text.clone()
+    let .Some(sub_pid_v) = jolt.vm.protocol.named(vm.heap, method_protos, mname) else {
+        return .None
+    }
+    let .Some(sub_pid_i) = jolt.vm.ops.as_i64_exact(vm.heap, sub_pid_v) else {
+        return .None
+    }
+    if sub_pid_i < 0i64 || sub_pid_i.to_u64() >= vm.env.protocols.len() {
+        return .None
+    }
+    let poid = vm.env.protocols[sub_pid_i.to_u64()].to_u64()
+    if poid >= vm.heap.objs.len() || !vm.heap.objs[poid].alive {
+        return .None
+    }
+    match vm.heap.objs[poid].obj {
+        .Protocol(pb) => {
+            let pd = pb.view()
+            .Some((pd.ns_name.clone(), pd.name.clone(), move mname))
+        }
+        _ => .None
+    }
+}
+
+priv fn build_proto_pc_tables(proto: jolt.vm.bytecode.FnProto) -> Option<(Map<u32, u32>, Vec<u32>)> {
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        return .None
+    }
+    let pc_to_ord: Map<u32, u32> = Map.with_capacity(insns.len() + 1u64)
+    let ord_to_pc: Vec<u32> = Vec.with_capacity(insns.len() + 1u64)
+    for i in 0u64..insns.len() {
+        let pc = insns[i].pc
+        pc_to_ord.insert(pc, i.to_u32())
+        ord_to_pc.push(pc)
+    }
+    let end_pc = proto.code.len().to_u32()
+    pc_to_ord.insert(end_pc, insns.len().to_u32())
+    ord_to_pc.push(end_pc)
+    .Some((move pc_to_ord, move ord_to_pc))
+}
+
+priv fn hash_pc_as_ord(mut buf: std.bytes.Bytes, pc_to_ord: Map<u32, u32>, pc: u32) {
+    if pc_to_ord.get_view(pc) is .Some(ord) {
+        buf.push_byte(1u8)
+        buf.push_u32_le(ord)
+    } else {
+        buf.push_byte(0u8)
+        buf.push_u32_le(pc)
+    }
+}
+
+priv fn compute_proto_bytecode_hash_depth(
+    vm: jolt.vm.eval.Vm,
+    proto: jolt.vm.bytecode.FnProto,
+    depth: u32
+) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("JNC1-PROTO-HASH-V1")
+    push_len_str(mut buf, proto.ns_name)
+    push_len_str(mut buf, proto.name)
+    buf.push_u16_le(proto.max_regs)
+
+    let decoded_res = jolt.opt.decode.decode_proto(proto)
+    let pc_to_ord: Map<u32, u32> = Map.new()
+    let has_decoded = false
+    if decoded_res is .Ok(insns_ref) {
+        has_decoded = true
+        for i in 0u64..insns_ref.len() {
+            pc_to_ord.insert(insns_ref[i].pc, i.to_u32())
+        }
+        pc_to_ord.insert(proto.code.len().to_u32(), insns_ref.len().to_u32())
+    }
+
+    buf.push_u32_le(proto.arities.len().to_u32())
+    for i in 0u64..proto.arities.len() {
+        let ar = proto.arities[i]
+        buf.push_u16_le(ar.param_count)
+        buf.push_byte(if ar.is_variadic { 1u8 } else { 0u8 })
+        if has_decoded {
+            hash_pc_as_ord(mut buf, pc_to_ord, ar.entry_pc)
+        } else {
+            buf.push_u32_le(ar.entry_pc)
+        }
+        buf.push_u16_le(ar.max_regs)
+    }
+
+    buf.push_u32_le(proto.upvalues.len().to_u32())
+    for i in 0u64..proto.upvalues.len() {
+        let uv = proto.upvalues[i]
+        buf.push_byte(if uv.is_local { 1u8 } else { 0u8 })
+        buf.push_u16_le(uv.index)
+    }
+
+    let wrapper_id = proto_wrapper_symbolic_id(vm, proto)
+    buf.push_u32_le(proto.consts.len().to_u32())
+    for i in 0u64..proto.consts.len() {
+        if i == 0u64 && wrapper_id is .Some((pns, pname, mname)) {
+            buf.push_str("JNC1-PROTO-WRAPPER")
+            push_len_str(mut buf, pns)
+            push_len_str(mut buf, pname)
+            push_len_str(mut buf, mname)
+        } else {
+            hash_jval_symbolic_into(mut buf, vm, proto.consts[i], depth)
+        }
+    }
+
+    buf.push_u32_le(proto.handlers.len().to_u32())
+    for i in 0u64..proto.handlers.len() {
+        let h = proto.handlers[i]
+        hash_jval_symbolic_into(mut buf, vm, h.catch_class, depth)
+        buf.push_byte(if h.has_catch { 1u8 } else { 0u8 })
+        if h.has_catch {
+            if has_decoded {
+                hash_pc_as_ord(mut buf, pc_to_ord, h.catch_pc)
+            } else {
+                buf.push_u32_le(h.catch_pc)
+            }
+        }
+        buf.push_byte(if h.has_finally { 1u8 } else { 0u8 })
+        if h.has_finally {
+            if has_decoded {
+                hash_pc_as_ord(mut buf, pc_to_ord, h.finally_pc)
+            } else {
+                buf.push_u32_le(h.finally_pc)
+            }
+        }
+        buf.push_u16_le(h.exc_reg)
+    }
+
+    buf.push_u32_le(proto.switches.len().to_u32())
+    for i in 0u64..proto.switches.len() {
+        let sw = proto.switches[i]
+        if has_decoded {
+            hash_pc_as_ord(mut buf, pc_to_ord, sw.default_pc)
+        } else {
+            buf.push_u32_le(sw.default_pc)
+        }
+        buf.push_byte(if sw.is_int_dense { 1u8 } else { 0u8 })
+        buf.push_u64_le(sw.min_int.to_u64())
+        buf.push_u32_le(sw.keys.len().to_u32())
+        for ki in 0u64..sw.keys.len() {
+            hash_jval_symbolic_into(mut buf, vm, sw.keys[ki], depth)
+        }
+        buf.push_u32_le(sw.targets.len().to_u32())
+        for ti in 0u64..sw.targets.len() {
+            if has_decoded {
+                hash_pc_as_ord(mut buf, pc_to_ord, sw.targets[ti])
+            } else {
+                buf.push_u32_le(sw.targets[ti])
+            }
+        }
+        buf.push_u32_le(sw.dense_targets.len().to_u32())
+        for ti in 0u64..sw.dense_targets.len() {
+            if has_decoded {
+                hash_pc_as_ord(mut buf, pc_to_ord, sw.dense_targets[ti])
+            } else {
+                buf.push_u32_le(sw.dense_targets[ti])
+            }
+        }
+    }
+
+    match decoded_res {
+        .Ok(insns) => {
+            buf.push_byte(1u8)
+            buf.push_u32_le(insns.len().to_u32())
+            for i in 0u64..insns.len() {
+                let insn = insns[i]
+                buf.push_byte(insn.op)
+                buf.push_u16_le(insn.a)
+                match insn.op {
+                    jolt.vm.bytecode.OP_JUMP
+                    | jolt.vm.bytecode.OP_JUMP_IF_FALSY
+                    | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY
+                    | jolt.vm.bytecode.OP_JUMP_IF_NIL
+                    | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL => {
+                        if jolt.opt.decode.branch_target_pc(insn) is .Some(dest) {
+                            buf.push_byte(1u8)
+                            hash_pc_as_ord(mut buf, pc_to_ord, dest)
+                        } else {
+                            buf.push_byte(0u8)
+                            buf.push_u64_le(insn.sbx.to_u64())
+                        }
+                    }
+                    jolt.vm.bytecode.OP_JUMP_IF_LT | jolt.vm.bytecode.OP_JUMP_IF_EQ => {
+                        buf.push_u16_le(insn.b)
+                        if jolt.opt.decode.branch_target_pc(insn) is .Some(dest) {
+                            buf.push_byte(1u8)
+                            hash_pc_as_ord(mut buf, pc_to_ord, dest)
+                        } else {
+                            buf.push_byte(0u8)
+                            buf.push_u64_le(insn.sbx.to_u64())
+                        }
+                    }
+                    jolt.vm.bytecode.OP_SWITCH_TABLE
+                    | jolt.vm.bytecode.OP_PUSH_HANDLER
+                    | jolt.vm.bytecode.OP_LOAD_CONST => {
+                        buf.push_u32_le(insn.bx)
+                    }
+                    jolt.vm.bytecode.OP_CALL
+                    | jolt.vm.bytecode.OP_TAIL_CALL
+                    | jolt.vm.bytecode.OP_APPLY
+                    | jolt.vm.bytecode.OP_RECUR
+                    | jolt.vm.bytecode.OP_MAKE_VEC
+                    | jolt.vm.bytecode.OP_MAKE_MAP
+                    | jolt.vm.bytecode.OP_MAKE_SET
+                    | jolt.vm.bytecode.OP_MAKE_LIST => {
+                        buf.push_u16_le(insn.b)
+                        buf.push_u16_le(insn.c)
+                    }
+                    jolt.vm.bytecode.OP_GET_VAR
+                    | jolt.vm.bytecode.OP_SET_VAR
+                    | jolt.vm.bytecode.OP_DEF_VAR
+                    | jolt.vm.bytecode.OP_DEF_ONCE => {
+                        hash_var_id_symbolic(mut buf, vm, insn.bx)
+                    }
+                    jolt.vm.bytecode.OP_GET_VAR_IC => {
+                        let icu = insn.bx.to_u64()
+                        if icu < vm.ics.get_var.len() {
+                            hash_var_id_symbolic(mut buf, vm, vm.ics.get_var[icu].var_id)
+                        } else {
+                            buf.push_u32_le(insn.bx)
+                        }
+                    }
+                    jolt.vm.bytecode.OP_CALL_DIRECT_IC => {
+                        buf.push_u16_le(insn.c)
+                        let icu = insn.b.to_u64()
+                        if icu < vm.ics.call_direct.len() {
+                            hash_var_id_symbolic(mut buf, vm, vm.ics.call_direct[icu].var_id)
+                        } else {
+                            buf.push_u16_le(insn.b)
+                        }
+                    }
+                    jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
+                        buf.push_u16_le(insn.b)
+                        let ic_id = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
+                        let icu = ic_id.to_u64()
+                        if icu < vm.ics.get_keyword.len() {
+                            let kw_id = vm.ics.get_keyword[icu].kw_id.to_u64()
+                            if kw_id < vm.heap.intern.keywords.entries.len() {
+                                let kw = vm.heap.intern.keywords.entries[kw_id]
+                                push_len_str(mut buf, kw.ns ?? "")
+                                push_len_str(mut buf, kw.name)
+                            }
+                        } else {
+                            buf.push_u32_le(ic_id)
+                        }
+                    }
+                    jolt.vm.bytecode.OP_GET_FIELD_IC => {
+                        buf.push_u16_le(insn.b)
+                        let ic_id = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
+                        let icu = ic_id.to_u64()
+                        if icu < vm.ics.get_field.len() {
+                            let sid = vm.ics.get_field[icu].field_name_id.to_u64()
+                            if sid < vm.heap.intern.sym_spellings.entries.len() {
+                                let sp = vm.heap.intern.sym_spellings.entries[sid]
+                                push_len_str(mut buf, sp.ns ?? "")
+                                push_len_str(mut buf, sp.name)
+                            }
+                        } else {
+                            buf.push_u32_le(ic_id)
+                        }
+                    }
+                    jolt.vm.bytecode.OP_SET_FIELD_IC => {
+                        buf.push_u16_le(insn.b)
+                        let field_idx = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
+                        buf.push_u32_le(field_idx)
+                    }
+                    jolt.vm.bytecode.OP_PROTOCOL_CALL_IC => {
+                        buf.push_u16_le(insn.c)
+                        let icu = insn.b.to_u64()
+                        if icu < vm.ics.protocol_call.len() {
+                            let pc_ic = vm.ics.protocol_call[icu]
+                            buf.push_u16_le(pc_ic.method_idx)
+                            let spid = pc_ic.proto_id.to_u64()
+                            if spid < vm.env.protocols.len() {
+                                let poid = vm.env.protocols[spid].to_u64()
+                                if poid < vm.heap.objs.len() && vm.heap.objs[poid].alive {
+                                    if vm.heap.objs[poid].obj is .Protocol(pb) {
+                                        let pd = pb.view()
+                                        push_len_str(mut buf, pd.ns_name)
+                                        push_len_str(mut buf, pd.name)
+                                    }
+                                }
+                            }
+                        } else {
+                            buf.push_u16_le(insn.b)
+                        }
+                    }
+                    jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+                        let cpid = insn.bx.to_u64()
+                        if depth < MAX_PROTO_HASH_DEPTH && cpid < vm.protos.len() {
+                            buf.push_byte(1u8)
+                            let ch = compute_proto_bytecode_hash_depth(vm, vm.protos[cpid], depth + 1u32)
+                            buf.push_u64_le(ch)
+                        } else {
+                            buf.push_byte(0u8)
+                            buf.push_u32_le(insn.bx)
+                        }
+                    }
+                    jolt.vm.bytecode.OP_NEW_RECORD | jolt.vm.bytecode.OP_NEW_DEFTYPE => {
+                        buf.push_u16_le(insn.c)
+                        hash_type_id_symbolic(mut buf, vm, insn.b.to_u32())
+                    }
+                    jolt.vm.bytecode.OP_CALL_HOST => {
+                        buf.push_u16_le(insn.c)
+                        let hid = insn.b.to_u64()
+                        if hid < vm.host_fns.len() {
+                            push_len_str(mut buf, vm.host_fns[hid].name)
+                        } else {
+                            buf.push_u16_le(insn.b)
+                        }
+                    }
+                    jolt.vm.bytecode.OP_INVOKE_METHOD_IC => {
+                        buf.push_u16_le(insn.c)
+                        let icu = insn.b.to_u64()
+                        if icu < vm.ics.invoke_method.len() {
+                            let sid = vm.ics.invoke_method[icu].method_sym.to_u64()
+                            if sid < vm.heap.intern.sym_spellings.entries.len() {
+                                let sp = vm.heap.intern.sym_spellings.entries[sid]
+                                push_len_str(mut buf, sp.ns ?? "")
+                                push_len_str(mut buf, sp.name)
+                            }
+                        } else {
+                            buf.push_u16_le(insn.b)
+                        }
+                    }
+                    _ => {
+                        buf.push_u16_le(insn.b)
+                        buf.push_u16_le(insn.c)
+                        buf.push_u32_le(insn.bx)
+                        buf.push_u64_le(insn.sbx.to_u64())
+                    }
+                }
+            }
+        }
+        .Err(_) => {
+            buf.push_byte(0u8)
+            for i in 0u64..proto.code.len() {
+                buf.push_u32_le(proto.code[i])
+            }
+        }
+    }
+
+    jolt.vm.image.fnv1a_64(buf.view_of())
+}
+
+priv fn proto_bytecode_hash(vm: jolt.vm.eval.Vm, proto: jolt.vm.bytecode.FnProto) -> u64 {
+    compute_proto_bytecode_hash_depth(vm, proto, 0u32)
+}
+
+// A source-loaded namespace can contain two same-named functions with
+// identical bytecode but different entry guards. Give each a namespace-local
+// ordinal, tagged to keep it distinct from a JBC summary's local index.
+priv const SOURCE_PROTO_FLAG: u32 = 0x8000_0000u32
+
+pub struct NativeProtoIndex {
+    ns_slots: Map<str, u32> = Map.new()
+    ns_protos: Vec<Vec<u32>> = []
+    ordinals: Vec<u32> = []
+}
+
+priv fn sync_proto_caches(mut opt: jolt.opt.runtime.OptEngine, vm: jolt.vm.eval.Vm) {
+    if opt.proto_hash_cache_epoch != vm.proto_cache_epoch {
+        opt.proto_hash_cache.clear()
+        opt.native_proto_index = NativeProtoIndex {}
+        opt.proto_hash_cache_epoch = vm.proto_cache_epoch
+    }
+}
+
+priv fn proto_hash_cached(mut opt: jolt.opt.runtime.OptEngine, vm: jolt.vm.eval.Vm, proto_id: u32) -> Option<u64> {
+    let pu = proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return .None
+    }
+    sync_proto_caches(mut opt, vm)
+    if opt.proto_hash_cache.get_view(proto_id) is .Some(h) {
+        return .Some(h)
+    }
+    let h = proto_bytecode_hash(vm, vm.protos[pu])
+    opt.proto_hash_cache.insert(proto_id, h)
+    .Some(h)
+}
+
+// Prototypes are append-only within an epoch. Index each once, independently
+// of the order in which functions get hot or other namespaces are loaded.
+priv fn extend_proto_index(mut index: NativeProtoIndex, vm: jolt.vm.eval.Vm) {
+    for i in index.ordinals.len()..vm.protos.len() {
+        let ns = vm.protos[i].ns_name
+        let slot = match index.ns_slots.lookup(ns) {
+            .Some(s) => s
+            .None => {
+                let s = index.ns_protos.len().to_u32()
+                index.ns_slots.insert(ns.clone(), s)
+                index.ns_protos.push([])
+                s
+            }
+        }
+        index.ordinals.push(index.ns_protos[slot.to_u64()].len().to_u32())
+        index.ns_protos[slot.to_u64()].push(i.to_u32())
+    }
+}
+
+priv fn proto_local_index(mut opt: jolt.opt.runtime.OptEngine, vm: jolt.vm.eval.Vm, proto_id: u32) -> u32 {
+    if vm.load_state.proto_provenance.get_view(proto_id) is .Some(prov) {
+        return prov.local_proto_idx
+    }
+    sync_proto_caches(mut opt, vm)
+    extend_proto_index(mut opt.native_proto_index, vm)
+    SOURCE_PROTO_FLAG | opt.native_proto_index.ordinals[proto_id.to_u64()]
+}
+
+priv fn build_source_identity(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    entry_pc: u32,
+    exit_pc: u32
+) -> Option<jolt.opt.native_format.SourceIdentity> {
+    let pu = proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return .None
+    }
+    let proto = vm.protos[pu]
+    if proto.ns_name.is_empty() {
+        return .None
+    }
+    let .Some(bhash) = proto_hash_cached(mut opt, vm, proto_id) else {
+        return .None
+    }
+    let proto_index = proto_local_index(mut opt, vm, proto_id)
+    let source_hash: u64 = 0u64
+    let dep_macro_hash: u64 = 0u64
+    let jbc_checksum: u64 = 0u64
+    if vm.load_state.identities.get_view(proto.ns_name) is .Some(ident) {
+        source_hash = ident.source_hash
+        dep_macro_hash = ident.dep_macro_hash
+    }
+    if vm.load_state.proto_provenance.get_view(proto_id) is .Some(prov) {
+        let su = prov.ns_slot.to_u64()
+        if su < vm.load_state.ns_summaries.len() {
+            if vm.load_state.ns_summaries[su] is .Some(ns_rec) {
+                if ns_rec.generation == prov.generation {
+                    source_hash = ns_rec.source_hash
+                    dep_macro_hash = ns_rec.dep_macro_hash
+                    jbc_checksum = ns_rec.summary.jbc1_payload_checksum
+                }
+            }
+        }
+    }
+    let .Some((p2o, _o2p)) = build_proto_pc_tables(proto) else {
+        return .None
+    }
+    let .Some(entry_ord) = p2o.get_view(entry_pc) else {
+        return .None
+    }
+    let exit_ord: u32 = if exit_pc == jolt.opt.ir.NO_ID {
+        jolt.opt.ir.NO_ID
+    } else {
+        let .Some(eo) = p2o.get_view(exit_pc) else {
+            return .None
+        }
+        eo
+    }
+    .Some(jolt.opt.native_format.SourceIdentity {
+        ns_name: proto.ns_name.clone()
+        proto_name: proto.name.clone()
+        proto_index
+        entry_pc: entry_ord
+        exit_pc: exit_ord
+        proto_bytecode_hash: bhash
+        source_hash
+        dep_macro_hash
+        jbc_checksum
+    })
+}
+
+priv fn compute_region_cache_key(
+    compat: jolt.opt.native_format.NativeCompatSpec,
+    source: jolt.opt.native_format.SourceIdentity,
+    kind: jolt.opt.ir.OptRegionKind,
+    arity_idx: u16,
+    sig_bits: u64
+) -> str {
+    let key_source = source.clone()
+    // For NaturalLoop, `exit_pc` is only known after SSA lifting; keep cache filename
+    // independent of `exit_pc` while storing the real `exit_pc` inside SEC_META.
+    if kind is .NaturalLoop {
+        key_source.exit_pc = 0u32
+    }
+    jolt.opt.native_format.compute_cache_key_hex(jolt.opt.native_format.NativeCacheKeyInput {
+        format_version: jolt.opt.native_format.NATIVE_FORMAT_VERSION
+        target_arch: compat.target_arch
+        cpu_features_mask: compat.available_cpu_features
+        compiler_version: compat.compiler_version
+        abi_version: compat.abi_version
+        jbc_version: compat.jbc_version
+        heap_schema_version: compat.heap_schema_version
+        host_abi_version: compat.host_abi_version
+        source: key_source
+        kind
+        arity_idx
+        sig_bits
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic reference extraction & resolution
+// ---------------------------------------------------------------------------
+
+priv fn extract_proto_ref(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    proto_id: u32
+) -> Option<jolt.opt.native_format.SymbolicProtoRef> {
+    let pu = proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return .None
+    }
+    let proto = vm.protos[pu]
+    if proto.ns_name.is_empty() {
+        return .None
+    }
+    let .Some(bhash) = proto_hash_cached(mut opt, vm, proto_id) else {
+        return .None
+    }
+    .Some(jolt.opt.native_format.SymbolicProtoRef {
+        ns_name: proto.ns_name.clone()
+        proto_idx: proto_local_index(mut opt, vm, proto_id)
+        proto_bytecode_hash: bhash
+    })
+}
+
+priv fn resolve_proto_ref(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    pref: jolt.opt.native_format.SymbolicProtoRef
+) -> Option<u32> {
+    // Source ordinals identify an exact sibling. A different sibling with
+    // matching bytecode cannot stand in for it after a reload.
+    if pref.proto_idx & SOURCE_PROTO_FLAG != 0u32 {
+        sync_proto_caches(mut opt, vm)
+        extend_proto_index(mut opt.native_proto_index, vm)
+        let .Some(slot) = opt.native_proto_index.ns_slots.lookup(pref.ns_name) else { return .None }
+        let ordinal = (pref.proto_idx ^ SOURCE_PROTO_FLAG).to_u64()
+        if ordinal >= opt.native_proto_index.ns_protos[slot.to_u64()].len() { return .None }
+        let pid = opt.native_proto_index.ns_protos[slot.to_u64()][ordinal]
+        if vm.load_state.proto_provenance.contains(pid) { return .None }
+        if proto_hash_cached(mut opt, vm, pid) == .Some(pref.proto_bytecode_hash) { return .Some(pid) }
+        return .None
+    }
+    // 1. Fast path via loaded namespace summary provenance table.
+    if vm.load_state.ns_summary_by_name.get_view(pref.ns_name) is .Some(ns_slot) {
+        let su = ns_slot.to_u64()
+        if su < vm.load_state.ns_summaries.len() {
+            if vm.load_state.ns_summaries[su] is .Some(ns_rec) {
+                let li = pref.proto_idx.to_u64()
+                if li < ns_rec.local_to_live_protos.len() {
+                    let cand = ns_rec.local_to_live_protos[li]
+                    if proto_hash_cached(mut opt, vm, cand) is .Some(ch) && ch == pref.proto_bytecode_hash {
+                        return .Some(cand)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. General scan across live protos in the same namespace with matching symbolic bytecode hash.
+    let matched: Option<u32> = .None
+    let match_count: u64 = 0u64
+    let exact_idx_match: Option<u32> = .None
+    for i in 0u64..vm.protos.len() {
+        let p = vm.protos[i]
+        if p.ns_name != pref.ns_name {
+            continue
+        }
+        let pid = i.to_u32()
+        if proto_hash_cached(mut opt, vm, pid) is .Some(ch) && ch == pref.proto_bytecode_hash {
+            matched = .Some(pid)
+            match_count += 1u64
+            if proto_local_index(mut opt, vm, pid) == pref.proto_idx {
+                if exact_idx_match.is_some() { return .None }
+                exact_idx_match = .Some(pid)
+            }
+        }
+    }
+    if match_count == 1u64 {
+        return matched
+    }
+    if match_count > 1u64 {
+        return exact_idx_match
+    }
+    .None
+}
+
+priv fn extract_type_ref(vm: jolt.vm.eval.Vm, type_id: u32) -> Option<jolt.opt.native_format.SymbolicTypeRef> {
+    let tu = type_id.to_u64()
+    if tu >= vm.env.types.len() {
+        return .None
+    }
+    let td = vm.env.types[tu]
+    if td.name.is_empty() {
+        return .None
+    }
+    .Some(jolt.opt.native_format.SymbolicTypeRef {
+        ns_name: td.ns_name.clone()
+        type_name: td.name.clone()
+    })
+}
+
+priv fn resolve_type_ref(vm: jolt.vm.eval.Vm, tref: jolt.opt.native_format.SymbolicTypeRef) -> Option<u32> {
+    // Check vm.env.type_by_name first for exact full key, then linear scan to guarantee exact (ns_name, name) match.
+    for i in 0u64..vm.env.types.len() {
+        let td = vm.env.types[i]
+        if td.ns_name == tref.ns_name && td.name == tref.type_name {
+            return .Some(td.id)
+        }
+    }
+    .None
+}
+
+priv fn extract_keyword_parts(vm: jolt.vm.eval.Vm, kw_id: u32) -> Option<(str, str)> {
+    let ku = kw_id.to_u64()
+    if ku >= vm.heap.intern.keywords.entries.len() {
+        return .None
+    }
+    let kw = vm.heap.intern.keywords.entries[ku]
+    if kw.name.is_empty() {
+        return .None
+    }
+    let ns_s = match kw.ns {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    .Some((move ns_s, kw.name.clone()))
+}
+
+priv fn intern_keyword_id_from_parts(mut vm: jolt.vm.eval.Vm, kw_ns: str, kw_name: str) -> u32 {
+    let ns_opt: Option<str> = if kw_ns.is_empty() { .None } else { .Some(kw_ns.clone()) }
+    jolt.vm.intern.intern_keyword(mut vm.heap.intern.keywords, ns_opt, kw_name)
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic literal extraction, validation, and rebinding
+// ---------------------------------------------------------------------------
+
+priv fn extract_value_literal(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> Option<jolt.opt.native_format.SymbolicLiteral> {
+    if v.is_nil() {
+        return .Some(.Nil)
+    }
+    if v.is_bool() {
+        return .Some(.Bool(v.as_bool()))
+    }
+    if v.is_fixnum() {
+        return .Some(.I64(v.as_fixnum()))
+    }
+    if v.is_inline_double() {
+        return .Some(.F64Bits(v.word))
+    }
+    if v.is_float32() {
+        return .Some(.F32Bits(v.as_float32_bits()))
+    }
+    if v.is_keyword() {
+        let .Some((kns, kname)) = extract_keyword_parts(vm, v.as_keyword_id()) else {
+            return .None
+        }
+        return .Some(.Keyword { ns: kns, name: kname })
+    }
+    if v.is_sym_spelling() {
+        let su = v.as_sym_spelling_id().to_u64()
+        if su >= vm.heap.intern.sym_spellings.entries.len() {
+            return .None
+        }
+        let sp = vm.heap.intern.sym_spellings.entries[su]
+        if sp.name.is_empty() {
+            return .None
+        }
+        let sp_ns = match sp.ns {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        return .Some(.Symbol { ns: move sp_ns, name: sp.name.clone() })
+    }
+    if v.is_string() {
+        let su = v.as_string_id().to_u64()
+        if su >= vm.heap.intern.strings.entries.len() || !vm.heap.intern.strings.entries[su].alive {
+            return .None
+        }
+        return .Some(.String(vm.heap.intern.strings.entries[su].text.clone()))
+    }
+    if v.is_var() {
+        let vu = v.as_var_id().to_u64()
+        if vu >= vm.env.vars.len() {
+            return .None
+        }
+        let cell = vm.env.vars[vu]
+        if cell.ns_name.is_empty() || cell.name.is_empty() {
+            return .None
+        }
+        return .Some(.VarRef { ns: cell.ns_name.clone(), name: cell.name.clone() })
+    }
+    if v.is_host_fn() {
+        let hu = v.as_host_fn_id().to_u64()
+        if hu >= vm.host_fns.len() || vm.host_fns[hu].name.is_empty() {
+            return .None
+        }
+        return .Some(.HostFn(vm.host_fns[hu].name.clone()))
+    }
+    if v.is_class() {
+        let cid = v.as_class_id()
+        if cid >= jolt.vm.var_ns.CLASS_USER_BASE {
+            let tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
+            let .Some(tref) = extract_type_ref(vm, tid) else {
+                return .None
+            }
+            return .Some(.TypeRef { ns: tref.ns_name, name: tref.type_name })
+        }
+        let cname = jolt.vm.var_ns.class_name(cid)
+        if jolt.vm.var_ns.resolve_builtin_class_id(cname) is .Some(rcid) && rcid == cid {
+            return .Some(.TypeRef { ns: BUILTIN_CLASS_NS, name: cname })
+        }
+        return .None
+    }
+    if v.is_obj() {
+        let oid = v.as_obj_id().to_u64()
+        if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive {
+            return .None
+        }
+        match vm.heap.objs[oid].obj {
+            .Long64(n) => return .Some(.I64(n))
+            .RawDouble { bits, boxed } => {
+                if !boxed {
+                    return .Some(.F64Bits(bits))
+                }
+                return .None
+            }
+            .Symbol { spelling_id, meta } => {
+                if !meta.is_nil() {
+                    return .None
+                }
+                let su = spelling_id.to_u64()
+                if su >= vm.heap.intern.sym_spellings.entries.len() {
+                    return .None
+                }
+                let sp = vm.heap.intern.sym_spellings.entries[su]
+                if sp.name.is_empty() {
+                    return .None
+                }
+                let sp_ns = match sp.ns {
+                    .Some(s) => s.clone()
+                    .None => ""
+                }
+                return .Some(.Symbol { ns: move sp_ns, name: sp.name.clone() })
+            }
+            // Anonymous closures, atoms, mutable cells, collections, records, etc. are
+            // unrepresentable as relocatable constant literals -> skip persisting safely.
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn is_named_var_or_protocol_closure(vm: jolt.vm.eval.Vm, proto_id: u32) -> bool {
+    for i in 0u64..vm.env.vars.len() {
+        let cell = vm.env.vars[i]
+        if cell.is_bound && cell.root.is_obj() {
+            let oid = cell.root.as_obj_id().to_u64()
+            if oid < vm.heap.objs.len() && vm.heap.objs[oid].alive {
+                if vm.heap.objs[oid].obj is .Closure { proto_id: cpid, upvalues, meta } {
+                    if cpid == proto_id && upvalues.is_empty() && meta.is_nil() {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..vm.env.protocols.len() {
+        let poid = vm.env.protocols[i].to_u64()
+        if poid >= vm.heap.objs.len() || !vm.heap.objs[poid].alive {
+            continue
+        }
+        if vm.heap.objs[poid].obj is .Protocol(pb) {
+            let pd = pb.view()
+            let tkeys = pd.impls.keys_view()
+            for ti in 0u64..tkeys.len() {
+                if pd.impls.get_view(tkeys[ti]) is .Some(fns) {
+                    for fi in 0u64..fns.len() {
+                        let fv = fns[fi]
+                        if fv.is_obj() {
+                            let foid = fv.as_obj_id().to_u64()
+                            if foid < vm.heap.objs.len() && vm.heap.objs[foid].alive {
+                                if vm.heap.objs[foid].obj is .Closure { proto_id: cpid, upvalues, meta } {
+                                    if cpid == proto_id && upvalues.is_empty() && meta.is_nil() {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn find_live_closure_for_proto(vm: jolt.vm.eval.Vm, ns: str, pid: u32) -> Option<jolt.vm.value.JVal> {
+    for i in 0u64..vm.env.vars.len() {
+        let cell = vm.env.vars[i]
+        if cell.is_bound && cell.ns_name == ns && cell.root.is_obj() {
+            let oid = cell.root.as_obj_id().to_u64()
+            if oid < vm.heap.objs.len() && vm.heap.objs[oid].alive {
+                if vm.heap.objs[oid].obj is .Closure { proto_id: cpid, upvalues, meta } {
+                    if cpid == pid && upvalues.is_empty() && meta.is_nil() {
+                        return .Some(cell.root)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..vm.env.protocols.len() {
+        let poid = vm.env.protocols[i].to_u64()
+        if poid >= vm.heap.objs.len() || !vm.heap.objs[poid].alive {
+            continue
+        }
+        if vm.heap.objs[poid].obj is .Protocol(pb) {
+            let pd = pb.view()
+            let tkeys = pd.impls.keys_view()
+            for ti in 0u64..tkeys.len() {
+                if pd.impls.get_view(tkeys[ti]) is .Some(fns) {
+                    for fi in 0u64..fns.len() {
+                        let fv = fns[fi]
+                        if fv.is_obj() {
+                            let foid = fv.as_obj_id().to_u64()
+                            if foid < vm.heap.objs.len() && vm.heap.objs[foid].alive {
+                                if vm.heap.objs[foid].obj is .Closure { proto_id: cpid, upvalues, meta } {
+                                    if cpid == pid && upvalues.is_empty() && meta.is_nil() {
+                                        return .Some(fv)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_relocatable_literal(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    v: jolt.vm.value.JVal
+) -> Option<jolt.opt.native_format.SymbolicLiteral> {
+    if extract_value_literal(vm, v) is .Some(lit) {
+        return .Some(move lit)
+    }
+    if v.is_obj() {
+        let oid = v.as_obj_id().to_u64()
+        if oid < vm.heap.objs.len() && vm.heap.objs[oid].alive {
+            if vm.heap.objs[oid].obj is .Closure { proto_id, upvalues, meta } {
+                if upvalues.is_empty() && meta.is_nil() && is_named_var_or_protocol_closure(vm, proto_id) {
+                    if extract_proto_ref(mut opt, vm, proto_id) is .Some(pref) {
+                        return .Some(.ProtoRef {
+                            ns: pref.ns_name
+                            proto_idx: pref.proto_idx
+                            bytecode_hash: pref.proto_bytecode_hash
+                        })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn rebind_relocatable_literal(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    lit: jolt.opt.native_format.SymbolicLiteral
+) -> Option<jolt.vm.value.JVal> {
+    match lit {
+        .ProtoRef { ns, proto_idx, bytecode_hash } => {
+            let pref = jolt.opt.native_format.SymbolicProtoRef {
+                ns_name: ns.clone()
+                proto_idx
+                proto_bytecode_hash: bytecode_hash
+            }
+            let .Some(pid) = resolve_proto_ref(mut opt, vm, pref) else {
+                return .None
+            }
+            if find_live_closure_for_proto(vm, ns, pid) is .Some(cv) {
+                return .Some(cv)
+            }
+            .Some(jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+                proto_id: pid
+                upvalues: jolt.vm.heap.Captures.Empty
+                meta: jolt.vm.value.JVal.nil()
+            }))
+        }
+        _ => rebind_value_literal(mut vm, lit)
+    }
+}
+
+priv fn extract_const_literal_for_unit(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    deps: [jolt.opt.ir.Dep],
+    v: jolt.vm.value.JVal
+) -> Option<jolt.opt.native_format.SymbolicLiteral> {
+    if v.is_obj() || v.is_string() {
+        let matched_var_id: u32 = jolt.opt.ir.NO_ID
+        let matched_ns: str = ""
+        let matched_name: str = ""
+        for di in 0u64..deps.len() {
+            let d = deps[di]
+            if (d.kind is .VarDep) && d.expected == v.word {
+                if matched_var_id == jolt.opt.ir.NO_ID {
+                    let vu = d.id0.to_u64()
+                    if vu >= vm.env.vars.len() {
+                        return .None
+                    }
+                    let cell = vm.env.vars[vu]
+                    if cell.ns_name.is_empty() || cell.name.is_empty() {
+                        return .None
+                    }
+                    matched_var_id = d.id0
+                    matched_ns = cell.ns_name.clone()
+                    matched_name = cell.name.clone()
+                } else if d.id0 != matched_var_id {
+                    // Two distinct Vars alias this heap/string word; decline caching
+                    // rather than guessing which Var owns recovery identity.
+                    return .None
+                }
+            }
+        }
+        if matched_var_id != jolt.opt.ir.NO_ID {
+            return .Some(.VarRootVal { ns: matched_ns, name: matched_name })
+        }
+    }
+    extract_relocatable_literal(mut opt, vm, v)
+}
+
+priv fn push_symbolic_literal_bytes(mut buf: std.bytes.Bytes, lit: jolt.opt.native_format.SymbolicLiteral) {
+    match lit {
+        .I64(n) => { buf.push_byte(1u8); buf.push_u64_le(n.to_u64()) }
+        .F64Bits(b) => { buf.push_byte(2u8); buf.push_u64_le(b) }
+        .F32Bits(b) => { buf.push_byte(3u8); buf.push_u32_le(b) }
+        .Bool(b) => { buf.push_byte(if b { 4u8 } else { 5u8 }) }
+        .Nil => { buf.push_byte(6u8) }
+        .Keyword { ns, name } => { buf.push_byte(7u8); push_len_str(mut buf, ns); push_len_str(mut buf, name) }
+        .Symbol { ns, name } => { buf.push_byte(8u8); push_len_str(mut buf, ns); push_len_str(mut buf, name) }
+        .String(s) => { buf.push_byte(9u8); push_len_str(mut buf, s) }
+        .VarRef { ns, name } => { buf.push_byte(10u8); push_len_str(mut buf, ns); push_len_str(mut buf, name) }
+        .HostFn(name) => { buf.push_byte(11u8); push_len_str(mut buf, name) }
+        .TypeRef { ns, name } => { buf.push_byte(12u8); push_len_str(mut buf, ns); push_len_str(mut buf, name) }
+        .ProtoRef { ns, proto_idx, bytecode_hash } => {
+            buf.push_byte(13u8)
+            push_len_str(mut buf, ns)
+            buf.push_u32_le(proto_idx)
+            buf.push_u64_le(bytecode_hash)
+        }
+        .VarRootVal { ns, name } => {
+            buf.push_byte(14u8)
+            push_len_str(mut buf, ns)
+            push_len_str(mut buf, name)
+        }
+    }
+}
+
+priv fn push_var_dep_fp_bytes(
+    mut buf: std.bytes.Bytes,
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    v: jolt.vm.value.JVal,
+    depth: u32
+) -> bool {
+    if depth > 4u32 {
+        return false
+    }
+    if extract_var_expected_literal(mut opt, vm, v) is .Some(lit) {
+        buf.push_byte(0x10u8)
+        push_symbolic_literal_bytes(mut buf, lit)
+        return true
+    }
+    let akind = jolt.opt.module.var_root_array_kind(vm, v)
+    if akind != 0u8 {
+        buf.push_byte(0x20u8)
+        buf.push_byte(akind)
+        return true
+    }
+    if v.is_obj() {
+        let oid = v.as_obj_id().to_u64()
+        if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive {
+            return false
+        }
+        if vm.heap.objs[oid].obj is .RecordInstance { type_id, fields, ext_map, meta } {
+            if !ext_map.is_nil() || !meta.is_nil() {
+                return false
+            }
+            let .Some(tref) = extract_type_ref(vm, type_id) else {
+                return false
+            }
+            let td = vm.env.types[type_id.to_u64()]
+            if !td.is_record {
+                return false
+            }
+            for mi in 0u64..td.mutable_fields.len() {
+                if td.mutable_fields[mi] {
+                    return false
+                }
+            }
+            buf.push_byte(0x30u8)
+            push_len_str(mut buf, tref.ns_name)
+            push_len_str(mut buf, tref.type_name)
+            buf.push_u32_le(fields.len().to_u32())
+            for fi in 0u64..fields.len() {
+                if !push_var_dep_fp_bytes(mut buf, mut opt, vm, fields[fi], depth + 1u32) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn symbolic_var_dep_fingerprint(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    v: jolt.vm.value.JVal,
+    depth: u32
+) -> Option<u64> {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    if !push_var_dep_fp_bytes(mut buf, mut opt, vm, v, depth) {
+        return .None
+    }
+    let h = jolt.vm.image.fnv1a_64(buf.view_of())
+    .Some(if h == 0u64 { 1u64 } else { h })
+}
+
+priv fn extract_var_expected_literal(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    v: jolt.vm.value.JVal
+) -> Option<jolt.opt.native_format.SymbolicLiteral> {
+    if extract_value_literal(vm, v) is .Some(lit) {
+        return .Some(move lit)
+    }
+    if v.is_obj() {
+        let oid = v.as_obj_id().to_u64()
+        if oid < vm.heap.objs.len() && vm.heap.objs[oid].alive {
+            if vm.heap.objs[oid].obj is .Closure { proto_id, upvalues, .. } {
+                if upvalues.is_empty() {
+                    if extract_proto_ref(mut opt, vm, proto_id) is .Some(pref) {
+                        return .Some(.ProtoRef {
+                            ns: pref.ns_name
+                            proto_idx: pref.proto_idx
+                            bytecode_hash: pref.proto_bytecode_hash
+                        })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn rebind_value_literal(
+    mut vm: jolt.vm.eval.Vm,
+    lit: jolt.opt.native_format.SymbolicLiteral
+) -> Option<jolt.vm.value.JVal> {
+    match lit {
+        .I64(n) => {
+            if jolt.vm.value.fits_fixnum(n) {
+                .Some(jolt.vm.value.JVal.fixnum(n))
+            } else {
+                .Some(jolt.vm.heap.alloc_obj(mut vm.heap, .Long64(n)))
+            }
+        }
+        .F64Bits(bits) => {
+            if jolt.vm.value.is_inline_f64_bits(bits) {
+                .Some(jolt.vm.value.JVal { word: bits })
+            } else {
+                .Some(jolt.vm.heap.alloc_obj(mut vm.heap, .RawDouble { bits, boxed: false }))
+            }
+        }
+        .F32Bits(bits) => .Some(jolt.vm.value.JVal.float32_bits(bits))
+        .Bool(b) => .Some(jolt.vm.value.JVal.bool_val(b))
+        .Nil => .Some(jolt.vm.value.JVal.nil())
+        .Keyword { ns, name } => {
+            let ns_opt: Option<str> = if ns.is_empty() { .None } else { .Some(ns.clone()) }
+            .Some(jolt.vm.heap.intern_keyword(mut vm.heap, ns_opt, name))
+        }
+        .Symbol { ns, name } => {
+            let ns_opt: Option<str> = if ns.is_empty() { .None } else { .Some(ns.clone()) }
+            let sid = jolt.vm.intern.intern_sym_spelling(mut vm.heap.intern.sym_spellings, ns_opt, name)
+            .Some(jolt.vm.value.JVal.sym_spelling_id(sid))
+        }
+        .String(s) => .Some(jolt.vm.heap.alloc_string(mut vm.heap, s))
+        .VarRef { ns, name } => {
+            let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns, name) else {
+                return .None
+            }
+            .Some(jolt.vm.value.JVal.var_id(vid))
+        }
+        .HostFn(name) => {
+            let .Some(hid) = vm.host_fn_by_name.get_view(name) else {
+                return .None
+            }
+            .Some(jolt.vm.value.JVal.host_fn_id(hid))
+        }
+        .TypeRef { ns, name } => {
+            if ns == BUILTIN_CLASS_NS {
+                let .Some(cid) = jolt.vm.var_ns.resolve_builtin_class_id(name) else {
+                    return .None
+                }
+                return .Some(jolt.vm.value.JVal.class_id(cid))
+            }
+            let .Some(tid) = resolve_type_ref(vm, jolt.opt.native_format.SymbolicTypeRef { ns_name: ns.clone(), type_name: name.clone() }) else {
+                return .None
+            }
+            .Some(jolt.vm.value.JVal.class_id(vm.env.types[tid.to_u64()].class_id))
+        }
+        // ProtoRef cannot mint a Closure constant directly; only valid inside VarDep.expected_val.
+        .ProtoRef { .. } => .None
+        .VarRootVal { ns, name } => {
+            let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns, name) else {
+                return .None
+            }
+            let cell = vm.env.vars[vid.to_u64()]
+            if !cell.is_bound || cell.ever_bound {
+                return .None
+            }
+            .Some(cell.root)
+        }
+    }
+}
+
+priv fn live_val_matches_expected_literal(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    live_val: jolt.vm.value.JVal,
+    expected: jolt.opt.native_format.SymbolicLiteral
+) -> bool {
+    match expected {
+        .ProtoRef { ns, proto_idx, bytecode_hash } => {
+            if !live_val.is_obj() {
+                return false
+            }
+            let oid = live_val.as_obj_id().to_u64()
+            if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive {
+                return false
+            }
+            match vm.heap.objs[oid].obj {
+                .Closure { proto_id, upvalues, .. } => {
+                    if !upvalues.is_empty() || proto_id.to_u64() >= vm.protos.len() {
+                        return false
+                    }
+                    let p = vm.protos[proto_id.to_u64()]
+                    if p.ns_name != ns {
+                        return false
+                    }
+                    if proto_local_index(mut opt, vm, proto_id) != proto_idx { return false }
+                    if proto_hash_cached(mut opt, vm, proto_id) is .Some(ch) {
+                        ch == bytecode_hash
+                    } else {
+                        false
+                    }
+                }
+                _ => false
+            }
+        }
+        .VarRootVal { .. } => false
+        _ => {
+            let .Some(actual_lit) = extract_value_literal(vm, live_val) else {
+                return false
+            }
+            actual_lit == expected
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol, Builtin, and KeywordIC symbolic lookup helpers
+// ---------------------------------------------------------------------------
+
+priv fn extract_protocol_identity(vm: jolt.vm.eval.Vm, sub_pid: u32) -> Option<(str, str, str, u64)> {
+    let spu = sub_pid.to_u64()
+    if spu >= vm.env.protocols.len() {
+        return .None
+    }
+    let poid = vm.env.protocols[spu].to_u64()
+    if poid >= vm.heap.objs.len() || !vm.heap.objs[poid].alive {
+        return .None
+    }
+    match vm.heap.objs[poid].obj {
+        .Protocol(pb) => {
+            let pd = pb.view()
+            if pd.ns_name.is_empty() || pd.name.is_empty() {
+                return .None
+            }
+            let mname = if !pd.method_names.is_empty() && !pd.method_names[0].is_empty() {
+                pd.method_names[0].clone()
+            } else {
+                pd.name.clone()
+            }
+            .Some((pd.ns_name.clone(), pd.name.clone(), mname, pd.version))
+        }
+        _ => .None
+    }
+}
+
+priv fn resolve_protocol_sub_pid(vm: jolt.vm.eval.Vm, protocol_ns: str, protocol_name: str, method_name: str) -> Option<u32> {
+    let fallback: Option<u32> = .None
+    for i in 0u64..vm.env.protocols.len() {
+        let poid = vm.env.protocols[i].to_u64()
+        if poid >= vm.heap.objs.len() || !vm.heap.objs[poid].alive {
+            continue
+        }
+        if vm.heap.objs[poid].obj is .Protocol(pb) {
+            let pd = pb.view()
+            if pd.ns_name == protocol_ns && pd.name == protocol_name {
+                let m0 = if !pd.method_names.is_empty() { pd.method_names[0] } else { pd.name }
+                if m0 == method_name {
+                    return .Some(i.to_u32())
+                }
+                fallback = .Some(i.to_u32())
+            }
+        }
+    }
+    fallback
+}
+
+priv fn find_builtin_atom_protocol(vm: jolt.vm.eval.Vm, builtin_atom_oid: u32) -> Option<(str, str)> {
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let keys = m.proto_wrappers.keys_view()
+    for i in 0u64..keys.len() {
+        if m.proto_wrappers.get_view(keys[i]) is .Some(info) {
+            if info.builtin_atom_oid == builtin_atom_oid {
+                if extract_protocol_identity(vm, info.proto_id_obj) is .Some((pns, pname, _, _)) {
+                    return .Some((pns, pname))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_builtin_atom_oid(vm: jolt.vm.eval.Vm, protocol_ns: str, protocol_name: str) -> Option<u32> {
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let keys = m.proto_wrappers.keys_view()
+    for i in 0u64..keys.len() {
+        if m.proto_wrappers.get_view(keys[i]) is .Some(info) {
+            if extract_protocol_identity(vm, info.proto_id_obj) is .Some((pns, pname, _, _)) {
+                if pns == protocol_ns && pname == protocol_name {
+                    return .Some(info.builtin_atom_oid)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_kw_ic_site_in_proto(proto: jolt.vm.bytecode.FnProto, target_ic_idx: u32) -> Option<u32> {
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        return .None
+    }
+    for i in 0u64..insns.len() {
+        let insn = insns[i]
+        if insn.op == jolt.vm.bytecode.OP_GET_KEYWORD_IC {
+            let ic_id = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
+            if ic_id == target_ic_idx {
+                return .Some(i.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_kw_ic_owner(vm: jolt.vm.eval.Vm, preferred_proto_id: u32, target_ic_idx: u32) -> Option<(u32, u32)> {
+    if preferred_proto_id.to_u64() < vm.protos.len() {
+        if find_kw_ic_site_in_proto(vm.protos[preferred_proto_id.to_u64()], target_ic_idx) is .Some(pc) {
+            return .Some((preferred_proto_id, pc))
+        }
+    }
+    for i in 0u64..vm.protos.len() {
+        let pid = i.to_u32()
+        if pid == preferred_proto_id {
+            continue
+        }
+        if find_kw_ic_site_in_proto(vm.protos[i], target_ic_idx) is .Some(pc) {
+            return .Some((pid, pc))
+        }
+    }
+    .None
+}
+
+priv fn lookup_kw_ic_at_site(proto: jolt.vm.bytecode.FnProto, site_ord: u32) -> Option<u32> {
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        return .None
+    }
+    let idx = site_ord.to_u64()
+    if idx >= insns.len() {
+        return .None
+    }
+    let insn = insns[idx]
+    if insn.op == jolt.vm.bytecode.OP_GET_KEYWORD_IC {
+        let ic_id = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
+        return .Some(ic_id)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic artifact extraction (`build_native_artifact`)
+// ---------------------------------------------------------------------------
+
+pub fn build_native_artifact(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    unit: jolt.opt.runtime.CompiledUnit,
+    code: [u8],
+    outer_entry_off: u32,
+    internal_entry_off: u32,
+    const_pool_words: [u64],
+    relocs: [jolt.opt.native_format.RelocEntry]
+) -> Option<jolt.opt.native_format.NativeUnitArtifact> {
+    let target = jolt.jit.host.detect_target()
+    let .Some(compat) = host_compat_spec(target.arch, .None) else {
+        return .None
+    }
+    let .Some(source) = build_source_identity(mut opt, vm, unit.proto_id, unit.entry_pc, unit.exit_pc) else {
+        return .None
+    }
+
+    // 1. Symbolic constant pool (prefer validated Var roots for heap/string identity).
+    let const_pool: Vec<jolt.opt.native_format.SymbolicLiteral> = Vec.with_capacity(const_pool_words.len())
+    for i in 0u64..const_pool_words.len() {
+        let .Some(lit) = extract_const_literal_for_unit(mut opt, vm, unit.deps.view_of(), jolt.vm.value.JVal { word: const_pool_words[i] }) else {
+            return .None
+        }
+        const_pool.push(move lit)
+    }
+
+    // 2. Symbolic dependencies.
+    let deps: Vec<jolt.opt.native_format.SymbolicDep> = Vec.with_capacity(unit.deps.len())
+    for i in 0u64..unit.deps.len() {
+        let d = unit.deps[i]
+        match d.kind {
+            .VarDep => {
+                let vu = d.id0.to_u64()
+                if vu >= vm.env.vars.len() {
+                    return .None
+                }
+                let cell = vm.env.vars[vu]
+                if cell.ns_name.is_empty() || cell.name.is_empty() {
+                    return .None
+                }
+                let exp_val = jolt.vm.value.JVal { word: d.expected }
+                if extract_var_expected_literal(mut opt, vm, exp_val) is .Some(sym_exp) {
+                    deps.push(.VarDep {
+                        ns_name: cell.ns_name.clone()
+                        var_name: cell.name.clone()
+                        root_version: d.version
+                        expected_fingerprint: 0u64
+                        expected_val: .Some(move sym_exp)
+                    })
+                } else if symbolic_var_dep_fingerprint(mut opt, vm, exp_val, 0u32) is .Some(fp) {
+                    deps.push(.VarDep {
+                        ns_name: cell.ns_name.clone()
+                        var_name: cell.name.clone()
+                        root_version: d.version
+                        expected_fingerprint: fp
+                        expected_val: .None
+                    })
+                } else {
+                    return .None
+                }
+            }
+            .ProtocolDep => {
+                let .Some((pns, pname, mname, _)) = extract_protocol_identity(vm, d.id0) else {
+                    return .None
+                }
+                let .Some(recv_type) = extract_type_ref(vm, d.id1) else {
+                    return .None
+                }
+                let .Some(impl_proto) = extract_proto_ref(mut opt, vm, d.expected.to_u32()) else {
+                    return .None
+                }
+                deps.push(.ProtocolDep {
+                    protocol_ns: pns
+                    protocol_name: pname
+                    method_name: mname
+                    recv_type
+                    protocol_version: d.version
+                    impl_proto
+                })
+            }
+            .BuiltinDep => {
+                let .Some((pns, pname)) = find_builtin_atom_protocol(vm, d.id0) else {
+                    return .None
+                }
+                deps.push(.BuiltinDep {
+                    protocol_ns: pns
+                    protocol_name: pname
+                    expect_empty: true
+                })
+            }
+            .ShapeDep => {
+                let tu = d.id0.to_u64()
+                if tu >= vm.env.types.len() {
+                    return .None
+                }
+                let td = vm.env.types[tu]
+                let .Some(type_ref) = extract_type_ref(vm, d.id0) else {
+                    return .None
+                }
+                let fidx = d.id1.to_u64()
+                let field_kw_ns = ""
+                let field_kw_name = ""
+                if d.expected != 0u64 && d.version != jolt.opt.ir.NO_ID.to_u64() {
+                    let .Some((kns, kname)) = extract_keyword_parts(vm, d.version.to_u32()) else {
+                        return .None
+                    }
+                    field_kw_ns = kns
+                    field_kw_name = kname
+                } else if fidx < td.field_kw_ids.len() {
+                    let .Some((kns, kname)) = extract_keyword_parts(vm, td.field_kw_ids[fidx]) else {
+                        return .None
+                    }
+                    field_kw_ns = kns
+                    field_kw_name = kname
+                } else if fidx < td.fields.len() {
+                    field_kw_name = td.fields[fidx].clone()
+                } else if d.expected != 0u64 || d.id1 > 0u32 {
+                    return .None
+                }
+                deps.push(.ShapeDep {
+                    type_ref
+                    field_idx: d.id1
+                    field_kw_ns
+                    field_kw_name
+                    require_immutable_record: d.expected != 0u64
+                })
+            }
+            .ProtoDep => {
+                let .Some(pref) = extract_proto_ref(mut opt, vm, d.id0) else {
+                    return .None
+                }
+                deps.push(.ProtoDep {
+                    proto: pref
+                    require_jit_enabled: true
+                })
+            }
+            .KeywordIcDep => {
+                let .Some((owner_pid, site_pc)) = find_kw_ic_owner(vm, unit.proto_id, d.id0) else {
+                    return .None
+                }
+                let .Some(owner_proto) = extract_proto_ref(mut opt, vm, owner_pid) else {
+                    return .None
+                }
+                let .Some((kw_ns, kw_name)) = extract_keyword_parts(vm, d.id1) else {
+                    return .None
+                }
+                let expected_type: Option<jolt.opt.native_format.SymbolicTypeRef> = if d.version != jolt.opt.ir.NO_ID.to_u64() {
+                    let .Some(tr) = extract_type_ref(vm, d.version.to_u32()) else {
+                        return .None
+                    }
+                    .Some(tr)
+                } else {
+                    .None
+                }
+                deps.push(.KeywordIcDep {
+                    owner_proto
+                    site_pc
+                    kw_ns
+                    kw_name
+                    expected_type
+                    expected_field_idx: d.expected.to_u32()
+                })
+            }
+        }
+    }
+
+    // 3. Symbolic entry bindings.
+    let entry_binds: Vec<jolt.opt.native_format.SymbolicEntryBind> = Vec.with_capacity(unit.entry_binds.len())
+    for i in 0u64..unit.entry_binds.len() {
+        let b = unit.entry_binds[i]
+        let skind: jolt.opt.native_format.SymbolicEntryBindKind = match b.kind {
+            .VarRoot => {
+                let vu = b.id0.to_u64()
+                if vu >= vm.env.vars.len() {
+                    return .None
+                }
+                let cell = vm.env.vars[vu]
+                if cell.ns_name.is_empty() || cell.name.is_empty() {
+                    return .None
+                }
+                .VarRoot { ns_name: cell.ns_name.clone(), var_name: cell.name.clone() }
+            }
+            .VmReg => {
+                let expected_type: Option<jolt.opt.native_format.SymbolicTypeRef> = if b.expected_type_id != jolt.opt.ir.NO_ID {
+                    let .Some(tr) = extract_type_ref(vm, b.expected_type_id) else {
+                        return .None
+                    }
+                    .Some(tr)
+                } else {
+                    .None
+                }
+                .VmReg { vm_reg: b.id0, expected_type }
+            }
+            .RecordField => {
+                let expected_type: Option<jolt.opt.native_format.SymbolicTypeRef> = if b.expected_type_id != jolt.opt.ir.NO_ID {
+                    let .Some(tr) = extract_type_ref(vm, b.expected_type_id) else {
+                        return .None
+                    }
+                    .Some(tr)
+                } else {
+                    .None
+                }
+                .RecordField { field_idx: b.id0, expected_type }
+            }
+            .ArrayView => .ArrayView { vm_reg: b.id0, from_vm_reg: b.owner_bind == jolt.opt.ir.NO_ID && b.id1 == 1u32 }
+            .ConstVal => {
+                let word = (b.id1.to_u64() << 32u64) | b.id0.to_u64()
+                let .Some(lit) = extract_const_literal_for_unit(mut opt, vm, unit.deps.view_of(), jolt.vm.value.JVal { word }) else {
+                    return .None
+                }
+                .ConstVal { literal: move lit }
+            }
+            .KeywordGet => {
+                let .Some((kw_ns, kw_name)) = extract_keyword_parts(vm, b.id0) else {
+                    return .None
+                }
+                .KeywordGet { kw_ns, kw_name, default_val: .None }
+            }
+            .VecElem => .VecElem { elem_idx: b.id0.to_i32(), has_default: b.id1 != 0u32 }
+            .VecView => .VecView
+        }
+        entry_binds.push(jolt.opt.native_format.SymbolicEntryBind {
+            kind: move skind
+            access: b.access
+            array_kind: b.array_kind
+            owner_bind: b.owner_bind
+        })
+    }
+
+    // 4. Symbolic call targets, edges, and arg origins.
+    let call_targets: Vec<jolt.opt.native_format.SymbolicCallTarget> = Vec.with_capacity(unit.call_target_protos.len())
+    for i in 0u64..unit.call_target_protos.len() {
+        let tp = unit.call_target_protos[i]
+        let targc = unit.call_target_argcs[i]
+        let tsig = if i < unit.call_target_sigs.len() {
+            unit.call_target_sigs[i]
+        } else {
+            jolt.opt.ir.generic_sig_bits(targc)
+        }
+        let .Some(pref) = extract_proto_ref(mut opt, vm, tp) else {
+            return .None
+        }
+        call_targets.push(jolt.opt.native_format.SymbolicCallTarget {
+            ns_name: pref.ns_name
+            proto_idx: pref.proto_idx
+            proto_bytecode_hash: pref.proto_bytecode_hash
+            param_count: targc
+            sig_bits: tsig
+        })
+    }
+
+    let call_arg_origins: Vec<jolt.opt.native_format.SymbolicCallArgOrigin> = Vec.with_capacity(unit.call_arg_origins.len())
+    for i in 0u64..unit.call_arg_origins.len() {
+        let ao = unit.call_arg_origins[i]
+        match ao.kind {
+            jolt.opt.ir.CALL_ARG_DYNAMIC => call_arg_origins.push(.Dynamic)
+            jolt.opt.ir.CALL_ARG_CALLER_REG => call_arg_origins.push(.CallerReg(ao.val))
+            jolt.opt.ir.CALL_ARG_CALLER_BIND => call_arg_origins.push(.CallerBind(ao.val))
+            jolt.opt.ir.CALL_ARG_CONST_WORD => {
+                let .Some(lit) = extract_const_literal_for_unit(mut opt, vm, unit.deps.view_of(), jolt.vm.value.JVal { word: ao.const_word }) else {
+                    return .None
+                }
+                call_arg_origins.push(.ConstLiteral(move lit))
+            }
+            _ => return .None
+        }
+    }
+
+    let call_edges: Vec<jolt.opt.native_format.SymbolicCallEdge> = Vec.with_capacity(unit.call_edges.len())
+    for i in 0u64..unit.call_edges.len() {
+        let ce = unit.call_edges[i]
+        let esig = if ce.target_sig != 0u64 { ce.target_sig } else { jolt.opt.ir.generic_sig_bits(ce.target_argc) }
+        let found_tidx: Option<u32> = .None
+        for k in 0u64..unit.call_target_protos.len() {
+            let ksig = if k < unit.call_target_sigs.len() { unit.call_target_sigs[k] } else { jolt.opt.ir.generic_sig_bits(unit.call_target_argcs[k]) }
+            if unit.call_target_protos[k] == ce.target_proto
+                && unit.call_target_argcs[k] == ce.target_argc
+                && ksig == esig
+            {
+                found_tidx = .Some(k.to_u32())
+                break
+            }
+        }
+        let tidx = match found_tidx {
+            .Some(idx) => idx
+            .None => {
+                // Self-recursive call edge may not have been added to call_target_protos;
+                // append a symbolic call target entry so call_edge target_idx stays in-bounds.
+                let .Some(spref) = extract_proto_ref(mut opt, vm, ce.target_proto) else {
+                    return .None
+                }
+                let new_idx = call_targets.len().to_u32()
+                call_targets.push(jolt.opt.native_format.SymbolicCallTarget {
+                    ns_name: spref.ns_name
+                    proto_idx: spref.proto_idx
+                    proto_bytecode_hash: spref.proto_bytecode_hash
+                    param_count: ce.target_argc
+                    sig_bits: esig
+                })
+                new_idx
+            }
+        }
+        call_edges.push(jolt.opt.native_format.SymbolicCallEdge {
+            target_idx: tidx
+            arg_start: ce.arg_start
+            arg_count: ce.arg_count
+        })
+    }
+
+    // 5. Symbolic exits & resolved recovery records (PCs translated to instruction ordinals).
+    let exits: Vec<jolt.opt.native_format.SymbolicExit> = Vec.with_capacity(unit.exits.len())
+    let cached_orig_pid = jolt.opt.ir.NO_ID
+    let cached_p2o: Map<u32, u32> = Map.new()
+    for i in 0u64..unit.exits.len() {
+        let ex = unit.exits[i]
+        if ex.origin.proto_id != cached_orig_pid {
+            let opu = ex.origin.proto_id.to_u64()
+            if opu >= vm.protos.len() {
+                return .None
+            }
+            let .Some((np2o, _no2p)) = build_proto_pc_tables(vm.protos[opu]) else {
+                return .None
+            }
+            cached_orig_pid = ex.origin.proto_id
+            cached_p2o = move np2o
+        }
+        let .Some(orig_pc_ord) = cached_p2o.get_view(ex.origin.pc) else {
+            return .None
+        }
+        let exit_pc_ord: u32 = if ex.exit_pc == jolt.opt.ir.NO_ID {
+            jolt.opt.ir.NO_ID
+        } else {
+            let .Some(eo) = cached_p2o.get_view(ex.exit_pc) else {
+                return .None
+            }
+            eo
+        }
+        let resume_pc_ord: u32 = if ex.resume_pc == jolt.opt.ir.NO_ID {
+            jolt.opt.ir.NO_ID
+        } else if cached_p2o.get_view(ex.resume_pc) is .Some(ro) {
+            ro
+        } else if ex.callee_proto_id == jolt.opt.ir.NO_ID && ex.resume_pc == ex.origin.pc + 1u32 {
+            orig_pc_ord + 1u32
+        } else {
+            return .None
+        }
+        let .Some(opref) = extract_proto_ref(mut opt, vm, ex.origin.proto_id) else {
+            return .None
+        }
+        let callee_proto: Option<jolt.opt.native_format.SymbolicProtoRef> = if ex.callee_proto_id != jolt.opt.ir.NO_ID {
+            let .Some(cp) = extract_proto_ref(mut opt, vm, ex.callee_proto_id) else {
+                return .None
+            }
+            .Some(cp)
+        } else {
+            .None
+        }
+        let callee_closure: jolt.opt.native_format.SymbolicCalleeClosure = match ex.callee_closure_kind {
+            jolt.opt.ir.CALLEE_CLOSURE_SYNTH => .Synth
+            jolt.opt.ir.CALLEE_CLOSURE_SELF => .SelfClosure
+            jolt.opt.ir.CALLEE_CLOSURE_VAR => {
+                let vu = ex.callee_closure_id0.to_u64()
+                if vu >= vm.env.vars.len() {
+                    return .None
+                }
+                let cell = vm.env.vars[vu]
+                if cell.ns_name.is_empty() || cell.name.is_empty() {
+                    return .None
+                }
+                .Var { ns_name: cell.ns_name.clone(), var_name: cell.name.clone() }
+            }
+            jolt.opt.ir.CALLEE_CLOSURE_PROTO => {
+                let .Some((pns, pname, _, _)) = extract_protocol_identity(vm, ex.callee_closure_id0) else {
+                    return .None
+                }
+                let .Some(recv_type) = extract_type_ref(vm, ex.callee_closure_id1) else {
+                    return .None
+                }
+                // Encode the protocol's sub_pid identity in `SymbolicProtoRef` (ns=protocol_ns,
+                // proto_idx=0, hash=fnv1a(protocol_name)) alongside `recv_type` for unambiguous restore.
+                let pname_hash = jolt.vm.image.fnv1a_64(std.bytes.of_str(pname).view_of())
+                .Proto {
+                    proto: jolt.opt.native_format.SymbolicProtoRef {
+                        ns_name: pns
+                        proto_idx: 0u32
+                        proto_bytecode_hash: pname_hash
+                    }
+                    recv_type
+                }
+            }
+            _ => return .None
+        }
+        exits.push(jolt.opt.native_format.SymbolicExit {
+            origin: jolt.opt.native_format.SymbolicOrigin {
+                proto: opref
+                pc: orig_pc_ord
+                completed_steps: ex.origin.completed_steps
+                phase: ex.origin.phase
+                inline_parent: ex.origin.inline_parent
+            }
+            exit_status: ex.exit_status
+            rec_start: ex.rec_start
+            rec_count: ex.rec_count
+            dst_reg: ex.dst_reg
+            exit_pc: exit_pc_ord
+            is_normal_loop_exit: ex.is_normal_loop_exit
+            resume_pc: resume_pc_ord
+            is_tail_call: ex.is_tail_call
+            callee_proto
+            callee_argc: ex.callee_argc
+            callee_closure
+        })
+    }
+
+    let exit_recs: Vec<jolt.opt.native_format.SymbolicResolvedRec> = Vec.with_capacity(unit.exit_recs.len())
+    for i in 0u64..unit.exit_recs.len() {
+        let r = unit.exit_recs[i]
+        let rec_aux = r.aux
+        let payload: jolt.opt.native_format.SymbolicRecPayload = match r.kind {
+            .NodeVal => .NodeVal { box_key: r.const_bits }
+            .ConstWord => {
+                let lit: jolt.opt.native_format.SymbolicLiteral = match r.rep {
+                    .I64 => .I64(r.const_bits.to_i64())
+                    .F64 => .F64Bits(r.const_bits)
+                    .F32 => .F32Bits((r.const_bits & 0xFFFF_FFFFu64).to_u32())
+                    .Bool => .Bool(r.const_bits != 0u64)
+                    .JVal => {
+                        let .Some(lv) = extract_const_literal_for_unit(mut opt, vm, unit.deps.view_of(), jolt.vm.value.JVal { word: r.const_bits }) else {
+                            return .None
+                        }
+                        move lv
+                    }
+                    _ => return .None
+                }
+                .Literal(move lit)
+            }
+            .EntryReg => {
+                let slot = if r.aux != 0u32 { r.aux } else { (r.const_bits & 0xFFFF_FFFFu64).to_u32() }
+                .EntrySlot(slot)
+            }
+            .VirtualVec3 => .VirtualVec { identity_key: r.const_bits }
+            .VirtualMap => .VirtualMap { identity_key: r.const_bits.to_u32() }
+            .VirtualRecord => {
+                let tid = (r.const_bits & 0xFFFF_FFFFu64).to_u32()
+                let id_key = (r.const_bits >> 32u64).to_u32()
+                let .Some(tref) = extract_type_ref(vm, tid) else {
+                    return .None
+                }
+                .VirtualRecord { type_ref: tref, identity_key: id_key }
+            }
+            .VirtualClosure => {
+                let pid = (r.const_bits & 0xFFFF_FFFFu64).to_u32()
+                let id_key = (r.const_bits >> 32u64).to_u32()
+                if id_key == 0u32 {
+                    return .None
+                }
+                let .Some(pref) = extract_proto_ref(mut opt, vm, pid) else {
+                    return .None
+                }
+                .VirtualClosure { proto_ref: pref, identity_key: id_key }
+            }
+        }
+        exit_recs.push(jolt.opt.native_format.SymbolicResolvedRec {
+            vm_reg: r.vm_reg
+            kind: r.kind
+            loc: r.loc
+            rep: r.rep
+            payload
+            aux: rec_aux
+        })
+    }
+
+    let code_copy: Vec<u8> = Vec.with_capacity(code.len())
+    for i in 0u64..code.len() {
+        code_copy.push(code[i])
+    }
+    let relocs_copy: Vec<jolt.opt.native_format.RelocEntry> = Vec.with_capacity(relocs.len())
+    for i in 0u64..relocs.len() {
+        relocs_copy.push(relocs[i])
+    }
+
+    let flags = jolt.opt.native_format.FLAG_PIC
+        | (if !relocs_copy.is_empty() { jolt.opt.native_format.FLAG_HAS_RELOCS } else { 0u32 })
+        | (if unit.group_id != jolt.opt.abi.GROUP_ID_NONE { jolt.opt.native_format.FLAG_GROUP_MEMBER } else { 0u32 })
+
+    .Some(jolt.opt.native_format.NativeUnitArtifact {
+        target_arch: compat.target_arch
+        flags
+        cpu_features_mask: compat.available_cpu_features
+        compiler_version: compat.compiler_version
+        abi_version: compat.abi_version
+        jbc_version: compat.jbc_version
+        heap_schema_version: compat.heap_schema_version
+        host_abi_version: compat.host_abi_version
+        meta: jolt.opt.native_format.NativeUnitMeta {
+            kind: unit.kind
+            arity_idx: unit.arity_idx
+            param_count: unit.param_count
+            max_regs: unit.max_regs
+            param_reps: unit.param_reps.clone()
+            return_rep: unit.return_rep
+            sig_bits: unit.sig_bits
+            group_id: unit.group_id
+            outer_entry_off
+            internal_entry_off
+            loop_header_regs: unit.loop_header_regs.clone()
+            is_external_entry: unit.is_external_entry
+            has_side_effects: unit.has_side_effects
+            has_bail_unsupported: unit.has_bail_unsupported
+            has_non_self_calls: unit.has_non_self_calls
+        }
+        source
+        code: move code_copy
+        const_pool
+        relocs: move relocs_copy
+        deps
+        entry_binds
+        call_targets
+        call_edges
+        call_arg_origins
+        exits
+        exit_recs
+    })
+}
+
+pub fn write_native_artifact_to_cache(
+    mut opt: jolt.opt.runtime.OptEngine,
+    cache_dir: str,
+    artifact: jolt.opt.native_format.NativeUnitArtifact
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if cache_dir.is_empty() {
+        return false
+    }
+    let compat = jolt.opt.native_format.NativeCompatSpec {
+        target_arch: artifact.target_arch
+        available_cpu_features: artifact.cpu_features_mask
+        compiler_version: artifact.compiler_version
+        abi_version: artifact.abi_version
+        jbc_version: artifact.jbc_version
+        heap_schema_version: artifact.heap_schema_version
+        host_abi_version: artifact.host_abi_version
+        expected_source: .None
+    }
+    let key_hex = compute_region_cache_key(
+        compat,
+        artifact.source,
+        artifact.meta.kind,
+        artifact.meta.arity_idx,
+        artifact.meta.sig_bits
+    )
+    let bytes = match jolt.opt.native_format.encode_native_unit(artifact) {
+        .Ok(bs) => move bs
+        .Err(err) => {
+            if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
+                std.sys.Stdio.eprintln("opt ncache encode skip: ${jolt.opt.native_format.format_native_format_error(err)}")
+            }
+            return false
+        }
+    }
+    let mk_ok: bool = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok {
+        return false
+    }
+    let path = cache_file_path(cache_dir, key_hex)
+    if !artifact.meta.is_external_entry {
+        let existing: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if existing is .Some(ebytes) {
+            if jolt.opt.native_format.inspect_native_unit(ebytes.view_of()) is .Ok(insp) {
+                if insp.meta.is_external_entry {
+                    return false
+                }
+            }
+        }
+    }
+    let wr_ok: bool = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wr_ok {
+        opt.stats.ncache_writes += 1u64
+        opt.stats.ncache_bytes += bytes.len()
+    }
+    wr_ok
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic dependency validation & live Dep reconstruction
+// ---------------------------------------------------------------------------
+
+priv fn resolve_and_validate_deps(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    sym_deps: [jolt.opt.native_format.SymbolicDep]
+) -> Option<Vec<jolt.opt.ir.Dep>> {
+    let out: Vec<jolt.opt.ir.Dep> = Vec.with_capacity(sym_deps.len())
+    for i in 0u64..sym_deps.len() {
+        match sym_deps[i] {
+            .VarDep { ns_name, var_name, expected_fingerprint, expected_val, .. } => {
+                let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+                    return .None
+                }
+                let cell = vm.env.vars[vid.to_u64()]
+                if cell.ever_bound || !cell.is_bound {
+                    return .None
+                }
+                match expected_val {
+                    .Some(exp_lit) => {
+                        if !live_val_matches_expected_literal(mut opt, vm, cell.root, exp_lit) {
+                            return .None
+                        }
+                    }
+                    .None => {
+                        if expected_fingerprint == 0u64 {
+                            return .None
+                        }
+                        if symbolic_var_dep_fingerprint(mut opt, vm, cell.root, 0u32) != .Some(expected_fingerprint) {
+                            return .None
+                        }
+                    }
+                }
+                out.push(jolt.opt.ir.Dep {
+                    kind: .VarDep
+                    id0: vid
+                    id1: 0u32
+                    version: cell.root_version
+                    expected: cell.root.word
+                })
+            }
+            .ProtocolDep { protocol_ns, protocol_name, method_name, recv_type, impl_proto, .. } => {
+                let .Some(sub_pid) = resolve_protocol_sub_pid(vm, protocol_ns, protocol_name, method_name) else {
+                    return .None
+                }
+                let .Some(tid) = resolve_type_ref(vm, recv_type) else {
+                    return .None
+                }
+                let .Some(impl_pid) = resolve_proto_ref(mut opt, vm, impl_proto) else {
+                    return .None
+                }
+                let poid = vm.env.protocols[sub_pid.to_u64()].to_u64()
+                if poid >= vm.heap.objs.len() || !vm.heap.objs[poid].alive {
+                    return .None
+                }
+                match vm.heap.objs[poid].obj {
+                    .Protocol(pb) => {
+                        let pd = pb.view()
+                        let .Some(fns) = pd.impls.get_view(tid) else {
+                            return .None
+                        }
+                        if fns.is_empty() || !fns[0].is_obj() {
+                            return .None
+                        }
+                        let fo = fns[0].as_obj_id().to_u64()
+                        if fo >= vm.heap.objs.len() || !vm.heap.objs[fo].alive {
+                            return .None
+                        }
+                        match vm.heap.objs[fo].obj {
+                            .Closure { proto_id, upvalues, .. } => {
+                                if !upvalues.is_empty() || proto_id != impl_pid {
+                                    return .None
+                                }
+                            }
+                            _ => return .None
+                        }
+                        out.push(jolt.opt.ir.Dep {
+                            kind: .ProtocolDep
+                            id0: sub_pid
+                            id1: tid
+                            version: pd.version
+                            expected: impl_pid.to_u64()
+                        })
+                    }
+                    _ => return .None
+                }
+            }
+            .BuiltinDep { protocol_ns, protocol_name, expect_empty } => {
+                let .Some(atom_oid) = resolve_builtin_atom_oid(vm, protocol_ns, protocol_name) else {
+                    return .None
+                }
+                if jolt.opt.module.is_builtin_impls_empty(vm, atom_oid) != expect_empty {
+                    return .None
+                }
+                out.push(jolt.opt.ir.Dep {
+                    kind: .BuiltinDep
+                    id0: atom_oid
+                    id1: 0u32
+                    version: 0u64
+                    expected: 0u64
+                })
+            }
+            .ShapeDep { type_ref, field_idx, field_kw_ns, field_kw_name, require_immutable_record } => {
+                let .Some(tid) = resolve_type_ref(vm, type_ref) else {
+                    return .None
+                }
+                let td = vm.env.types[tid.to_u64()]
+                let fidx = field_idx.to_u64()
+                let kw_ver = if require_immutable_record { jolt.opt.ir.NO_ID.to_u64() } else { 0u64 }
+                if require_immutable_record {
+                    if !td.is_record || fidx >= td.field_kw_ids.len() || field_kw_name.is_empty() {
+                        return .None
+                    }
+                    if fidx < td.mutable_fields.len() && td.mutable_fields[fidx] {
+                        return .None
+                    }
+                    let actual_kw_id = td.field_kw_ids[fidx]
+                    let .Some((ak_ns, ak_name)) = extract_keyword_parts(vm, actual_kw_id) else {
+                        return .None
+                    }
+                    if ak_ns != field_kw_ns || ak_name != field_kw_name {
+                        return .None
+                    }
+                    kw_ver = actual_kw_id.to_u64()
+                } else if !field_kw_name.is_empty() {
+                    if fidx < td.field_kw_ids.len() {
+                        let .Some((ak_ns, ak_name)) = extract_keyword_parts(vm, td.field_kw_ids[fidx]) else {
+                            return .None
+                        }
+                        if ak_ns != field_kw_ns || ak_name != field_kw_name {
+                            return .None
+                        }
+                    } else if fidx < td.fields.len() {
+                        if !field_kw_ns.is_empty() || td.fields[fidx] != field_kw_name {
+                            return .None
+                        }
+                    } else {
+                        return .None
+                    }
+                } else if field_idx > 0u32 && fidx >= td.field_kw_ids.len() {
+                    return .None
+                }
+                out.push(jolt.opt.ir.Dep {
+                    kind: .ShapeDep
+                    id0: tid
+                    id1: field_idx
+                    version: kw_ver
+                    expected: if require_immutable_record { 1u64 } else { 0u64 }
+                })
+            }
+            .ProtoDep { proto, require_jit_enabled } => {
+                let .Some(pid) = resolve_proto_ref(mut opt, vm, proto) else {
+                    return .None
+                }
+                if require_jit_enabled && vm.protos[pid.to_u64()].jit_disabled {
+                    return .None
+                }
+                out.push(jolt.opt.ir.Dep {
+                    kind: .ProtoDep
+                    id0: pid
+                    id1: 0u32
+                    version: 0u64
+                    expected: 0u64
+                })
+            }
+            .KeywordIcDep { owner_proto, site_pc, kw_ns, kw_name, expected_type, expected_field_idx } => {
+                let .Some(owner_pid) = resolve_proto_ref(mut opt, vm, owner_proto) else {
+                    return .None
+                }
+                let .Some(ic_idx) = lookup_kw_ic_at_site(vm.protos[owner_pid.to_u64()], site_pc) else {
+                    return .None
+                }
+                let icu = ic_idx.to_u64()
+                if icu >= vm.ics.get_keyword.len() {
+                    return .None
+                }
+                let ic = vm.ics.get_keyword[icu]
+                let .Some((ak_ns, ak_name)) = extract_keyword_parts(vm, ic.kw_id) else {
+                    return .None
+                }
+                if ak_ns != kw_ns || ak_name != kw_name {
+                    return .None
+                }
+                let ver_u64 = jolt.opt.ir.NO_ID.to_u64()
+                let exp_u64 = jolt.opt.ir.NO_ID.to_u64()
+                if expected_type is .Some(tref) {
+                    let .Some(tid) = resolve_type_ref(vm, tref) else {
+                        return .None
+                    }
+                    if ic.type_id != tid || ic.field_idx.to_u32() != expected_field_idx {
+                        return .None
+                    }
+                    let td = vm.env.types[tid.to_u64()]
+                    let fidx = expected_field_idx.to_u64()
+                    if !td.is_record || fidx >= td.field_kw_ids.len() || td.field_kw_ids[fidx] != ic.kw_id {
+                        return .None
+                    }
+                    if fidx < td.mutable_fields.len() && td.mutable_fields[fidx] {
+                        return .None
+                    }
+                    ver_u64 = tid.to_u64()
+                    exp_u64 = expected_field_idx.to_u64()
+                }
+                out.push(jolt.opt.ir.Dep {
+                    kind: .KeywordIcDep
+                    id0: ic_idx
+                    id1: ic.kw_id
+                    version: ver_u64
+                    expected: exp_u64
+                })
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn resolve_protocol_by_ns_and_hash(vm: jolt.vm.eval.Vm, pns: str, pname_hash: u64) -> Option<u32> {
+    for i in 0u64..vm.env.protocols.len() {
+        let poid = vm.env.protocols[i].to_u64()
+        if poid >= vm.heap.objs.len() || !vm.heap.objs[poid].alive {
+            continue
+        }
+        if vm.heap.objs[poid].obj is .Protocol(pb) {
+            let pd = pb.view()
+            if pd.ns_name == pns && jolt.vm.image.fnv1a_64(std.bytes.of_str(pd.name).view_of()) == pname_hash {
+                return .Some(i.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Transactional symbolic restore, relocation, and publication
+// ---------------------------------------------------------------------------
+
+priv fn find_arity_for_entry_pc(proto: jolt.vm.bytecode.FnProto, entry_pc: u32, param_count: u16) -> Option<u16> {
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if !ar.is_variadic && ar.entry_pc == entry_pc && ar.param_count == param_count {
+            return .Some(ai.to_u16())
+        }
+    }
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if !ar.is_variadic && ar.param_count == param_count {
+            return .Some(ai.to_u16())
+        }
+    }
+    .None
+}
+
+priv struct StagedRestoredUnit {
+    unit: jolt.opt.runtime.CompiledUnit
+    rw_code: Vec<u8>
+    outer_entry_off: u32
+    internal_entry_off: u32
+    artifact_bytes_len: u64
+}
+
+priv fn restore_unit_in_txn(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut txn: jolt.opt.runtime.RestoreTxn,
+    mut in_progress: Map<str, u32>,
+    mut staged: Vec<StagedRestoredUnit>,
+    mut pending_count: u64,
+    cache_dir: str,
+    compat_base: jolt.opt.native_format.NativeCompatSpec,
+    proto_id: u32,
+    entry_pc: u32,
+    kind: jolt.opt.ir.OptRegionKind,
+    arity_idx: u16,
+    sig_bits: u64,
+    lazy_materialize: bool,
+    require_external: bool,
+    depth: u32
+) -> Option<u32> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    if depth > MAX_CACHE_RESTORE_DEPTH {
+        return .None
+    }
+    let pu = proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return .None
+    }
+    let proto = vm.protos[pu]
+    if proto.jit_disabled || proto.code.is_empty() {
+        return .None
+    }
+    if opt.stats.compiled_regions + pending_count >= opt.opts.max_regions.to_u64() {
+        return .None
+    }
+    pending_count += 1u64
+
+    let .Some((_root_p2o, root_ord_to_pc)) = build_proto_pc_tables(proto) else {
+        return .None
+    }
+
+    let expected_exit_pc = if kind is .Function { jolt.opt.ir.NO_ID } else { 0u32 }
+    let .Some(src_id) = build_source_identity(mut opt, vm, proto_id, entry_pc, expected_exit_pc) else {
+        return .None
+    }
+    let key_hex = compute_region_cache_key(compat_base, src_id, kind, arity_idx, sig_bits)
+    let path = cache_file_path(cache_dir, key_hex)
+
+    let t_load0 = std.perf.now_ns()
+    let raw_bytes: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    opt.stats.ncache_load_ns += (std.perf.now_ns() - t_load0)
+    let .Some(bytes) = move raw_bytes else {
+        opt.stats.ncache_misses += 1u64
+        return .None
+    }
+
+    let t_val0 = std.perf.now_ns()
+    let insp = match jolt.opt.native_format.inspect_native_unit(bytes.view_of()) {
+        .Ok(iv) => move iv
+        .Err(err) => {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
+                let tag = if jolt.opt.native_format.is_incompatible_or_stale_error(err) { "stale" } else { "corrupt" }
+                std.sys.Stdio.eprintln("opt ncache $tag ($path): ${jolt.opt.native_format.format_native_format_error(err)}")
+            }
+            return .None
+        }
+    }
+
+    // For NaturalLoop, allow the persisted exit_pc ordinal provided it is NO_ID or in-bounds of `root_ord_to_pc`.
+    let want_source = src_id.clone()
+    if kind is .NaturalLoop {
+        let ep = insp.source.exit_pc
+        if ep != jolt.opt.ir.NO_ID && ep.to_u64() >= root_ord_to_pc.len() {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        want_source.exit_pc = ep
+    }
+    let compat = jolt.opt.native_format.NativeCompatSpec {
+        target_arch: compat_base.target_arch
+        available_cpu_features: compat_base.available_cpu_features
+        compiler_version: compat_base.compiler_version
+        abi_version: compat_base.abi_version
+        jbc_version: compat_base.jbc_version
+        heap_schema_version: compat_base.heap_schema_version
+        host_abi_version: compat_base.host_abi_version
+        expected_source: .Some(want_source)
+    }
+
+    if jolt.opt.native_format.validate_native_unit_compat(insp.header, insp.source, compat) is .Err(err) {
+        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+        opt.stats.ncache_misses += 1u64
+        if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
+            let tag = if jolt.opt.native_format.is_incompatible_or_stale_error(err) { "stale" } else { "corrupt" }
+            std.sys.Stdio.eprintln("opt ncache $tag ($path): ${jolt.opt.native_format.format_native_format_error(err)}")
+        }
+        return .None
+    }
+
+    let artifact = match jolt.opt.native_format.decode_native_unit(bytes.view_of(), .Some(compat)) {
+        .Ok(u) => move u
+        .Err(err) => {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
+                let tag = if jolt.opt.native_format.is_incompatible_or_stale_error(err) { "stale" } else { "corrupt" }
+                std.sys.Stdio.eprintln("opt ncache $tag ($path): ${jolt.opt.native_format.format_native_format_error(err)}")
+            }
+            return .None
+        }
+    }
+
+    if artifact.meta.kind != kind || artifact.meta.arity_idx != arity_idx || artifact.meta.sig_bits != sig_bits {
+        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+        opt.stats.ncache_misses += 1u64
+        return .None
+    }
+    if require_external && !artifact.meta.is_external_entry {
+        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+        opt.stats.ncache_misses += 1u64
+        return .None
+    }
+    let live_unit_exit_pc: u32 = if artifact.source.exit_pc == jolt.opt.ir.NO_ID {
+        jolt.opt.ir.NO_ID
+    } else if artifact.source.exit_pc.to_u64() < root_ord_to_pc.len() {
+        root_ord_to_pc[artifact.source.exit_pc.to_u64()]
+    } else {
+        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+        opt.stats.ncache_misses += 1u64
+        return .None
+    }
+
+    // Validate ALL symbolic dependencies against the receiving live VM BEFORE publishing.
+    let .Some(live_deps) = resolve_and_validate_deps(mut opt, vm, artifact.deps.view_of()) else {
+        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+        opt.stats.ncache_misses += 1u64
+        return .None
+    }
+
+    // Materialize OptEngine runtime lazily only after the cached artifact is validated.
+    if opt.pool is .None {
+        if !lazy_materialize {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        let opts_copy = opt.opts.clone()
+        if jolt.opt.runtime.OptEngine.materialize_runtime(mut opt, opts_copy) is .Err(_) {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+    }
+
+    // Reserve this Function's own call_table slot before restoring recursive callees so cycles resolve cleanly.
+    if kind is .Function {
+        let own_slot = jolt.opt.runtime.txn_reserve_call_slot(mut opt, mut txn, proto_id, artifact.meta.param_count, sig_bits)
+        in_progress.insert(key_hex.clone(), own_slot)
+    }
+
+    // Heap values allocated during staging are rooted by the caller (`try_restore_cached_unit`)
+    // across the entire transaction until `commit_restore_txn` or `rollback_restore_txn`.
+
+    // 1. Rebind symbolic const_pool literals.
+    let cp_words: Vec<u64> = Vec.with_capacity(artifact.const_pool.len())
+    for i in 0u64..artifact.const_pool.len() {
+        let .Some(jv) = rebind_relocatable_literal(mut opt, mut vm, artifact.const_pool[i]) else {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        jolt.vm.heap.push_root(mut vm.heap, jv)
+        cp_words.push(jv.word)
+    }
+
+    // 2. Rebind symbolic entry_binds.
+    let live_binds: Vec<jolt.opt.ir.EntryBind> = Vec.with_capacity(artifact.entry_binds.len())
+    for i in 0u64..artifact.entry_binds.len() {
+        let sb = artifact.entry_binds[i]
+        let eb: jolt.opt.ir.EntryBind = match sb.kind {
+            .VarRoot { ns_name, var_name } => {
+                let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                jolt.opt.ir.EntryBind {
+                    kind: .VarRoot
+                    access: sb.access
+                    array_kind: sb.array_kind
+                    owner_bind: sb.owner_bind
+                    id0: vid
+                    id1: 0u32
+                    expected_type_id: jolt.opt.ir.NO_ID
+                }
+            }
+            .VmReg { vm_reg, expected_type } => {
+                let etid = if expected_type is .Some(tref) {
+                    let .Some(tid) = resolve_type_ref(vm, tref) else {
+                        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                        opt.stats.ncache_misses += 1u64
+                        return .None
+                    }
+                    tid
+                } else {
+                    jolt.opt.ir.NO_ID
+                }
+                jolt.opt.ir.EntryBind {
+                    kind: .VmReg
+                    access: sb.access
+                    array_kind: sb.array_kind
+                    owner_bind: sb.owner_bind
+                    id0: vm_reg
+                    id1: 0u32
+                    expected_type_id: etid
+                }
+            }
+            .RecordField { field_idx, expected_type } => {
+                let etid = if expected_type is .Some(tref) {
+                    let .Some(tid) = resolve_type_ref(vm, tref) else {
+                        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                        opt.stats.ncache_misses += 1u64
+                        return .None
+                    }
+                    tid
+                } else {
+                    jolt.opt.ir.NO_ID
+                }
+                jolt.opt.ir.EntryBind {
+                    kind: .RecordField
+                    access: sb.access
+                    array_kind: sb.array_kind
+                    owner_bind: sb.owner_bind
+                    id0: field_idx
+                    id1: 0u32
+                    expected_type_id: etid
+                }
+            }
+            .ArrayView { vm_reg, from_vm_reg } => jolt.opt.ir.EntryBind {
+                kind: .ArrayView
+                access: sb.access
+                array_kind: sb.array_kind
+                owner_bind: sb.owner_bind
+                id0: vm_reg
+                id1: if from_vm_reg { 1u32 } else { 0u32 }
+                expected_type_id: jolt.opt.ir.NO_ID
+            }
+            .ConstVal { literal } => {
+                let .Some(jv) = rebind_relocatable_literal(mut opt, mut vm, literal) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                jolt.vm.heap.push_root(mut vm.heap, jv)
+                jolt.opt.ir.EntryBind {
+                    kind: .ConstVal
+                    access: sb.access
+                    array_kind: sb.array_kind
+                    owner_bind: sb.owner_bind
+                    id0: (jv.word & 0xFFFF_FFFFu64).to_u32()
+                    id1: (jv.word >> 32u64).to_u32()
+                    expected_type_id: jolt.opt.ir.NO_ID
+                }
+            }
+            .KeywordGet { kw_ns, kw_name, .. } => {
+                let kw_id = intern_keyword_id_from_parts(mut vm, kw_ns, kw_name)
+                let matched_ic = jolt.opt.ir.NO_ID
+                for di in 0u64..live_deps.len() {
+                    if (live_deps[di].kind is .KeywordIcDep) && live_deps[di].id1 == kw_id {
+                        matched_ic = live_deps[di].id0
+                        break
+                    }
+                }
+                jolt.opt.ir.EntryBind {
+                    kind: .KeywordGet
+                    access: sb.access
+                    array_kind: sb.array_kind
+                    owner_bind: sb.owner_bind
+                    id0: kw_id
+                    id1: matched_ic
+                    expected_type_id: jolt.opt.ir.NO_ID
+                }
+            }
+            .VecElem { elem_idx, has_default } => jolt.opt.ir.EntryBind {
+                kind: .VecElem
+                access: sb.access
+                array_kind: sb.array_kind
+                owner_bind: sb.owner_bind
+                id0: elem_idx.to_u32()
+                id1: if has_default { 1u32 } else { 0u32 }
+                expected_type_id: jolt.opt.ir.NO_ID
+            }
+            .VecView => jolt.opt.ir.EntryBind {
+                kind: .VecView
+                access: sb.access
+                array_kind: sb.array_kind
+                owner_bind: sb.owner_bind
+                id0: 0u32
+                id1: 0u32
+                expected_type_id: jolt.opt.ir.NO_ID
+            }
+        }
+        live_binds.push(eb)
+    }
+
+    // 3. Resolve symbolic call targets (recursively restoring cached callees inside the same txn!).
+    let ct_protos: Vec<u32> = Vec.with_capacity(artifact.call_targets.len())
+    let ct_argcs: Vec<u16> = Vec.with_capacity(artifact.call_targets.len())
+    let ct_sigs: Vec<u64> = Vec.with_capacity(artifact.call_targets.len())
+    let ct_global_slots: Vec<u32> = Vec.with_capacity(artifact.call_targets.len())
+
+    for i in 0u64..artifact.call_targets.len() {
+        let ct = artifact.call_targets[i]
+        let tref = jolt.opt.native_format.SymbolicProtoRef {
+            ns_name: ct.ns_name.clone()
+            proto_idx: ct.proto_idx
+            proto_bytecode_hash: ct.proto_bytecode_hash
+        }
+        let .Some(tpid) = resolve_proto_ref(mut opt, vm, tref) else {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        let tslot = jolt.opt.runtime.txn_reserve_call_slot(mut opt, mut txn, tpid, ct.param_count, ct.sig_bits)
+        let is_self = (kind is .Function)
+            && tpid == proto_id
+            && ct.param_count == artifact.meta.param_count
+            && ct.sig_bits == sig_bits
+        if !is_self {
+            let already_live = jolt.opt.runtime.lookup_live_fn_unit_sig_pub(opt, tpid, ct.param_count, ct.sig_bits).is_some()
+            if !already_live {
+                let cproto = vm.protos[tpid.to_u64()]
+                let .Some(cai) = find_arity_for_entry_pc(cproto, 0u32, ct.param_count) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                let cepc = cproto.arities[cai.to_u64()].entry_pc
+                let .Some(csrc) = build_source_identity(mut opt, vm, tpid, cepc, jolt.opt.ir.NO_ID) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                let ckey = compute_region_cache_key(compat_base, csrc, .Function, cai, ct.sig_bits)
+                if !in_progress.contains(ckey) {
+                    if restore_unit_in_txn(
+                        mut opt,
+                        mut vm,
+                        mut txn,
+                        mut in_progress,
+                        mut staged,
+                        mut pending_count,
+                        cache_dir,
+                        compat_base,
+                        tpid,
+                        cepc,
+                        .Function,
+                        cai,
+                        ct.sig_bits,
+                        lazy_materialize,
+                        false,
+                        depth + 1u32
+                    ).is_none() {
+                        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                        return .None
+                    }
+                }
+            }
+        }
+        ct_protos.push(tpid)
+        ct_argcs.push(ct.param_count)
+        ct_sigs.push(ct.sig_bits)
+        ct_global_slots.push(tslot)
+    }
+
+    // 4. Rebind symbolic call_arg_origins and call_edges.
+    let live_arg_origins: Vec<jolt.opt.lir.LirCallArgOrigin> = Vec.with_capacity(artifact.call_arg_origins.len())
+    for i in 0u64..artifact.call_arg_origins.len() {
+        match artifact.call_arg_origins[i] {
+            .Dynamic => live_arg_origins.push(jolt.opt.lir.LirCallArgOrigin {
+                kind: jolt.opt.ir.CALL_ARG_DYNAMIC
+                val: 0u32
+                const_word: 0u64
+            })
+            .CallerReg(r) => live_arg_origins.push(jolt.opt.lir.LirCallArgOrigin {
+                kind: jolt.opt.ir.CALL_ARG_CALLER_REG
+                val: r
+                const_word: 0u64
+            })
+            .CallerBind(bi) => live_arg_origins.push(jolt.opt.lir.LirCallArgOrigin {
+                kind: jolt.opt.ir.CALL_ARG_CALLER_BIND
+                val: bi
+                const_word: 0u64
+            })
+            .ConstLiteral(lit) => {
+                let .Some(jv) = rebind_relocatable_literal(mut opt, mut vm, lit) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                jolt.vm.heap.push_root(mut vm.heap, jv)
+                live_arg_origins.push(jolt.opt.lir.LirCallArgOrigin {
+                    kind: jolt.opt.ir.CALL_ARG_CONST_WORD
+                    val: 0u32
+                    const_word: jv.word
+                })
+            }
+        }
+    }
+
+    let live_call_edges: Vec<jolt.opt.lir.LirCallEdge> = Vec.with_capacity(artifact.call_edges.len())
+    for i in 0u64..artifact.call_edges.len() {
+        let ce = artifact.call_edges[i]
+        let ti = ce.target_idx.to_u64()
+        if ti >= ct_protos.len() {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        live_call_edges.push(jolt.opt.lir.LirCallEdge {
+            target_proto: ct_protos[ti]
+            target_argc: ct_argcs[ti]
+            target_sig: ct_sigs[ti]
+            arg_start: ce.arg_start
+            arg_count: ce.arg_count
+        })
+    }
+
+    // 5. Rebind symbolic exits & recovery streams (translating ordinals back to live word PCs).
+    let live_exits: Vec<jolt.opt.lir.LirExit> = Vec.with_capacity(artifact.exits.len())
+    let cached_orig_pid = jolt.opt.ir.NO_ID
+    let cached_o2p: Vec<u32> = []
+    for i in 0u64..artifact.exits.len() {
+        let sx = artifact.exits[i]
+        let .Some(orig_pid) = resolve_proto_ref(mut opt, vm, sx.origin.proto) else {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        if orig_pid != cached_orig_pid {
+            let opu = orig_pid.to_u64()
+            if opu >= vm.protos.len() {
+                opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                opt.stats.ncache_misses += 1u64
+                return .None
+            }
+            let .Some((_np2o, no2p)) = build_proto_pc_tables(vm.protos[opu]) else {
+                opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                opt.stats.ncache_misses += 1u64
+                return .None
+            }
+            cached_orig_pid = orig_pid
+            cached_o2p = move no2p
+        }
+        if sx.origin.pc.to_u64() >= cached_o2p.len() {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        let live_orig_pc = cached_o2p[sx.origin.pc.to_u64()]
+        let live_exit_pc: u32 = if sx.exit_pc == jolt.opt.ir.NO_ID {
+            jolt.opt.ir.NO_ID
+        } else if sx.exit_pc.to_u64() < cached_o2p.len() {
+            cached_o2p[sx.exit_pc.to_u64()]
+        } else {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        let live_resume_pc: u32 = if sx.resume_pc == jolt.opt.ir.NO_ID {
+            jolt.opt.ir.NO_ID
+        } else if sx.resume_pc.to_u64() < cached_o2p.len() {
+            cached_o2p[sx.resume_pc.to_u64()]
+        } else {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        let cpid = if sx.callee_proto is .Some(cp) {
+            let .Some(rp) = resolve_proto_ref(mut opt, vm, cp) else {
+                opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                opt.stats.ncache_misses += 1u64
+                return .None
+            }
+            rp
+        } else {
+            jolt.opt.ir.NO_ID
+        }
+        let ckind: u8 = jolt.opt.ir.CALLEE_CLOSURE_SYNTH
+        let cid0: u32 = 0u32
+        let cid1: u32 = 0u32
+        match sx.callee_closure {
+            .Synth => ckind = jolt.opt.ir.CALLEE_CLOSURE_SYNTH
+            .SelfClosure => ckind = jolt.opt.ir.CALLEE_CLOSURE_SELF
+            .Var { ns_name, var_name } => {
+                let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                ckind = jolt.opt.ir.CALLEE_CLOSURE_VAR
+                cid0 = vid
+            }
+            .Proto { proto: pref, recv_type } => {
+                let .Some(sub_pid) = resolve_protocol_by_ns_and_hash(vm, pref.ns_name, pref.proto_bytecode_hash) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                let .Some(rtid) = resolve_type_ref(vm, recv_type) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                ckind = jolt.opt.ir.CALLEE_CLOSURE_PROTO
+                cid0 = sub_pid
+                cid1 = rtid
+            }
+        }
+        live_exits.push(jolt.opt.lir.LirExit {
+            origin: jolt.opt.ir.Origin {
+                proto_id: orig_pid
+                pc: live_orig_pc
+                completed_steps: sx.origin.completed_steps
+                phase: sx.origin.phase
+                inline_parent: sx.origin.inline_parent
+            }
+            exit_status: sx.exit_status
+            rec_start: sx.rec_start
+            rec_count: sx.rec_count
+            dst_reg: sx.dst_reg
+            exit_pc: live_exit_pc
+            is_normal_loop_exit: sx.is_normal_loop_exit
+            resume_pc: live_resume_pc
+            is_tail_call: sx.is_tail_call
+            callee_proto_id: cpid
+            callee_argc: sx.callee_argc
+            callee_closure_kind: ckind
+            callee_closure_id0: cid0
+            callee_closure_id1: cid1
+        })
+    }
+
+    let live_exit_recs: Vec<jolt.opt.regalloc.ResolvedRec> = Vec.with_capacity(artifact.exit_recs.len())
+    for i in 0u64..artifact.exit_recs.len() {
+        let sr = artifact.exit_recs[i]
+        let const_bits: u64 = 0u64
+        let aux = sr.aux
+        match sr.payload {
+            .NodeVal { box_key } => const_bits = box_key
+            .Literal(lit) => {
+                match sr.rep {
+                    .I64 => {
+                        let .I64(n) = lit else {
+                            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                            opt.stats.ncache_misses += 1u64
+                            return .None
+                        }
+                        const_bits = n.to_u64()
+                    }
+                    .F64 => {
+                        let .F64Bits(b) = lit else {
+                            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                            opt.stats.ncache_misses += 1u64
+                            return .None
+                        }
+                        const_bits = b
+                    }
+                    .F32 => {
+                        let .F32Bits(b) = lit else {
+                            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                            opt.stats.ncache_misses += 1u64
+                            return .None
+                        }
+                        const_bits = b.to_u64()
+                    }
+                    .Bool => {
+                        let .Bool(b) = lit else {
+                            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                            opt.stats.ncache_misses += 1u64
+                            return .None
+                        }
+                        const_bits = if b { 1u64 } else { 0u64 }
+                    }
+                    .JVal => {
+                        let .Some(jv) = rebind_relocatable_literal(mut opt, mut vm, lit) else {
+                            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                            opt.stats.ncache_misses += 1u64
+                            return .None
+                        }
+                        jolt.vm.heap.push_root(mut vm.heap, jv)
+                        const_bits = jv.word
+                        aux = 0u32
+                    }
+                    _ => {
+                        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                        opt.stats.ncache_misses += 1u64
+                        return .None
+                    }
+                }
+            }
+            .EntrySlot(slot) => {
+                const_bits = slot.to_u64()
+                aux = slot
+            }
+            .VirtualVec { identity_key } => const_bits = identity_key
+            .VirtualMap { identity_key } => const_bits = identity_key.to_u64()
+            .VirtualRecord { type_ref, identity_key } => {
+                let .Some(tid) = resolve_type_ref(vm, type_ref) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                const_bits = (identity_key.to_u64() << 32u64) | tid.to_u64()
+            }
+            .VirtualClosure { proto_ref, identity_key } => {
+                let .Some(vpid) = resolve_proto_ref(mut opt, vm, proto_ref) else {
+                    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                    opt.stats.ncache_misses += 1u64
+                    return .None
+                }
+                const_bits = (identity_key.to_u64() << 32u64) | vpid.to_u64()
+            }
+        }
+        live_exit_recs.push(jolt.opt.regalloc.ResolvedRec {
+            vm_reg: sr.vm_reg
+            kind: sr.kind
+            loc: sr.loc
+            rep: sr.rep
+            const_bits
+            aux
+        })
+    }
+
+    // 6. Transactionally reserve unit_id and const_pool slots, patch mutable RW code copy,
+    //    and stage the unit WITHOUT publishing into CodePool or opt.units until the full
+    //    dependency graph succeeds.
+    let unit_id = jolt.opt.runtime.txn_alloc_unit_id(mut opt)
+    let cp_global_slots = match jolt.opt.runtime.txn_alloc_const_pool(mut opt, cp_words.view_of()) {
+        .Ok(slots) => move slots
+        .Err(_) => {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+    }
+
+    let rw_code = artifact.code
+    let patch_res: Result<(), str> = if artifact.target_arch == jolt.opt.native_format.ARCH_ARM64 {
+        jolt.opt.arm64_emit.patch_arm64_relocs(
+            mut rw_code,
+            artifact.relocs.view_of(),
+            cp_global_slots.view_of(),
+            ct_global_slots.view_of(),
+            unit_id
+        )
+    } else if artifact.target_arch == jolt.opt.native_format.ARCH_X86_64 {
+        jolt.opt.x64_emit.patch_x64_relocs(
+            mut rw_code,
+            artifact.relocs.view_of(),
+            cp_global_slots.view_of(),
+            ct_global_slots.view_of(),
+            unit_id
+        )
+    } else {
+        .Err("unsupported relocation target arch")
+    }
+    if patch_res is .Err(_) {
+        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+        opt.stats.ncache_misses += 1u64
+        return .None
+    }
+
+    let has_var_dep = false
+    let has_protocol_dep = false
+    let has_builtin_dep = false
+    let has_shape_dep = false
+    let has_proto_dep = false
+    let has_kw_ic_dep = false
+    for di in 0u64..live_deps.len() {
+        match live_deps[di].kind {
+            .VarDep => has_var_dep = true
+            .ProtocolDep => has_protocol_dep = true
+            .BuiltinDep => has_builtin_dep = true
+            .ShapeDep => has_shape_dep = true
+            .ProtoDep => has_proto_dep = true
+            .KeywordIcDep => has_kw_ic_dep = true
+        }
+    }
+    let max_exit_recs: u64 = 0u64
+    for ei in 0u64..live_exits.len() {
+        let rc_cnt = live_exits[ei].rec_count.to_u64()
+        if rc_cnt > max_exit_recs {
+            max_exit_recs = rc_cnt
+        }
+    }
+    let ct_slots_init: Vec<u32> = Vec.filled(ct_protos.len(), jolt.opt.ir.NO_ID)
+
+    let staged_unit = jolt.opt.runtime.CompiledUnit {
+        unit_id
+        proto_id
+        entry_pc
+        exit_pc: live_unit_exit_pc
+        kind: artifact.meta.kind
+        arity_idx: artifact.meta.arity_idx
+        param_count: artifact.meta.param_count
+        max_regs: artifact.meta.max_regs
+        outer_entry_addr: 0u64
+        internal_entry_addr: 0u64
+        chunk_id: 0u64
+        code_bytes: rw_code.len()
+        param_reps: artifact.meta.param_reps
+        return_rep: artifact.meta.return_rep
+        sig_bits: artifact.meta.sig_bits
+        group_id: jolt.opt.abi.GROUP_ID_NONE
+        spec_uidxs: []
+        loop_header_regs: artifact.meta.loop_header_regs
+        deps: move live_deps
+        entry_binds: move live_binds
+        exits: move live_exits
+        exit_recs: move live_exit_recs
+        operands: []
+        call_target_protos: move ct_protos
+        call_target_argcs: move ct_argcs
+        call_target_sigs: move ct_sigs
+        call_target_slots: move ct_slots_init
+        call_edges: move live_call_edges
+        call_arg_origins: move live_arg_origins
+        is_external_entry: artifact.meta.is_external_entry
+        has_side_effects: artifact.meta.has_side_effects
+        has_bail_unsupported: artifact.meta.has_bail_unsupported
+        has_non_self_calls: artifact.meta.has_non_self_calls
+        has_var_dep
+        has_protocol_dep
+        has_builtin_dep
+        has_shape_dep
+        has_proto_dep
+        has_kw_ic_dep
+        max_exit_recs
+        validated_var_epoch: vm.env.var_epoch
+        validated_protocol_epoch: vm.env.protocol_epoch
+        validated_types_len: vm.env.types.len()
+        validated_proto_cache_epoch: vm.proto_cache_epoch
+        bailout_count: 0u32
+        disabled: false
+        restored_from_cache: true
+    }
+
+    let staged_idx = staged.len().to_u32()
+    staged.push(StagedRestoredUnit {
+        unit: move staged_unit
+        rw_code: move rw_code
+        outer_entry_off: artifact.meta.outer_entry_off
+        internal_entry_off: artifact.meta.internal_entry_off
+        artifact_bytes_len: bytes.len()
+    })
+    opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+    .Some(staged_idx)
+}
+
+pub fn try_restore_cached_unit(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    cache_dir: str,
+    proto_id: u32,
+    entry_pc: u32,
+    kind: jolt.opt.ir.OptRegionKind,
+    arity_idx: u16,
+    sig_bits: u64,
+    lazy_materialize: bool
+) -> Option<u32> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    if cache_dir.is_empty() {
+        return .None
+    }
+    let target = jolt.jit.host.detect_target()
+    if !target.is_supported() {
+        return .None
+    }
+    let .Some(compat_base) = host_compat_spec(target.arch, .None) else {
+        return .None
+    }
+
+    let txn = jolt.opt.runtime.begin_restore_txn(opt)
+    let in_progress: Map<str, u32> = Map.new()
+    let staged: Vec<StagedRestoredUnit> = []
+    let pending_count: u64 = 0u64
+    let rmark = jolt.vm.heap.root_mark(vm.heap)
+    match restore_unit_in_txn(
+        mut opt,
+        mut vm,
+        mut txn,
+        mut in_progress,
+        mut staged,
+        mut pending_count,
+        cache_dir,
+        compat_base,
+        proto_id,
+        entry_pc,
+        kind,
+        arity_idx,
+        sig_bits,
+        lazy_materialize,
+        true,
+        0u32
+    ) {
+        .Some(root_staged_idx) => {
+            let .Some(pool) = std.mem.replace(mut opt.pool, .None) else {
+                jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+                jolt.opt.runtime.rollback_restore_txn(mut opt, txn)
+                opt.stats.ncache_misses += 1u64
+                return .None
+            }
+            let code_slices: Vec<Vec<u8>> = Vec.with_capacity(staged.len())
+            for i in 0u64..staged.len() {
+                code_slices.push(std.mem.take(mut staged[i].rw_code))
+            }
+            let .Some(pub_addrs) = pool.publish_code_batch(code_slices.view_of()) else {
+                opt.pool = .Some(move pool)
+                jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+                jolt.opt.runtime.rollback_restore_txn(mut opt, txn)
+                opt.stats.ncache_misses += 1u64
+                return .None
+            }
+            opt.pool = .Some(move pool)
+
+            let root_uidx: u32 = jolt.opt.ir.NO_ID
+            while !staged.is_empty() {
+                let su_idx = staged.len() - 1u64
+                let .Ok(su) = try staged.pop() else {
+                    break
+                }
+                let (base_addr, chunk_id) = pub_addrs[su_idx]
+                let u = su.unit
+                u.outer_entry_addr = base_addr + su.outer_entry_off.to_u64()
+                u.internal_entry_addr = base_addr + su.internal_entry_off.to_u64()
+                u.chunk_id = chunk_id
+                let uidx = jolt.opt.runtime.txn_publish_unit(mut opt, mut txn, move u)
+                opt.stats.ncache_hits += 1u64
+                opt.stats.ncache_bytes += su.artifact_bytes_len
+                if su_idx == root_staged_idx.to_u64() {
+                    root_uidx = uidx
+                }
+            }
+            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+            jolt.opt.runtime.commit_restore_txn(mut opt, vm.proto_cache_epoch)
+            .Some(root_uidx)
+        }
+        .None => {
+            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+            jolt.opt.runtime.rollback_restore_txn(mut opt, txn)
+            .None
+        }
+    }
+}
